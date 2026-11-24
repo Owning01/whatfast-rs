@@ -19,6 +19,7 @@ impl Whatfast {
                 "Navigation & Panes",
                 &[
                     ("F6 / Shift+F6", "Cycle focus between panes"),
+                    ("Tab / Shift+Tab", "Next / previous pane or control"),
                     ("Ctrl+K", "Open Command Palette"),
                     ("Ctrl+F · /", "Search messages"),
                     ("Alt+Up / Alt+Down", "Previous / Next chat"),

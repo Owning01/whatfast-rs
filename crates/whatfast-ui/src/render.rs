@@ -12067,6 +12067,38 @@ impl Render for Whatfast {
                         return;
                     }
                 }
+                // El Tab no escribe una tabulacion: dentro de los campos de
+                // texto gpui_component lo ata a `IndentInline`, y en el cuadro
+                // de escribir eso deja espacios en el mensaje. En la pantalla
+                // de los chats recorre los mismos paneles que F6, para que el
+                // borde del panel diga donde esta el foco; en las vistas de
+                // formulario pasa al control siguiente.
+                if event.keystroke.key == "tab" {
+                    let shift = event.keystroke.modifiers.shift;
+                    let chat_panes = this.store.screen == Screen::Chats
+                        && this.sidebar_view == SidebarView::Chats
+                        && this.status_strip.viewer().is_none()
+                        && this.image_viewer.is_none()
+                        && !this.command_palette.open
+                        && !this.show_shortcuts_help;
+                    if chat_panes {
+                        // La zona que dibuja el foco sigue al campo que lo
+                        // tiene: el clic no la actualiza.
+                        if this.composer.read(cx).focus_handle(cx).is_focused(window) {
+                            this.active_focus_zone = FocusZone::Composer;
+                        } else if this.search_input.read(cx).focus_handle(cx).is_focused(window) {
+                            this.active_focus_zone = FocusZone::ChatList;
+                        }
+                        this.cycle_pane_focus(shift, window, cx);
+                    } else if shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if search_focused && this.search_query.trim().chars().count() >= 2 {
                     match event.keystroke.key.as_str() {
                         "down" => this.move_search_selection(false),
