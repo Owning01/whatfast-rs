@@ -26,7 +26,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::AnimationExt as _;
 use gpui::{Animation, 
     AppContext as _, Bounds, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _,
-    KeyDownEvent, ObjectFit, ParentElement as _, PathBuilder, PathPromptOptions,
+    KeyDownEvent, ObjectFit, ParentElement as _, PathBuilder, PathPromptOptions, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Window, canvas,
     div, img, point, px, quad, rgba,
 };
@@ -641,6 +641,16 @@ pub(crate) struct StatusStrip {
     text_input: Entity<InputState>,
     /// The subscription of the input of the text.
     _subscription: Subscription,
+    /// The embedded previews of the gallery, by message.
+    ///
+    /// The preview is a few kilobytes and decodes once; the full photo of
+    /// hundreds of statuses would fill the cache of the app and the cards
+    /// would blink when it evicts them.
+    thumbnails: RefCell<HashMap<String, std::sync::Arc<gpui::Image>>>,
+    /// The scroll of the list of contacts.
+    list_scroll: ScrollHandle,
+    /// The scroll of the gallery.
+    gallery_scroll: ScrollHandle,
 }
 
 impl StatusStrip {
@@ -666,7 +676,40 @@ impl StatusStrip {
             state,
             text_input,
             _subscription: subscription,
+            thumbnails: RefCell::new(HashMap::new()),
+            list_scroll: ScrollHandle::new(),
+            gallery_scroll: ScrollHandle::new(),
         }
+    }
+
+    /// The embedded preview of a status photo, decoded once and kept.
+    ///
+    /// The gallery shows every status at once. The full photo of each one
+    /// does not fit in the cache of the app, so the card paints the preview
+    /// that WhatsApp embeds in the message; the viewer, one status at a time,
+    /// paints the full file.
+    fn gallery_thumbnail(&self, message: &Message) -> Option<std::sync::Arc<gpui::Image>> {
+        let Some(Content::Image(image)) = &message.content else {
+            return None;
+        };
+        if image.jpeg_thumbnail.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.thumbnails.borrow().get(&message.id) {
+            return Some(cached.clone());
+        }
+        let decoded = std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Jpeg,
+            image.jpeg_thumbnail.clone(),
+        ));
+        let mut cache = self.thumbnails.borrow_mut();
+        // El mapa no crece sin limite: al pasar de 500 miniaturas se vacia y
+        // se vuelve a llenar con las que la vista pida.
+        if cache.len() > 500 {
+            cache.clear();
+        }
+        cache.insert(message.id.clone(), decoded.clone());
+        Some(decoded)
     }
 
     /// Whether the viewer of a status is open.
@@ -909,6 +952,7 @@ impl StatusStrip {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.list_scroll)
             .child(
                 {
                     let own_index = groups.iter().position(|g| {
@@ -1059,8 +1103,11 @@ impl StatusStrip {
         let mut page = v_flex()
             .id("status-gallery")
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.gallery_scroll)
             .gap(px(14. * scale))
             .px(px(16. * scale))
             .py(px(14. * scale));
@@ -1129,6 +1176,7 @@ impl StatusStrip {
         let state = self.state.clone();
         let mut cards = h_flex()
             .w_full()
+            .min_w_0()
             .flex_wrap()
             .gap(px(10. * scale))
             .items_start();
@@ -1245,31 +1293,11 @@ impl StatusStrip {
             }));
         let mut painted = false;
         if let Some(Content::Image(image)) = &message.content {
-            let path = if !image.local_path.is_empty()
-                && app.store.media_exists(&image.local_path)
-            {
-                Some(PathBuf::from(&image.local_path))
-            } else if !image.thumbnail_path.is_empty()
-                && app.store.media_exists(&image.thumbnail_path)
-            {
-                Some(PathBuf::from(&image.thumbnail_path))
-            } else {
-                None
-            };
-            if let Some(path) = path {
-                card = card.child(
-                    img(path)
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Cover),
-                );
-                painted = true;
-            } else if !image.jpeg_thumbnail.is_empty() {
-                let thumbnail = std::sync::Arc::new(gpui::Image::from_bytes(
-                    gpui::ImageFormat::Jpeg,
-                    image.jpeg_thumbnail.clone(),
-                ));
+            // La miniatura embebida primero: la galeria pinta todos los
+            // estados a la vez y la foto completa de cada uno no entra en el
+            // cache de la app, que la expulsa y hace parpadear la tarjeta.
+            // El visor abre la foto grande al tocar la tarjeta.
+            if let Some(thumbnail) = self.gallery_thumbnail(message) {
                 card = card.child(
                     img(thumbnail)
                         .absolute()
@@ -1278,6 +1306,30 @@ impl StatusStrip {
                         .object_fit(ObjectFit::Cover),
                 );
                 painted = true;
+            } else {
+                // Sin miniatura embebida: el archivo chico antes que el
+                // original, por la misma razon.
+                let path = if !image.thumbnail_path.is_empty()
+                    && app.store.media_exists(&image.thumbnail_path)
+                {
+                    Some(PathBuf::from(&image.thumbnail_path))
+                } else if !image.local_path.is_empty()
+                    && app.store.media_exists(&image.local_path)
+                {
+                    Some(PathBuf::from(&image.local_path))
+                } else {
+                    None
+                };
+                if let Some(path) = path {
+                    card = card.child(
+                        img(path)
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    );
+                    painted = true;
+                }
             }
             if painted && !image.caption.trim().is_empty() {
                 card = card.child(

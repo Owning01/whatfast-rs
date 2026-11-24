@@ -9836,8 +9836,13 @@ impl Whatfast {
     /// Abre la sesion del video de un mensaje: con el archivo en el disco
     /// arranca ya, y sin el pide la descarga.
     /// Apaga o prende el sonido del video sin perder el volumen elegido.
+    ///
+    /// El boton mira lo que suena en la sesion, no la preferencia guardada:
+    /// el video de un estado arranca en silencio aunque la preferencia sea
+    /// con sonido, y el primer clic le devuelve el sonido a esa sesion.
     pub(crate) fn toggle_video_mute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.video_muted = !self.video_muted;
+        let silent = self.video.muted || self.video.volume <= 0.0;
+        self.video_muted = !silent;
         // Prender el sonido con el volumen en cero no se oye: el boton
         // devuelve la mitad, que es lo que hace cualquier reproductor.
         if !self.video_muted && self.video_volume <= 0.0 {
@@ -9877,9 +9882,12 @@ impl Whatfast {
             duration: attachment.duration_seconds as f32,
             ..Default::default()
         };
-        // El video arranca con el sonido que el usuario dejo.
+        // El video de un estado arranca en silencio: el visor se abre solo al
+        // tocar la tarjeta y su sonido no puede tapar lo que el usuario esta
+        // haciendo. El boton del reproductor lo enciende para esa sesion.
+        let status = self.is_status_chat_id(&key.0);
         self.video.volume = self.video_volume;
-        self.video.muted = self.video_muted;
+        self.video.muted = status || self.video_muted;
         self.video_engine.set_volume(self.video.effective_volume());
         if !path.is_empty() && Path::new(&path).is_file() {
             self.video.path = path.clone();
