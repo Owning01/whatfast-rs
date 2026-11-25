@@ -529,8 +529,16 @@ pub(crate) struct ChatDraft {
     pub(crate) pending_attachment_paths: Vec<PathBuf>,
 }
 
-/// Chat, text, reply and @ mentions of a text written while offline.
-pub(crate) type QueuedText = (String, String, Option<String>, Vec<(String, String)>);
+/// Chat, text, reply target and @ mentions of a text written while offline.
+/// The reply carries the chat of the quoted message: a private answer quotes
+/// a message that is not in the conversation that receives the text.
+pub(crate) type QueuedText = (
+    String,
+    String,
+    Option<String>,
+    String,
+    Vec<(String, String)>,
+);
 
 /// One participant the user tagged with the @ picker.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -592,6 +600,40 @@ pub(crate) struct ChatContextMenu {
     pub(crate) chat_id: String,
     /// Where the pointer was when the menu opened, in pixels of the window.
     pub(crate) position: Point<Pixels>,
+}
+
+/// The menu of a member of a group, opened from the name over a message.
+///
+/// port: WhatsApp opens the card of the sender with the options of a
+/// participant: write to them, answer in private and copy the number.
+#[derive(Clone)]
+pub(crate) struct ParticipantMenu {
+    /// The group where the member wrote.
+    pub(crate) chat_id: String,
+    /// The jid of the member that wrote the message.
+    pub(crate) participant_id: String,
+    /// The name the header of the message shows.
+    pub(crate) name: String,
+    /// The number the message carries, when it carries one.
+    pub(crate) phone_number: String,
+    /// Whether the header shows the number beside the name.
+    pub(crate) shows_number: bool,
+    /// The message the menu was opened from.
+    pub(crate) message_id: String,
+    /// The preview of that message, for the private answer.
+    pub(crate) preview: String,
+    /// Where the pointer was, in pixels of the window.
+    pub(crate) position: Point<Pixels>,
+}
+
+/// The private answer to a message of a group: the text goes to the direct
+/// conversation of the member, quoting the group message.
+#[derive(Clone)]
+pub(crate) struct PrivateReply {
+    pub(crate) group_chat_id: String,
+    pub(crate) message_id: String,
+    pub(crate) author: String,
+    pub(crate) preview: String,
 }
 
 /// The menu that the right click opens over the picture of the viewer.
@@ -896,6 +938,28 @@ fn remap_recent_chat_ids(history: &mut Vec<String>, old_id: &str, new_id: &str) 
     history.truncate(MAX_RECENT_CHATS);
 }
 
+/// The jid that opens the direct conversation of a member of a group.
+///
+/// The member may be written with a lid; the phone number of the directory of
+/// the group names the conversation that WhatsApp knows.
+fn participant_contact_jid(participant_id: &str, phone_number: &str) -> String {
+    let digits = |value: &str| {
+        value
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>()
+    };
+    let member = digits(participant_id);
+    let phone = digits(phone_number);
+    // El campo del telefono de un mensaje de grupo suele llevar el mismo lid
+    // del remitente: en ese caso el jid del miembro es el que vale.
+    if participant_id.ends_with("@lid") && !phone.is_empty() && phone != member {
+        format!("{phone}@s.whatsapp.net")
+    } else {
+        participant_id.to_string()
+    }
+}
+
 /// Follows the draft of a conversation that was merged into another one.
 fn remap_chat_draft(
     drafts: &mut HashMap<String, ChatDraft>,
@@ -1036,6 +1100,13 @@ pub(crate) struct Whatfast {
     pub(crate) chat_switcher: Option<ChatSwitcher>,
     pub(crate) chat_info: Option<ChatInfoState>,
     pub(crate) chat_context_menu: Option<ChatContextMenu>,
+    /// The card of a member of a group, opened from the name over a message.
+    pub(crate) participant_menu: Option<ParticipantMenu>,
+    /// The private answer armed from a group message: the text goes to the
+    /// direct conversation, quoting the message of the group.
+    pub(crate) private_reply: Option<PrivateReply>,
+    /// The private answer that waits for the direct conversation to open.
+    pub(crate) pending_private_reply: Option<PrivateReply>,
     pub(crate) chat_menu: Option<ChatMenu>,
     /// The picker of the sound of one conversation, opened from its menu.
     pub(crate) chat_sound_menu: Option<ChatSoundMenu>,
@@ -1705,6 +1776,9 @@ impl Whatfast {
             chat_switcher: None,
             chat_info: None,
             chat_context_menu: None,
+            participant_menu: None,
+            private_reply: None,
+            pending_private_reply: None,
             chat_menu: None,
             chat_sound_menu: None,
             mention_picker: None,
@@ -2694,6 +2768,11 @@ impl Whatfast {
             return;
         }
         if let rpc_response::Result::Error(error) = result {
+            if matches!(&pending, PendingRequest::OpenContact) {
+                // La conversacion no se abrio: la respuesta privada que
+                // esperaba por ella no se arma en otra.
+                self.pending_private_reply = None;
+            }
             if let PendingRequest::Search { generation, .. } = &pending {
                 if *generation == self.search_generation {
                     self.search_error = Some(i18n::t("The search failed. Try again.").into());
@@ -3266,6 +3345,10 @@ impl Whatfast {
                     self.store.upsert_chat(chat);
                     self.clear_search(window, cx);
                     self.open_chat(chat_id, window, cx);
+                    if let Some(private) = self.pending_private_reply.take() {
+                        self.private_reply = Some(private);
+                        cx.notify();
+                    }
                 }
             }
             (
@@ -4768,7 +4851,7 @@ impl Whatfast {
                     if !self.offline_outbox.is_empty() {
                         let queued = self.offline_outbox.clone();
                         let mut sent = 0;
-                        for (chat_id, text, reply_to, mentions) in queued {
+                        for (chat_id, text, reply_to, reply_to_chat, mentions) in queued {
                             let entries = mentions
                                 .iter()
                                 .map(|(display_name, jid)| MentionEntry {
@@ -4784,7 +4867,7 @@ impl Whatfast {
                                     text: wire_text,
                                     reply_to_message_id: reply_to.clone().unwrap_or_default(),
                                     mentioned_jids,
-                                    reply_to_chat_id: String::new(),
+                                    reply_to_chat_id: reply_to_chat,
                                 }),
                                 PendingRequest::SendText {
                                     chat_id,
@@ -5784,6 +5867,7 @@ impl Whatfast {
             self.chat_drafts.remove(chat_id);
         }
         self.replying_to_message_id = None;
+        self.private_reply = None;
         self.drafts_dirty = true;
     }
 
@@ -6021,6 +6105,7 @@ impl Whatfast {
 
     pub(crate) fn cancel_reply(&mut self) {
         self.replying_to_message_id = None;
+        self.private_reply = None;
         self.update_active_draft_reply(None);
     }
 
@@ -7229,6 +7314,140 @@ impl Whatfast {
         cx.notify();
     }
 
+    /// Opens the card of a member of a group, where the header of a message is.
+    pub(crate) fn open_participant_menu(&mut self, menu: ParticipantMenu, cx: &mut Context<Self>) {
+        self.participant_menu = Some(menu);
+        cx.notify();
+    }
+
+    /// Closes the card of a member of a group.
+    pub(crate) fn close_participant_menu(&mut self, cx: &mut Context<Self>) {
+        self.participant_menu = None;
+        cx.notify();
+    }
+
+    /// The direct conversation of a member of a group, if the profile has one.
+    ///
+    /// The member may be written with a lid while the conversation is keyed by
+    /// the phone number: the number the message carries closes the gap.
+    pub(crate) fn direct_chat_for_participant(
+        &self,
+        participant_id: &str,
+        phone_number: &str,
+    ) -> Option<String> {
+        let digits = |value: &str| {
+            value
+                .split('@')
+                .next()
+                .unwrap_or("")
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect::<String>()
+        };
+        let member = digits(participant_id);
+        let phone = digits(phone_number);
+        self.store
+            .chats
+            .iter()
+            .find(|chat| {
+                if chat.kind() == whatfast_protocol::ChatKind::Group {
+                    return false;
+                }
+                let jid = digits(&chat.transport_jid);
+                let id = digits(&chat.id);
+                chat.transport_jid == participant_id
+                    || (!member.is_empty() && (jid == member || id == member))
+                    || (!phone.is_empty() && (jid == phone || id == phone))
+            })
+            .map(|chat| chat.id.clone())
+    }
+
+    /// Writes to the member of the card in the direct conversation.
+    pub(crate) fn message_participant(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.participant_menu.take() else {
+            return;
+        };
+        let contact_jid = participant_contact_jid(&menu.participant_id, &menu.phone_number);
+        if contact_jid.is_empty() {
+            self.store.toast_error =
+                Some(i18n::t("This member is not in your conversations yet").into());
+            cx.notify();
+            return;
+        }
+        match self.direct_chat_for_participant(&menu.participant_id, &menu.phone_number) {
+            Some(chat_id) => self.open_chat(chat_id, window, cx),
+            None => {
+                // Sin conversacion guardada, el sidecar abre la del jid y
+                // crea la que falte.
+                self.request(
+                    rpc_request::Request::OpenContact(whatfast_protocol::OpenContactRequest {
+                        contact_jid,
+                    }),
+                    PendingRequest::OpenContact,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens the direct conversation with the message of the group quoted.
+    pub(crate) fn reply_privately(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.participant_menu.take() else {
+            return;
+        };
+        let contact_jid = participant_contact_jid(&menu.participant_id, &menu.phone_number);
+        if contact_jid.is_empty() {
+            self.store.toast_error =
+                Some(i18n::t("This member is not in your conversations yet").into());
+            cx.notify();
+            return;
+        }
+        let private = PrivateReply {
+            group_chat_id: menu.chat_id.clone(),
+            message_id: menu.message_id.clone(),
+            author: menu.name.clone(),
+            preview: menu.preview.clone(),
+        };
+        match self.direct_chat_for_participant(&menu.participant_id, &menu.phone_number) {
+            Some(chat_id) => {
+                self.open_chat(chat_id, window, cx);
+                self.private_reply = Some(private);
+            }
+            None => {
+                // La conversacion todavia no existe: el pedido la abre y la
+                // respuesta privada se arma cuando llega.
+                self.pending_private_reply = Some(private);
+                self.request(
+                    rpc_request::Request::OpenContact(whatfast_protocol::OpenContactRequest {
+                        contact_jid,
+                    }),
+                    PendingRequest::OpenContact,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// Copies the number of the member of the card.
+    pub(crate) fn copy_participant_number(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.participant_menu.take() else {
+            return;
+        };
+        let number = whatfast_core::phone::format(&menu.phone_number);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(number));
+        self.store.toast_info = Some(i18n::t("Number copied").into());
+        self.clear_toast_info_later(cx);
+        cx.notify();
+    }
+
     /// Opens the menu of the options of a conversation.
     pub(crate) fn open_chat_menu(
         &mut self,
@@ -8059,6 +8278,9 @@ impl Whatfast {
         // the reference drops them when the user moves to another chat.
         if switching_chat {
             self.pending_images.clear();
+            // La respuesta privada que se armo en un grupo es de la
+            // conversacion que se acaba de dejar.
+            self.private_reply = None;
             // El video que se estaba mirando es de la conversacion que se
             // deja: se corta junto con la descarga que estaba esperando.
             self.stop_video();
@@ -8554,7 +8776,18 @@ impl Whatfast {
             return;
         }
         if self.store.connection != ConnectionState::Connected {
-            let reply_to_message_id = self.replying_to_message_id.clone();
+            // La respuesta privada cita un mensaje del grupo: el id sale de
+            // ella, porque el hilo abierto es el de la conversacion directa.
+            let reply_to_message_id = self
+                .private_reply
+                .as_ref()
+                .map(|reply| reply.message_id.clone())
+                .or_else(|| self.replying_to_message_id.clone());
+            let reply_to_chat_id = self
+                .private_reply
+                .as_ref()
+                .map(|reply| reply.group_chat_id.clone())
+                .unwrap_or_default();
             let mentions = self
                 .chat_drafts
                 .get(&chat_id)
@@ -8566,8 +8799,13 @@ impl Whatfast {
                         .collect()
                 })
                 .unwrap_or_default();
-            self.offline_outbox
-                .push((chat_id, text, reply_to_message_id, mentions));
+            self.offline_outbox.push((
+                chat_id,
+                text,
+                reply_to_message_id,
+                reply_to_chat_id,
+                mentions,
+            ));
             self.mention_picker = None;
             self.typing_signal = None;
             self.clear_active_draft();
@@ -8581,6 +8819,7 @@ impl Whatfast {
         }
         self.store.toast_error = None;
         let reply_to_message_id = self.replying_to_message_id.clone();
+        let private_reply = self.private_reply.clone();
         let editing_message_id = self
             .chat_drafts
             .get(&chat_id)
@@ -8617,9 +8856,16 @@ impl Whatfast {
                 client_message_id: client_message_id.clone(),
                 chat_id,
                 text: wire_text,
-                reply_to_message_id: reply_to_message_id.clone().unwrap_or_default(),
+                reply_to_message_id: private_reply
+                    .as_ref()
+                    .map(|reply| reply.message_id.clone())
+                    .or_else(|| reply_to_message_id.clone())
+                    .unwrap_or_default(),
                 mentioned_jids,
-                reply_to_chat_id: String::new(),
+                reply_to_chat_id: private_reply
+                    .as_ref()
+                    .map(|reply| reply.group_chat_id.clone())
+                    .unwrap_or_default(),
             }),
             PendingRequest::SendText {
                 // port: the origin re-read the selected conversation here

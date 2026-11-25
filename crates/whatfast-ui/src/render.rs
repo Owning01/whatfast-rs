@@ -60,7 +60,7 @@ use crate::app::{
     FocusZone, LockAppAction, MAX_UI_SCALE, MIN_UI_SCALE, OpenCommandPalette, OpenDevStats,
     OpenQuickAsk, OpenSettingsAction, PANEL,
     PageDownMessages,
-    PageUpMessages, PanelTab, PinDialogMode, ScrollSurface, ScrollToBottomAction,
+    PageUpMessages, PanelTab, ParticipantMenu, PinDialogMode, ScrollSurface, ScrollToBottomAction,
     ScrollToTopAction, SearchResultRow, SelectNextChat, SelectPreviousChat, ToggleAgents,
     ToggleArchived, ToggleChannels, ToggleShortcutsHelp, ToggleStates, UI_SCALE_STEP, UpdatePhase,
     Whatfast, ZoomInAction, ZoomOutAction, ZoomResetAction,
@@ -2131,6 +2131,139 @@ impl Whatfast {
             .child(panel.absolute().left(left).top(top))
     }
 
+    /// The card of a member of a group: who wrote, and what can be done with
+    /// them.
+    ///
+    /// port: the menu WhatsApp opens when the name over a message is touched.
+    fn render_participant_menu(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let Some(menu) = self.participant_menu.as_ref() else {
+            return div().id("participant-menu-empty");
+        };
+        let scale = self.ui_scale;
+        let hover = cx.theme().muted;
+        let foreground = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let panel_color = cx.theme().popover;
+        let border = muted.opacity(0.22);
+        let width = px(250. * scale);
+        let viewport = window.viewport_size();
+        let rows = if menu.shows_number { 3 } else { 2 };
+        let height = px((44. + 34. * rows as f32 + 24.) * scale);
+        let left = menu
+            .position
+            .x
+            .min(viewport.width - width - px(8.))
+            .max(px(8.));
+        let top = menu
+            .position
+            .y
+            .min(viewport.height - height - px(8.))
+            .max(px(8.));
+        let message_label = i18n::t_args("Message {name}", &[("name", &menu.name)]);
+
+        // Cada fila del menu: el icono, el texto y el fondo del puntero. El
+        // clic se ata afuera, porque cada fila cierra la tarjeta de una forma.
+        let row = |index: &'static str, icon: Icon, label: gpui::SharedString| {
+            div()
+                .id(index)
+                .w_full()
+                .px_3()
+                .py(px(6.))
+                .flex()
+                .gap_3()
+                .items_center()
+                .text_sm()
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .child(icon.with_size(px(16. * scale)).text_color(foreground))
+                .child(div().flex_1().truncate().text_color(foreground).child(label))
+        };
+
+        let mut panel = v_flex()
+            .w(width)
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(panel_color)
+            .py(px(4.))
+            .child(
+                v_flex()
+                    .px_3()
+                    .py_2()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(foreground)
+                            .truncate()
+                            .child(menu.name.clone()),
+                    )
+                    .when(menu.shows_number, |header| {
+                        header.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(whatfast_core::phone::format(&menu.phone_number)),
+                        )
+                    }),
+            )
+            .child(div().h(px(1.)).my(px(4.)).mx_2().bg(border))
+            .child(
+                row(
+                    "participant-message",
+                    Icon::new(WhatfastIcon::Chat),
+                    message_label.into(),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.message_participant(window, cx);
+                    cx.notify();
+                })),
+            )
+            .child(
+                row(
+                    "participant-reply-private",
+                    Icon::new(WhatfastIcon::ReplyPrivate),
+                    i18n::t("Reply privately").into(),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.reply_privately(window, cx);
+                    cx.notify();
+                })),
+            );
+        if menu.shows_number {
+            panel = panel.child(
+                row(
+                    "participant-copy-number",
+                    Icon::new(WhatfastIcon::Copy),
+                    i18n::t("Copy number").into(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.copy_participant_number(cx);
+                    cx.notify();
+                })),
+            );
+        }
+        // El fondo que cierra la tarjeta con cualquier clic fuera de ella.
+        div()
+            .id("participant-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_participant_menu(cx);
+                cx.stop_propagation();
+            }))
+            .on_aux_click(cx.listener(|this, _, _, cx| {
+                this.close_participant_menu(cx);
+                cx.stop_propagation();
+            }))
+            .child(panel.absolute().left(left).top(top))
+    }
+
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let ui_scale = self.ui_scale;
         let total = self.store.total_chats;
@@ -4146,24 +4279,31 @@ impl Whatfast {
             connection_detail
         };
         let identity_line = typing_line.unwrap_or(subtitle);
-        let reply_context = self.replying_to_message_id.as_deref().map(|message_id| {
-            // A status is not in the open thread: the bar says it is one and
-            // shows its caption (or its kind) when the strip still has it.
-            if let Some(message) = status_message(self.store.statuses(), message_id) {
-                return (i18n::t("Status").to_string(), status_preview(message));
-            }
-            self.store.message(message_id).map_or_else(
-                || {
-                    (
-                        i18n::t("Original message").to_string(),
-                        i18n::t("Message unavailable").to_string(),
-                    )
-                },
-                |message| {
-                    (self.quoted_author_name(message), message_preview(message))
-                },
-            )
-        });
+        let reply_context = if let Some(private) = self.private_reply.as_ref() {
+            // La respuesta privada cita un mensaje del grupo: no esta en el
+            // hilo abierto, asi que la barra usa el texto que se guardo al
+            // armar la respuesta.
+            Some((private.author.clone(), private.preview.clone()))
+        } else {
+            self.replying_to_message_id.as_deref().map(|message_id| {
+                // A status is not in the open thread: the bar says it is one and
+                // shows its caption (or its kind) when the strip still has it.
+                if let Some(message) = status_message(self.store.statuses(), message_id) {
+                    return (i18n::t("Status").to_string(), status_preview(message));
+                }
+                self.store.message(message_id).map_or_else(
+                    || {
+                        (
+                            i18n::t("Original message").to_string(),
+                            i18n::t("Message unavailable").to_string(),
+                        )
+                    },
+                    |message| {
+                        (self.quoted_author_name(message), message_preview(message))
+                    },
+                )
+            })
+        };
         let header_avatar =
             avatar_element(&chat.title, &chat.avatar_path, px(41. * self.ui_scale), cx);
         // Las capas que flotan sobre la lista, pegadas al borde de arriba del
@@ -9522,11 +9662,7 @@ impl Whatfast {
                 )
             })
             .when(group_incoming, |bubble| {
-                let sender_name = if !message.sender_name.trim().is_empty() {
-                    message.sender_name.trim().to_string()
-                } else if !message.sender_phone_number.trim().is_empty() {
-                    whatfast_core::phone::format(message.sender_phone_number.trim())
-                } else if let Some(participant) = self
+                let directory_member = self
                     .mention_directories
                     .get(&message.chat_id)
                     .and_then(|members| {
@@ -9538,8 +9674,12 @@ impl Whatfast {
                                     && message.sender_id.split('@').next()
                                         == m.participant_id.split('@').next())
                         })
-                    })
-                {
+                    });
+                let sender_name = if !message.sender_name.trim().is_empty() {
+                    message.sender_name.trim().to_string()
+                } else if !message.sender_phone_number.trim().is_empty() {
+                    whatfast_core::phone::format(message.sender_phone_number.trim())
+                } else if let Some(participant) = directory_member {
                     crate::text::mention_display_name(participant)
                 } else if let Some(chat) = self.store.chats.iter().find(|c| {
                     let c_id = c.id.split('@').next().unwrap_or("");
@@ -9557,6 +9697,16 @@ impl Whatfast {
                 } else {
                     i18n::t("Unknown contact").to_string()
                 };
+                let participant_phone = directory_member
+                    .map(|member| member.phone_number.clone())
+                    .filter(|phone| !phone.trim().is_empty())
+                    .unwrap_or_else(|| message.sender_phone_number.trim().to_string());
+                // El telefono del directorio puede ser el LID del miembro: la
+                // ficha solo muestra y copia lo que el formateador reconoce
+                // como numero.
+                let has_phone = !participant_phone.trim().is_empty()
+                    && whatfast_core::phone::format(&participant_phone)
+                        != participant_phone.trim();
                 let identity_key = if !message.sender_id.is_empty() {
                     &message.sender_id
                 } else {
@@ -9568,10 +9718,37 @@ impl Whatfast {
                 let show_number = !message.sender_phone_number.is_empty()
                     && message.sender_name.trim().is_empty()
                     && whatfast_core::phone::format(&message.sender_phone_number) != sender_name;
+                let header_hover = cx.theme().muted;
+                // port: WhatsApp abre la ficha del que escribio al tocar su
+                // nombre: escribirle, responderle en privado o copiar el
+                // numero. El numero tambien es parte del blanco del clic.
+                let menu = ParticipantMenu {
+                    chat_id: message.chat_id.clone(),
+                    participant_id: message.sender_id.clone(),
+                    name: sender_name.clone(),
+                    phone_number: participant_phone,
+                    shows_number: has_phone,
+                    message_id: message.id.clone(),
+                    preview: message_preview(message),
+                    position: point(px(0.), px(0.)),
+                };
                 bubble.child(
                     h_flex()
+                        .id(("group-sender", index))
                         .items_baseline()
                         .gap_2()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(header_hover))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            let mut menu = menu.clone();
+                            menu.position = event
+                                .mouse_position()
+                                .unwrap_or_else(|| point(px(0.), px(0.)));
+                            this.open_participant_menu(menu, cx);
+                            cx.notify();
+                        }))
                         .child(
                             div()
                                 .text_sm()
@@ -10480,11 +10657,55 @@ impl Whatfast {
                 } else {
                     first.sender_id.as_str()
                 };
+                // La cabecera del album abre la misma ficha del miembro que
+                // la de un mensaje suelto.
+                let directory_phone = self
+                    .mention_directories
+                    .get(&first.chat_id)
+                    .and_then(|members| {
+                        members.iter().find(|member| {
+                            member.participant_id == first.sender_id
+                                || (!member.phone_number.is_empty()
+                                    && first.sender_id.starts_with(&member.phone_number))
+                                || (!member.participant_id.is_empty()
+                                    && first.sender_id.split('@').next()
+                                        == member.participant_id.split('@').next())
+                        })
+                    })
+                    .map(|member| member.phone_number.clone())
+                    .filter(|phone| !phone.trim().is_empty())
+                    .unwrap_or_else(|| first.sender_phone_number.trim().to_string());
+                let album_has_phone = !directory_phone.trim().is_empty()
+                    && whatfast_core::phone::format(&directory_phone) != directory_phone.trim();
+                let header_hover = cx.theme().muted;
+                let menu = ParticipantMenu {
+                    chat_id: first.chat_id.clone(),
+                    participant_id: first.sender_id.clone(),
+                    name: name.clone(),
+                    phone_number: directory_phone,
+                    shows_number: album_has_phone,
+                    message_id: first.id.clone(),
+                    preview: message_preview(first),
+                    position: point(px(0.), px(0.)),
+                };
                 bubble.child(
                     h_flex()
+                        .id(("album-sender", first_index))
                         .h(px(22. * scale))
                         .px(px(8. * scale))
                         .items_baseline()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(header_hover))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            let mut menu = menu.clone();
+                            menu.position = event
+                                .mouse_position()
+                                .unwrap_or_else(|| point(px(0.), px(0.)));
+                            this.open_participant_menu(menu, cx);
+                            cx.notify();
+                        }))
                         .child(
                             div()
                                 .text_sm()
@@ -11817,6 +12038,13 @@ impl Render for Whatfast {
                     cx.notify();
                     return;
                 }
+                // La ficha del miembro de un grupo tambien.
+                if this.participant_menu.is_some() && event.keystroke.key == "escape" {
+                    this.participant_menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 // El menu "⋮" de la conversacion tambien.
                 if this.chat_menu.is_some() && event.keystroke.key == "escape" {
                     this.chat_menu = None;
@@ -12323,6 +12551,9 @@ impl Render for Whatfast {
             )
             .when(self.chat_context_menu.is_some(), |root| {
                 root.child(self.render_chat_context_menu(window, cx))
+            })
+            .when(self.participant_menu.is_some(), |root| {
+                root.child(self.render_participant_menu(window, cx))
             })
             .when(self.chat_menu.is_some(), |root| {
                 root.child(self.render_chat_menu(window, cx))
