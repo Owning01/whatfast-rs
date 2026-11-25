@@ -780,6 +780,11 @@ pub async fn forward_message(
     row.transport_jid = target_chat.to_owned();
     row.sender_jid = own_sender_jid(session);
     row.timestamp = db::now_ms();
+    // El clon trae el lado del mensaje original: un sticker o una foto que
+    // llego del otro lado se reenviaba marcado como recibido, con su contador
+    // de no leidos. La copia la manda esta cuenta.
+    row.from_me = true;
+    row.unread = false;
     row.status = MessageStatus::Sent as i64;
     row.reply_to_id = String::new();
     row.reply_to_chat_id = String::new();

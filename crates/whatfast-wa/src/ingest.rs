@@ -1660,7 +1660,11 @@ pub fn history_conversations(parsed: &wa::HistorySync) -> Vec<HistoryConversatio
             let Some(message_id) = key.and_then(|key| key.id.clone()) else {
                 continue;
             };
-            let from_me = key.and_then(|key| key.from_me).unwrap_or(false);
+            // Un sticker animado viaja dentro de `deviceSentMessage`, y la
+            // clave del historial puede decir que no es mio: el envoltorio
+            // manda, igual que en el mensaje en vivo.
+            let from_me = key.and_then(|key| key.from_me).unwrap_or(false)
+                || is_own_device_echo(message_proto);
             let sender = if from_me {
                 String::new()
             } else {
