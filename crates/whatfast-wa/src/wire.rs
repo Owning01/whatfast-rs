@@ -142,21 +142,50 @@ fn wire_content(
             text: normalize_newlines(&message.text),
             link_preview: wire_link_preview(message),
         }),
-        "image" | "sticker" => C::Image(ImageContent {
-            caption: normalize_newlines(&message.image_caption),
-            mime_type: message.image_mime.clone(),
-            local_path: message.image_local_path.clone(),
-            width: message.image_width.max(0) as u32,
-            height: message.image_height.max(0) as u32,
-            file_size: message.image_size.max(0) as u64,
-            // The Go advertised the download affordance whenever the message
-            // was live, whether or not the cache already held the file.
-            downloadable: !message.revoked,
-            sticker: message.kind == "sticker",
-            animated: message.image_animated,
-            thumbnail_path: String::new(),
-            jpeg_thumbnail: message.image_thumbnail.clone(),
-        }),
+        "image" | "sticker" => {
+            // A sound sticker carries the short clip of its audio in the
+            // media columns, next to the WebP of the image columns.
+            let has_sound =
+                message.kind == "sticker" && message.media_mime.starts_with("audio/");
+            C::Image(ImageContent {
+                caption: normalize_newlines(&message.image_caption),
+                mime_type: message.image_mime.clone(),
+                local_path: message.image_local_path.clone(),
+                width: message.image_width.max(0) as u32,
+                height: message.image_height.max(0) as u32,
+                file_size: message.image_size.max(0) as u64,
+                // The Go advertised the download affordance whenever the message
+                // was live, whether or not the cache already held the file.
+                downloadable: !message.revoked,
+                sticker: message.kind == "sticker",
+                animated: message.image_animated,
+                thumbnail_path: String::new(),
+                jpeg_thumbnail: message.image_thumbnail.clone(),
+                audio_local_path: if has_sound {
+                    message.media_local_path.clone()
+                } else {
+                    String::new()
+                },
+                audio_mime_type: if has_sound {
+                    message.media_mime.clone()
+                } else {
+                    String::new()
+                },
+                audio_file_size: if has_sound {
+                    message.media_size.max(0) as u64
+                } else {
+                    0
+                },
+                audio_duration_seconds: if has_sound {
+                    message.media_duration.max(0) as u32
+                } else {
+                    0
+                },
+                audio_downloadable: has_sound
+                    && !message.revoked
+                    && !message.media_direct_path.is_empty(),
+            })
+        }
         "video" | "audio" | "document" => {
             // The Go schema stored every media kind in the `image_*` columns;
             // a migrated row still names its file there. The same rule the

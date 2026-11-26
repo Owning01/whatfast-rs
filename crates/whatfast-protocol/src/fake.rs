@@ -1571,6 +1571,15 @@ pub fn fake_loop(
                     local_path,
                 })
             }
+            Some(rpc_request::Request::GetMessageSound(request)) => {
+                // The demo has no sound clips: the path stays empty and the
+                // bubble shows the sticker without a speaker.
+                rpc_response::Result::GetMessageSound(crate::GetMessageSoundResponse {
+                    chat_id: request.chat_id,
+                    message_id: request.message_id,
+                    local_path: String::new(),
+                })
+            }
             Some(rpc_request::Request::SendAttachment(request)) => fake_send_attachment(request),
             Some(rpc_request::Request::ListStickers(_)) => {
                 rpc_response::Result::ListStickers(ListStickersResponse {

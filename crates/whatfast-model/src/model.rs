@@ -768,6 +768,7 @@ impl Store {
             Some(whatfast_protocol::message::Content::Image(image)) => {
                 self.remember_media_path(&image.local_path);
                 self.remember_media_path(&image.thumbnail_path);
+                self.remember_media_path(&image.audio_local_path);
             }
             Some(whatfast_protocol::message::Content::Attachment(attachment)) => {
                 self.remember_media_path(&attachment.local_path);
@@ -1190,6 +1191,42 @@ impl Store {
         // with a download arrow and becomes a player. The cached height
         // belonged to the other shape and left a gap under the bubble.
         self.invalidate_message_height(message_id);
+        true
+    }
+
+    /// The sound of a sound sticker arrived: the speaker of the bubble can
+    /// play it without asking the backend again.
+    pub fn set_message_audio_sticker_path(
+        &mut self,
+        chat_id: &str,
+        message_id: &str,
+        path: String,
+    ) -> bool {
+        self.refresh_media_path(&path);
+        let mut updated = false;
+        for group in &mut self.statuses {
+            for message in &mut group.messages {
+                if message.id == message_id
+                    && let Some(whatfast_protocol::message::Content::Image(image)) =
+                        message.content.as_mut()
+                {
+                    image.audio_local_path = path.clone();
+                    updated = true;
+                }
+            }
+        }
+        let Some(message) = self
+            .message_index
+            .get(message_id)
+            .and_then(|index| self.messages.get_mut(*index))
+            .filter(|message| message.chat_id == chat_id)
+        else {
+            return updated;
+        };
+        let Some(whatfast_protocol::message::Content::Image(image)) = message.content.as_mut() else {
+            return updated;
+        };
+        image.audio_local_path = path;
         true
     }
 

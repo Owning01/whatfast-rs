@@ -98,20 +98,17 @@ fn windows_extensions() -> Vec<String> {
 
 /// A file this process can run.
 fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        return meta.permissions().mode() & 0o111 != 0;
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        return meta.is_file() && meta.permissions().mode() & 0o111 != 0;
     }
     #[cfg(not(unix))]
     {
-        true
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
     }
 }
 

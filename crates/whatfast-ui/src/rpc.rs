@@ -177,6 +177,11 @@ pub(crate) enum PendingRequest {
         chat_id: String,
         message_id: String,
     },
+    /// Downloads the sound of a sound sticker into the local cache.
+    MessageSound {
+        chat_id: String,
+        message_id: String,
+    },
     /// The library of stickers.
     Stickers,
     /// Sends one sticker of the library.
@@ -374,6 +379,7 @@ impl PendingRequest {
             // for would be thrown away while the backend was still writing it.
             Self::SendAttachment { .. }
             | Self::MessageAttachment { .. }
+            | Self::MessageSound { .. }
             | Self::AgentAsk { .. } => RequestClass::Attachment,
         }
     }
@@ -386,6 +392,7 @@ impl PendingRequest {
                 | Self::ParticipantAvatar { .. }
                 | Self::MessageImage { .. }
                 | Self::MessageAttachment { .. }
+                | Self::MessageSound { .. }
         )
     }
 }
@@ -669,6 +676,24 @@ impl RpcClient {
                 },
             ),
             PendingRequest::MessageAttachment {
+                chat_id,
+                message_id,
+            },
+        )
+    }
+
+    /// Downloads the sound of a sound sticker into the local cache.
+    pub(crate) fn request_message_sound(
+        &mut self,
+        chat_id: String,
+        message_id: String,
+    ) -> Result<u64> {
+        self.send(
+            rpc_request::Request::GetMessageSound(whatfast_protocol::GetMessageSoundRequest {
+                chat_id: chat_id.clone(),
+                message_id: message_id.clone(),
+            }),
+            PendingRequest::MessageSound {
                 chat_id,
                 message_id,
             },

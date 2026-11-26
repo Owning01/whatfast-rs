@@ -1273,8 +1273,21 @@ pub async fn send_attachment(
     })
 }
 
+/// The sound of a sound sticker, ready to ride with the sticker when it is
+/// sent again: the file on this disk and what the original message said about
+/// it.
+pub(crate) struct StickerSound<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) mime: &'a str,
+    pub(crate) duration_seconds: u32,
+}
+
 /// The sticker path: an already-made WebP the desktop picked or made.
-pub async fn send_sticker(
+///
+/// `local_path` is the file of that WebP on this disk, when it has one: the
+/// sent row keeps it, so the bubble draws without waiting for a download.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_sticker(
     session: &Session,
     store: &Arc<Store>,
     client_message_id: &str,
@@ -1282,6 +1295,8 @@ pub async fn send_sticker(
     webp_data: &[u8],
     reply_to_message_id: &str,
     reply_to_chat_id: &str,
+    local_path: &str,
+    sound: Option<StickerSound<'_>>,
 ) -> Result<MessageRow, (String, String, bool)> {
     let fingerprint = format!("sticker\u{0}{}", hash_hex(webp_data));
     if let Some(row) =
@@ -1307,12 +1322,45 @@ pub async fn send_sticker(
     sticker.width = Some(width);
     sticker.height = Some(height);
     sticker.is_animated = Some(animated);
+    // El sonido del sticker viaja dentro del propio sticker. Un archivo que
+    // no se puede leer no cancela el envio: el sticker sale sin sonido.
+    let mut sent_sound = None;
+    if let Some(sound) = sound.as_ref()
+        && !sound.path.is_empty()
+        && let Ok(bytes) = std::fs::read(sound.path)
+        && !bytes.is_empty()
+        && let Ok(upload) = session
+            .client
+            .upload(bytes, MediaType::Audio, UploadOptions::new())
+            .await
+    {
+        let mime = if sound.mime.trim().is_empty() {
+            "audio/ogg; codecs=opus"
+        } else {
+            sound.mime
+        };
+        let mut audio = wa::message::AudioMessage::default();
+        audio.url = Some(upload.url.clone());
+        audio.mimetype = Some(mime.to_owned());
+        audio.direct_path = Some(upload.direct_path.clone());
+        audio.media_key = Some(upload.media_key.to_vec());
+        audio.file_sha256 = Some(upload.file_sha256.to_vec());
+        audio.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+        audio.file_length = Some(upload.file_length);
+        if sound.duration_seconds > 0 {
+            audio.seconds = Some(sound.duration_seconds);
+        }
+        sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(
+            Box::new(audio),
+        ));
+        sent_sound = Some((mime.to_owned(), upload));
+    }
     if let Some(context) = context {
         sticker.context_info = whatsapp_rust::waproto::buffa::MessageField::some(context);
     }
     let mut message = wa::Message::default();
     message.sticker_message = whatsapp_rust::waproto::buffa::MessageField::some(sticker);
-    deliver_media(
+    let mut row = deliver_media(
         session,
         store,
         client_message_id,
@@ -1323,7 +1371,7 @@ pub async fn send_sticker(
             caption: String::new(),
             mime: "image/webp".into(),
             file_name: String::new(),
-            local_path: String::new(),
+            local_path: local_path.to_owned(),
             direct_path: response.direct_path.clone(),
             media_key: response.media_key.to_vec(),
             file_sha256: response.file_sha256.to_vec(),
@@ -1339,7 +1387,30 @@ pub async fn send_sticker(
         reply_to_chat_id,
         &fingerprint,
     )
-    .await
+    .await?;
+    // El descriptor del sonido reemplaza al del WebP en las columnas del
+    // adjunto: la burbuja encuentra el audio con el mismo camino que el de un
+    // sticker recibido.
+    if let Some((mime, upload)) = sent_sound {
+        row.media_mime = mime;
+        row.media_direct_path = upload.direct_path;
+        row.media_media_key = upload.media_key.to_vec();
+        row.media_file_sha256 = upload.file_sha256.to_vec();
+        row.media_file_enc_sha256 = upload.file_enc_sha256.to_vec();
+        row.media_local_path = sound
+            .as_ref()
+            .map(|sound| sound.path.to_owned())
+            .unwrap_or_default();
+        row.media_size = upload.file_length as i64;
+        row.media_duration = sound
+            .as_ref()
+            .map(|sound| i64::from(sound.duration_seconds))
+            .unwrap_or(0);
+        row.media_animated = false;
+        row.media_voice = false;
+        let _ = store.insert_message(&row);
+    }
+    Ok(row)
 }
 
 /// The WebP dimensions and animation flag of a sticker. The VP8X chunk also
@@ -1543,6 +1614,25 @@ impl MediaSource {
         })
     }
 
+    /// The sound of a sound sticker: a sticker row whose media columns carry
+    /// an audio file.
+    fn sound(row: &MessageRow) -> Option<Self> {
+        if row.kind != "sticker" || !row.media_mime.starts_with("audio/") {
+            return None;
+        }
+        Some(Self {
+            mime: row.media_mime.clone(),
+            file_name: String::new(),
+            local_path: row.media_local_path.clone(),
+            direct_path: row.media_direct_path.clone(),
+            media_key: row.media_media_key.clone(),
+            file_sha256: row.media_file_sha256.clone(),
+            file_enc_sha256: row.media_file_enc_sha256.clone(),
+            file_size: row.media_size.max(0) as u64,
+            media_type: MediaType::Audio,
+        })
+    }
+
     /// The local file when it is already valid: a real file whose size, when
     /// the row declares one, matches.
     fn cached(&self) -> Option<String> {
@@ -1615,12 +1705,78 @@ fn media_source(store: &Arc<Store>, row: &MessageRow) -> Option<MediaSource> {
     MediaSource::of(&hydrated).or(source)
 }
 
+/// The sound of a sound sticker, on the columns of the attachment.
+///
+/// The gesture of a sticker saves the WebP in the image columns and the
+/// clip in the media columns; a row repaired from its payload fills both the
+/// same way `hydrate_from_payload` does for any other media.
+fn sticker_sound_source(store: &Arc<Store>, row: &MessageRow) -> Option<MediaSource> {
+    let source = MediaSource::sound(row);
+    if source
+        .as_ref()
+        .is_some_and(|source| !source.direct_path.is_empty())
+    {
+        return source;
+    }
+    let mut hydrated = row.clone();
+    if !crate::ingest::hydrate_from_payload(&mut hydrated) {
+        return source;
+    }
+    let _ = store.insert_message(&hydrated);
+    MediaSource::sound(&hydrated).or(source)
+}
+
 pub(crate) async fn fetch_message_media(
     session: &Session,
     store: &Arc<Store>,
     media_dir: &Path,
     chat_id: &str,
     message_id: &str,
+) -> Result<String, (String, String, bool)> {
+    fetch_media(
+        session,
+        store,
+        media_dir,
+        chat_id,
+        message_id,
+        MediaTarget::Main,
+    )
+    .await
+}
+
+/// Downloads the short sound of a sound sticker into the local cache.
+pub(crate) async fn fetch_message_sound(
+    session: &Session,
+    store: &Arc<Store>,
+    media_dir: &Path,
+    chat_id: &str,
+    message_id: &str,
+) -> Result<String, (String, String, bool)> {
+    fetch_media(
+        session,
+        store,
+        media_dir,
+        chat_id,
+        message_id,
+        MediaTarget::StickerSound,
+    )
+    .await
+}
+
+/// Which file of the row a download wants: the sticker or its sound.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaTarget {
+    Main,
+    StickerSound,
+}
+
+async fn fetch_media(
+    session: &Session,
+    store: &Arc<Store>,
+    media_dir: &Path,
+    chat_id: &str,
+    message_id: &str,
+    target: MediaTarget,
 ) -> Result<String, (String, String, bool)> {
     let row = store
         .message(chat_id, message_id)
@@ -1630,12 +1786,17 @@ pub(crate) async fn fetch_message_media(
         return Err(("not_found".into(), "attachment was deleted".into(), false));
     }
     let chat_id = row.chat_jid.clone();
-    let source = media_source(store, &row).ok_or_else(|| {
-        (
-            "invalid_argument".into(),
-            "message is not an attachment".into(),
-            false,
-        )
+    let source = match target {
+        MediaTarget::Main => media_source(store, &row),
+        MediaTarget::StickerSound => sticker_sound_source(store, &row),
+    }
+    .ok_or_else(|| {
+        let message = if target == MediaTarget::StickerSound {
+            "message has no sound"
+        } else {
+            "message is not an attachment"
+        };
+        ("invalid_argument".into(), message.into(), false)
     })?;
     if source.file_size > MAX_MEDIA_BYTES {
         return Err((
@@ -1660,7 +1821,7 @@ pub(crate) async fn fetch_message_media(
         && (source.file_size == 0 || size == source.file_size)
     {
         let path = cache.to_string_lossy().into_owned();
-        set_media_path(store, &row, &path)?;
+        set_media_path(store, &row, &path, target)?;
         return Ok(path);
     }
 
@@ -1787,20 +1948,24 @@ pub(crate) async fn fetch_message_media(
         )
     })?;
     let path = cache.to_string_lossy().into_owned();
-    set_media_path(store, &row, &path)?;
+    set_media_path(store, &row, &path, target)?;
     Ok(path)
 }
 
-/// Points the row at the cache file, on the column set its kind uses.
+/// Points the row at the cache file, on the columns of the file that was
+/// asked for.
 fn set_media_path(
     store: &Store,
     row: &MessageRow,
     path: &str,
+    target: MediaTarget,
 ) -> Result<(), (String, String, bool)> {
-    let changed = if row.kind == "image" || row.kind == "sticker" {
-        store.set_image_local_path(&row.chat_jid, &row.id, path)
-    } else {
-        store.set_media_local_path(&row.chat_jid, &row.id, path)
+    let changed = match target {
+        MediaTarget::StickerSound => store.set_media_local_path(&row.chat_jid, &row.id, path),
+        MediaTarget::Main if row.kind == "image" || row.kind == "sticker" => {
+            store.set_image_local_path(&row.chat_jid, &row.id, path)
+        }
+        MediaTarget::Main => store.set_media_local_path(&row.chat_jid, &row.id, path),
     };
     changed.map(|_| ()).map_err(internal)
 }

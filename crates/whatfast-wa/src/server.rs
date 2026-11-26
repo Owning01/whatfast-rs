@@ -1395,6 +1395,40 @@ impl Server {
                     exit_after: false,
                 })
             }
+            Some(rpc_request::Request::GetMessageSound(request)) => {
+                if request.chat_id.is_empty() || request.message_id.is_empty() {
+                    return Err(Failure::fatal(
+                        "invalid_argument",
+                        "chat_id and message_id are required",
+                    ));
+                }
+                let session = self.session.clone().ok_or_else(|| {
+                    Failure::retryable("not_connected", "WhatsApp is not connected")
+                })?;
+                let path = crate::media::fetch_message_sound(
+                    &session,
+                    &self.store,
+                    &self.media_dir,
+                    &request.chat_id,
+                    &request.message_id,
+                )
+                .await
+                .map_err(|(code, message, retryable)| Failure {
+                    code,
+                    message,
+                    retryable,
+                })?;
+                Ok(Handled {
+                    result: rpc_response::Result::GetMessageSound(
+                        whatfast_protocol::GetMessageSoundResponse {
+                            chat_id: request.chat_id,
+                            message_id: request.message_id,
+                            local_path: path,
+                        },
+                    ),
+                    exit_after: false,
+                })
+            }
             Some(rpc_request::Request::ListNewsletters(_)) => {
                 let newsletters = self.store.list_newsletters()?;
                 Ok(Handled {
@@ -1532,6 +1566,8 @@ impl Server {
                     &request.webp_data,
                     &request.reply_to_message_id,
                     &request.reply_to_chat_id,
+                    "",
+                    None,
                 )
                 .await
                 .map_err(|(code, message, retryable)| Failure {
@@ -1584,38 +1620,12 @@ impl Server {
                 let session = self.session.clone().ok_or_else(|| {
                     Failure::retryable("not_connected", "WhatsApp is not connected")
                 })?;
-                // A library sticker normally replays the wire bytes of its
-                // stored message. The favourites synced from another device
-                // have no row in this database, only a cached file: those are
-                // uploaded again, which is the only way to send them.
-                let row = match self.store.message_by_sticker_id(&request.sticker_id)? {
-                    Some((source_chat, source_message)) => {
-                        match crate::send::forward_message(
-                            &session,
-                            &self.store,
-                            &source_chat,
-                            &source_message,
-                            &request.chat_id,
-                        )
-                        .await
-                        {
-                            Ok(row) => row,
-                            Err((code, message, retryable)) if !retryable => {
-                                // A row without wire bytes cannot be
-                                // forwarded; the file of the favourite still
-                                // can be sent.
-                                match self.send_favorite_sticker(&session, &request).await {
-                                    Ok(row) => row,
-                                    Err(_) => return Err(Failure { code, message, retryable }),
-                                }
-                            }
-                            Err((code, message, retryable)) => {
-                                return Err(Failure { code, message, retryable });
-                            }
-                        }
-                    }
-                    None => self.send_favorite_sticker(&session, &request).await?,
-                };
+                // Un sticker de la biblioteca es un mensaje nuevo, no un
+                // reenvio: su archivo sube otra vez, asi WhatsApp no lo marca
+                // como reenviado y el sonido de un sticker con audio viaja
+                // con el. El replay de los bytes guardados queda para la fila
+                // cuyo archivo no esta en este disco.
+                let row = self.send_library_sticker(&session, &request).await?;
                 Ok(Handled {
                     result: rpc_response::Result::SendStickerFromLibrary(
                         whatfast_protocol::SendStickerFromLibraryResponse {
@@ -2748,6 +2758,107 @@ impl Server {
             &webp_data,
             &request.reply_to_message_id,
             &request.reply_to_chat_id,
+            &path,
+            None,
+        )
+        .await
+        .map_err(|(code, message, retryable)| Failure {
+            code,
+            message,
+            retryable,
+        })
+    }
+
+    /// Sends one sticker of the library as a new sticker.
+    ///
+    /// The file on this disk goes up again instead of replaying the stored
+    /// stanza: `forward_message` prepares the message for a forward, and
+    /// WhatsApp showed the sticker as forwarded. The sound of a sound sticker
+    /// rides with the new upload.
+    async fn send_library_sticker(
+        &self,
+        session: &Session,
+        request: &whatfast_protocol::SendStickerFromLibraryRequest,
+    ) -> Result<crate::db::MessageRow, Failure> {
+        let mut path = self.favorite_sticker_file(&request.sticker_id)?;
+        // La fila de origen se busca siempre, aunque el archivo salga del
+        // cache de favoritos: es la unica que puede traer el sonido.
+        let mut source = None;
+        if let Some((chat_id, message_id)) = self.store.message_by_sticker_id(&request.sticker_id)?
+            && let Some(row) = self.store.message(&chat_id, &message_id)?
+        {
+            if path.is_none()
+                && !row.image_local_path.is_empty()
+                && std::path::Path::new(&row.image_local_path).is_file()
+            {
+                path = Some(row.image_local_path.clone());
+            }
+            source = Some(row);
+        }
+        let Some(path) = path else {
+            // La fila existe pero su archivo no: el replay del payload sigue
+            // siendo la unica forma de mandarla.
+            if let Some(row) = source.as_ref() {
+                return crate::send::forward_message(
+                    session,
+                    &self.store,
+                    &row.chat_jid,
+                    &row.id,
+                    &request.chat_id,
+                )
+                .await
+                .map_err(|(code, message, retryable)| Failure {
+                    code,
+                    message,
+                    retryable,
+                });
+            }
+            return self.send_favorite_sticker(session, request).await;
+        };
+        let webp_data = std::fs::read(&path).map_err(|error| {
+            Failure::fatal("not_found", format!("reading the cached sticker: {error}"))
+        })?;
+        // El sonido del sticker puede no estar en el disco: se baja antes de
+        // mandarlo, o el sticker saldria mudo.
+        if let Some(row) = source.as_mut()
+            && row.media_mime.starts_with("audio/")
+            && !std::path::Path::new(&row.media_local_path).is_file()
+            && !row.media_direct_path.is_empty()
+            && let Ok(sound_path) = crate::media::fetch_message_sound(
+                session,
+                &self.store,
+                &self.media_dir,
+                &row.chat_jid,
+                &row.id,
+            )
+            .await
+        {
+            row.media_local_path = sound_path;
+        }
+        let sound = source.as_ref().and_then(|row| {
+            if row.media_mime.starts_with("audio/")
+                && !row.media_local_path.is_empty()
+                && std::path::Path::new(&row.media_local_path).is_file()
+            {
+                Some(crate::media::StickerSound {
+                    path: &row.media_local_path,
+                    mime: &row.media_mime,
+                    duration_seconds: row.media_duration.max(0) as u32,
+                })
+            } else {
+                None
+            }
+        });
+        crate::media::send_sticker(
+            session,
+            &self.store,
+            &request.client_message_id,
+            &request.chat_id,
+            &webp_data,
+            &request.reply_to_message_id,
+            &request.reply_to_chat_id,
+            &path,
+            sound,
         )
         .await
         .map_err(|(code, message, retryable)| Failure {
@@ -3777,6 +3888,7 @@ fn normalize_chat_id(request: &mut rpc_request::Request, store: &Store) {
         }
         rpc_request::Request::GetMessageImage(r) => &mut r.chat_id,
         rpc_request::Request::GetMessageAttachment(r) => &mut r.chat_id,
+        rpc_request::Request::GetMessageSound(r) => &mut r.chat_id,
         rpc_request::Request::GetChatInfo(r) => &mut r.chat_id,
         rpc_request::Request::ListChatMedia(r) => &mut r.chat_id,
         rpc_request::Request::GetChatAvatar(r) => &mut r.chat_id,

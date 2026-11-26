@@ -9855,6 +9855,19 @@ impl Whatfast {
                     image_render_size(&image, self.ui_scale, text_width);
                 let row_path = image_row_path(&image).to_string();
                 let viewer_path = image_viewer_path(&image).to_string();
+                // El sticker con sonido lleva el clip en las columnas del
+                // adjunto: el altavoz de la esquina lo reproduce cuando se
+                // toca, como WhatsApp.
+                let sound_path = image.audio_local_path.clone();
+                let sound_cached = !sound_path.is_empty() && self.store.media_exists(&sound_path);
+                let has_sound = image.sticker
+                    && (image.audio_downloadable || !image.audio_local_path.is_empty());
+                let sound_chat_id = message.chat_id.clone();
+                let sound_message_id = message.id.clone();
+                let sound_active = self
+                    .voice
+                    .is_on(&(sound_chat_id.clone(), sound_message_id.clone()))
+                    && !self.voice.paused;
                 // El sticker animado se pinta desde el archivo
                 // entero: el thumbnail es un solo cuadro y con
                 // el no se mueve nada.
@@ -9984,6 +9997,64 @@ impl Whatfast {
                                     cx.notify();
                                 },
                             ))
+                        })
+                        .when(has_sound, |container| {
+                            let play_label: SharedString = if sound_active {
+                                i18n::t("Stop the sound")
+                            } else {
+                                i18n::t("Play the sound")
+                            }
+                            .into();
+                            let sound_chat = sound_chat_id.clone();
+                            let sound_message = sound_message_id.clone();
+                            let path = sound_path.clone();
+                            let sound_scale = self.ui_scale;
+                            container.child(
+                                div()
+                                    .id(("sticker-sound", index))
+                                    .absolute()
+                                    .right(px(5. * sound_scale))
+                                    .bottom(px(5. * sound_scale))
+                                    .size(px(26. * sound_scale))
+                                    .rounded_full()
+                                    .bg(rgba(0x000000a6))
+                                    .hover(|style| style.bg(rgba(0x000000e6)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(play_label.clone()).build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if sound_cached {
+                                            this.toggle_sticker_sound(
+                                                &sound_chat,
+                                                &sound_message,
+                                                &path,
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            // El archivo no esta en el disco: se
+                                            // baja y suena apenas llega.
+                                            this.request_sticker_sound(
+                                                sound_chat.clone(),
+                                                sound_message.clone(),
+                                            );
+                                        }
+                                    }))
+                                    .child(
+                                        Icon::new(if sound_active {
+                                            WhatfastIcon::Pause
+                                        } else {
+                                            WhatfastIcon::Volume
+                                        })
+                                        .with_size(px(15. * sound_scale))
+                                        .text_color(rgb(0xffffff)),
+                                    ),
+                            )
                         }),
                 )
             })

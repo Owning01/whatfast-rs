@@ -697,8 +697,22 @@ fn dual_upload_in(message: &wa::Message) -> Option<DualUpload> {
     })
 }
 
-/// Classifies one (possibly wrapped) content message into the store's shape,
-/// mirroring the Go's `extractMessageContent` order and fallback texts.
+/// The short sound that rides inside a sound sticker, in the shape of one
+/// attachment row.
+fn sticker_sound_parts(audio: &wa::message::AudioMessage) -> AttachmentParts {
+    AttachmentParts {
+        mime: s(&audio.mimetype),
+        direct_path: s(&audio.direct_path),
+        media_key: audio.media_key.clone().unwrap_or_default(),
+        file_sha256: audio.file_sha256.clone().unwrap_or_default(),
+        file_enc_sha256: audio.file_enc_sha256.clone().unwrap_or_default(),
+        file_size: audio.file_length.unwrap_or(0),
+        duration: audio.seconds.unwrap_or(0),
+        voice: audio.ptt.unwrap_or(false),
+        ..Default::default()
+    }
+}
+
 fn classify(content: &wa::Message, stanza_type: &str) -> Content {
     // What travels inside an envelope is the message: the wrapper only says
     // how it got here, and the bubble is the inner content.
@@ -711,6 +725,25 @@ fn classify(content: &wa::Message, stanza_type: &str) -> Content {
         out.kind = "view_once".into();
         out.text = "One-time message".into();
         return out;
+    }
+
+    // Un sticker con sonido: el mensaje interior es el sticker y el audio
+    // viaja en su oneof `audio`. La burbuja es la del sticker; el sonido se
+    // guarda en las columnas del adjunto.
+    if let Some(proof) = content.audio_sticker_message.as_option() {
+        let Some(inner) = proof.message.as_option() else {
+            out.kind = "unsupported".into();
+            out.text = "Audio sticker".into();
+            return out;
+        };
+        let mut inner_out = classify(inner, stanza_type);
+        if let Some(sticker) = inner.sticker_message.as_option()
+            && let Some(wa::message::sticker_message::Audio::AudioMessage(audio)) =
+                sticker.audio.as_ref()
+        {
+            inner_out.attachment = Some(sticker_sound_parts(audio));
+        }
+        return inner_out;
     }
 
     if let Some(image) = content.image_message.as_option() {

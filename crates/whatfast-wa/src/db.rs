@@ -2286,7 +2286,7 @@ impl Store {
                 "{MESSAGE_SELECT}
                  WHERE m.kind IN (
                      'unsupported','group_status','associated_child',
-                     'lottie_sticker','ephemeral','device_sent'
+                     'lottie_sticker','ephemeral','device_sent','audio_sticker'
                  )
                    AND length(m.payload)>0
                  ORDER BY m.timestamp"

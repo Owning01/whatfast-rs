@@ -1242,6 +1242,9 @@ pub(crate) struct Whatfast {
     /// El video que el usuario pidio reproducir y que todavia no esta en el
     /// disco: arranca solo cuando el archivo llega.
     pub(crate) attachment_play_requested: Option<VideoKey>,
+    /// Los stickers con sonido que el usuario toco y cuyo audio todavia se
+    /// esta bajando: suenan cuando el archivo llega.
+    pub(crate) sticker_sound_wanted: HashSet<(String, String)>,
     /// El video que la ventana esta reproduciendo, cuando hay uno.
     pub(crate) video: VideoPlayback,
     /// Whether the video is being watched in the viewer that fills the window.
@@ -1863,6 +1866,7 @@ impl Whatfast {
             attachment_open_requested: None,
             attachment_save_requested: None,
             attachment_play_requested: None,
+            sticker_sound_wanted: HashSet::new(),
             video: VideoPlayback::default(),
             video_fullscreen: false,
             video_engine: VideoEngine::new(),
@@ -3012,6 +3016,21 @@ impl Whatfast {
                 self.pump_image_download_queue();
                 return;
             }
+            if let PendingRequest::MessageSound {
+                chat_id,
+                message_id,
+            } = &pending
+            {
+                self.sticker_sound_wanted
+                    .remove(&(chat_id.clone(), message_id.clone()));
+                self.store.toast_error = Some(if error.retryable {
+                    i18n::t("The sound could not be downloaded. Try again.")
+                } else {
+                    i18n::t("That sticker has no sound")
+                }
+                .into());
+                return;
+            }
             if let PendingRequest::MarkRead {
                 chat_id,
                 previous_unread,
@@ -3846,6 +3865,37 @@ impl Whatfast {
                         );
                     }
                     self.pump_image_download_queue();
+                }
+            }
+            (
+                PendingRequest::MessageSound {
+                    chat_id,
+                    message_id,
+                },
+                rpc_response::Result::GetMessageSound(response),
+            ) if response.chat_id == chat_id && response.message_id == message_id => {
+                let key = (chat_id.clone(), message_id.clone());
+                if response.local_path.is_empty() {
+                    self.sticker_sound_wanted.remove(&key);
+                    self.store.toast_error =
+                        Some(i18n::t("That sticker has no sound").into());
+                } else {
+                    self.store.set_message_audio_sticker_path(
+                        &chat_id,
+                        &message_id,
+                        response.local_path.clone(),
+                    );
+                    // El sonido arranca solo si el usuario lo habia pedido:
+                    // una descarga que nadie espera no hace ruido.
+                    if self.sticker_sound_wanted.remove(&key) {
+                        self.play_sticker_sound(
+                            &chat_id,
+                            &message_id,
+                            &response.local_path,
+                            window,
+                            cx,
+                        );
+                    }
                 }
             }
             (PendingRequest::Stickers, rpc_response::Result::ListStickers(response)) => {
@@ -9950,6 +10000,21 @@ impl Whatfast {
     /// Downloads the file of one attachment into the local cache.
     pub(crate) fn load_message_attachment(&mut self, chat_id: String, message_id: String) {
         self.enqueue_message_attachment(chat_id, message_id, true);
+    }
+
+    /// The user tapped the speaker of a sound sticker: the clip is downloaded
+    /// and plays as soon as it lands. A second tap while it downloads does
+    /// nothing.
+    pub(crate) fn request_sticker_sound(&mut self, chat_id: String, message_id: String) {
+        let key = (chat_id.clone(), message_id.clone());
+        if !self.sticker_sound_wanted.insert(key.clone()) {
+            return;
+        }
+        let result = self.rpc.request_message_sound(chat_id, message_id);
+        if result.is_err() {
+            self.sticker_sound_wanted.remove(&key);
+            report_failed_request(&mut self.store, result);
+        }
     }
 
     fn enqueue_message_attachment(&mut self, chat_id: String, message_id: String, front: bool) {

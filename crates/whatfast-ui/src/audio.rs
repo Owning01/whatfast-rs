@@ -852,6 +852,48 @@ impl crate::app::Whatfast {
         cx.notify();
     }
 
+    /// Plays the sound of a sound sticker from its first second.
+    ///
+    /// The clip shares the player of the voice notes: the device never plays
+    /// two sounds at once, and the sticker is short.
+    pub(crate) fn play_sticker_sound(
+        &mut self,
+        chat_id: &str,
+        message_id: &str,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.voice_audio.stop();
+        let key = (chat_id.to_string(), message_id.to_string());
+        let speed = SPEEDS[0];
+        self.voice.start(key, path, 0.0, speed);
+        let session = self.voice.session;
+        self.voice_audio.play(Path::new(path), 0.0, speed, session);
+        self.start_voice_tick(window, cx);
+        cx.notify();
+    }
+
+    /// The speaker of a sound sticker: one tap plays the clip, the next one
+    /// stops it.
+    pub(crate) fn toggle_sticker_sound(
+        &mut self,
+        chat_id: &str,
+        message_id: &str,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (chat_id.to_string(), message_id.to_string());
+        if self.voice.is_on(&key) {
+            self.voice.clear();
+            self.voice_audio.stop();
+            cx.notify();
+            return;
+        }
+        self.play_sticker_sound(chat_id, message_id, path, window, cx);
+    }
+
     /// Moves one note to another second: the wave, the click on its bars and
     /// the arrows of the keyboard land here.
     ///

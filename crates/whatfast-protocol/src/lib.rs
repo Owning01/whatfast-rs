@@ -8,4 +8,10 @@ pub mod fake;
 pub mod local;
 pub mod transport;
 
-include!(concat!(env!("OUT_DIR"), "/whatfast.bridge.v1.rs"));
+// The generated enums carry whole payloads: clippy's size heuristic fires on
+// the union of the bridge events, not on hand-written code.
+#[allow(clippy::large_enum_variant)]
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/whatfast.bridge.v1.rs"));
+}
+pub use generated::*;

@@ -112,6 +112,8 @@ message RpcRequest {
     // the way a send would. The receivers never fetch the page themselves.
     GetLinkPreviewRequest get_link_preview = 82;
     ListChatMediaRequest list_chat_media = 83;
+    // v25: the sound of a sound sticker.
+    GetMessageSoundRequest get_message_sound = 84;
   }
 }
 
@@ -193,6 +195,7 @@ message RpcResponse {
     ClearMediaCacheResponse clear_media_cache = 81;
     GetLinkPreviewResponse get_link_preview = 82;
     ListChatMediaResponse list_chat_media = 83;
+    GetMessageSoundResponse get_message_sound = 84;
   }
 }
 
@@ -720,6 +723,19 @@ message GetMessageImageResponse {
   string thumbnail_path = 4;
 }
 
+// The sound of a sound sticker: the short clip WhatsApp pairs with the
+// sticker. It plays only when the recipient taps the speaker of the bubble.
+message GetMessageSoundRequest {
+  string chat_id = 1;
+  string message_id = 2;
+}
+
+message GetMessageSoundResponse {
+  string chat_id = 1;
+  string message_id = 2;
+  string local_path = 3;
+}
+
 message MarkReadRequest {
   string chat_id = 1;
   // The backend resolves timestamp and group sender context from this stored
@@ -1042,6 +1058,14 @@ message ImageContent {
   string thumbnail_path = 10;
   // WhatsApp's embedded preview, available before the full media is downloaded.
   bytes jpeg_thumbnail = 11;
+  // The sound of a sound sticker: WhatsApp pairs the sticker with a short
+  // audio clip that plays when the recipient taps the speaker of the bubble.
+  string audio_local_path = 12;
+  string audio_mime_type = 13;
+  uint64 audio_file_size = 14;
+  uint32 audio_duration_seconds = 15;
+  // Whether the sound can still be downloaded from WhatsApp.
+  bool audio_downloadable = 16;
 }
 
 message AttachmentContent {
