@@ -4232,8 +4232,9 @@ impl Whatfast {
         let recording_active = recording.is_some();
         // El boton de mandar solo esta cuando hay algo que mandar: sin texto
         // ni fotos, la referencia pone el microfono en su lugar.
-        let composer_has_content =
-            !self.composer.read(cx).value().trim().is_empty() || !self.pending_images.is_empty();
+        let composer_has_content = !self.composer.read(cx).value().trim().is_empty()
+            || !self.pending_images.is_empty()
+            || !self.pending_files.is_empty();
         // port: the `conversationSubtitle` of the origin
         // (`tauri/src/components/Conversation.tsx`): the header says that the
         // tap opens the info of the contact or of the group. The reference
@@ -5114,6 +5115,9 @@ impl Whatfast {
                     .when(!self.pending_images.is_empty(), |block| {
                         block.child(self.render_pending_images(cx))
                     })
+                    .when(!self.pending_files.is_empty(), |block| {
+                        block.child(self.render_pending_files(cx))
+                    })
                     // El ancla de lo que flota: se apoya en el borde de
                     // arriba del campo y crece hacia arriba, asi un campo de
                     // seis lineas no tapa los paneles.
@@ -5123,7 +5127,12 @@ impl Whatfast {
                             .bottom(relative(1.))
                             .left_0()
                             .right_0()
-                            .children(composer_overlays),
+                            .children(composer_overlays)
+                            // La tarjeta del archivo soltado flota sobre el
+                            // campo y se va sola.
+                            .when(self.drop_flash.is_some(), |anchor| {
+                                anchor.child(self.render_drop_flash(cx))
+                            }),
                     )
                     // La banda de los borradores de los agentes va pegada
                     // arriba del campo: no flota y no tapa la conversacion, y
@@ -5159,6 +5168,13 @@ impl Whatfast {
                                 } else {
                                     gpui::Hsla::from(rgb(0xffffff))
                                 };
+                                // El borde verde dura lo que la tarjeta del
+                                // soltado: el campo se ilumina con el archivo.
+                                let pill_border = if self.drop_flash.is_some() {
+                                    gpui::Hsla::from(rgb(0x25d366))
+                                } else {
+                                    gpui::Hsla::from(rgba(0x00000000))
+                                };
                                 footer.child(
                                     h_flex()
                                         .p_2()
@@ -5174,6 +5190,8 @@ impl Whatfast {
                                                 .gap(px(6. * self.ui_scale))
                                                 .items_end()
                                                 .rounded(px(24. * self.ui_scale))
+                                                .border_1()
+                                                .border_color(pill_border)
                                                 .bg(pill_background)
                                                 .shadow_lg()
                                                 .child(self.attachment_bar.clone())
@@ -12037,10 +12055,12 @@ impl Render for Whatfast {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .on_drop::<gpui::ExternalPaths>(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
-                this.handle_dropped_paths(paths.paths(), cx);
-                cx.stop_propagation();
-            }))
+            .on_drop::<gpui::ExternalPaths>(
+                cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                    this.handle_dropped_paths(paths.paths(), window, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .on_action(cx.listener(|this, _: &FocusComposerAction, window, cx| {
                 if this.store.selected_chat_id.is_some() {
                     this.composer

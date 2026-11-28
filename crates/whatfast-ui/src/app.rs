@@ -56,7 +56,7 @@ use whatfast_protocol::{
 pub(crate) use crate::agents_panel::AgentsPanel;
 use crate::audio::{VoiceAudio, VoiceState};
 use crate::automations_panel::AutomationsPanel;
-use crate::composer_attachments::PendingImages;
+use crate::composer_attachments::{DROP_FLASH_DURATION, DropFlash, PendingFiles, PendingImages};
 use crate::media_editor::{MediaEditor, MediaEditorEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1058,6 +1058,13 @@ pub(crate) struct Whatfast {
     /// button of the send, the same way the reference shows them over the
     /// field of the message.
     pub(crate) pending_images: PendingImages,
+    /// Los archivos que no son fotos y esperan el boton de mandar.
+    pub(crate) pending_files: PendingFiles,
+    /// La tarjeta que confirma que un archivo soltado entro al mensaje.
+    pub(crate) drop_flash: Option<DropFlash>,
+    /// Numero del ultimo soltado: un temporizador viejo no apaga la tarjeta
+    /// de uno nuevo.
+    pub(crate) drop_flash_serial: u64,
     pub(crate) chat_search_open: bool,
     pub(crate) chat_search_input: Entity<InputState>,
     pub(crate) chat_search_query: String,
@@ -1743,6 +1750,9 @@ impl Whatfast {
             call_video: crate::call_video::CallVideo::default(),
             composer,
             pending_images: PendingImages::default(),
+            pending_files: PendingFiles::default(),
+            drop_flash: None,
+            drop_flash_serial: 0,
             chat_search_open: false,
             chat_search_input: chat_search_input.clone(),
             chat_search_query: String::new(),
@@ -2277,6 +2287,26 @@ impl Whatfast {
                         }
                         .into(),
                     );
+                }
+                PendingRequest::SendAttachment {
+                    chat_id,
+                    draft_text,
+                    reply_to_message_id,
+                    tray_file,
+                } => {
+                    if !draft_text.is_empty() || reply_to_message_id.is_some() {
+                        self.restore_failed_draft(
+                            &chat_id,
+                            &draft_text,
+                            reply_to_message_id.clone(),
+                            &[],
+                            window,
+                            cx,
+                        );
+                    }
+                    if let Some((path, kind)) = tray_file {
+                        self.return_failed_file(&path, kind);
+                    }
                 }
                 PendingRequest::SendReaction {
                     chat_id,
@@ -2843,6 +2873,26 @@ impl Whatfast {
                         cx,
                     );
                     self.return_failed_image(image_path);
+                }
+                PendingRequest::SendAttachment {
+                    chat_id,
+                    draft_text,
+                    reply_to_message_id,
+                    tray_file,
+                } => {
+                    if !draft_text.is_empty() || reply_to_message_id.is_some() {
+                        self.restore_failed_draft(
+                            chat_id,
+                            draft_text,
+                            reply_to_message_id.clone(),
+                            &[],
+                            window,
+                            cx,
+                        );
+                    }
+                    if let Some((path, kind)) = tray_file {
+                        self.return_failed_file(path, *kind);
+                    }
                 }
                 _ => {}
             }
@@ -8328,6 +8378,8 @@ impl Whatfast {
         // the reference drops them when the user moves to another chat.
         if switching_chat {
             self.pending_images.clear();
+            self.pending_files.clear();
+            self.drop_flash = None;
             // La respuesta privada que se armo en un grupo es de la
             // conversacion que se acaba de dejar.
             self.private_reply = None;
@@ -9132,21 +9184,25 @@ impl Whatfast {
             crate::statuses::reply_to_the_open_status(self, window, cx);
             return;
         }
-        if self.pending_images.is_empty() {
+        if self.pending_images.is_empty() && self.pending_files.is_empty() {
             self.send_text(window, cx);
         } else {
-            self.send_pending_images(window, cx);
+            self.send_pending_attachments(window, cx);
         }
     }
 
-    /// Sends the pictures of the tray, with the text of the composer as the
-    /// caption of the first one.
+    /// Sends the tray: the pictures first, then the files, with the text of
+    /// the composer as the caption of the first one.
     ///
-    /// port: the reference sends the pictures of a batch as one message with
-    /// one caption. The protocol of the sidecar sends one picture per call and
-    /// carries the caption inside each one, so the caption travels with the
-    /// first picture and the rest go without it.
-    pub(crate) fn send_pending_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// port: the reference sends a batch with one caption. The protocol of the
+    /// sidecar sends one media per call and carries the caption inside each
+    /// one, so the caption travels with the first item and the rest go
+    /// without it.
+    pub(crate) fn send_pending_attachments(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(chat_id) = self.store.selected_chat_id.clone() else {
             self.store.toast_error = Some(i18n::t("Choose a conversation before sending").into());
             return;
@@ -9165,7 +9221,15 @@ impl Whatfast {
                 return;
             }
         }
-        let pending = self.pending_images.take_all();
+        if !caption.is_empty() && caption.len() > MAX_CAPTION_BYTES {
+            self.store.toast_error = Some(format!(
+                "Caption is too long ({} of {MAX_CAPTION_BYTES} bytes)",
+                caption.len()
+            ));
+            return;
+        }
+        let images = self.pending_images.take_all();
+        let files = self.pending_files.take_all();
         self.store.toast_error = None;
         let reply_to_message_id = self.replying_to_message_id.clone();
         self.mention_picker = None;
@@ -9175,7 +9239,8 @@ impl Whatfast {
         self.composer
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.refresh_composer_placeholder(window, cx);
-        for (index, image) in pending.into_iter().enumerate() {
+        let had_images = !images.is_empty();
+        for (index, image) in images.into_iter().enumerate() {
             let caption = if index == 0 {
                 caption.clone()
             } else {
@@ -9204,6 +9269,37 @@ impl Whatfast {
                 },
             );
         }
+        for (index, file) in files.into_iter().enumerate() {
+            let first = !had_images && index == 0;
+            let file_path = file.path.to_string_lossy().into_owned();
+            report_failed_request(
+                &mut self.store,
+                self.rpc.request_send_attachment(
+                    OutgoingAttachment {
+                        client_message_id: Uuid::new_v4().to_string(),
+                        chat_id: chat_id.clone(),
+                        file_path: file_path.clone(),
+                        kind: file.kind,
+                        caption: if first { caption.clone() } else { String::new() },
+                        reply_to_message_id: if first {
+                            reply_to_message_id.clone().unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        voice_note: false,
+                        reply_to_chat_id: String::new(),
+                    },
+                    // A failed send gives the caption and the file back.
+                    if first { draft_text.clone() } else { String::new() },
+                    if first {
+                        reply_to_message_id.clone()
+                    } else {
+                        None
+                    },
+                    Some((file_path, file.kind)),
+                ),
+            );
+        }
     }
 
     /// Devuelve a la bandeja la foto de un envío que falló.
@@ -9226,10 +9322,29 @@ impl Whatfast {
         }
     }
 
+    /// Devuelve a la bandeja el archivo de un envío que falló.
+    fn return_failed_file(&mut self, path: &str, kind: AttachmentKind) {
+        if path.is_empty() {
+            return;
+        }
+        let _ = self.pending_files.stage(PathBuf::from(path), kind);
+    }
+
     /// Puts the options of one picture of the tray in front.
     pub(crate) fn select_pending_image(&mut self, index: usize, cx: &mut Context<Self>) {
         self.pending_images.select(index);
         cx.notify();
+    }
+
+    /// Drops one file of the tray.
+    pub(crate) fn remove_pending_file(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_files.remove(index);
+        self.refresh_composer_placeholder(window, cx);
     }
 
     /// Drops one picture of the tray.
@@ -9268,7 +9383,7 @@ impl Whatfast {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let placeholder = if self.pending_images.is_empty() {
+        let placeholder = if self.pending_images.is_empty() && self.pending_files.is_empty() {
             i18n::t("Type a message")
         } else {
             i18n::t("Add a caption…")
@@ -9598,10 +9713,28 @@ impl Whatfast {
         self.send_attachment_to(chat_id, path, AttachmentKind::Audio, String::new(), true);
     }
 
-    pub(crate) fn handle_dropped_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    /// Puts the files the user dropped into the tray of the composer.
+    ///
+    /// Nothing goes out here: every file waits for the send button with its
+    /// name and size in front, the field takes the caption, and a card says
+    /// that the drop landed. The reference does the same with a dropped file.
+    pub(crate) fn handle_dropped_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(chat_id) = self.store.selected_chat_id.clone() else {
+            self.store.toast_error =
+                Some(i18n::t("Choose a conversation before sending").into());
             return;
         };
+        if self.store.connection != ConnectionState::Connected {
+            self.store.toast_error =
+                Some(i18n::t("Reconnect to WhatsApp before sending").into());
+            return;
+        }
+        let mut landed: Vec<(String, u64)> = Vec::new();
         for raw in paths {
             let s = raw.to_string_lossy();
             let resolved = if let Some(stripped) = s.strip_prefix("file:///") {
@@ -9634,8 +9767,9 @@ impl Whatfast {
                     self.store.toast_error = Some(err);
                 } else {
                     let draft = self.chat_drafts.entry(chat_id.clone()).or_default();
-                    draft.pending_attachment_paths.push(resolved);
+                    draft.pending_attachment_paths.push(resolved.clone());
                     self.drafts_dirty = true;
+                    landed.push(crate::composer_attachments::file_label(&resolved));
                 }
             } else {
                 let kind = if matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "webm" | "avi") {
@@ -9645,10 +9779,53 @@ impl Whatfast {
                 } else {
                     AttachmentKind::Document
                 };
-                self.send_attachment_to(chat_id.clone(), resolved, kind, String::new(), false);
+                match self.pending_files.stage(resolved.clone(), kind) {
+                    Ok(()) => {
+                        let draft = self.chat_drafts.entry(chat_id.clone()).or_default();
+                        draft.pending_attachment_paths.push(resolved.clone());
+                        self.drafts_dirty = true;
+                        landed.push(crate::composer_attachments::file_label(&resolved));
+                    }
+                    Err(err) => self.store.toast_error = Some(err),
+                }
             }
         }
+        if !landed.is_empty() {
+            self.show_drop_flash(landed, window, cx);
+        }
+        self.refresh_composer_placeholder(window, cx);
         cx.notify();
+    }
+
+    /// Shows the card of the drop for a moment, then takes it away.
+    fn show_drop_flash(
+        &mut self,
+        files: Vec<(String, u64)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_flash_serial = self.drop_flash_serial.wrapping_add(1);
+        let serial = self.drop_flash_serial;
+        self.drop_flash = Some(DropFlash { files, serial });
+        let view = cx.entity();
+        cx.spawn_in(window, async move |_, window| {
+            Timer::after(DROP_FLASH_DURATION + Duration::from_millis(120)).await;
+            window
+                .update(|_, cx| {
+                    view.update(cx, |this, cx| {
+                        if this
+                            .drop_flash
+                            .as_ref()
+                            .is_some_and(|flash| flash.serial == serial)
+                        {
+                            this.drop_flash = None;
+                            cx.notify();
+                        }
+                    })
+                })
+                .ok()
+        })
+        .detach();
     }
 
     pub(crate) fn send_attachment_to(
@@ -9675,16 +9852,23 @@ impl Whatfast {
         self.store.toast_error = None;
         report_failed_request(
             &mut self.store,
-            self.rpc.request_send_attachment(OutgoingAttachment {
-                client_message_id: Uuid::new_v4().to_string(),
-                chat_id: chat_id.clone(),
-                file_path: path.to_string_lossy().into_owned(),
-                kind,
-                caption,
-                reply_to_message_id: reply_to_message_id.clone().unwrap_or_default(),
-                voice_note,
-                reply_to_chat_id: String::new(),
-            }),
+            self.rpc.request_send_attachment(
+                OutgoingAttachment {
+                    client_message_id: Uuid::new_v4().to_string(),
+                    chat_id: chat_id.clone(),
+                    file_path: path.to_string_lossy().into_owned(),
+                    kind,
+                    caption,
+                    reply_to_message_id: reply_to_message_id.clone().unwrap_or_default(),
+                    voice_note,
+                    reply_to_chat_id: String::new(),
+                },
+                // The file did not wait in the tray: there is no text nor
+                // tray entry to give back when the send fails.
+                String::new(),
+                None,
+                None,
+            ),
         );
         if let Some(draft) = self.chat_drafts.get_mut(&chat_id) {
             draft.reply_to_message_id = None;

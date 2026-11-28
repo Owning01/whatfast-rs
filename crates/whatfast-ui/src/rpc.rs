@@ -171,6 +171,13 @@ pub(crate) enum PendingRequest {
     /// Sends a file that is not an image.
     SendAttachment {
         chat_id: String,
+        /// El texto del campo al mandar: si el envio falla, vuelve.
+        draft_text: String,
+        reply_to_message_id: Option<String>,
+        /// El archivo que salio de la bandeja, con su clase: si el envio
+        /// falla, vuelve a la bandeja. Vacio cuando salio del selector y no
+        /// estaba esperando.
+        tray_file: Option<(String, whatfast_protocol::AttachmentKind)>,
     },
     /// Downloads the file of one attachment into the local cache.
     MessageAttachment {
@@ -645,6 +652,9 @@ impl RpcClient {
     pub(crate) fn request_send_attachment(
         &mut self,
         attachment: OutgoingAttachment,
+        draft_text: String,
+        reply_to_message_id: Option<String>,
+        tray_file: Option<(String, whatfast_protocol::AttachmentKind)>,
     ) -> Result<u64> {
         let chat_id = attachment.chat_id.clone();
         self.send(
@@ -658,7 +668,12 @@ impl RpcClient {
                 voice_note: attachment.voice_note,
                 reply_to_chat_id: attachment.reply_to_chat_id,
             }),
-            PendingRequest::SendAttachment { chat_id },
+            PendingRequest::SendAttachment {
+                chat_id,
+                draft_text,
+                reply_to_message_id,
+                tray_file,
+            },
         )
     }
 
