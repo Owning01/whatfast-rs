@@ -386,7 +386,7 @@ mod linux_tray {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use gpui::{App, AppContext as _, WeakEntity, Window};
+    use gpui::{App, WeakEntity, Window};
     use whatfast_i18n as i18n;
     use zbus::blocking::Connection;
     use zbus::interface;
