@@ -752,11 +752,21 @@ fn decode_ogg_opus(bytes: &[u8]) -> anyhow::Result<DecodedAudio> {
 }
 
 /// Every other container goes through the decoder of `rodio`.
-fn decode_with_rodio<R>(reader: R) -> anyhow::Result<DecodedAudio>
+fn decode_with_rodio<R>(mut reader: R) -> anyhow::Result<DecodedAudio>
 where
     R: std::io::Read + std::io::Seek + Send + Sync + 'static,
 {
-    let decoder = rodio::Decoder::new(reader).context("the format of the file is not supported")?;
+    // Un contenedor como MP4 guarda su indice al final y el demuxer lo busca
+    // con seek. `Decoder::new` entrega la fuente sin declararla seekable y
+    // symphonia responde "isomp4: missing moov atom"; la longitud del archivo
+    // es lo que la vuelve seekable.
+    let byte_len = reader.seek(std::io::SeekFrom::End(0))?;
+    reader.seek(std::io::SeekFrom::Start(0))?;
+    let decoder = rodio::Decoder::builder()
+        .with_data(reader)
+        .with_byte_len(byte_len)
+        .build()
+        .context("the format of the file is not supported")?;
     use rodio::Source as _;
     let channels = decoder.channels().get();
     let sample_rate = decoder.sample_rate().get();
