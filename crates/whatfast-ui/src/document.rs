@@ -22,6 +22,7 @@ use gpui_component::{
 use whatfast_core::diagrams::{self, Diagram, LaidArrow, LaidBox, Shape};
 use whatfast_core::markdown::{self, Block, Part};
 use whatfast_core::whatsapp_formatting::WhatsAppParseOptions;
+use whatfast_i18n as i18n;
 
 /// The air between two blocks of a document, as a part of the text size.
 pub(crate) const BLOCK_GAP: f32 = 0.45;
@@ -181,7 +182,7 @@ pub(crate) fn render_diagram(diagram: &Diagram, style: &DocumentStyle, _index: u
             div()
                 .text_xs()
                 .text_color(style.muted)
-                .child("The diagram is too big: the rest is not drawn."),
+                .child(i18n::t("The diagram is too big: the rest is not drawn.")),
         );
     }
     frame

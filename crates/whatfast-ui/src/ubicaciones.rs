@@ -21,6 +21,7 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 
 use whatfast_core::theme::ThemeAppearance;
+use whatfast_i18n as i18n;
 use whatfast_protocol::{ContactContent, ContactsContent, LocationContent, message::Content};
 
 use crate::helpers::one_line;
@@ -81,9 +82,9 @@ pub(crate) fn location_title(location: &LocationContent) -> String {
         return location.name.clone();
     }
     if location.live {
-        "Live location".to_string()
+        i18n::t("Live location").to_string()
     } else {
-        "Location".to_string()
+        i18n::t("Location").to_string()
     }
 }
 
@@ -134,7 +135,7 @@ pub(crate) fn contact_title(contact: &ContactContent) -> String {
 pub(crate) fn contact_subtitle(contact: &ContactContent) -> String {
     let vcard = one_line(&contact.vcard);
     if vcard.is_empty() {
-        "Shared contact".to_string()
+        i18n::t("Shared contact").to_string()
     } else {
         vcard
     }

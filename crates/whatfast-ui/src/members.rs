@@ -476,7 +476,7 @@ fn render_participant(
                 Some(chat_id) => app.open_chat(chat_id, window, cx),
                 None => {
                     app.store.toast_error =
-                        Some("This member is not in your conversations yet".into());
+                        Some(i18n::t("This member is not in your conversations yet").into());
                 }
             }
         })

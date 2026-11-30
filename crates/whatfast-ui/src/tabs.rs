@@ -32,6 +32,7 @@ use whatfast_core::tab_keyboard::{
     TabDirection, TabKeyboardCommand, TabKeyboardInput, tab_keyboard_command,
 };
 use whatfast_core::workspace::{self, Pane};
+use whatfast_i18n as i18n;
 
 use crate::helpers::avatar_element;
 use crate::tokens::normalized_ui_scale;
@@ -997,7 +998,7 @@ impl TabStrip {
 
         div()
             .id(format!("tab-close-{chat_id}"))
-            .aria_label(format!("Close {}", entry.title))
+            .aria_label(i18n::t_args("Close {name}", &[("name", &entry.title)]))
             .absolute()
             .top_0()
             .bottom_0()

@@ -384,7 +384,7 @@ impl QuickAsk {
                             .label(i18n::t("Summarize unread"))
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.quick_ask.input.update(cx, |input, cx| {
-                                    input.set_value("Summarize the unread messages concisely and suggest a reply.", window, cx);
+                                    input.set_value(i18n::t("Summarize the unread messages concisely and suggest a reply."), window, cx);
                                 });
                                 app.submit_quick_ask(cx);
                             })),

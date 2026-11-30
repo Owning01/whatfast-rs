@@ -38,6 +38,8 @@ def unescape(text: str) -> str:
             out.append(text[i])
             i += 1
             continue
+        if i + 1 >= len(text):
+            break
         nxt = text[i + 1]
         if nxt == "u" and text[i + 2] == "{":
             end = text.index("}", i + 3)
@@ -72,10 +74,179 @@ def load_locales() -> dict[str, tuple[str, set[str]]]:
     return locales
 
 
+#!/usr/bin/env python3
+"""Lista los textos de la interfaz que no pasan por el traductor.
+
+El chequeo de siempre (idiomas.py --strict) solo ve las claves que se
+escriben literales dentro de i18n::t(...). Este modo mira lo contrario: las
+frases que estan en el codigo y no estan ni en un comentario ni dentro de una
+llamada al traductor, y que tampoco son la clave de ningun idioma, asi que
+nunca se traducen.
+
+Uso:
+    python scripts/idiomas.py --audit           # informe
+    python scripts/idiomas.py --audit --strict  # falla si queda alguna
+
+Las frases que no son texto de la ventana (rutas, nombres de familia de
+fuentes, plataformas) estan en NO_ES_TEXTO con el motivo.
+"""
+
+NO_ES_TEXTO = {
+    # Nombres propios y tecnicos que se escriben igual en los tres idiomas.
+    "Noto Color Emoji",
+    "Whatfast emoji refresh",
+    "Whatfast tray",
+    "Start Menu",
+    "Linux (Wayland)",
+    "Linux (X11)",
+    "VP8 ",
+    "Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts",
+    # Datos que se comparan con lo que manda el telefono, no texto de la ventana.
+    "Message deleted",
+    "Recently used",
+    "Frequently used",
+    "From your chats",
+    # El registro del arranque, que no se ve en la ventana.
+    "Whatfast could not open its window.",
+    # Las teclas de los atajos: se escriben igual en los tres idiomas.
+    "F6 / Shift+F6",
+    "Tab / Shift+Tab",
+    "Alt+Up / Alt+Down",
+    "Enter / Shift+F10",
+    "Ctrl+C / Delete",
+    "Ctrl+F /",
+    "Ctrl+Shift+S / N / A / H",
+    "Ctrl++ / Ctrl+- / Ctrl+0",
+    "Ctrl+/ / F1",
+}
+
+
+def _skip_string(text: str, start: int) -> int:
+    """Devuelve el indice que sigue a la cadena que abre en start."""
+    i = start + 1
+    while i < len(text):
+        if text[i] == "\\\\":
+            i += 2
+            continue
+        if text[i] == '"':
+            return i + 1
+        i += 1
+    return len(text)
+
+
+def _skip_parens(text: str, open_paren: int) -> int:
+    """Devuelve el indice que sigue al parentesis que cierra la llamada."""
+    depth = 0
+    i = open_paren
+    while i < len(text):
+        char = text[i]
+        if char == '"':
+            i = _skip_string(text, i)
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(text)
+
+
+def _masked(text: str) -> list[bool]:
+    """True en cada caracter que no hay que revisar: comentarios y llamadas."""
+    mask = [False] * len(text)
+    i = 0
+    while i < len(text):
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            if end < 0:
+                end = len(text)
+            for k in range(i, end):
+                mask[k] = True
+            i = end
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            end = len(text) if end < 0 else end + 2
+            for k in range(i, end):
+                mask[k] = True
+            i = end
+            continue
+        if text[i] == '"':
+            i = _skip_string(text, i)
+            continue
+        if text.startswith("i18n::t", i) or text.startswith("t_args!(", i):
+            open_paren = text.find("(", i)
+            if open_paren < 0:
+                i += 1
+                continue
+            end = _skip_parens(text, open_paren)
+            for k in range(i, end):
+                mask[k] = True
+            i = end
+            continue
+        i += 1
+    return mask
+
+
+def _looks_like_prose(value: str) -> bool:
+    """Si la cadena parece una frase de la ventana y no un identificador."""
+    if len(value) < 4 or " " not in value:
+        return False
+    if not value[0].isupper():
+        return False
+    if any(char in value for char in "{}|<>=\\\\;"):
+        return False
+    if not any(char.isalpha() for char in value):
+        return False
+    # El dibujo de un icono empieza con la orden de mover y no tiene palabras.
+    if value[0] == "M" and value[1:2].isdigit():
+        return False
+    # Una frase lleva alguna palabra en minuscula; los nombres propios y las
+    # combinaciones de teclas no ("F6 / Shift+F6", "PageUp / PageDown").
+    if not any(word[:1].islower() for word in value.split() if word):
+        return False
+    return True
+
+
+def audit() -> list[str]:
+    """Las frases que no se traducen nunca, con su archivo y su linea."""
+    keys: set[str] = set()
+    for path in sorted(LOCALES.glob("*.json")):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        keys.update((data.get("strings") or {}).keys())
+    report: list[str] = []
+    for path in sorted(UI.glob("*.rs")):
+        text = path.read_text(encoding="utf-8", errors="surrogateescape")
+        mask = _masked(text)
+        index = 0
+        while index < len(text):
+            if text[index] != '"':
+                index += 1
+                continue
+            end = _skip_string(text, index)
+            value = unescape(text[index + 1 : end - 1])
+            if not mask[index] and _looks_like_prose(value):
+                if value not in keys and value not in NO_ES_TEXTO:
+                    line = text.count("\n", 0, index) + 1
+                    report.append(f"{path.name}:{line}: {value}")
+            index = end
+    return report
+
+
 def main() -> int:
     # The console of Windows is not UTF-8: the names of the languages would
     # crash the report.
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if "--audit" in sys.argv:
+        findings = audit()
+        print(f"{len(findings)} textos de la interfaz sin traducir")
+        for finding in findings:
+            print(f"    {finding}")
+        if findings and "--strict" in sys.argv:
+            return 1
+        return 0
     keys = used_keys()
     locales = load_locales()
     print(f"{len(keys)} claves en la interfaz, {len(locales)} idiomas")

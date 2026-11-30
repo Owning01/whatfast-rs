@@ -455,7 +455,7 @@ fn load_cached_gifs_fallback() -> Vec<GifItem> {
                     .to_string();
                 Some(GifItem {
                     id,
-                    title: "Cached GIF".to_string(),
+                    title: i18n::t("Cached GIF").to_string(),
                     media_url: String::new(),
                     local_path: Some(path),
                 })
@@ -551,5 +551,5 @@ fn download_sendable_gif(
         return Ok((preview.to_path_buf(), AttachmentKind::Document));
     }
 
-    Err("Could not download GIF".to_string())
+    Err(i18n::t("Could not download GIF").to_string())
 }

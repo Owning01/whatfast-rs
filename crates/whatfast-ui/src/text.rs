@@ -177,19 +177,19 @@ pub(crate) fn validate_image_message(path: &Path, caption: &str) -> Result<(), S
         ));
     }
     let metadata =
-        fs::metadata(path).map_err(|_| "The selected image cannot be read".to_string())?;
+        fs::metadata(path).map_err(|_| i18n::t("The selected image cannot be read").to_string())?;
     if !metadata.is_file() || metadata.len() == 0 {
         return Err(i18n::t("The selected image is not a non-empty file").into());
     }
     if metadata.len() > MAX_IMAGE_BYTES {
         return Err(i18n::t("Image is larger than the 32 MiB limit").into());
     }
-    let mut file =
-        fs::File::open(path).map_err(|_| "The selected image cannot be opened".to_string())?;
+    let mut file = fs::File::open(path)
+        .map_err(|_| i18n::t("The selected image cannot be opened").to_string())?;
     let mut header = [0_u8; 12];
     let read = file
         .read(&mut header)
-        .map_err(|_| "The selected image cannot be read".to_string())?;
+        .map_err(|_| i18n::t("The selected image cannot be read").to_string())?;
     let supported = (read >= 3 && header[..3] == [0xff, 0xd8, 0xff])
         || (read >= 8 && header[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
         || (read >= 6 && matches!(&header[..6], b"GIF87a" | b"GIF89a"))

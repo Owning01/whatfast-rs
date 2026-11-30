@@ -504,9 +504,9 @@ impl StickerTray {
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .child(i18n::t("No stickers yet."))
-            .child(
-                "Stickers you have sent or received appear here, along with anything you have favourited."
-            )
+            .child(i18n::t(
+                "Stickers you have sent or received appear here, along with anything you have favourited.",
+            ))
             .child(
                 Button::new("sticker-retry")
                     .secondary()

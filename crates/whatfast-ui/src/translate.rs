@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use whatfast_i18n as i18n;
+
 fn cache() -> &'static Mutex<HashMap<String, String>> {
     static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -39,7 +41,7 @@ pub(crate) fn translate_sync(
     }
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("Empty message".to_string());
+        return Err(i18n::t("Empty message").to_string());
     }
     let langpair = format!("autodetect|{lang}");
     let encoded_q = crate::helpers::percent_encode(trimmed);
@@ -59,7 +61,7 @@ pub(crate) fn translate_sync(
         .and_then(|t| t.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "No translation returned".to_string())?
+        .ok_or_else(|| i18n::t("No translation returned").to_string())?
         .to_string();
     if let Ok(mut map) = cache().lock() {
         if map.len() >= 512 {

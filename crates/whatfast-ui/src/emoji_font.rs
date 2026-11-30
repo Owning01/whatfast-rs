@@ -58,6 +58,9 @@ pub(crate) fn family() -> &'static str {
 struct EmojiFont {
     bytes: Cow<'static, [u8]>,
     family: String,
+    /// The name of the file of the font. Only the install of Windows reads it:
+    /// the other systems keep the font in the collection of the process.
+    #[cfg_attr(not(windows), allow(dead_code))]
     file: String,
 }
 

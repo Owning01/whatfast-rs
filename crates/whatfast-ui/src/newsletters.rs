@@ -112,9 +112,9 @@ pub(crate) fn selected_newsletter<'a>(
 /// subscription at the right, and the preview below.
 pub(crate) fn channel_subtitle(newsletter: &Newsletter) -> String {
     if newsletter.muted {
-        "Channel · muted".to_string()
+        i18n::t("Channel · muted").to_string()
     } else {
-        "Channel".to_string()
+        i18n::t("Channel").to_string()
     }
 }
 
@@ -643,7 +643,7 @@ impl NewsletterPanel {
                                     .text_color(cx.theme().muted_foreground)
                                     .truncate()
                                     .child(if description.is_empty() {
-                                        "Channel posts".to_string()
+                                        i18n::t("Channel posts").to_string()
                                     } else {
                                         description
                                     }),

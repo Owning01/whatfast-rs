@@ -20,6 +20,7 @@ use anyhow::{Context as _, bail};
 use async_channel::{Receiver, Sender};
 use gpui::{Context, Window};
 use smol::Timer;
+use whatfast_i18n as i18n;
 
 /// The speeds that the chip of the bubble cycles through.
 pub(crate) const SPEEDS: [f32; 3] = [1.0, 1.5, 2.0];
@@ -37,7 +38,7 @@ const OPUS_RATE: u32 = 48_000;
 #[allow(dead_code)]
 pub(crate) fn transcribe_voice_note(path: &Path) -> Result<String, String> {
     if !path.is_file() {
-        return Err("Audio file not downloaded yet".to_string());
+        return Err(i18n::t("Audio file not downloaded yet").to_string());
     }
     let out_dir = whatfast_model::paths::data_dir().join("cache");
     let _ = std::fs::create_dir_all(&out_dir);
@@ -64,7 +65,7 @@ pub(crate) fn transcribe_voice_note(path: &Path) -> Result<String, String> {
             }
         }
     }
-    Err("Install `whisper` CLI in PATH for local voice-note transcription".to_string())
+    Err(i18n::t("Install `whisper` CLI in PATH for local voice-note transcription").to_string())
 }
 
 /// One audio file already decoded to samples.
@@ -396,7 +397,10 @@ impl Library {
                 self.decoded = Some((path.to_path_buf(), decoded.clone()));
                 Ok(decoded)
             }
-            Err(error) => Err(format!("The note could not be decoded: {error:#}")),
+            Err(error) => Err(i18n::t_args(
+                "The note could not be decoded: {error}",
+                &[("error", &format!("{error:#}"))],
+            )),
         }
     }
 

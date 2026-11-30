@@ -512,7 +512,7 @@ impl MediaEditor {
             text_input: Some(text_input),
             caption_emoji_open: false,
             status_privacy_open: false,
-            status_privacy_mode: "Estado (221 excluidos)".to_string(),
+            status_privacy_mode: i18n::t("Status (Excluded)").to_string(),
             save_notice: None,
         };
         editor.load_item(0, cx);
@@ -2059,7 +2059,7 @@ impl MediaEditor {
                         Button::new("pen-clear")
                             .ghost()
                             .small()
-                            .label("Limpiar trazos")
+                            .label(i18n::t("Clear strokes"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.push_undo();
                                 this.active_item_mut().strokes.clear();
@@ -2120,9 +2120,9 @@ impl MediaEditor {
                             .ghost()
                             .small()
                             .label(if self.text_has_bg {
-                                "Fondo: Sí"
+                                i18n::t("Background: On")
                             } else {
-                                "Fondo: No"
+                                i18n::t("Background: Off")
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.text_has_bg = !this.text_has_bg;
@@ -2133,7 +2133,7 @@ impl MediaEditor {
                         Button::new("text-clear-btn")
                             .ghost()
                             .small()
-                            .label("Limpiar textos")
+                            .label(i18n::t("Clear text"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.push_undo();
                                 this.active_item_mut().texts.clear();
@@ -2175,7 +2175,7 @@ impl MediaEditor {
                         Button::new("shape-clear")
                             .ghost()
                             .small()
-                            .label("Limpiar formas")
+                            .label(i18n::t("Clear shapes"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.push_undo();
                                 this.active_item_mut().shapes.clear();
@@ -2262,7 +2262,7 @@ impl MediaEditor {
                         Button::new("stickers-clear")
                             .ghost()
                             .small()
-                            .label("Limpiar emojis")
+                            .label(i18n::t("Clear emojis"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.push_undo();
                                 this.active_item_mut().emojis.clear();
@@ -2275,7 +2275,7 @@ impl MediaEditor {
                     div()
                         .text_xs()
                         .text_color(rgb(0x8696a0))
-                        .child("Haz clic o arrastra en la foto para editar"),
+                        .child(i18n::t("Click or drag on the photo to edit")),
                 ),
             })
     }
@@ -2563,7 +2563,7 @@ impl MediaEditor {
                             .font_weight(FontWeight::BOLD)
                             .text_sm()
                             .text_color(rgb(0xffffff))
-                            .child("Quién puede ver mis estados"),
+                            .child(i18n::t("Who can see my statuses")),
                     )
                     .child(
                         v_flex()
@@ -2577,10 +2577,10 @@ impl MediaEditor {
                                     .hover(|s| s.bg(rgba(0xffffff10)))
                                     .text_sm()
                                     .text_color(rgb(0xd1d7db))
-                                    .child("Mis contactos")
+                                    .child(i18n::t("My contacts"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.status_privacy_mode =
-                                            "Estado (Mis contactos)".to_string();
+                                            i18n::t("Status (My contacts)").to_string();
                                         this.status_privacy_open = false;
                                         cx.notify();
                                     })),
@@ -2594,10 +2594,10 @@ impl MediaEditor {
                                     .hover(|s| s.bg(rgba(0xffffff10)))
                                     .text_sm()
                                     .text_color(rgb(0xd1d7db))
-                                    .child("Mis contactos, excepto... (221 excluidos)")
+                                    .child(i18n::t("My contacts, except…"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.status_privacy_mode =
-                                            "Estado (221 excluidos)".to_string();
+                                            i18n::t("Status (Excluded)").to_string();
                                         this.status_privacy_open = false;
                                         cx.notify();
                                     })),
@@ -2611,10 +2611,10 @@ impl MediaEditor {
                                     .hover(|s| s.bg(rgba(0xffffff10)))
                                     .text_sm()
                                     .text_color(rgb(0xd1d7db))
-                                    .child("Solo compartir con...")
+                                    .child(i18n::t("Only share with…"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.status_privacy_mode =
-                                            "Estado (Seleccionados)".to_string();
+                                            i18n::t("Status (Selected)").to_string();
                                         this.status_privacy_open = false;
                                         cx.notify();
                                     })),
@@ -2707,11 +2707,14 @@ impl MediaEditor {
                     .text_sm()
                     .text_color(rgb(0x8696a0))
                     .child(if let Some(err) = error {
-                        format!("No se pudo cargar la imagen: {err}")
+                        i18n::t_args(
+                            "Could not load the image: {error}",
+                            &[("error", err.as_str())],
+                        )
                     } else if working {
-                        "Cargando imagen...".to_string()
+                        i18n::t("Loading image…").to_string()
                     } else {
-                        "Selecciona una foto".to_string()
+                        i18n::t("Select a photo").to_string()
                     })
                     .into_any_element(),
             })

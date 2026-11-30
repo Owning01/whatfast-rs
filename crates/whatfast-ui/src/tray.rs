@@ -460,6 +460,11 @@ mod linux_tray {
         events: async_channel::Sender<TrayEvent>,
     }
 
+    /// The layout of a menu of the tray, the way the interface of D-Bus
+    /// returns it: the revision, the id of the parent, its properties and the
+    /// items.
+    type MenuLayout = (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>));
+
     #[interface(name = "com.canonical.dbusmenu")]
     impl DbusMenu {
         #[zbus(property)]
@@ -477,7 +482,7 @@ mod linux_tray {
             _parent_id: i32,
             _recursion_depth: i32,
             _property_names: Vec<String>,
-        ) -> (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) {
+        ) -> MenuLayout {
             let open_item = make_menu_item(1, &self.open_label);
             let quit_item = make_menu_item(2, &self.quit_label);
             let mut root_props = HashMap::new();
@@ -569,7 +574,7 @@ mod linux_tray {
                             // The text that the debounce has not saved yet
                             // lands before the process leaves.
                             let _ = app.update(cx, |this, _| this.save_drafts_now());
-                            let _ = cx.update(|cx| cx.quit());
+                            cx.update(|cx| cx.quit());
                             break;
                         }
                     }

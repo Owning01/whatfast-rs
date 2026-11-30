@@ -4925,9 +4925,12 @@ impl Whatfast {
         match observe_event_sequence(self.last_event_sequence, event.sequence) {
             SequenceObservation::Invalid | SequenceObservation::Stale => return,
             SequenceObservation::Gap { last, received } => {
-                self.store.toast_error = Some(format!(
-                    "Backend event gap ({} → {}); refreshing local state",
-                    last, received
+                self.store.toast_error = Some(i18n::t_args(
+                    "Backend event gap ({last} → {received}); refreshing local state",
+                    &[
+                        ("last", &last.to_string()),
+                        ("received", &received.to_string()),
+                    ],
                 ));
                 self.load_chats(String::new());
                 if self.store.selected_chat_id.is_some() {
@@ -6489,7 +6492,10 @@ impl Whatfast {
                     Some(format!("{}: {}", i18n::t("Exported"), path.display()));
             }
             Err(err) => {
-                self.store.toast_error = Some(format!("Export failed: {err}"));
+                self.store.toast_error = Some(i18n::t_args(
+                    "The export failed: {error}",
+                    &[("error", &err.to_string())],
+                ));
             }
         }
         cx.notify();
@@ -7395,7 +7401,10 @@ impl Whatfast {
     pub(crate) fn toggle_favorite(&mut self, chat_id: String, cx: &mut Context<Self>) {
         self.store.toggle_favorite(&chat_id);
         if let Err(error) = favorites::save_favorites(self.store.favorite_chat_ids()) {
-            self.store.toast_error = Some(format!("Could not save the favorites: {error}"));
+            self.store.toast_error = Some(i18n::t_args(
+                "Could not save the favorites: {error}",
+                &[("error", &error.to_string())],
+            ));
         }
         cx.notify();
     }
@@ -9122,7 +9131,7 @@ impl Whatfast {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Choose photos to send".into()),
+            prompt: Some(i18n::t("Choose photos to send").into()),
         });
         let view = cx.entity();
         cx.spawn_in(window, async move |_, window| {
@@ -9476,7 +9485,7 @@ impl Whatfast {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Choose an image to turn into a sticker".into()),
+            prompt: Some(i18n::t("Choose an image to turn into a sticker").into()),
         });
         let view = cx.entity();
         cx.spawn_in(window, async move |_, window| {
@@ -10154,7 +10163,7 @@ impl Whatfast {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Choose a file to send".into()),
+            prompt: Some(i18n::t("Choose a file to send").into()),
         });
         let view = cx.entity();
         cx.spawn_in(window, async move |_, window| {

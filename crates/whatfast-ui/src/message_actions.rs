@@ -1844,8 +1844,8 @@ impl AttachmentBar {
         let prompt = attachment_kinds()
             .into_iter()
             .find(|item| item.kind == kind)
-            .map(|item| item.prompt.to_string())
-            .unwrap_or_else(|| "Choose a file to send".to_string());
+            .map(|item| i18n::t(item.prompt).to_string())
+            .unwrap_or_else(|| i18n::t("Choose a file to send").to_string());
         let selected = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,

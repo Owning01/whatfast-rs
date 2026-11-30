@@ -2051,9 +2051,9 @@ impl Whatfast {
             entries.push(ChatContextEntry::Item(Box::new((
                 ChatContextAction::Block,
                 if chat.blocked {
-                    "Unblock contact"
+                    i18n::t("Unblock contact")
                 } else {
-                    "Block contact"
+                    i18n::t("Block contact")
                 }
                 .into(),
                 Icon::new(WhatfastIcon::Shield),
@@ -4329,9 +4329,15 @@ impl Whatfast {
         if let Some(slash_q) = composer_val.strip_prefix('/') {
             let q = slash_q.trim().to_ascii_lowercase();
             let defaults = [
-                ("ok", "Perfecto, muchas gracias."),
-                ("luego", "Ahora estoy ocupado, te respondo más tarde."),
-                ("camino", "Estoy en camino, llego en unos minutos."),
+                ("ok", i18n::t("Perfect, thank you very much.")),
+                (
+                    "luego",
+                    i18n::t("I am busy right now, I will answer you later."),
+                ),
+                (
+                    "camino",
+                    i18n::t("On my way, I will be there in a few minutes."),
+                ),
             ];
             let mut items: Vec<(String, String)> = self
                 .settings
@@ -4473,14 +4479,17 @@ impl Whatfast {
             .first()
             .and_then(|pin| pin.message.as_ref())
             .map_or_else(
-                || "Pinned message".to_string(),
+                || i18n::t("Pinned message").to_string(),
                 |message| {
                     if message.from_me {
-                        "You pinned a message".to_string()
+                        i18n::t("You pinned a message").to_string()
                     } else if message.sender_name.trim().is_empty() {
-                        "Pinned message".to_string()
+                        i18n::t("Pinned message").to_string()
                     } else {
-                        format!("{} pinned a message", message.sender_name.trim())
+                        i18n::t_args(
+                            "{name} pinned a message",
+                            &[("name", message.sender_name.trim())],
+                        )
                     }
                 },
             );
@@ -4489,7 +4498,10 @@ impl Whatfast {
             let label = if pinned_count == 1 {
                 pinned_author.clone()
             } else {
-                format!("{pinned_count} pinned messages")
+                i18n::t_args(
+                    "{count} pinned messages",
+                    &[("count", &pinned_count.to_string())],
+                )
             };
             let accent = cx.theme().accent;
             h_flex()
@@ -8053,7 +8065,7 @@ impl Whatfast {
                         let chat_id = chat.id.clone();
                         let preview = if chat.last_message_preview.trim().is_empty() {
                             if chat.phone_number.trim().is_empty() {
-                                "No messages yet".to_string()
+                                i18n::t("No messages yet").to_string()
                             } else {
                                 whatfast_core::phone::format(&chat.phone_number)
                             }
@@ -11976,20 +11988,23 @@ impl Render for Whatfast {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.store.screen {
             Screen::Starting => self.render_center(
-                "Starting Whatfast",
-                "Connecting to the local WhatsApp backend",
+                i18n::t("Starting Whatfast"),
+                i18n::t("Connecting to the local WhatsApp backend"),
             ),
             Screen::Pairing => self.render_pairing(cx),
             Screen::Syncing => self.render_center(
-                "Syncing your chats",
-                format!(
-                    "{} chats · {} messages",
-                    self.store.sync_chats, self.store.sync_messages
+                i18n::t("Syncing your chats"),
+                i18n::t_args(
+                    "{chats} chats · {messages} messages",
+                    &[
+                        ("chats", &self.store.sync_chats.to_string()),
+                        ("messages", &self.store.sync_messages.to_string()),
+                    ],
                 ),
             ),
             Screen::Chats => self.render_chats(window, cx),
             Screen::Fatal => self.render_center(
-                "Whatfast needs attention",
+                i18n::t("Whatfast needs attention"),
                 self.store
                     .fatal_error
                     .clone()

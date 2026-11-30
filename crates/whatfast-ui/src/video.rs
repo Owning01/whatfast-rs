@@ -938,7 +938,7 @@ mod unix_ffmpeg {
                 return Ok(parsed);
             }
         }
-        Err("Could not read video stream metadata".to_string())
+        Err(i18n::t("Could not read video stream metadata").to_string())
     }
 
     pub(super) struct Source {
@@ -1000,7 +1000,7 @@ mod unix_ffmpeg {
                     Err(error) => return Err(error.to_string()),
                 }
             }
-            for pixel in bgra.chunks_exact_mut(4) {
+            for pixel in bgra.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
             let timestamp = (self.frame_index as f64 * self.step_100ns).round() as i64;
@@ -1081,8 +1081,10 @@ mod unix_ffmpeg {
                 return Ok(None);
             }
             let samples = raw[..sample_bytes]
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
                 .collect();
             Ok(Some(samples))
         }

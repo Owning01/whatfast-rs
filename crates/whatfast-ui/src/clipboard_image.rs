@@ -54,6 +54,9 @@ pub(crate) fn png_from_rgba(picture: &image::RgbaImage) -> Result<Vec<u8>, Strin
 
 /// The bytes of the DIB of a picture: the header of a 32-bit bitmap and the
 /// pixels in BGRA, the bottom row first.
+///
+/// Only the clipboard of Windows talks DIB: the other systems copy a PNG.
+#[cfg(windows)]
 pub(crate) fn dib_from_rgba(picture: &image::RgbaImage) -> Result<Vec<u8>, String> {
     let (width, height) = picture.dimensions();
     if width == 0 || height == 0 {
@@ -208,5 +211,8 @@ fn write_png_clipboard(png: &[u8]) -> Result<(), String> {
             return Ok(());
         }
     }
-    Err("Install wl-copy (Wayland) or xclip (X11) to copy images to the clipboard".to_string())
+    Err(
+        i18n::t("Install wl-copy (Wayland) or xclip (X11) to copy images to the clipboard")
+            .to_string(),
+    )
 }
