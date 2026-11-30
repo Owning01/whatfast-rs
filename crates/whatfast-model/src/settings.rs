@@ -411,8 +411,11 @@ pub fn load() -> Settings {
 
 /// Reads the settings of one directory, as the tests need.
 pub fn load_from(path: &Path, legacy: &Path) -> Settings {
+    // Notepad y PowerShell escriben el archivo con BOM y serde_json no lo
+    // acepta: sin este recorte, un archivo tocado a mano devolvia los valores
+    // de fabrica y el perfil perdia el idioma y el resto de los ajustes.
     if let Ok(text) = fs::read_to_string(path)
-        && let Ok(mut settings) = serde_json::from_str::<Settings>(&text)
+        && let Ok(mut settings) = serde_json::from_str::<Settings>(text.trim_start_matches('﻿'))
     {
         settings.normalize();
         return settings;
