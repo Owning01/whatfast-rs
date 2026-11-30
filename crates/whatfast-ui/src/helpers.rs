@@ -448,12 +448,15 @@ pub(crate) fn message_status_glyph(status: MessageStatus) -> Option<StatusGlyph>
 
 /// A one-line preview of a message, used by the quoted-message blocks.
 pub(crate) fn message_preview(message: &Message) -> String {
+    if message.revoked {
+        return i18n::t("This message was deleted").to_string();
+    }
     let flattened = message_text(message)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
     if flattened.is_empty() {
-        return "Media message".to_string();
+        return i18n::t("Media message").to_string();
     }
     let mut characters = flattened.chars();
     let preview = characters.by_ref().take(96).collect::<String>();

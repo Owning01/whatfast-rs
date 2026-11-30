@@ -1318,18 +1318,32 @@ impl Store {
         Some(previous)
     }
 
-    /// Drops one message the way a delete looks in the thread, and returns the
-    /// message it took out so the caller can roll it back.
+    /// Marks one message as deleted and returns what it was, so the caller can
+    /// put it back when the delete fails.
     ///
-    /// port: the origin marked the message as revoked and kept the row saying
-    /// "this message was deleted"; here the row leaves the thread, because the
-    /// user asked not to see a deleted message at all.
+    /// port: the origin kept the row saying "this message was deleted"; the
+    /// native client draws the same notice in the thread instead of taking
+    /// the row out. The content goes away with the mark: whatever was written
+    /// is no longer there to show.
     pub fn revoke_message(
         &mut self,
         chat_id: &str,
         message_id: &str,
     ) -> Option<whatfast_protocol::Message> {
-        self.remove_message(chat_id, message_id)
+        let index = *self.message_index.get(message_id)?;
+        let previous = {
+            let message = self.messages.get_mut(index)?;
+            if message.chat_id != chat_id {
+                return None;
+            }
+            let previous = message.clone();
+            message.revoked = true;
+            message.content = None;
+            previous
+        };
+        self.invalidate_message_height(message_id);
+        self.rebuild_reply_metadata();
+        Some(previous)
     }
 
     /// Puts a message back where it was, after a failed change.
@@ -1766,15 +1780,14 @@ fn receipt_advances(
 /// empty rows. A row without text and without content is not a message: it
 /// is the envelope of one, and the thread never paints it.
 fn message_is_hidden(message: &whatfast_protocol::Message) -> bool {
-    if message.revoked {
-        return true;
-    }
     let Some(whatfast_protocol::message::Content::Unsupported(content)) = message.content.as_ref()
     else {
         return false;
     };
-    content.type_name == "revoked"
-        || content.type_name == "signal"
+    // El mensaje borrado no es un contenido desconocido: se queda en el hilo
+    // con el aviso, como en WhatsApp. Solo se esconden las senales y los
+    // contenidos que no dicen nada.
+    content.type_name == "signal"
         || (content.fallback_text.trim().is_empty() && message.reactions.is_empty())
 }
 

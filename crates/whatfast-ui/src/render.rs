@@ -235,7 +235,7 @@ fn status_message<'a>(
 /// photo does not say the generic "Media message".
 fn status_preview(message: &proto::Message) -> String {
     let generic = message_preview(message);
-    if generic != "Media message" {
+    if generic != i18n::t("Media message") {
         return generic;
     }
     match message.content.as_ref() {
@@ -9508,7 +9508,12 @@ impl Whatfast {
         // es el aviso de WhatsApp.
         let view_once = is_view_once_message(message);
         let sticker = image_content.as_ref().is_some_and(|image| image.sticker);
-        let text = if sticker || view_once || poll_content.is_some() {
+        // Un mensaje eliminado deja su lugar en el hilo con el aviso, como en
+        // WhatsApp: el contenido ya no existe y la burbuja lo dice.
+        let revoked = message.revoked;
+        let text = if revoked {
+            i18n::t("This message was deleted").to_string()
+        } else if sticker || view_once || poll_content.is_some() {
             String::new()
         } else {
             // port: el texto de la burbuja no repite el nombre del archivo ni
@@ -10161,7 +10166,13 @@ impl Whatfast {
                     } else {
                         None
                     };
-                    let body = if let Some(parts) = rich_parts {
+                    let body = if revoked {
+                        div()
+                            .italic()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(text.clone())
+                            .into_any_element()
+                    } else if let Some(parts) = rich_parts {
                         let active_theme = self.active_theme();
                         let (in_fg, out_fg) = tokens::bubble_text_colors(&active_theme);
                         let text_hsla: gpui::Hsla = if message.from_me {
@@ -10207,7 +10218,16 @@ impl Whatfast {
                         h_flex()
                             .items_end()
                             .gap_2()
-                            .child(self.render_linkified_text(&body_message_id, &text, text_width))
+                            .child(if revoked {
+                                div()
+                                    .italic()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(text.clone())
+                                    .into_any_element()
+                            } else {
+                                self.render_linkified_text(&body_message_id, &text, text_width)
+                                    .into_any_element()
+                            })
                             .when(starred, |row| {
                                 row.child(
                                     Icon::new(IconName::StarFill)
@@ -13053,7 +13073,9 @@ fn date_locale() -> whatfast_core::message_format::DateLocale {
 /// El texto guardado de un aviso de visualizacion unica viaja en ingles
 /// porque es la clave del i18n: la lista de chats lo muestra traducido.
 fn chat_preview(preview: &str) -> String {
-    if preview == "One-time message" {
+    if preview == "Message deleted" || preview == "This message was deleted" {
+        i18n::t("This message was deleted").to_string()
+    } else if preview == "One-time message" {
         i18n::t("One-time message").to_string()
     } else if preview == "Voice message" {
         i18n::t("Voice message").to_string()
