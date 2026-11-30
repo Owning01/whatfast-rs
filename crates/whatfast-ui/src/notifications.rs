@@ -173,7 +173,7 @@ mod toast {
     /// never lifts it over the desk.
     pub(super) fn pump_messages() {
         use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
         };
         unsafe {
             let mut message = MSG::default();
@@ -277,10 +277,7 @@ mod toast {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let value: Vec<u16> = "Enabled"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let value: Vec<u16> = "Enabled".encode_utf16().chain(std::iter::once(0)).collect();
         let mut key: windows_sys::Win32::System::Registry::HKEY = std::ptr::null_mut();
         let status = unsafe {
             RegCreateKeyExW(
@@ -349,6 +346,4 @@ mod toast {
         }
         escaped
     }
-
 }
-

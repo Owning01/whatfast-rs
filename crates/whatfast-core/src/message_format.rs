@@ -357,5 +357,3 @@ pub fn day_key(value: LocalTimestamp) -> String {
 fn month_index(month: u32) -> usize {
     (month as usize).saturating_sub(1).min(11)
 }
-
-

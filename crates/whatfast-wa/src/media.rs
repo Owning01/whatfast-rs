@@ -45,10 +45,7 @@ const MAX_IMAGE_PIXELS: u64 = 16_000_000;
 /// The upload of the library takes the whole file as one buffer, so the read
 /// cannot stream into the request. It can at least stay off the async thread,
 /// where a slow disk would stall the bridge.
-async fn read_upload(
-    path: &str,
-    what: &'static str,
-) -> Result<Vec<u8>, (String, String, bool)> {
+async fn read_upload(path: &str, what: &'static str) -> Result<Vec<u8>, (String, String, bool)> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || std::fs::read(&path))
         .await
@@ -241,12 +238,7 @@ async fn deliver_media(
         chat_jid: chat_id.to_owned(),
         transport_jid: chat_id.to_owned(),
         sender_jid: crate::send::own_sender_jid(session),
-        text: attachment_fallback(
-            media.kind,
-            &media.caption,
-            &media.file_name,
-            media.voice,
-        ),
+        text: attachment_fallback(media.kind, &media.caption, &media.file_name, media.voice),
         timestamp: db::now_ms(),
         from_me: true,
         kind: media.kind.to_owned(),
@@ -628,8 +620,11 @@ fn probe_ogg(path: &str) -> u32 {
                 break;
             }
             sample_rate = ogg_sample_rate(&payload);
-        } else if std::io::copy(&mut (&mut reader).take(payload_size as u64), &mut std::io::sink())
-            .is_err()
+        } else if std::io::copy(
+            &mut (&mut reader).take(payload_size as u64),
+            &mut std::io::sink(),
+        )
+        .is_err()
         {
             break;
         }
@@ -747,24 +742,25 @@ fn iso_mvhd_duration(payload: &[u8]) -> Option<u32> {
         if payload.len() < 32 {
             return None;
         }
-        let timescale = u32::from_be_bytes([
-            payload[20], payload[21], payload[22], payload[23],
-        ]);
+        let timescale = u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
         let duration = u64::from_be_bytes([
-            payload[24], payload[25], payload[26], payload[27], payload[28], payload[29],
-            payload[30], payload[31],
+            payload[24],
+            payload[25],
+            payload[26],
+            payload[27],
+            payload[28],
+            payload[29],
+            payload[30],
+            payload[31],
         ]);
         (timescale, duration)
     } else {
         if payload.len() < 20 {
             return None;
         }
-        let timescale = u32::from_be_bytes([
-            payload[12], payload[13], payload[14], payload[15],
-        ]);
-        let duration = u32::from_be_bytes([
-            payload[16], payload[17], payload[18], payload[19],
-        ]) as u64;
+        let timescale = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]);
+        let duration =
+            u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]) as u64;
         (timescale, duration)
     };
     if timescale == 0 {
@@ -1350,9 +1346,9 @@ pub(crate) async fn send_sticker(
         if sound.duration_seconds > 0 {
             audio.seconds = Some(sound.duration_seconds);
         }
-        sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(
-            Box::new(audio),
-        ));
+        sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(
+            audio,
+        )));
         sent_sound = Some((mime.to_owned(), upload));
     }
     if let Some(context) = context {
@@ -1521,8 +1517,14 @@ fn probe_with_ffprobe(file_path: &str) -> (u32, u32, u32) {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    let width = lines.first().and_then(|w| w.parse::<u32>().ok()).unwrap_or(0);
-    let height = lines.get(1).and_then(|h| h.parse::<u32>().ok()).unwrap_or(0);
+    let width = lines
+        .first()
+        .and_then(|w| w.parse::<u32>().ok())
+        .unwrap_or(0);
+    let height = lines
+        .get(1)
+        .and_then(|h| h.parse::<u32>().ok())
+        .unwrap_or(0);
     let seconds = lines
         .get(2)
         .and_then(|d| d.parse::<f64>().ok())
@@ -2013,7 +2015,13 @@ pub(crate) async fn fetch_favorite_sticker(
     let fav = store
         .favorite_sticker(id)
         .map_err(internal)?
-        .ok_or_else(|| ("not_found".into(), "favourite sticker is not stored".into(), false))?;
+        .ok_or_else(|| {
+            (
+                "not_found".into(),
+                "favourite sticker is not stored".into(),
+                false,
+            )
+        })?;
 
     let target = media_dir.join(format!("fav-{}.webp", fav.id));
     if let Ok(size) = std::fs::metadata(&target).map(|m| m.len())
@@ -2103,4 +2111,3 @@ pub(crate) async fn fetch_favorite_sticker(
     let _ = store.set_favorite_sticker_local_path(id, &path);
     Ok(path)
 }
-

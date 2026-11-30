@@ -30,14 +30,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 use whatfast_i18n as i18n;
 
+use gpui::ElementId;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Bounds, Context, EventEmitter, FontWeight, ImageSource, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement as _, Pixels, Point, Render, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window, canvas, div, img, px, rgb, rgba, PathPromptOptions,
+    AppContext as _, Bounds, Context, EventEmitter, FontWeight, ImageSource,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, ParentElement as _, PathPromptOptions, Pixels, Point, Render,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, canvas, div, img, px,
+    rgb, rgba,
 };
-use gpui::ElementId;
 use gpui_component::input::{Input, InputState};
 use gpui_component::{
     Icon, IconName, Sizable as _,
@@ -45,8 +46,8 @@ use gpui_component::{
     h_flex, v_flex,
 };
 
-use whatfast_core::media_crop::{self, CropRect, EditPlan, PixelSize, Rotation};
 use crate::icons::WhatfastIcon;
+use whatfast_core::media_crop::{self, CropRect, EditPlan, PixelSize, Rotation};
 
 /// The longest edge of the preview buffer in pixels.
 pub(crate) const PREVIEW_EDGE: f64 = 620.0;
@@ -287,8 +288,16 @@ impl MediaItem {
 
         let (base_w, base_h) = (rotated.width() as f64, rotated.height() as f64);
         let rot_size = self.rotated_size();
-        let scale_x = if rot_size.width > 0.0 { base_w / rot_size.width } else { 1.0 };
-        let scale_y = if rot_size.height > 0.0 { base_h / rot_size.height } else { 1.0 };
+        let scale_x = if rot_size.width > 0.0 {
+            base_w / rot_size.width
+        } else {
+            1.0
+        };
+        let scale_y = if rot_size.height > 0.0 {
+            base_h / rot_size.height
+        } else {
+            1.0
+        };
 
         for blur in &self.blurs {
             let scaled_rect = CropRect {
@@ -397,8 +406,10 @@ pub(crate) fn apply_media_edit(edit: &MediaEdit, destination: &Path) -> Result<(
 
     let x = edit.plan.crop.x.round().clamp(0.0, rotated.width() as f64) as u32;
     let y = edit.plan.crop.y.round().clamp(0.0, rotated.height() as f64) as u32;
-    let width = (edit.plan.crop.width.round().max(1.0) as u32).min(rotated.width().saturating_sub(x));
-    let height = (edit.plan.crop.height.round().max(1.0) as u32).min(rotated.height().saturating_sub(y));
+    let width =
+        (edit.plan.crop.width.round().max(1.0) as u32).min(rotated.width().saturating_sub(x));
+    let height =
+        (edit.plan.crop.height.round().max(1.0) as u32).min(rotated.height().saturating_sub(y));
     let cropped = image::imageops::crop_imm(&rotated, x, y, width, height).to_image();
 
     let ext = destination
@@ -472,12 +483,10 @@ impl EventEmitter<MediaEditorEvent> for MediaEditor {}
 
 impl MediaEditor {
     pub(crate) fn new(path: &Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let caption = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(i18n::t("Add a comment"))
-        });
-        let text_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(i18n::t("Write your text..."))
-        });
+        let caption =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("Add a comment")));
+        let text_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("Write your text...")));
         let initial_item = MediaItem::new(path.to_path_buf());
         let mut editor = Self {
             items: vec![initial_item],
@@ -653,7 +662,10 @@ impl MediaEditor {
     pub(crate) fn add_shape(&mut self, kind: ShapeKind, cx: &mut Context<Self>) {
         self.push_undo();
         let center = self.rotated_size();
-        let (sw, sh) = (140.0_f64.min(center.width * 0.5), 90.0_f64.min(center.height * 0.5));
+        let (sw, sh) = (
+            140.0_f64.min(center.width * 0.5),
+            90.0_f64.min(center.height * 0.5),
+        );
         let color = self.shape_color;
         self.active_item_mut().shapes.push(ShapeOverlay {
             kind,
@@ -669,7 +681,10 @@ impl MediaEditor {
     pub(crate) fn add_auto_blur(&mut self, cx: &mut Context<Self>) {
         self.push_undo();
         let center = self.rotated_size();
-        let (bw, bh) = (160.0_f64.min(center.width * 0.6), 80.0_f64.min(center.height * 0.4));
+        let (bw, bh) = (
+            160.0_f64.min(center.width * 0.6),
+            80.0_f64.min(center.height * 0.4),
+        );
         let bx = ((center.width - bw) / 2.0).max(0.0);
         let by = ((center.height - bh) / 2.0).max(0.0);
         let b = self.blur_block_size;
@@ -697,7 +712,12 @@ impl MediaEditor {
         }
     }
 
-    pub(crate) fn select_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select_item(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if index >= self.items.len() || index == self.active_index {
             return;
         }
@@ -731,14 +751,17 @@ impl MediaEditor {
             self.active_index = idx; // Activate the newly added photo immediately!
         }
         if skipped > 0 {
-            self.error = Some(
-                i18n::t("Only photos can be added to the editor.").to_string(),
-            );
+            self.error = Some(i18n::t("Only photos can be added to the editor.").to_string());
         }
         cx.notify();
     }
 
-    pub(crate) fn remove_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn remove_item(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.items.len() <= 1 || index >= self.items.len() {
             return;
         }
@@ -899,9 +922,8 @@ impl MediaEditor {
             return;
         }
         if skipped > 0 {
-            self.save_notice = Some(
-                i18n::t("The files that are not photos were skipped.").to_string(),
-            );
+            self.save_notice =
+                Some(i18n::t("The files that are not photos were skipped.").to_string());
         }
         if !edits.is_empty() {
             cx.emit(MediaEditorEvent::Applied(edits));
@@ -920,9 +942,12 @@ impl MediaEditor {
         let rotation = item.rotation;
         let rotated = media_crop::rotated_size(natural, rotation)
             .map_err(|error| MediaEditError::Geometry(error.message))?;
-        let source_crop =
-            media_crop::crop_in_rotated_space(item.crop_rect(), rotated, inverse_rotation(rotation))
-                .map_err(|error| MediaEditError::Geometry(error.message))?;
+        let source_crop = media_crop::crop_in_rotated_space(
+            item.crop_rect(),
+            rotated,
+            inverse_rotation(rotation),
+        )
+        .map_err(|error| MediaEditError::Geometry(error.message))?;
         media_crop::plan_edit(natural, source_crop, rotation)
             .map_err(|error| MediaEditError::Geometry(error.message))
     }
@@ -1162,7 +1187,12 @@ impl MediaEditor {
                     DragMode::NorthWest => {
                         let (x, width) = left_edge(right, point_x, min_edge);
                         let (y, height) = top_edge(bottom, point_y, min_edge);
-                        CropRect { x, y, width, height }
+                        CropRect {
+                            x,
+                            y,
+                            width,
+                            height,
+                        }
                     }
                     DragMode::North => {
                         let (y, height) = top_edge(bottom, point_y, min_edge);
@@ -1214,7 +1244,12 @@ impl MediaEditor {
                     DragMode::SouthWest => {
                         let (x, width) = left_edge(right, point_x, min_edge);
                         let height = bottom_edge(start, point_y, min_edge, frame.height);
-                        CropRect { x, y, width, height }
+                        CropRect {
+                            x,
+                            y,
+                            width,
+                            height,
+                        }
                     }
                     DragMode::West => {
                         let (x, width) = left_edge(right, point_x, min_edge);
@@ -1391,7 +1426,11 @@ impl MediaEditor {
     }
 
     fn render_crop_icon(is_active: bool) -> impl IntoElement {
-        let col = if is_active { rgb(0x00a884) } else { rgb(0xd1d7db) };
+        let col = if is_active {
+            rgb(0x00a884)
+        } else {
+            rgb(0xd1d7db)
+        };
         div()
             .size(px(16.))
             .relative()
@@ -1468,7 +1507,11 @@ impl MediaEditor {
                             .justify_center()
                             .cursor_pointer()
                             .hover(|s| if can_undo { s.bg(rgba(0xffffff15)) } else { s })
-                            .text_color(if can_undo { rgb(0xd1d7db) } else { rgb(0x404e57) })
+                            .text_color(if can_undo {
+                                rgb(0xd1d7db)
+                            } else {
+                                rgb(0x404e57)
+                            })
                             .child(Icon::new(IconName::Undo).with_size(px(18.)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.undo(cx);
@@ -1484,7 +1527,11 @@ impl MediaEditor {
                             .justify_center()
                             .cursor_pointer()
                             .hover(|s| if can_redo { s.bg(rgba(0xffffff15)) } else { s })
-                            .text_color(if can_redo { rgb(0xd1d7db) } else { rgb(0x404e57) })
+                            .text_color(if can_redo {
+                                rgb(0xd1d7db)
+                            } else {
+                                rgb(0x404e57)
+                            })
                             .child(Icon::new(IconName::Redo).with_size(px(18.)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.redo(cx);
@@ -1509,8 +1556,16 @@ impl MediaEditor {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .bg(if active_tool == EditorTool::Crop { rgb(0x202c33) } else { rgba(0x00000000) })
-                            .text_color(if active_tool == EditorTool::Crop { rgb(0x00a884) } else { rgb(0xd1d7db) })
+                            .bg(if active_tool == EditorTool::Crop {
+                                rgb(0x202c33)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .text_color(if active_tool == EditorTool::Crop {
+                                rgb(0x00a884)
+                            } else {
+                                rgb(0xd1d7db)
+                            })
                             .hover(|s| s.bg(rgba(0xffffff15)))
                             .child(Self::render_crop_icon(active_tool == EditorTool::Crop))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1532,8 +1587,16 @@ impl MediaEditor {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .bg(if active_tool == EditorTool::Filters { rgb(0x202c33) } else { rgba(0x00000000) })
-                            .text_color(if active_tool == EditorTool::Filters { rgb(0x00a884) } else { rgb(0xd1d7db) })
+                            .bg(if active_tool == EditorTool::Filters {
+                                rgb(0x202c33)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .text_color(if active_tool == EditorTool::Filters {
+                                rgb(0x00a884)
+                            } else {
+                                rgb(0xd1d7db)
+                            })
                             .hover(|s| s.bg(rgba(0xffffff15)))
                             .child(Icon::new(WhatfastIcon::Palette).with_size(px(18.)))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1555,8 +1618,16 @@ impl MediaEditor {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .bg(if active_tool == EditorTool::Pen { rgb(0x202c33) } else { rgba(0x00000000) })
-                            .text_color(if active_tool == EditorTool::Pen { rgb(0x00a884) } else { rgb(0xd1d7db) })
+                            .bg(if active_tool == EditorTool::Pen {
+                                rgb(0x202c33)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .text_color(if active_tool == EditorTool::Pen {
+                                rgb(0x00a884)
+                            } else {
+                                rgb(0xd1d7db)
+                            })
                             .hover(|s| s.bg(rgba(0xffffff15)))
                             .child(Icon::new(WhatfastIcon::Edit).with_size(px(18.)))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1578,15 +1649,18 @@ impl MediaEditor {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .bg(if active_tool == EditorTool::Text { rgb(0x202c33) } else { rgba(0x00000000) })
-                            .text_color(if active_tool == EditorTool::Text { rgb(0x00a884) } else { rgb(0xd1d7db) })
+                            .bg(if active_tool == EditorTool::Text {
+                                rgb(0x202c33)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .text_color(if active_tool == EditorTool::Text {
+                                rgb(0x00a884)
+                            } else {
+                                rgb(0xd1d7db)
+                            })
                             .hover(|s| s.bg(rgba(0xffffff15)))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_sm()
-                                    .child("Aa"),
-                            )
+                            .child(div().font_weight(FontWeight::BOLD).text_sm().child("Aa"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_tool = if this.active_tool == EditorTool::Text {
                                     EditorTool::None
@@ -1606,14 +1680,26 @@ impl MediaEditor {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .bg(if active_tool == EditorTool::Shapes { rgb(0x202c33) } else { rgba(0x00000000) })
-                            .text_color(if active_tool == EditorTool::Shapes { rgb(0x00a884) } else { rgb(0xd1d7db) })
+                            .bg(if active_tool == EditorTool::Shapes {
+                                rgb(0x202c33)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .text_color(if active_tool == EditorTool::Shapes {
+                                rgb(0x00a884)
+                            } else {
+                                rgb(0xd1d7db)
+                            })
                             .hover(|s| s.bg(rgba(0xffffff15)))
                             .child(
                                 div()
                                     .size(px(15.))
                                     .border_2()
-                                    .border_color(if active_tool == EditorTool::Shapes { rgb(0x00a884) } else { rgb(0xd1d7db) })
+                                    .border_color(if active_tool == EditorTool::Shapes {
+                                        rgb(0x00a884)
+                                    } else {
+                                        rgb(0xd1d7db)
+                                    })
                                     .rounded_xs(),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1635,8 +1721,16 @@ impl MediaEditor {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .bg(if active_tool == EditorTool::Blur { rgb(0x202c33) } else { rgba(0x00000000) })
-                            .text_color(if active_tool == EditorTool::Blur { rgb(0x00a884) } else { rgb(0xd1d7db) })
+                            .bg(if active_tool == EditorTool::Blur {
+                                rgb(0x202c33)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .text_color(if active_tool == EditorTool::Blur {
+                                rgb(0x00a884)
+                            } else {
+                                rgb(0xd1d7db)
+                            })
                             .hover(|s| s.bg(rgba(0xffffff15)))
                             .child(
                                 v_flex()
@@ -1644,23 +1738,41 @@ impl MediaEditor {
                                     .child(
                                         h_flex()
                                             .gap(px(1.5))
-                                            .child(div().size(px(3.5)).bg(rgb(0xd1d7db)).rounded_xs())
-                                            .child(div().size(px(3.5)).bg(rgb(0x8696a0)).rounded_xs())
-                                            .child(div().size(px(3.5)).bg(rgb(0xd1d7db)).rounded_xs()),
+                                            .child(
+                                                div().size(px(3.5)).bg(rgb(0xd1d7db)).rounded_xs(),
+                                            )
+                                            .child(
+                                                div().size(px(3.5)).bg(rgb(0x8696a0)).rounded_xs(),
+                                            )
+                                            .child(
+                                                div().size(px(3.5)).bg(rgb(0xd1d7db)).rounded_xs(),
+                                            ),
                                     )
                                     .child(
                                         h_flex()
                                             .gap(px(1.5))
-                                            .child(div().size(px(3.5)).bg(rgb(0x8696a0)).rounded_xs())
-                                            .child(div().size(px(3.5)).bg(rgb(0xd1d7db)).rounded_xs())
-                                            .child(div().size(px(3.5)).bg(rgb(0x8696a0)).rounded_xs()),
+                                            .child(
+                                                div().size(px(3.5)).bg(rgb(0x8696a0)).rounded_xs(),
+                                            )
+                                            .child(
+                                                div().size(px(3.5)).bg(rgb(0xd1d7db)).rounded_xs(),
+                                            )
+                                            .child(
+                                                div().size(px(3.5)).bg(rgb(0x8696a0)).rounded_xs(),
+                                            ),
                                     )
                                     .child(
                                         h_flex()
                                             .gap(px(1.5))
-                                            .child(div().size(px(3.5)).bg(rgb(0xd1d7db)).rounded_xs())
-                                            .child(div().size(px(3.5)).bg(rgb(0x8696a0)).rounded_xs())
-                                            .child(div().size(px(3.5)).bg(rgb(0xd1d7db)).rounded_xs()),
+                                            .child(
+                                                div().size(px(3.5)).bg(rgb(0xd1d7db)).rounded_xs(),
+                                            )
+                                            .child(
+                                                div().size(px(3.5)).bg(rgb(0x8696a0)).rounded_xs(),
+                                            )
+                                            .child(
+                                                div().size(px(3.5)).bg(rgb(0xd1d7db)).rounded_xs(),
+                                            ),
                                     ),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1682,8 +1794,16 @@ impl MediaEditor {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .bg(if active_tool == EditorTool::Stickers { rgb(0x202c33) } else { rgba(0x00000000) })
-                            .text_color(if active_tool == EditorTool::Stickers { rgb(0x00a884) } else { rgb(0xd1d7db) })
+                            .bg(if active_tool == EditorTool::Stickers {
+                                rgb(0x202c33)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .text_color(if active_tool == EditorTool::Stickers {
+                                rgb(0x00a884)
+                            } else {
+                                rgb(0xd1d7db)
+                            })
                             .hover(|s| s.bg(rgba(0xffffff15)))
                             .child(Icon::new(WhatfastIcon::Smile).with_size(px(18.)))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1722,7 +1842,11 @@ impl MediaEditor {
                             .border_1()
                             .border_color(if is_hd { rgb(0x00a884) } else { rgb(0x54656f) })
                             .text_color(if is_hd { rgb(0x00a884) } else { rgb(0x8696a0) })
-                            .bg(if is_hd { rgba(0x00a88420) } else { rgba(0x00000000) })
+                            .bg(if is_hd {
+                                rgba(0x00a88420)
+                            } else {
+                                rgba(0x00000000)
+                            })
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba(0xffffff15)))
                             .text_xs()
@@ -1850,8 +1974,16 @@ impl MediaEditor {
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .cursor_pointer()
-                                .bg(if is_active { rgb(0x00a884) } else { rgb(0x182229) })
-                                .text_color(if is_active { rgb(0xffffff) } else { rgb(0xd1d7db) })
+                                .bg(if is_active {
+                                    rgb(0x00a884)
+                                } else {
+                                    rgb(0x182229)
+                                })
+                                .text_color(if is_active {
+                                    rgb(0xffffff)
+                                } else {
+                                    rgb(0xd1d7db)
+                                })
                                 .hover(|s| if !is_active { s.bg(rgb(0x2a3942)) } else { s })
                                 .child(*name)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1885,7 +2017,11 @@ impl MediaEditor {
                                 .rounded_full()
                                 .bg(rgb((r as u32) << 16 | (g as u32) << 8 | b as u32))
                                 .border_2()
-                                .border_color(if is_selected { rgb(0xffffff) } else { rgb(0x2a3942) })
+                                .border_color(if is_selected {
+                                    rgb(0xffffff)
+                                } else {
+                                    rgb(0x2a3942)
+                                })
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.pen_color = col;
@@ -1906,13 +2042,12 @@ impl MediaEditor {
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .bg(if is_sel { rgba(0xffffff20) } else { rgba(0x00000000) })
-                                .child(
-                                    div()
-                                        .size(dot_size)
-                                        .rounded_full()
-                                        .bg(rgb(0xd1d7db)),
-                                )
+                                .bg(if is_sel {
+                                    rgba(0xffffff20)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .child(div().size(dot_size).rounded_full().bg(rgb(0xd1d7db)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.pen_width = w;
                                     cx.notify();
@@ -1937,11 +2072,7 @@ impl MediaEditor {
                 EditorTool::Text => {
                     let mut list = container;
                     if let Some(inp) = self.text_input.as_ref() {
-                        list = list.child(
-                            div()
-                                .w(px(200.))
-                                .child(Input::new(inp)),
-                        );
+                        list = list.child(div().w(px(200.)).child(Input::new(inp)));
                     }
                     list = list.child(
                         Button::new("text-add-btn")
@@ -1972,7 +2103,11 @@ impl MediaEditor {
                                 .rounded_full()
                                 .bg(rgb((r as u32) << 16 | (g as u32) << 8 | b as u32))
                                 .border_2()
-                                .border_color(if is_selected { rgb(0xffffff) } else { rgb(0x2a3942) })
+                                .border_color(if is_selected {
+                                    rgb(0xffffff)
+                                } else {
+                                    rgb(0x2a3942)
+                                })
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.text_color = col;
@@ -1984,7 +2119,11 @@ impl MediaEditor {
                         Button::new("text-bg-toggle")
                             .ghost()
                             .small()
-                            .label(if self.text_has_bg { "Fondo: Sí" } else { "Fondo: No" })
+                            .label(if self.text_has_bg {
+                                "Fondo: Sí"
+                            } else {
+                                "Fondo: No"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.text_has_bg = !this.text_has_bg;
                                 cx.notify();
@@ -2088,7 +2227,13 @@ impl MediaEditor {
                     ),
                 EditorTool::Stickers => {
                     let mut list = container;
-                    for (idx, &emoji) in ["😀", "😂", "😍", "🔥", "🎉", "👍", "💯", "👏", "❤️", "🚀", "🐶", "🍕", "🥳", "🤩"].iter().enumerate() {
+                    for (idx, &emoji) in [
+                        "😀", "😂", "😍", "🔥", "🎉", "👍", "💯", "👏", "❤️", "🚀", "🐶", "🍕",
+                        "🥳", "🤩",
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
                         list = list.child(
                             div()
                                 .id(ElementId::named_usize("sticker-em", idx))
@@ -2157,30 +2302,33 @@ impl MediaEditor {
                         .border_color(rgb(0x2a3942))
                         .shadow_lg()
                         .child(
-                            h_flex()
-                                .gap_1p5()
-                                .children(["😀", "😂", "❤️", "🔥", "✨", "🎉", "👍", "👏", "🙏", "🥳"].iter().enumerate().map(|(idx, &em)| {
-                                    div()
-                                        .id(ElementId::named_usize("caption-em", idx))
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .text_base()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgba(0xffffff20)))
-                                        .child(em)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if let Some(input) = this.caption.as_ref() {
-                                                input.update(cx, |input, cx| {
-                                                    let mut val = input.value().to_string();
-                                                    val.push_str(em);
-                                                    input.set_value(val, window, cx);
-                                                });
-                                            }
-                                            this.caption_emoji_open = false;
-                                            cx.notify();
-                                        }))
-                                })),
+                            h_flex().gap_1p5().children(
+                                ["😀", "😂", "❤️", "🔥", "✨", "🎉", "👍", "👏", "🙏", "🥳"]
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, &em)| {
+                                        div()
+                                            .id(ElementId::named_usize("caption-em", idx))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .text_base()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgba(0xffffff20)))
+                                            .child(em)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(input) = this.caption.as_ref() {
+                                                    input.update(cx, |input, cx| {
+                                                        let mut val = input.value().to_string();
+                                                        val.push_str(em);
+                                                        input.set_value(val, window, cx);
+                                                    });
+                                                }
+                                                this.caption_emoji_open = false;
+                                                cx.notify();
+                                            }))
+                                    }),
+                            ),
                         ),
                 )
             })
@@ -2197,14 +2345,10 @@ impl MediaEditor {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(match self.caption.as_ref() {
-                                Some(input) => Input::new(input).flex_1().into_any_element(),
-                                None => div().into_any_element(),
-                            }),
-                    )
+                    .child(div().flex_1().child(match self.caption.as_ref() {
+                        Some(input) => Input::new(input).flex_1().into_any_element(),
+                        None => div().into_any_element(),
+                    }))
                     .child(
                         div()
                             .id("caption-smile-toggle")
@@ -2285,7 +2429,11 @@ impl MediaEditor {
                             .relative()
                             .cursor_pointer()
                             .border_2()
-                            .border_color(if is_active { rgb(0x00a884) } else { rgb(0x2a3942) })
+                            .border_color(if is_active {
+                                rgb(0x00a884)
+                            } else {
+                                rgb(0x2a3942)
+                            })
                             .opacity(if is_active { 1.0 } else { 0.7 })
                             .hover(|s| s.opacity(1.0))
                             .child(match item_rendered {
@@ -2356,13 +2504,16 @@ impl MediaEditor {
                                 let view = cx.entity();
                                 cx.spawn_in(window, async move |_, window| {
                                     if let Ok(Ok(Some(paths))) = prompt.await {
-                                        window.update(|_, cx| {
-                                            view.update(cx, |this, cx| {
-                                                this.add_items_from_paths(paths, cx);
-                                            });
-                                        }).ok();
+                                        window
+                                            .update(|_, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.add_items_from_paths(paths, cx);
+                                                });
+                                            })
+                                            .ok();
                                     }
-                                }).detach();
+                                })
+                                .detach();
                             })),
                     ),
             )
@@ -2428,7 +2579,8 @@ impl MediaEditor {
                                     .text_color(rgb(0xd1d7db))
                                     .child("Mis contactos")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.status_privacy_mode = "Estado (Mis contactos)".to_string();
+                                        this.status_privacy_mode =
+                                            "Estado (Mis contactos)".to_string();
                                         this.status_privacy_open = false;
                                         cx.notify();
                                     })),
@@ -2444,7 +2596,8 @@ impl MediaEditor {
                                     .text_color(rgb(0xd1d7db))
                                     .child("Mis contactos, excepto... (221 excluidos)")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.status_privacy_mode = "Estado (221 excluidos)".to_string();
+                                        this.status_privacy_mode =
+                                            "Estado (221 excluidos)".to_string();
                                         this.status_privacy_open = false;
                                         cx.notify();
                                     })),
@@ -2460,7 +2613,8 @@ impl MediaEditor {
                                     .text_color(rgb(0xd1d7db))
                                     .child("Solo compartir con...")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.status_privacy_mode = "Estado (Seleccionados)".to_string();
+                                        this.status_privacy_mode =
+                                            "Estado (Seleccionados)".to_string();
                                         this.status_privacy_open = false;
                                         cx.notify();
                                     })),
@@ -2637,7 +2791,11 @@ impl MediaEditor {
                     .px_2p5()
                     .py_1()
                     .rounded_md()
-                    .bg(if text.has_bg { rgba(0x000000aa) } else { rgba(0x00000000) })
+                    .bg(if text.has_bg {
+                        rgba(0x000000aa)
+                    } else {
+                        rgba(0x00000000)
+                    })
                     .text_color(col)
                     .font_weight(FontWeight::BOLD)
                     .text_lg()
@@ -2844,8 +3002,8 @@ fn is_editable_picture(path: &Path) -> bool {
 }
 
 fn load_picture(path: &Path) -> Result<LoadedPicture, String> {
-    let decoded = image::open(path)
-        .map_err(|error| format!("the photo could not be read: {error}"))?;
+    let decoded =
+        image::open(path).map_err(|error| format!("the photo could not be read: {error}"))?;
     let (width, height) = (decoded.width(), decoded.height());
     let natural = PixelSize {
         width: width as f64,
@@ -2887,7 +3045,9 @@ fn apply_filter_to_image(img: &mut image::RgbaImage, filter: ImageFilter) {
         }
         ImageFilter::Grayscale => {
             for pixel in img.pixels_mut() {
-                let lum = (0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32) as u8;
+                let lum = (0.299 * pixel[0] as f32
+                    + 0.587 * pixel[1] as f32
+                    + 0.114 * pixel[2] as f32) as u8;
                 pixel[0] = lum;
                 pixel[1] = lum;
                 pixel[2] = lum;
@@ -3066,7 +3226,10 @@ fn build_sticker_cutout_webp(edit: &MediaEdit) -> Result<Vec<u8>, String> {
 
     let mut webp = Vec::new();
     image::DynamicImage::ImageRgba8(canvas)
-        .write_to(&mut std::io::Cursor::new(&mut webp), image::ImageFormat::WebP)
+        .write_to(
+            &mut std::io::Cursor::new(&mut webp),
+            image::ImageFormat::WebP,
+        )
         .map_err(|e| format!("Failed to encode WebP sticker: {e}"))?;
     Ok(webp)
 }
@@ -3123,4 +3286,3 @@ fn cutout_border_background(img: &mut image::RgbaImage, tolerance: i32) {
         }
     }
 }
-

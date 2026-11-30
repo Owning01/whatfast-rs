@@ -103,7 +103,10 @@ pub fn dispatch(
         // same turn. The real next turn is written when the run ends: a
         // `once` task is closed only after it actually ran.
         let lease = now_ms + RUN_LEASE_MS;
-        if let Err(error) = guard.db().claim_schedule(task.id, previous_next, Some(lease)) {
+        if let Err(error) = guard
+            .db()
+            .claim_schedule(task.id, previous_next, Some(lease))
+        {
             tracing::warn!("the task {} could not be claimed: {error}", task.id);
             continue;
         }
@@ -182,7 +185,10 @@ async fn run_task(
     // A pause, a revocation or a change of grant after the dispatch stops the
     // run here. The same check runs again just before the send.
     if let Err(reason) = permitted(guard, store, task, false) {
-        log(false, Some(format!("la automatización no se ejecutó: {reason}")));
+        log(
+            false,
+            Some(format!("la automatización no se ejecutó: {reason}")),
+        );
         return false;
     }
     let Some(spec) = whatfast_agents::by_id(&task.agent_id) else {
@@ -211,7 +217,10 @@ async fn run_task(
             return false;
         }
         Err(error) => {
-            log(false, Some(format!("the harness task did not finish: {error}")));
+            log(
+                false,
+                Some(format!("the harness task did not finish: {error}")),
+            );
             return false;
         }
     };
@@ -225,7 +234,10 @@ async fn run_task(
             // The summary has no screen of its own yet: the first line goes to
             // the log, so the user can still see that the task ran and what it
             // found.
-            log(true, Some(format!("solo lectura: {}", first_line(&answer.text))));
+            log(
+                true,
+                Some(format!("solo lectura: {}", first_line(&answer.text))),
+            );
             true
         }
         Delivery::Draft => leave_draft(
@@ -357,7 +369,9 @@ fn permitted(guard: &Guard, store: &Store, task: &Schedule, sending: bool) -> Re
             ..ListMessagesRequest::default()
         })
     };
-    guard.check(&who, &request, store).map_err(|denied| denied.message)
+    guard
+        .check(&who, &request, store)
+        .map_err(|denied| denied.message)
 }
 
 /// Saves the answer as a draft and logs the result.
@@ -423,4 +437,3 @@ fn describe(error: &RunError) -> String {
         other => other.to_string(),
     }
 }
-

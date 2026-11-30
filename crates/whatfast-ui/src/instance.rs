@@ -120,8 +120,7 @@ pub(crate) fn start_wake_listener(_window: &gpui::Window, _cx: &gpui::App) {}
 #[cfg(windows)]
 pub(crate) fn show_running_instance() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowThreadProcessId, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-        ShowWindow,
+        FindWindowW, GetWindowThreadProcessId, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
     };
     let path = whatfast_model::paths::data_dir().join(LOCK_FILE);
     let Some(owner) = read_owner(&path) else {
@@ -286,4 +285,3 @@ fn is_alive(owner: &Owner) -> bool {
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
-

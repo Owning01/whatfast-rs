@@ -1624,4 +1624,3 @@ fn push_percent_encoded(output: &mut String, character: char) {
         output.push_str(&format!("{byte:02X}"));
     }
 }
-

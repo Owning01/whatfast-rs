@@ -65,7 +65,8 @@ pub(crate) fn verify(pin: &str, salt: &str, hash: &str) -> bool {
 /// Returns true if `auto_lock_minutes > 0` and idle time exceeded the threshold.
 pub(crate) fn should_auto_lock(last_activity: std::time::Instant, auto_lock_minutes: u32) -> bool {
     auto_lock_minutes > 0
-        && last_activity.elapsed() >= std::time::Duration::from_secs(u64::from(auto_lock_minutes) * 60)
+        && last_activity.elapsed()
+            >= std::time::Duration::from_secs(u64::from(auto_lock_minutes) * 60)
 }
 
 /// Attempts optional OS biometric / polkit verification (`fprintd-verify` on Linux).
@@ -84,4 +85,3 @@ pub(crate) fn try_system_biometric_unlock() -> bool {
     }
     false
 }
-

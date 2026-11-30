@@ -378,4 +378,3 @@ pub(crate) fn card_height(content: &Content, scale: f32) -> f32 {
     let gaps = (cards - 1) as f32 * CARD_MARGIN;
     (cards as f32 * card + gaps) * scale
 }
-

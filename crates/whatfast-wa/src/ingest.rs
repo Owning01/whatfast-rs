@@ -1375,8 +1375,7 @@ fn recovered_bubble(content: &Content) -> bool {
         || content.location.is_some()
         || content.poll.is_some()
         || !content.contacts.is_empty()
-        || (matches!(content.kind.as_str(), "text" | "album")
-            && !content.text.trim().is_empty())
+        || (matches!(content.kind.as_str(), "text" | "album") && !content.text.trim().is_empty())
 }
 
 /// Fills the media columns of one row from the envelope kept in `payload`.
@@ -1850,17 +1849,10 @@ pub fn receipt_status(kind: &ReceiptType) -> Option<MessageStatus> {
 /// the nack changes anything here. The message was already marked `Sent` when
 /// the stanza left, so a rejection has to be written back or the bubble lies
 /// forever.
-pub fn store_server_ack(
-    store: &Store,
-    ack: &ServerAck,
-) -> rusqlite::Result<Vec<BackendEvent>> {
+pub fn store_server_ack(store: &Store, ack: &ServerAck) -> rusqlite::Result<Vec<BackendEvent>> {
     // Every stanza class is acked: a receipt or a presence nack says nothing
     // about a message.
-    if ack
-        .class
-        .as_deref()
-        .is_some_and(|class| class != "message")
-    {
+    if ack.class.as_deref().is_some_and(|class| class != "message") {
         return Ok(Vec::new());
     }
     let Some(error) = ack.error.as_deref() else {
@@ -1879,19 +1871,11 @@ pub fn store_server_ack(
         %error,
         "WhatsApp rejected the message"
     );
-    store.set_message_status(
-        &row.chat_jid,
-        &row.id,
-        MessageStatus::Failed as i64,
-    )?;
+    store.set_message_status(&row.chat_jid, &row.id, MessageStatus::Failed as i64)?;
     // The desktop paints the red badge from the event: re-read the row so the
     // bubble carries the stored status and not the one of the copy in hand.
     let fresh = store.message(&row.chat_jid, &row.id)?;
-    Ok(fresh
-        .as_ref()
-        .map(message_upserted)
-        .into_iter()
-        .collect())
+    Ok(fresh.as_ref().map(message_upserted).into_iter().collect())
 }
 
 /// Applies a receipt to the store and answers with the wire event.
@@ -2493,4 +2477,3 @@ async fn apply_enc_reaction(
     }
     Ok(())
 }
-

@@ -315,4 +315,3 @@ fn backup(path: &Path) -> io::Result<Option<PathBuf>> {
     fs::copy(path, &target)?;
     Ok(Some(target))
 }
-

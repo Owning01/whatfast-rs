@@ -506,4 +506,3 @@ pub(crate) fn qr_canvas(code: QrCode) -> gpui::Div {
             .size_full(),
         )
 }
-

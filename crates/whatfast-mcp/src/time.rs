@@ -42,4 +42,3 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let year = if month <= 2 { year + 1 } else { year };
     (year, month, day)
 }
-

@@ -15,10 +15,14 @@ use std::{
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, div, px, rgba,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, px, rgba,
 };
-use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, button::{Button, ButtonVariants as _}, h_flex, v_flex};
+use gpui_component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex,
+};
 use whatfast_i18n as i18n;
 
 use crate::app::Whatfast;
@@ -418,4 +422,3 @@ impl Whatfast {
             )
     }
 }
-

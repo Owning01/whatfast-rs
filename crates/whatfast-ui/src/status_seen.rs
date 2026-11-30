@@ -49,4 +49,3 @@ pub(crate) fn save(seen: &Seen) {
     }
     let _ = std::fs::write(path, text);
 }
-

@@ -280,4 +280,3 @@ fn render_row(
                 ),
         )
 }
-

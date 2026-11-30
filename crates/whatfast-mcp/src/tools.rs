@@ -1054,13 +1054,11 @@ fn message_send_media(client: &mut Client, arguments: &Value) -> Result<Value, S
     };
 
     match answer {
-        Ok(RpcResult::SendImage(_)) | Ok(RpcResult::SendAttachment(_)) => {
-            Ok(json!({
-                "status": "sent",
-                "chat_id": chat_id,
-                "client_message_id": client_message_id,
-            }))
-        }
+        Ok(RpcResult::SendImage(_)) | Ok(RpcResult::SendAttachment(_)) => Ok(json!({
+            "status": "sent",
+            "chat_id": chat_id,
+            "client_message_id": client_message_id,
+        })),
         Ok(other) => Err(format!("unexpected response: {other:?}")),
         Err(err) => Err(err.to_string()),
     }
@@ -1070,7 +1068,11 @@ fn message_react(client: &mut Client, arguments: &Value) -> Result<Value, String
     let chat_id = required(arguments, "chat_id")?;
     let message_id = required(arguments, "message_id")?;
     let emoji = text(arguments, "emoji").unwrap_or_default();
-    let emoji = if emoji == "remove" { String::new() } else { emoji };
+    let emoji = if emoji == "remove" {
+        String::new()
+    } else {
+        emoji
+    };
     let client_reaction_id = uuid4();
 
     let answer = client.call(
@@ -1084,14 +1086,12 @@ fn message_react(client: &mut Client, arguments: &Value) -> Result<Value, String
     );
 
     match answer {
-        Ok(RpcResult::SendReaction(_)) => {
-            Ok(json!({
-                "status": "reacted",
-                "chat_id": chat_id,
-                "message_id": message_id,
-                "emoji": emoji,
-            }))
-        }
+        Ok(RpcResult::SendReaction(_)) => Ok(json!({
+            "status": "reacted",
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "emoji": emoji,
+        })),
         Ok(other) => Err(format!("unexpected response: {other:?}")),
         Err(err) => Err(err.to_string()),
     }
@@ -1137,7 +1137,13 @@ fn poll_create(client: &mut Client, arguments: &Value) -> Result<Value, String> 
     if options.len() < 2 {
         return Err("at least 2 poll options are required".to_string());
     }
-    let selectable_options_count = count(arguments, "selectable_options_count", 1, 1, options.len() as i64);
+    let selectable_options_count = count(
+        arguments,
+        "selectable_options_count",
+        1,
+        1,
+        options.len() as i64,
+    );
     let client_message_id = uuid4();
     match client.call(
         rpc_request::Request::CreatePoll(CreatePollRequest {
@@ -1251,4 +1257,3 @@ fn uuid4() -> String {
         &hex[20..32]
     )
 }
-

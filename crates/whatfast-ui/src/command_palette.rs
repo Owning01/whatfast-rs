@@ -107,18 +107,16 @@ impl Whatfast {
             let input = cx.new(|cx| {
                 InputState::new(window, cx).placeholder(i18n::t("Jump to chat or run a command…"))
             });
-            let sub = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
-                match event {
-                    InputEvent::Change => {
-                        this.command_palette.query = input.read(cx).value().to_string();
-                        this.command_palette.selected_index = 0;
-                        cx.notify();
-                    }
-                    InputEvent::PressEnter { .. } => {
-                        this.execute_selected_palette_match(cx);
-                    }
-                    _ => {}
+            let sub = cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    this.command_palette.query = input.read(cx).value().to_string();
+                    this.command_palette.selected_index = 0;
+                    cx.notify();
                 }
+                InputEvent::PressEnter { .. } => {
+                    this.execute_selected_palette_match(cx);
+                }
+                _ => {}
             });
             self.command_palette._sub = Some(sub);
             self.command_palette.input = Some(input);
@@ -221,7 +219,8 @@ impl Whatfast {
                 self.sidebar_view = SidebarView::Archived;
             }
             QuickCommand::FocusSearch => {
-                self.store.toast_info = Some(i18n::t("Press Ctrl+F to search inside messages").into());
+                self.store.toast_info =
+                    Some(i18n::t("Press Ctrl+F to search inside messages").into());
             }
             QuickCommand::ToggleDoNotDisturb => {
                 self.do_not_disturb = !self.do_not_disturb;
@@ -288,14 +287,11 @@ impl Whatfast {
                             .border_color(theme.border)
                             .when_some(self.command_palette.input.clone(), |el, input| {
                                 el.child(
-                                    Input::new(&input)
-                                        .w_full()
-                                        .cleanable(true)
-                                        .prefix(
-                                            Icon::new(IconName::Search)
-                                                .size(px(16. * scale))
-                                                .text_color(theme.muted_foreground),
-                                        ),
+                                    Input::new(&input).w_full().cleanable(true).prefix(
+                                        Icon::new(IconName::Search)
+                                            .size(px(16. * scale))
+                                            .text_color(theme.muted_foreground),
+                                    ),
                                 )
                             }),
                     )
@@ -315,70 +311,11 @@ impl Whatfast {
                                         .text_color(theme.muted_foreground)
                                         .child(i18n::t("Commands")),
                                 )
-                                .children(matched_cmds.into_iter().enumerate().map(|(i, cmd)| {
-                                    let selected = active_idx == Some(i);
-                                    h_flex()
-                                        .id(("palette-cmd", i))
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .border_color(if selected {
-                                            theme.ring
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .when(selected, |s| s.bg(theme.accent.opacity(0.16)))
-                                        .hover(|s| s.bg(theme.secondary))
-                                        .items_center()
-                                        .gap_2()
-                                        .text_sm()
-                                        .text_color(theme.foreground)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.run_quick_command(cmd, cx);
-                                        }))
-                                        .child(
-                                            Icon::new(cmd.icon())
-                                                .size(px(16. * scale))
-                                                .text_color(theme.muted_foreground),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .truncate()
-                                                .child(i18n::t(cmd.label())),
-                                        )
-                                        .when_some(cmd.shortcut(), |row, shortcut| {
-                                            row.child(
-                                                div()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .bg(theme.background)
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(i18n::t(shortcut)),
-                                            )
-                                        })
-                                }))
-                            })
-                            .when(!matched_chats.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .px_2()
-                                        .py_1()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(i18n::t("Chats")),
-                                )
-                                .children(matched_chats.into_iter().enumerate().map(
-                                    |(i, (id, title, unread, avatar_path))| {
-                                        let selected = active_idx == Some(cmd_count + i);
+                                .children(
+                                    matched_cmds.into_iter().enumerate().map(|(i, cmd)| {
+                                        let selected = active_idx == Some(i);
                                         h_flex()
-                                            .id(("palette-chat", i))
+                                            .id(("palette-cmd", i))
                                             .px_3()
                                             .py_2()
                                             .rounded_md()
@@ -390,43 +327,108 @@ impl Whatfast {
                                                 gpui::transparent_black()
                                             })
                                             .when(selected, |s| s.bg(theme.accent.opacity(0.16)))
+                                            .hover(|s| s.bg(theme.secondary))
                                             .items_center()
                                             .gap_2()
-                                            .hover(|s| s.bg(theme.secondary))
+                                            .text_sm()
+                                            .text_color(theme.foreground)
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.command_palette.open = false;
-                                                this.store.select_chat(id.clone());
-                                                this.load_selected_chat(id.clone());
-                                                cx.notify();
+                                                this.run_quick_command(cmd, cx);
                                             }))
-                                            .child(avatar_element(
-                                                &title,
-                                                &avatar_path,
-                                                px(20. * scale),
-                                                cx,
-                                            ))
+                                            .child(
+                                                Icon::new(cmd.icon())
+                                                    .size(px(16. * scale))
+                                                    .text_color(theme.muted_foreground),
+                                            )
                                             .child(
                                                 div()
                                                     .flex_1()
-                                                    .text_sm()
-                                                    .text_color(theme.foreground)
                                                     .truncate()
-                                                    .child(title),
+                                                    .child(i18n::t(cmd.label())),
                                             )
-                                            .when(unread > 0, |row| {
+                                            .when_some(cmd.shortcut(), |row, shortcut| {
                                                 row.child(
                                                     div()
                                                         .px_2()
-                                                        .py(px(1.))
-                                                        .rounded_full()
-                                                        .bg(theme.accent)
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .bg(theme.background)
                                                         .text_xs()
-                                                        .text_color(theme.accent_foreground)
-                                                        .child(unread.to_string()),
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(i18n::t(shortcut)),
                                                 )
                                             })
-                                    },
-                                ))
+                                    }),
+                                )
+                            })
+                            .when(!matched_chats.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(i18n::t("Chats")),
+                                )
+                                .children(
+                                    matched_chats.into_iter().enumerate().map(
+                                        |(i, (id, title, unread, avatar_path))| {
+                                            let selected = active_idx == Some(cmd_count + i);
+                                            h_flex()
+                                                .id(("palette-chat", i))
+                                                .px_3()
+                                                .py_2()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .border_1()
+                                                .border_color(if selected {
+                                                    theme.ring
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .when(selected, |s| {
+                                                    s.bg(theme.accent.opacity(0.16))
+                                                })
+                                                .items_center()
+                                                .gap_2()
+                                                .hover(|s| s.bg(theme.secondary))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.command_palette.open = false;
+                                                    this.store.select_chat(id.clone());
+                                                    this.load_selected_chat(id.clone());
+                                                    cx.notify();
+                                                }))
+                                                .child(avatar_element(
+                                                    &title,
+                                                    &avatar_path,
+                                                    px(20. * scale),
+                                                    cx,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .text_sm()
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(title),
+                                                )
+                                                .when(unread > 0, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .px_2()
+                                                            .py(px(1.))
+                                                            .rounded_full()
+                                                            .bg(theme.accent)
+                                                            .text_xs()
+                                                            .text_color(theme.accent_foreground)
+                                                            .child(unread.to_string()),
+                                                    )
+                                                })
+                                        },
+                                    ),
+                                )
                             }),
                     ),
             )

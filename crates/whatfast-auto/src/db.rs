@@ -672,11 +672,9 @@ impl Db {
     pub fn set_draft_state(&self, id: i64, state: DraftState) -> rusqlite::Result<bool> {
         self.write(|conn| {
             let current: Option<String> = conn
-                .query_row(
-                    "SELECT state FROM drafts WHERE id=?1",
-                    params![id],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT state FROM drafts WHERE id=?1", params![id], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             let Some(current) = current.and_then(|text| DraftState::parse(&text)) else {
                 return Ok(false);
@@ -912,4 +910,3 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     }
     difference == 0
 }
-

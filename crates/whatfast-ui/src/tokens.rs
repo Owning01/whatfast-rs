@@ -710,11 +710,7 @@ pub(crate) fn apply_theme(theme: &Theme, scale: f32, cx: &mut gpui::App) {
 }
 
 /// Applies high-contrast accessibility overrides to the active theme colors.
-pub(crate) fn apply_accessibility_colors(
-    high_contrast: bool,
-    dark: bool,
-    cx: &mut gpui::App,
-) {
+pub(crate) fn apply_accessibility_colors(high_contrast: bool, dark: bool, cx: &mut gpui::App) {
     if !high_contrast {
         return;
     }
@@ -814,4 +810,3 @@ pub(crate) fn apply_theme_scale(scale: f32, window: &mut Window, cx: &mut gpui::
     window.set_rem_size(theme.font_size);
     window.refresh();
 }
-

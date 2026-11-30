@@ -109,4 +109,3 @@ fn variable(name: &str) -> Option<String> {
         .ok()?;
     if value.is_empty() { None } else { Some(value) }
 }
-

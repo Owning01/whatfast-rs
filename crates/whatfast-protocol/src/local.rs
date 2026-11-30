@@ -43,4 +43,3 @@ fn fingerprint(data_dir: &Path) -> u64 {
     }
     hash
 }
-

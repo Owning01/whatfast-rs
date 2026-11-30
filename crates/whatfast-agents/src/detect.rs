@@ -111,4 +111,3 @@ fn is_executable(path: &Path) -> bool {
         std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
     }
 }
-

@@ -145,8 +145,7 @@ fn wire_content(
         "image" | "sticker" => {
             // A sound sticker carries the short clip of its audio in the
             // media columns, next to the WebP of the image columns.
-            let has_sound =
-                message.kind == "sticker" && message.media_mime.starts_with("audio/");
+            let has_sound = message.kind == "sticker" && message.media_mime.starts_with("audio/");
             C::Image(ImageContent {
                 caption: normalize_newlines(&message.image_caption),
                 mime_type: message.image_mime.clone(),
@@ -337,4 +336,3 @@ pub fn wire_reaction(reaction: &ReactionRow) -> WireReaction {
         sender_avatar_path: String::new(),
     }
 }
-

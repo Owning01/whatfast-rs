@@ -43,8 +43,7 @@ use crate::transport::{BridgeMessage, PROTOCOL_VERSION};
 use crate::{
     AttachmentContent, AttachmentKind, AuthStateResponse, BackendEvent, CallAcceptResponse,
     CallAudioResponse, CallHangupResponse, CallMuteResponse, CallPlaceResponse, CallRejectResponse,
-    CallVideoResponse,
-    Chat, ChatKind, ChatParticipant, ChatUpserted, ConnectionState, Envelope,
+    CallVideoResponse, Chat, ChatKind, ChatParticipant, ChatUpserted, ConnectionState, Envelope,
     GetChatHistoryCoverageResponse, GetChatInfoResponse, GetHistoryOverviewResponse,
     GetIntegrityStatusResponse, GetMessageAttachmentResponse, GetMessageImageResponse,
     HelloResponse, HistoryCoverage, HistoryCoverageChanged, HistoryCoverageState, HistoryOverview,
@@ -644,7 +643,6 @@ impl FakeConfig {
             live_events: env::var("WHATFAST_FAKE_LIVE_EVENTS").as_deref() != Ok("0"),
         }
     }
-
 }
 
 /// A running fake backend: the same surface the sidecar transport exposes.
@@ -4109,4 +4107,3 @@ mod mp4 {
         out
     }
 }
-

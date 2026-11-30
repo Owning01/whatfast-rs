@@ -695,7 +695,11 @@ impl TabStrip {
         // ocupa ese lugar, porque era la que estaba a su izquierda.
         let mut slots = Vec::with_capacity(self.tabs.len() + self.closing.len());
         for (index, entry) in self.tabs.iter().enumerate() {
-            slots.push((index, 1, self.render_tab(index, entry, cx).into_any_element()));
+            slots.push((
+                index,
+                1,
+                self.render_tab(index, entry, cx).into_any_element(),
+            ));
         }
         for closing in &self.closing {
             slots.push((closing.index, 0, self.render_closing_tab(closing, cx)));
@@ -1160,4 +1164,3 @@ fn direction_name(direction: TabDirection) -> &'static str {
         TabDirection::Right => "right",
     }
 }
-

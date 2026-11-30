@@ -43,4 +43,3 @@ pub(crate) fn save(drafts: &HashMap<String, ChatDraft>) {
 
 // Los tests no leen ni escriben el perfil del usuario: cada uno apunta el
 // módulo a un archivo desechable.
-

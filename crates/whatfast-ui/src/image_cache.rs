@@ -370,8 +370,7 @@ impl ImageCache for BoundedImageCache {
             self.loading.remove(&key);
             self.failed.insert(key, std::time::Instant::now());
             if self.failed.len() > MAX_FAILED {
-                self.failed
-                    .retain(|_, at| at.elapsed() < FAILED_RETRY);
+                self.failed.retain(|_, at| at.elapsed() < FAILED_RETRY);
             }
         }
         self.touch(key);
@@ -409,8 +408,7 @@ fn decode_gif(bytes: &[u8]) -> Result<Vec<Frame>, ImageCacheError> {
 }
 
 fn decode_webp(bytes: &[u8]) -> Result<Vec<Frame>, ImageCacheError> {
-    let mut decoder =
-        WebPDecoder::new(Cursor::new(bytes)).map_err(image_error)?;
+    let mut decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(image_error)?;
     if !decoder.has_animation() {
         return Ok(vec![still_frame(
             bytes,
@@ -422,9 +420,7 @@ fn decode_webp(bytes: &[u8]) -> Result<Vec<Frame>, ImageCacheError> {
     animated_frames(decoder)
 }
 
-fn animated_frames<'a>(
-    decoder: impl AnimationDecoder<'a>,
-) -> Result<Vec<Frame>, ImageCacheError> {
+fn animated_frames<'a>(decoder: impl AnimationDecoder<'a>) -> Result<Vec<Frame>, ImageCacheError> {
     let mut frames = Vec::new();
     for frame in decoder.into_frames() {
         let frame = frame.map_err(image_error)?;
@@ -462,9 +458,7 @@ fn first_webp_frame(bytes: &[u8]) -> Result<Frame, ImageCacheError> {
 }
 
 /// Decodes only the first frame of an animated file.
-fn first_animated_frame<'a>(
-    decoder: impl AnimationDecoder<'a>,
-) -> Result<Frame, ImageCacheError> {
+fn first_animated_frame<'a>(decoder: impl AnimationDecoder<'a>) -> Result<Frame, ImageCacheError> {
     let frame = decoder
         .into_frames()
         .next()
@@ -527,4 +521,3 @@ fn decoded_bytes(image: &RenderImage) -> usize {
         .saturating_mul(height)
         .saturating_mul(4)
 }
-

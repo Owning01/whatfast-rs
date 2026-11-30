@@ -12,11 +12,7 @@ pub(crate) fn exports_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     let downloads = base.join("Downloads");
-    if downloads.is_dir() {
-        downloads
-    } else {
-        base
-    }
+    if downloads.is_dir() { downloads } else { base }
 }
 
 /// Sanitizes a chat title into a safe filename stem.

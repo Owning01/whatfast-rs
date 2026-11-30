@@ -1255,22 +1255,17 @@ impl AgentsPanel {
                     .child(guardrails_card),
             )
             .child(
-                h_flex()
-                    .w_full()
-                    .pt_1()
-                    .items_center()
-                    .justify_end()
-                    .child(
-                        Button::new("agent-save")
-                            .primary()
-                            .small()
-                            .label(i18n::t("Save permissions"))
-                            .disabled(!connected)
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                save_grant(app, window, cx);
-                                cx.notify();
-                            })),
-                    ),
+                h_flex().w_full().pt_1().items_center().justify_end().child(
+                    Button::new("agent-save")
+                        .primary()
+                        .small()
+                        .label(i18n::t("Save permissions"))
+                        .disabled(!connected)
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            save_grant(app, window, cx);
+                            cx.notify();
+                        })),
+                ),
             )
     }
 
@@ -1297,61 +1292,61 @@ impl AgentsPanel {
             .w_full()
             .gap(px(10. * scale))
             .items_stretch()
-            .children(choices.into_iter().enumerate().map(|(index, (value, key))| {
-                let own_id = own_id.clone();
-                let active = scope == value;
-                v_flex()
-                    .id(ElementId::named_usize("agent-scope-card", index))
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(4. * scale))
-                    .p(px(10. * scale))
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if active { accent } else { border })
-                    .bg(if active {
-                        accent.opacity(0.10)
-                    } else {
-                        theme.background.opacity(0.45)
-                    })
-                    .hover(|s| s.border_color(accent.opacity(0.65)))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        let mut state = app.agents_panel.state.borrow_mut();
-                        if state.selected.as_deref() == Some(own_id.as_str()) {
-                            state.edit.scope = value;
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
+            .children(
+                choices
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (value, key))| {
+                        let own_id = own_id.clone();
+                        let active = scope == value;
+                        v_flex()
+                            .id(ElementId::named_usize("agent-scope-card", index))
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(4. * scale))
+                            .p(px(10. * scale))
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if active { accent } else { border })
+                            .bg(if active {
+                                accent.opacity(0.10)
+                            } else {
+                                theme.background.opacity(0.45)
+                            })
+                            .hover(|s| s.border_color(accent.opacity(0.65)))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                let mut state = app.agents_panel.state.borrow_mut();
+                                if state.selected.as_deref() == Some(own_id.as_str()) {
+                                    state.edit.scope = value;
+                                }
+                                cx.notify();
+                            }))
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if active { accent } else { foreground })
-                                    .child(i18n::t(key)),
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if active { accent } else { foreground })
+                                            .child(i18n::t(key)),
+                                    )
+                                    .when(active, |card| {
+                                        card.child(
+                                            Icon::new(IconName::Check)
+                                                .with_size(px(14. * scale))
+                                                .text_color(accent),
+                                        )
+                                    }),
                             )
-                            .when(active, |card| {
-                                card.child(
-                                    Icon::new(IconName::Check)
-                                        .with_size(px(14. * scale))
-                                        .text_color(accent),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(scope_hint(value)),
-                    )
-                    .into_any_element()
-            }))
+                            .child(div().text_xs().text_color(muted).child(scope_hint(value)))
+                            .into_any_element()
+                    }),
+            )
     }
 
     /// Segmented conversation filter selector (`Chats`).
@@ -1376,60 +1371,59 @@ impl AgentsPanel {
         v_flex()
             .w_full()
             .gap(px(6. * scale))
-            .children(choices.into_iter().enumerate().map(|(index, (value, key))| {
-                let own_id = own_id.clone();
-                let active = mode == value;
-                h_flex()
-                    .id(ElementId::named_usize("agent-chats-row", index))
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .px(px(10. * scale))
-                    .py(px(7. * scale))
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if active { accent } else { border.opacity(0.7) })
-                    .bg(if active {
-                        accent.opacity(0.10)
-                    } else {
-                        theme.background.opacity(0.4)
-                    })
-                    .hover(|s| s.border_color(accent.opacity(0.6)))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        let mut state = app.agents_panel.state.borrow_mut();
-                        if state.selected.as_deref() == Some(own_id.as_str()) {
-                            state.mode = value;
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .size(px(8. * scale))
-                            .rounded_full()
-                            .bg(if active { accent } else { muted.opacity(0.35) }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
+            .children(
+                choices
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (value, key))| {
+                        let own_id = own_id.clone();
+                        let active = mode == value;
+                        h_flex()
+                            .id(ElementId::named_usize("agent-chats-row", index))
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .px(px(10. * scale))
+                            .py(px(7. * scale))
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if active { accent } else { border.opacity(0.7) })
+                            .bg(if active {
+                                accent.opacity(0.10)
                             } else {
-                                FontWeight::NORMAL
+                                theme.background.opacity(0.4)
                             })
-                            .text_color(if active { foreground } else { muted })
-                            .child(i18n::t(key)),
-                    )
-                    .into_any_element()
-            }))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(mode_hint(mode)),
+                            .hover(|s| s.border_color(accent.opacity(0.6)))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                let mut state = app.agents_panel.state.borrow_mut();
+                                if state.selected.as_deref() == Some(own_id.as_str()) {
+                                    state.mode = value;
+                                }
+                                cx.notify();
+                            }))
+                            .child(div().size(px(8. * scale)).rounded_full().bg(if active {
+                                accent
+                            } else {
+                                muted.opacity(0.35)
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active { foreground } else { muted })
+                                    .child(i18n::t(key)),
+                            )
+                            .into_any_element()
+                    }),
             )
+            .child(div().text_xs().text_color(muted).child(mode_hint(mode)))
     }
 
     /// The list of the chats of the profile, with a tick on the covered ones.
@@ -1884,7 +1878,10 @@ pub(crate) fn connect(
     let Ok(db) = open_database(&database_path()) else {
         app.agents_panel.fail(i18n::t_args(
             "The drawer of the agents could not be opened: {error}",
-            &[("error", crate::helpers::user_error(database_path().display()))],
+            &[(
+                "error",
+                crate::helpers::user_error(database_path().display()),
+            )],
         ));
         return;
     };
@@ -1906,7 +1903,10 @@ pub(crate) fn connect(
         )),
         Err(error) => app.agents_panel.fail(i18n::t_args(
             "{name} is connected, but its configuration could not be written: {error}",
-            &[("name", spec.name), ("error", crate::helpers::user_error(&error))],
+            &[
+                ("name", spec.name),
+                ("error", crate::helpers::user_error(&error)),
+            ],
         )),
     }
 }
@@ -2031,7 +2031,10 @@ pub(crate) fn disconnect(
             if let Err(error) = db.revoke(id, now_ms()) {
                 app.agents_panel.fail(i18n::t_args(
                     "{name} could not be disconnected: {error}",
-                    &[("name", name), ("error", crate::helpers::user_error(&error))],
+                    &[
+                        ("name", name),
+                        ("error", crate::helpers::user_error(&error)),
+                    ],
                 ));
                 failed = true;
             }
@@ -2047,7 +2050,10 @@ pub(crate) fn disconnect(
     if let Err(error) = whatfast_agents::token::revoke(id) {
         app.agents_panel.fail(i18n::t_args(
             "The token of {name} could not be removed: {error}",
-            &[("name", name), ("error", crate::helpers::user_error(&error))],
+            &[
+                ("name", name),
+                ("error", crate::helpers::user_error(&error)),
+            ],
         ));
         failed = true;
     }
@@ -2156,4 +2162,3 @@ fn build_grant(app: &Whatfast, id: &str, cx: &mut Context<Whatfast>) -> Result<G
         humanize: state.edit.humanize,
     })
 }
-

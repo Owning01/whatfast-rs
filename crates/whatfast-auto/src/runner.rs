@@ -186,4 +186,3 @@ fn one_line(text: &str) -> String {
         .unwrap_or_default();
     line.chars().take(300).collect()
 }
-

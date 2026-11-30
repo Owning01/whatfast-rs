@@ -170,18 +170,17 @@ fn is_playable_audio_file(store: &Store, attachment: &proto::AttachmentContent) 
         || mime.starts_with("audio/mp4")
         || mime.starts_with("audio/flac")
         || mime.starts_with("audio/vorbis")
-        || [".wav", ".mp3", ".ogg", ".oga", ".opus", ".flac", ".m4a", ".mp4"]
-            .iter()
-            .any(|extension| name.ends_with(extension));
+        || [
+            ".wav", ".mp3", ".ogg", ".oga", ".opus", ".flac", ".m4a", ".mp4",
+        ]
+        .iter()
+        .any(|extension| name.ends_with(extension));
     audio && decodable
 }
 
 /// Whether an audio still has to be asked for: the file is not on the disk,
 /// so the player cannot draw its wave or play it.
-pub(crate) fn audio_needs_download(
-    store: &Store,
-    attachment: &proto::AttachmentContent,
-) -> bool {
+pub(crate) fn audio_needs_download(store: &Store, attachment: &proto::AttachmentContent) -> bool {
     attachment.kind == "audio" && !store.media_exists(&attachment.local_path)
 }
 
@@ -526,17 +525,13 @@ impl Whatfast {
                                 cx.stop_propagation();
                                 cx.notify();
                             }))
-                            .child(
-                                div()
-                                    .w(px(3.0 * scale))
-                                    .h(px(tall))
-                                    .rounded_full()
-                                    .bg(if bar < played {
-                                        played_color
-                                    } else {
-                                        rest_color
-                                    }),
-                            )
+                            .child(div().w(px(3.0 * scale)).h(px(tall)).rounded_full().bg(
+                                if bar < played {
+                                    played_color
+                                } else {
+                                    rest_color
+                                },
+                            ))
                     })),
             )
             .child(
@@ -1386,4 +1381,3 @@ impl Whatfast {
             })
     }
 }
-

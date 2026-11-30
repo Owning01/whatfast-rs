@@ -286,10 +286,8 @@ fn is_public_v6(address: Ipv6Addr) -> bool {
 /// The v4 address inside an IPv4-mapped, IPv4-compatible or NAT64 address.
 fn embedded_v4(segments: &[u16; 8]) -> Option<Ipv4Addr> {
     let mapped = segments[..5] == [0, 0, 0, 0, 0] && segments[5] == 0xffff;
-    let compatible =
-        segments[..6] == [0, 0, 0, 0, 0, 0] && (segments[6] != 0 || segments[7] > 1);
-    let nat64 =
-        segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0];
+    let compatible = segments[..6] == [0, 0, 0, 0, 0, 0] && (segments[6] != 0 || segments[7] > 1);
+    let nat64 = segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0];
     if !(mapped || compatible || nat64) {
         return None;
     }
@@ -328,7 +326,10 @@ fn parse_page(html: &str, page_url: &str) -> PageMeta {
                 "og:description" | "twitter:description" | "description" => {
                     fill(&mut meta.description, &content);
                 }
-                "og:image" | "og:image:url" | "og:image:secure_url" | "twitter:image"
+                "og:image"
+                | "og:image:url"
+                | "og:image:secure_url"
+                | "twitter:image"
                 | "twitter:image:src"
                     if meta.image.is_empty() =>
                 {
@@ -468,10 +469,9 @@ fn decode_entities(value: &str) -> String {
                     .ok()
                     .and_then(char::from_u32)
             }
-            _ if entity.starts_with('#') => entity[1..]
-                .parse::<u32>()
-                .ok()
-                .and_then(char::from_u32),
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
             _ => None,
         };
         match decoded {
@@ -555,4 +555,3 @@ fn compact(value: &str, max_chars: usize) -> String {
     }
     joined.chars().take(max_chars).collect::<String>()
 }
-

@@ -1,9 +1,8 @@
 //! Persistent floating top mini-player bar when audio or video plays in another chat.
 
 use gpui::{
-    Context, InteractiveElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
-    prelude::FluentBuilder as _,
+    Context, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{ActiveTheme as _, Icon, IconName, h_flex};
 use whatfast_i18n as i18n;
@@ -45,8 +44,8 @@ impl Whatfast {
         } else {
             0.0
         };
-        let has_progress = (is_voice && self.voice.duration > 0.0)
-            || (!is_voice && self.video.duration > 0.0);
+        let has_progress =
+            (is_voice && self.voice.duration > 0.0) || (!is_voice && self.video.duration > 0.0);
         let title = self
             .store
             .chats

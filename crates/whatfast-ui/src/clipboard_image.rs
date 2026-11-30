@@ -42,7 +42,12 @@ pub(crate) fn png_from_rgba(picture: &image::RgbaImage) -> Result<Vec<u8>, Strin
     }
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png)
-        .write_image(picture.as_raw(), width, height, image::ExtendedColorType::Rgba8)
+        .write_image(
+            picture.as_raw(),
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )
         .map_err(|error| error.to_string())?;
     Ok(png)
 }
@@ -205,4 +210,3 @@ fn write_png_clipboard(png: &[u8]) -> Result<(), String> {
     }
     Err("Install wl-copy (Wayland) or xclip (X11) to copy images to the clipboard".to_string())
 }
-

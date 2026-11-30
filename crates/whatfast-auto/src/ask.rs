@@ -56,4 +56,3 @@ pub fn ask(agent: &str, prompt: &str, timeout: Duration) -> Result<Answer, RunEr
 
 /// The deadline of a question typed by a person, who is waiting for it.
 pub const QUESTION_TIMEOUT: Duration = Duration::from_secs(90);
-

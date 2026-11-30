@@ -194,4 +194,3 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 fn weekday_of(days: i64) -> i64 {
     (days + 4).rem_euclid(7)
 }
-

@@ -10,7 +10,10 @@ use whatfast_i18n as i18n;
 use crate::app::Whatfast;
 
 impl Whatfast {
-    pub(crate) fn render_shortcuts_help_modal(&self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+    pub(crate) fn render_shortcuts_help_modal(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl gpui::IntoElement {
         let theme = cx.theme();
         let scale = self.ui_scale;
 
@@ -41,7 +44,10 @@ impl Whatfast {
             (
                 "Views & Tools",
                 &[
-                    ("Ctrl+Shift+S / N / A / H", "States / Channels / Agents / Archived"),
+                    (
+                        "Ctrl+Shift+S / N / A / H",
+                        "States / Channels / Agents / Archived",
+                    ),
                     ("Ctrl+Shift+Q", "Quick Ask AI"),
                     ("Ctrl+,", "Settings"),
                     ("Ctrl+L", "Lock app"),

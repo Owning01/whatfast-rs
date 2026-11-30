@@ -411,8 +411,11 @@ fn run_recorder(
                 let path = note_path();
                 match encode_voice_note(&samples, open.sample_rate, open.channels, &path) {
                     Ok(duration) => {
-                        let _ = events
-                            .send_blocking(RecorderEvent::Finished { path, duration, generation });
+                        let _ = events.send_blocking(RecorderEvent::Finished {
+                            path,
+                            duration,
+                            generation,
+                        });
                     }
                     Err(error) => {
                         eprintln!("recording: {error:#}");
@@ -530,4 +533,3 @@ fn at_opus_rate(samples: &[f32], sample_rate: u32, channels: usize) -> Vec<f32> 
     }
     output
 }
-

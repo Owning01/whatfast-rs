@@ -211,4 +211,3 @@ fn limit_chars(text: &str, limit: usize) -> usize {
         .map(|(offset, _)| offset)
         .unwrap_or(text.len())
 }
-

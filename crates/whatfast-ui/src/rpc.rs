@@ -1088,12 +1088,13 @@ impl RpcClient {
         match envelope.body {
             Some(envelope::Body::Response(response)) => {
                 self.tracker.complete(request_id);
-                self.pending
-                    .remove(&request_id)
-                    .map_or(RpcIncoming::Ignore, |(pending, sent_at)| {
+                self.pending.remove(&request_id).map_or(
+                    RpcIncoming::Ignore,
+                    |(pending, sent_at)| {
                         crate::dev_stats::record_rpc_rtt_ms(sent_at.elapsed().as_millis() as u64);
                         RpcIncoming::Response { pending, response }
-                    })
+                    },
+                )
             }
             Some(envelope::Body::Event(event)) if request_id == 0 => RpcIncoming::Event(event),
             _ => RpcIncoming::Invalid,
@@ -1203,7 +1204,6 @@ mod backend_job {
         }
         assigned
     }
-
 }
 
 /// Spawn the Go sidecar and hand the process over to the transport.
@@ -1264,4 +1264,3 @@ fn backend_executable() -> Result<PathBuf> {
     };
     Ok(current.parent().unwrap_or(Path::new(".")).join(name))
 }
-

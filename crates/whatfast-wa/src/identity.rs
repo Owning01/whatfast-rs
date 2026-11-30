@@ -213,4 +213,3 @@ fn query_pair(conn: &Connection, lid_digits: &str) -> Option<String> {
     )
     .ok()
 }
-

@@ -576,7 +576,10 @@ async fn route(
     {
         let debug = format!("{request:?}");
         let name = debug.split('(').next().unwrap_or("a request");
-        tracing::warn!("{name} held the loop for {} ms", started.elapsed().as_millis());
+        tracing::warn!(
+            "{name} held the loop for {} ms",
+            started.elapsed().as_millis()
+        );
     }
     match outcome {
         Outcome::Respond(mut response) => {

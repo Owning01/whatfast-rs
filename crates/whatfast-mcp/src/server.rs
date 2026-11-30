@@ -161,4 +161,3 @@ fn write_message(out: &mut impl Write, message: &Value) {
     }
     let _ = out.flush();
 }
-

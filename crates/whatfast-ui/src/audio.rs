@@ -108,7 +108,9 @@ enum Command {
     ///
     /// The sound is not rebuilt: the source of the player reads the new
     /// value on its next window, so the voice never jumps back.
-    Speed { speed: f32 },
+    Speed {
+        speed: f32,
+    },
     Stop,
 }
 
@@ -525,9 +527,7 @@ impl WsolaSource {
             return None;
         }
         let ideal = self.ideal.max(0.0).round() as usize;
-        let highest = ideal
-            .saturating_add(self.search)
-            .min(frames - self.window);
+        let highest = ideal.saturating_add(self.search).min(frames - self.window);
         if ideal > highest {
             return None;
         }
@@ -555,7 +555,11 @@ impl WsolaSource {
     /// Mixes the next window and leaves one hop of sound ready.
     fn produce(&mut self) {
         let channels = usize::from(self.channels.get());
-        let start = if self.finished { None } else { self.next_start() };
+        let start = if self.finished {
+            None
+        } else {
+            self.next_start()
+        };
         match start {
             Some(start) => {
                 for index in 0..self.window {
@@ -563,8 +567,7 @@ impl WsolaSource {
                     let source = (start + index) * channels;
                     let gain = self.hann[index];
                     for channel in 0..channels {
-                        self.accumulator[target + channel] +=
-                            self.samples[source + channel] * gain;
+                        self.accumulator[target + channel] += self.samples[source + channel] * gain;
                     }
                 }
                 // The head of the window is what the device hears now.
@@ -572,8 +575,7 @@ impl WsolaSource {
                 self.ready.copy_from_slice(&self.accumulator[..hop]);
                 // The tail of the window is the sound that the next one has
                 // to continue: it stays at the front of the accumulator.
-                self.accumulator
-                    .copy_within(hop..self.window * channels, 0);
+                self.accumulator.copy_within(hop..self.window * channels, 0);
                 self.accumulator[(self.window - self.hop) * channels..].fill(0.0);
                 self.ready_index = 0;
                 self.previous = Some(start);
@@ -914,7 +916,8 @@ impl crate::app::Whatfast {
             let speed = self.voice.speed;
             self.voice.start(key, path, seconds, speed);
             let session = self.voice.session;
-            self.voice_audio.play(Path::new(path), seconds, speed, session);
+            self.voice_audio
+                .play(Path::new(path), seconds, speed, session);
             self.start_voice_tick(window, cx);
             cx.notify();
             return;
@@ -1054,4 +1057,3 @@ impl crate::app::Whatfast {
         .detach();
     }
 }
-

@@ -47,76 +47,35 @@ impl Capture {
         if channels == 0 || device_rate == 0 {
             anyhow::bail!("the microphone has no channels");
         }
-        let (frames_tx, frames_rx) =
-            async_channel::bounded::<[i16; FRAME_SAMPLES]>(QUEUE_FRAMES);
+        let (frames_tx, frames_rx) = async_channel::bounded::<[i16; FRAME_SAMPLES]>(QUEUE_FRAMES);
         let oldest = frames_rx.clone();
         let config: StreamConfig = supported.into();
         let format = supported.sample_format();
         let stream = match format {
-            SampleFormat::F32 => capture_build::<f32>(
-                &device,
-                config,
-                device_rate,
-                channels,
-                frames_tx,
-                oldest,
-            ),
-            SampleFormat::F64 => capture_build::<f64>(
-                &device,
-                config,
-                device_rate,
-                channels,
-                frames_tx,
-                oldest,
-            ),
-            SampleFormat::I16 => capture_build::<i16>(
-                &device,
-                config,
-                device_rate,
-                channels,
-                frames_tx,
-                oldest,
-            ),
-            SampleFormat::U16 => capture_build::<u16>(
-                &device,
-                config,
-                device_rate,
-                channels,
-                frames_tx,
-                oldest,
-            ),
-            SampleFormat::I32 => capture_build::<i32>(
-                &device,
-                config,
-                device_rate,
-                channels,
-                frames_tx,
-                oldest,
-            ),
-            SampleFormat::U32 => capture_build::<u32>(
-                &device,
-                config,
-                device_rate,
-                channels,
-                frames_tx,
-                oldest,
-            ),
-            SampleFormat::I8 => capture_build::<i8>(
-                &device,
-                config,
-                device_rate,
-                channels,
-                frames_tx,
-                oldest,
-            ),
-            SampleFormat::U8 => capture_build::<u8>(
-                &device,
-                config,
-                device_rate,
-                channels,
-                frames_tx,
-                oldest,
-            ),
+            SampleFormat::F32 => {
+                capture_build::<f32>(&device, config, device_rate, channels, frames_tx, oldest)
+            }
+            SampleFormat::F64 => {
+                capture_build::<f64>(&device, config, device_rate, channels, frames_tx, oldest)
+            }
+            SampleFormat::I16 => {
+                capture_build::<i16>(&device, config, device_rate, channels, frames_tx, oldest)
+            }
+            SampleFormat::U16 => {
+                capture_build::<u16>(&device, config, device_rate, channels, frames_tx, oldest)
+            }
+            SampleFormat::I32 => {
+                capture_build::<i32>(&device, config, device_rate, channels, frames_tx, oldest)
+            }
+            SampleFormat::U32 => {
+                capture_build::<u32>(&device, config, device_rate, channels, frames_tx, oldest)
+            }
+            SampleFormat::I8 => {
+                capture_build::<i8>(&device, config, device_rate, channels, frames_tx, oldest)
+            }
+            SampleFormat::U8 => {
+                capture_build::<u8>(&device, config, device_rate, channels, frames_tx, oldest)
+            }
             other => {
                 anyhow::bail!("the microphone samples in a format that is not supported: {other:?}")
             }
@@ -229,8 +188,8 @@ struct Filters {
 impl Filters {
     fn new(rate: u32) -> Self {
         let rate_f = f64::from(rate);
-        let highpass = (rate > 200)
-            .then(|| Biquad::highpass(80.0, rate_f, std::f64::consts::FRAC_1_SQRT_2));
+        let highpass =
+            (rate > 200).then(|| Biquad::highpass(80.0, rate_f, std::f64::consts::FRAC_1_SQRT_2));
         // The corner is below Nyquist of the engine and below 42 % of the
         // device rate, whichever is tighter. A tone that would fold over the
         // voice is gone before the linear interpolation drops samples.
@@ -506,4 +465,3 @@ impl Playback {
         self.sink.clear();
     }
 }
-

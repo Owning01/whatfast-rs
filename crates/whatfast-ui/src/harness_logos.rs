@@ -83,4 +83,3 @@ impl IconNamed for HarnessLogo {
         SharedString::new_static(self.path_data())
     }
 }
-

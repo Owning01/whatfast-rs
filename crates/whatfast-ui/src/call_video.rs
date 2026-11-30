@@ -13,9 +13,9 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
 
 /// The width of every call frame.
 pub(crate) const WIDTH: u32 = 640;
@@ -163,11 +163,7 @@ fn no_window(command: &mut Command) {
 /// medio segundo acumularía decenas de megabytes de BGRA y mostraría el
 /// pasado. El productor conserva un clon del receptor solo para descartar la
 /// cabeza de la cola.
-fn push_latest<T>(
-    tx: &async_channel::Sender<T>,
-    drop: &async_channel::Receiver<T>,
-    mut value: T,
-) {
+fn push_latest<T>(tx: &async_channel::Sender<T>, drop: &async_channel::Receiver<T>, mut value: T) {
     loop {
         match tx.try_send(value) {
             Ok(()) => return,
@@ -277,7 +273,8 @@ impl Camera {
     /// `x11grab` / Wayland PipeWire on Linux).
     #[allow(dead_code)]
     pub(crate) fn open_screen_share() -> anyhow::Result<Self> {
-        let ffmpeg = ffmpeg().ok_or_else(|| anyhow::anyhow!("ffmpeg is required for screen share"))?;
+        let ffmpeg =
+            ffmpeg().ok_or_else(|| anyhow::anyhow!("ffmpeg is required for screen share"))?;
         let (frames_tx, frames_rx) = async_channel::bounded(8);
         let drop_frames = frames_rx.clone();
         let process: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
@@ -306,10 +303,7 @@ impl Camera {
                     let _ = child.kill();
                     let _ = child.wait();
                 }
-                state.store(
-                    if pumped { ENDED } else { FAILED },
-                    Ordering::SeqCst,
-                );
+                state.store(if pumped { ENDED } else { FAILED }, Ordering::SeqCst);
                 let _ = stopped;
             });
         }
@@ -341,8 +335,17 @@ fn spawn_screen_encoder(ffmpeg: &Path) -> std::io::Result<Child> {
     command
         .args(["-vf", filter.as_str()])
         .args([
-            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-            "-pix_fmt", "yuv420p", "-f", "h264", "pipe:1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "h264",
+            "pipe:1",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -383,9 +386,21 @@ fn spawn_encoder(ffmpeg: &Path, device: &str) -> std::io::Result<Child> {
     command
         .args(["-vf", filter.as_str()])
         .args([
-            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
         ])
-        .args(["-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p"])
+        .args([
+            "-profile:v",
+            "baseline",
+            "-level",
+            "3.1",
+            "-pix_fmt",
+            "yuv420p",
+        ])
         .args(["-g", "15", "-keyint_min", "15", "-sc_threshold", "0"])
         .args(["-b:v", "800k", "-maxrate", "800k", "-bufsize", "800k"])
         .args(["-x264-params", "aud=1:repeat-headers=1"])
@@ -571,4 +586,3 @@ impl CallVideo {
         *self = Self::default();
     }
 }
-

@@ -330,7 +330,9 @@ fn version_parts(text: &str) -> Option<Vec<u64>> {
     if text.is_empty() || text.contains('-') {
         return None;
     }
-    text.split('.').map(|part| part.parse::<u64>().ok()).collect()
+    text.split('.')
+        .map(|part| part.parse::<u64>().ok())
+        .collect()
 }
 
 /// Reads one manifest and checks the fields the download needs.
@@ -479,7 +481,8 @@ fn partial_path(destination: &Path) -> PathBuf {
 }
 
 fn prepare_copy(source: &Path, destination: &Path) -> Result<(), String> {
-    fs::copy(source, destination).map_err(|error| format!("copying {}: {error}", source.display()))?;
+    fs::copy(source, destination)
+        .map_err(|error| format!("copying {}: {error}", source.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -527,4 +530,3 @@ fn hex(bytes: &[u8]) -> String {
     }
     text
 }
-

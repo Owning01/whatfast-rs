@@ -69,4 +69,3 @@ pub fn revoke(agent: &str) -> io::Result<()> {
         Err(error) => Err(error),
     }
 }
-

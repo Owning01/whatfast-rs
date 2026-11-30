@@ -173,9 +173,7 @@ pub(crate) fn render_diagram(diagram: &Diagram, style: &DocumentStyle, _index: u
                             .enumerate()
                             .map(|(arrow_index, arrow)| render_arrow(arrow, style, arrow_index)),
                     )
-                    .children(
-                        layout.boxes.iter().map(|node| render_box(node, style)),
-                    ),
+                    .children(layout.boxes.iter().map(|node| render_box(node, style))),
             ),
         );
     if layout.truncated {
@@ -221,16 +219,12 @@ fn render_box(node: &LaidBox, style: &DocumentStyle) -> Div {
         card = card.font_weight(FontWeight::SEMIBOLD);
     }
     if !node.lines.is_empty() {
-        card = card.child(
-            v_flex()
-                .w_full()
-                .children(node.lines.iter().map(|line| {
-                    div()
-                        .text_size(px(DIAGRAM_ATTRIBUTE_SIZE * scale))
-                        .text_color(style.muted)
-                        .child(line.clone())
-                })),
-        );
+        card = card.child(v_flex().w_full().children(node.lines.iter().map(|line| {
+            div()
+                .text_size(px(DIAGRAM_ATTRIBUTE_SIZE * scale))
+                .text_color(style.muted)
+                .child(line.clone())
+        })));
     }
     card
 }
@@ -403,9 +397,9 @@ fn block_height(
             .text_system()
             .shape_text(shared, size, &[run], Some(width), None)
             .map(|lines| {
-                lines
-                    .iter()
-                    .fold(px(0.), |height, line| height + line.size(line_height).height)
+                lines.iter().fold(px(0.), |height, line| {
+                    height + line.size(line_height).height
+                })
             })
             .unwrap_or(line_height)
     };

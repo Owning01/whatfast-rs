@@ -221,11 +221,7 @@ impl PendingFiles {
     }
 
     /// Adds one file, after checking that the backend can read it.
-    pub(crate) fn stage(
-        &mut self,
-        path: PathBuf,
-        kind: AttachmentKind,
-    ) -> Result<(), String> {
+    pub(crate) fn stage(&mut self, path: PathBuf, kind: AttachmentKind) -> Result<(), String> {
         if self.files.len() >= MAX_PENDING_FILES {
             return Err(i18n::t_args(
                 "You can send up to {n} files at once",
@@ -587,10 +583,7 @@ impl Whatfast {
                                             .child(name),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted_foreground)
-                                            .child(size),
+                                        div().text_xs().text_color(muted_foreground).child(size),
                                     ),
                             )
                             // La cruz que saca el archivo del mensaje.
@@ -749,4 +742,3 @@ impl Whatfast {
             )
     }
 }
-

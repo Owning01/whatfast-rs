@@ -46,9 +46,7 @@ static BYTES: OnceLock<Cow<'static, [u8]>> = OnceLock::new();
 
 /// The bytes of the emoji font of the process.
 pub(crate) fn bytes() -> &'static [u8] {
-    BYTES
-        .get_or_init(|| load().bytes)
-        .as_ref()
+    BYTES.get_or_init(|| load().bytes).as_ref()
 }
 
 /// The family that the fallbacks of the window have to name.
@@ -104,7 +102,9 @@ fn the_font_of_the_user() -> Option<EmojiFont> {
         .map(PathBuf::from)
         .filter(|path| path.is_file())
         .or_else(|| {
-            let path = whatfast_model::paths::data_dir().join("fonts").join("emoji.ttf");
+            let path = whatfast_model::paths::data_dir()
+                .join("fonts")
+                .join("emoji.ttf");
             path.is_file().then_some(path)
         })?;
     let bytes = std::fs::read(&path).ok()?;
@@ -127,7 +127,8 @@ fn family_name(bytes: &[u8]) -> Option<String> {
         if bytes.get(record..record + 4)? != b"name" {
             continue;
         }
-        let start = u32::from_be_bytes(bytes.get(record + 8..record + 12)?.try_into().ok()?) as usize;
+        let start =
+            u32::from_be_bytes(bytes.get(record + 8..record + 12)?.try_into().ok()?) as usize;
         let count = u16::from_be_bytes(bytes.get(start + 2..start + 4)?.try_into().ok()?) as usize;
         let storage =
             start + u16::from_be_bytes(bytes.get(start + 4..start + 6)?.try_into().ok()?) as usize;
@@ -139,8 +140,10 @@ fn family_name(bytes: &[u8]) -> Option<String> {
             if id != 1 {
                 continue;
             }
-            let length = u16::from_be_bytes(bytes.get(entry + 8..entry + 10)?.try_into().ok()?) as usize;
-            let offset = u16::from_be_bytes(bytes.get(entry + 10..entry + 12)?.try_into().ok()?) as usize;
+            let length =
+                u16::from_be_bytes(bytes.get(entry + 8..entry + 10)?.try_into().ok()?) as usize;
+            let offset =
+                u16::from_be_bytes(bytes.get(entry + 10..entry + 12)?.try_into().ok()?) as usize;
             let text = bytes.get(storage + offset..storage + offset + length)?;
             let name = if platform == 3 || platform == 0 {
                 let units: Vec<u16> = text
@@ -324,4 +327,3 @@ fn the_system_has_the_font(cx: &gpui::App) -> bool {
         .count()
         >= 2
 }
-

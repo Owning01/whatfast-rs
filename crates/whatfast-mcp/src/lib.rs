@@ -168,4 +168,3 @@ pub fn default_backend(_agent: &str) -> Option<PathBuf> {
         .join(name);
     candidate.exists().then_some(candidate)
 }
-

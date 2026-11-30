@@ -22,13 +22,13 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use whatfast_i18n as i18n;
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::AnimationExt as _;
-use gpui::{Animation, 
-    AppContext as _, Bounds, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _,
-    KeyDownEvent, ObjectFit, ParentElement as _, PathBuilder, PathPromptOptions, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Window, canvas,
-    div, img, point, px, quad, rgba,
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    Animation, AppContext as _, Bounds, Context, ElementId, Entity, FontWeight, Hsla,
+    InteractiveElement as _, KeyDownEvent, ObjectFit, ParentElement as _, PathBuilder,
+    PathPromptOptions, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, Window, canvas, div, img, point, px, quad, rgba,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
@@ -281,9 +281,9 @@ impl StatusStripState {
 
     /// Total milliseconds elapsed on the current status at `now`.
     pub(crate) fn total_elapsed_ms(&self, now: Instant) -> u64 {
-        let running = self
-            .started_at
-            .map_or(0, |started| now.saturating_duration_since(started).as_millis() as u64);
+        let running = self.started_at.map_or(0, |started| {
+            now.saturating_duration_since(started).as_millis() as u64
+        });
         self.elapsed_ms.saturating_add(running).min(STATUS_STEP_MS)
     }
 
@@ -540,9 +540,11 @@ pub(crate) fn add_status_message(groups: &mut Vec<StatusGroup>, message: Message
         .find(|group| group.sender_id == message.sender_id)
     {
         group.messages.push(message);
-        group
-            .messages
-            .sort_by(|a, b| a.timestamp_ms.cmp(&b.timestamp_ms).then_with(|| a.id.cmp(&b.id)));
+        group.messages.sort_by(|a, b| {
+            a.timestamp_ms
+                .cmp(&b.timestamp_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         return;
     }
     groups.insert(
@@ -953,112 +955,115 @@ impl StatusStrip {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.list_scroll)
-            .child(
-                {
-                    let own_index = groups.iter().position(|g| {
-                        g.sender_id == "me@s.whatsapp.net"
-                            || g.messages.iter().any(|m| m.from_me)
-                    });
-                    let own_status_id = own_index.and_then(|idx| {
-                        groups.get(idx).and_then(|g| g.messages.last().map(|m| m.id.clone()))
-                    });
-                    // Con un estado propio el subtitulo muestra su hora, como
-                    // en la lista: la invitacion a anadir uno solo va vacia.
-                    let own_status_time = own_index.and_then(|idx| {
-                        groups
-                            .get(idx)
-                            .and_then(|g| g.messages.last())
-                            .map(|m| status_time(m.timestamp_ms, now_ms()))
-                    });
-                    let state_for_view = state.clone();
+            .child({
+                let own_index = groups.iter().position(|g| {
+                    g.sender_id == "me@s.whatsapp.net" || g.messages.iter().any(|m| m.from_me)
+                });
+                let own_status_id = own_index.and_then(|idx| {
+                    groups
+                        .get(idx)
+                        .and_then(|g| g.messages.last().map(|m| m.id.clone()))
+                });
+                // Con un estado propio el subtitulo muestra su hora, como
+                // en la lista: la invitacion a anadir uno solo va vacia.
+                let own_status_time = own_index.and_then(|idx| {
+                    groups
+                        .get(idx)
+                        .and_then(|g| g.messages.last())
+                        .map(|m| status_time(m.timestamp_ms, now_ms()))
+                });
+                let state_for_view = state.clone();
 
-                    v_flex()
-                        .id("status-my-status")
-                        .w_full()
-                        .gap(px(4.))
-                        .px(px(16. * scale))
-                        .py(px(12. * scale))
-                        .hover(move |style| style.bg(hover))
-                        .child(
-                            h_flex()
-                                .gap(px(12. * scale))
-                                .items_center()
-                                .child(self.render_own_ring(scale, cx))
-                                .child(
-                                    v_flex()
-                                        .id("status-own-text")
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(2.))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |_app, _, window, cx| {
-                                            choose_photo_status(window, cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(i18n::t("My status")),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child(if let Some(time) = own_status_time {
-                                                    time
-                                                } else {
-                                                    i18n::t("Click to add a status update")
-                                                        .to_string()
-                                                }),
-                                        ),
-                                )
-                                .when_some(own_index, |row, own_idx| {
-                                    let state_v = state_for_view.clone();
-                                    let msg_id_opt = own_status_id.clone();
-                                    row.child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .id("status-my-view-btn")
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .bg(cx.theme().secondary)
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.opacity(0.85))
-                                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                                        open_viewer(app, &state_v, own_idx, "me@s.whatsapp.net", None, cx);
-                                                    }))
-                                                    .child(i18n::t("View status")),
-                                            )
-                                            .when_some(msg_id_opt, |row, msg_id| {
-                                                row.child(
-                                                    div()
-                                                        .id("status-my-delete-btn")
-                                                        .p_1()
-                                                        .rounded_md()
-                                                        .cursor_pointer()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .hover(|s| s.text_color(cx.theme().danger))
-                                                        .on_click(cx.listener(move |app, _, _, cx| {
-                                                            app.confirm_delete_status = Some(msg_id.clone());
-                                                            cx.notify();
-                                                        }))
-                                                        .child(
-                                                            Icon::new(WhatfastIcon::Trash)
-                                                                .with_size(px(16.))
-                                                        ),
-                                                )
-                                            })
+                v_flex()
+                    .id("status-my-status")
+                    .w_full()
+                    .gap(px(4.))
+                    .px(px(16. * scale))
+                    .py(px(12. * scale))
+                    .hover(move |style| style.bg(hover))
+                    .child(
+                        h_flex()
+                            .gap(px(12. * scale))
+                            .items_center()
+                            .child(self.render_own_ring(scale, cx))
+                            .child(
+                                v_flex()
+                                    .id("status-own-text")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |_app, _, window, cx| {
+                                        choose_photo_status(window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(i18n::t("My status")),
                                     )
-                                }),
-                        )
-                },
-            );
+                                    .child(div().text_xs().text_color(muted).child(
+                                        if let Some(time) = own_status_time {
+                                            time
+                                        } else {
+                                            i18n::t("Click to add a status update").to_string()
+                                        },
+                                    )),
+                            )
+                            .when_some(own_index, |row, own_idx| {
+                                let state_v = state_for_view.clone();
+                                let msg_id_opt = own_status_id.clone();
+                                row.child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .id("status-my-view-btn")
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_md()
+                                                .bg(cx.theme().secondary)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .cursor_pointer()
+                                                .hover(|s| s.opacity(0.85))
+                                                .on_click(cx.listener(move |app, _, _, cx| {
+                                                    open_viewer(
+                                                        app,
+                                                        &state_v,
+                                                        own_idx,
+                                                        "me@s.whatsapp.net",
+                                                        None,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(i18n::t("View status")),
+                                        )
+                                        .when_some(msg_id_opt, |row, msg_id| {
+                                            row.child(
+                                                div()
+                                                    .id("status-my-delete-btn")
+                                                    .p_1()
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .hover(|s| s.text_color(cx.theme().danger))
+                                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                                        app.confirm_delete_status =
+                                                            Some(msg_id.clone());
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        Icon::new(WhatfastIcon::Trash)
+                                                            .with_size(px(16.)),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                            }),
+                    )
+            });
 
         if !groups.is_empty() {
             list = list.child(
@@ -1207,12 +1212,7 @@ impl StatusStrip {
                     .on_click(cx.listener(move |app, _, _, cx| {
                         open_viewer(app, &state, group_index, &sender, None, cx);
                     }))
-                    .child(avatar_element(
-                        &label,
-                        &avatar_path,
-                        px(34. * scale),
-                        cx,
-                    ))
+                    .child(avatar_element(&label, &avatar_path, px(34. * scale), cx))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1282,14 +1282,7 @@ impl StatusStrip {
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
             .on_click(cx.listener(move |app, _, _, cx| {
-                open_viewer(
-                    app,
-                    &state,
-                    group_index,
-                    &sender,
-                    Some(message_index),
-                    cx,
-                );
+                open_viewer(app, &state, group_index, &sender, Some(message_index), cx);
             }));
         let mut painted = false;
         if let Some(Content::Image(image)) = &message.content {
@@ -1313,8 +1306,7 @@ impl StatusStrip {
                     && app.store.media_exists(&image.thumbnail_path)
                 {
                     Some(PathBuf::from(&image.thumbnail_path))
-                } else if !image.local_path.is_empty()
-                    && app.store.media_exists(&image.local_path)
+                } else if !image.local_path.is_empty() && app.store.media_exists(&image.local_path)
                 {
                     Some(PathBuf::from(&image.local_path))
                 } else {
@@ -1470,7 +1462,8 @@ impl StatusStrip {
                     if !app.settings.muted_status_senders.contains(&sender_mute) {
                         app.settings.muted_status_senders.push(sender_mute.clone());
                         app.save_settings();
-                        app.store.toast_info = Some(i18n::t("Status updates muted for contact").into());
+                        app.store.toast_info =
+                            Some(i18n::t("Status updates muted for contact").into());
                         cx.notify();
                     }
                     cx.stop_propagation();
@@ -1522,8 +1515,7 @@ impl StatusStrip {
             .on_click(cx.listener(move |app, _, window, cx| {
                 let groups = app.store.statuses();
                 if let Some(own_index) = groups.iter().position(|g| {
-                    g.sender_id == "me@s.whatsapp.net"
-                        || g.messages.iter().any(|m| m.from_me)
+                    g.sender_id == "me@s.whatsapp.net" || g.messages.iter().any(|m| m.from_me)
                 }) {
                     open_viewer(app, &state, own_index, "me@s.whatsapp.net", None, cx);
                 } else {
@@ -1601,7 +1593,9 @@ impl StatusStrip {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
-                        paint_status_ring(bounds, size, thickness, &segments, accent, muted, scale, window);
+                        paint_status_ring(
+                            bounds, size, thickness, &segments, accent, muted, scale, window,
+                        );
                     },
                 )
                 .absolute()
@@ -1719,8 +1713,7 @@ impl StatusStrip {
             return None;
         };
         let message = group.messages.get(viewer.message_index);
-        let is_own = group.sender_id == "me@s.whatsapp.net"
-            || message.is_some_and(|m| m.from_me);
+        let is_own = group.sender_id == "me@s.whatsapp.net" || message.is_some_and(|m| m.from_me);
 
         let background = message
             .and_then(|message| self.state.borrow().colors.get(&message.id).cloned())
@@ -1754,53 +1747,52 @@ impl StatusStrip {
             (effective_paused, frac, remaining, st.progress_anim_epoch)
         };
 
-        let progress =
-            h_flex()
-                .w_full()
-                .max_w(px(520. * scale))
-                .gap(px(4. * scale))
-                .children(group.messages.iter().enumerate().map(|(index, _)| {
-                    let track = div()
-                        .flex_1()
-                        .h(px(PROGRESS_HEIGHT * scale))
-                        .rounded_sm()
-                        .overflow_hidden()
-                        .bg(rgba(0xffffff44));
-                    if index < viewer.message_index {
-                        track.child(div().size_full().rounded_sm().bg(rgba(0xffffffdd)))
-                    } else if index == viewer.message_index {
-                        if is_video {
-                            track.child(div().size_full().rounded_sm().bg(rgba(0xffffffff)))
-                        } else if effective_paused {
-                            track.child(
-                                div()
-                                    .h_full()
-                                    .rounded_sm()
-                                    .bg(rgba(0xffffffff))
-                                    .w(gpui::relative(start_fraction)),
-                            )
-                        } else {
-                            track.child(
-                                div()
-                                    .id(ElementId::named_usize("status-progress-active", anim_epoch))
-                                    .h_full()
-                                    .rounded_sm()
-                                    .bg(rgba(0xffffffff))
-                                    .with_animation(
-                                        ElementId::named_usize("status-progress-anim", anim_epoch),
-                                        Animation::new(Duration::from_millis(remaining_ms)),
-                                        move |bar, t| {
-                                            let frac = (start_fraction + (1.0 - start_fraction) * t)
-                                                .clamp(0.0, 1.0);
-                                            bar.w(gpui::relative(frac))
-                                        },
-                                    ),
-                            )
-                        }
+        let progress = h_flex()
+            .w_full()
+            .max_w(px(520. * scale))
+            .gap(px(4. * scale))
+            .children(group.messages.iter().enumerate().map(|(index, _)| {
+                let track = div()
+                    .flex_1()
+                    .h(px(PROGRESS_HEIGHT * scale))
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .bg(rgba(0xffffff44));
+                if index < viewer.message_index {
+                    track.child(div().size_full().rounded_sm().bg(rgba(0xffffffdd)))
+                } else if index == viewer.message_index {
+                    if is_video {
+                        track.child(div().size_full().rounded_sm().bg(rgba(0xffffffff)))
+                    } else if effective_paused {
+                        track.child(
+                            div()
+                                .h_full()
+                                .rounded_sm()
+                                .bg(rgba(0xffffffff))
+                                .w(gpui::relative(start_fraction)),
+                        )
                     } else {
-                        track
+                        track.child(
+                            div()
+                                .id(ElementId::named_usize("status-progress-active", anim_epoch))
+                                .h_full()
+                                .rounded_sm()
+                                .bg(rgba(0xffffffff))
+                                .with_animation(
+                                    ElementId::named_usize("status-progress-anim", anim_epoch),
+                                    Animation::new(Duration::from_millis(remaining_ms)),
+                                    move |bar, t| {
+                                        let frac = (start_fraction + (1.0 - start_fraction) * t)
+                                            .clamp(0.0, 1.0);
+                                        bar.w(gpui::relative(frac))
+                                    },
+                                ),
+                        )
                     }
-                }));
+                } else {
+                    track
+                }
+            }));
 
         let sender = sender_label(group);
         let avatar_path = sender_avatar(app, group);
@@ -1847,14 +1839,11 @@ impl StatusStrip {
                             .gap(px(8. * scale))
                             .items_center()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(0xffffffaa))
-                                    .child(
-                                        message
-                                            .map(|message| status_hour(message.timestamp_ms))
-                                            .unwrap_or_default(),
-                                    ),
+                                div().text_xs().text_color(rgba(0xffffffaa)).child(
+                                    message
+                                        .map(|message| status_hour(message.timestamp_ms))
+                                        .unwrap_or_default(),
+                                ),
                             )
                             .when(effective_paused && !is_video, |row| {
                                 row.child(
@@ -1946,9 +1935,10 @@ impl StatusStrip {
             .p(px(16. * scale))
             .relative()
             .when(!is_video, |el| {
-                el.cursor_pointer().on_click(cx.listener(move |app, _, _, cx| {
-                    toggle_viewer_pause(app, &state_content, cx);
-                }))
+                el.cursor_pointer()
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        toggle_viewer_pause(app, &state_content, cx);
+                    }))
             })
             .with_animation(anim_id, anim, move |div, progress| {
                 let t = 1.0 - (1.0 - progress) * (1.0 - progress);
@@ -1979,17 +1969,22 @@ impl StatusStrip {
                     .py(px(12. * scale))
                     .child(div().w_full().flex().justify_center().child(progress))
                     .child({
-                        let meta_anim_id = ElementId::named_usize("status-meta-slide", transition_id);
+                        let meta_anim_id =
+                            ElementId::named_usize("status-meta-slide", transition_id);
                         let meta_anim = Animation::new(Duration::from_millis(280));
-                        meta.relative().with_animation(meta_anim_id, meta_anim, move |div, progress| {
-                            let t = 1.0 - (1.0 - progress) * (1.0 - progress);
-                            let offset = if transition_forward {
-                                (1.0 - t) * 35.0
-                            } else {
-                                (1.0 - t) * -35.0
-                            };
-                            div.left(px(offset)).opacity(0.4 + 0.6 * t)
-                        })
+                        meta.relative().with_animation(
+                            meta_anim_id,
+                            meta_anim,
+                            move |div, progress| {
+                                let t = 1.0 - (1.0 - progress) * (1.0 - progress);
+                                let offset = if transition_forward {
+                                    (1.0 - t) * 35.0
+                                } else {
+                                    (1.0 - t) * -35.0
+                                };
+                                div.left(px(offset)).opacity(0.4 + 0.6 * t)
+                            },
+                        )
                     }),
             )
             .child(content);
@@ -2024,18 +2019,16 @@ impl StatusStrip {
                     .id("status-reply-container")
                     .flex_1()
                     .min_w_0()
-                    .capture_key_down(cx.listener(
-                        |app, event: &KeyDownEvent, window, cx| {
-                            if event.keystroke.key == "escape" {
-                                app.stop_video();
-                                app.status_strip.close_viewer(cx);
-                                app.composer
-                                    .update(cx, |input, cx| input.set_value("", window, cx));
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        },
-                    ))
+                    .capture_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            app.stop_video();
+                            app.status_strip.close_viewer(cx);
+                            app.composer
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener({
                         let state = state.clone();
                         move |_app, _, _, cx| {
@@ -2084,7 +2077,8 @@ impl StatusStrip {
                 state_mut.elapsed_ms = 0;
                 state_mut.started_at = None;
                 drop(state_mut);
-                app.composer.update(cx, |input, cx| input.set_value("", window, cx));
+                app.composer
+                    .update(cx, |input, cx| input.set_value("", window, cx));
                 cx.notify();
             }))
     }
@@ -2162,7 +2156,8 @@ impl StatusStrip {
             })
             .ok();
         })
-        .detach();    }
+        .detach();
+    }
 }
 
 /// The drawing inside one of the round buttons of the panel.
@@ -2341,7 +2336,11 @@ fn paint_status_ring(
 
     // Cuando hay un solo estado, el anillo es continuo (sin cortes).
     if segments.len() == 1 {
-        let color = if segments[0] == StatusSegment::Seen { muted } else { accent };
+        let color = if segments[0] == StatusSegment::Seen {
+            muted
+        } else {
+            accent
+        };
         let mut builder = PathBuilder::stroke(px(thickness));
         builder.move_to(point_on_circle(&center, radius, 0.));
         builder.arc_to(
@@ -2383,19 +2382,17 @@ fn paint_status_ring(
     let mut current_angle = gap_deg * 0.5;
 
     for segment in segments {
-        let color = if *segment == StatusSegment::Seen { muted } else { accent };
+        let color = if *segment == StatusSegment::Seen {
+            muted
+        } else {
+            accent
+        };
         let from = point_on_circle(&center, radius, current_angle);
         let to = point_on_circle(&center, radius, current_angle + arc_deg);
         let mut builder = PathBuilder::stroke(px(thickness));
         builder.move_to(from);
         let large_arc = arc_deg > 180.0;
-        builder.arc_to(
-            point(px(radius), px(radius)),
-            px(0.),
-            large_arc,
-            true,
-            to,
-        );
+        builder.arc_to(point(px(radius), px(radius)), px(0.), large_arc, true, to);
         if let Ok(path) = builder.build() {
             window.paint_path(path, color);
         }
@@ -2430,10 +2427,7 @@ fn publish_text_status(
 ///
 /// port: `publishPhotoStatus` of the origin. The photo stays in the memory
 /// of the client: the linked device has no RPC for a status of the user.
-pub(crate) fn choose_photo_status(
-    window: &mut Window,
-    cx: &mut Context<Whatfast>,
-) {
+pub(crate) fn choose_photo_status(window: &mut Window, cx: &mut Context<Whatfast>) {
     let selected = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
@@ -2690,7 +2684,9 @@ pub(crate) fn status_avatar(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
-                    paint_status_ring(bounds, size, thickness, &segments, accent, muted, ratio, window);
+                    paint_status_ring(
+                        bounds, size, thickness, &segments, accent, muted, ratio, window,
+                    );
                 },
             )
             .absolute()
@@ -2746,9 +2742,7 @@ pub(crate) fn reply_to_the_open_status(
     };
     // Un estado local no existe en el servidor: citarlo haría fallar el
     // envío. Se manda como texto normal a la conversación elegida.
-    if author.is_empty()
-        || author == "me@s.whatsapp.net"
-        || status_id.starts_with("local-status-")
+    if author.is_empty() || author == "me@s.whatsapp.net" || status_id.starts_with("local-status-")
     {
         app.send_text(window, cx);
         return true;
@@ -2813,8 +2807,12 @@ fn preload_viewer_media(app: &mut Whatfast, state: &Rc<RefCell<StatusStripState>
     let viewer = state.borrow().viewer;
     let Some(viewer) = viewer else { return };
     let groups = app.store.statuses();
-    let Some(group) = groups.get(viewer.group_index) else { return };
-    let Some(message) = group.messages.get(viewer.message_index) else { return };
+    let Some(group) = groups.get(viewer.group_index) else {
+        return;
+    };
+    let Some(message) = group.messages.get(viewer.message_index) else {
+        return;
+    };
     match &message.content {
         Some(Content::Image(image)) => {
             if image.local_path.is_empty() || !app.store.media_exists(&image.local_path) {
@@ -3028,7 +3026,8 @@ fn spawn_advance(
                 if effective_paused {
                     if let Some(started) = inner.started_at.take() {
                         let delta = now.saturating_duration_since(started).as_millis() as u64;
-                        inner.elapsed_ms = inner.elapsed_ms.saturating_add(delta).min(STATUS_STEP_MS);
+                        inner.elapsed_ms =
+                            inner.elapsed_ms.saturating_add(delta).min(STATUS_STEP_MS);
                         cx.notify();
                     }
                     return true;
@@ -3198,12 +3197,9 @@ fn render_message(
         return container;
     }
     if let Some(Content::Image(image)) = &message.content {
-        let path = if !image.local_path.is_empty()
-            && app.store.media_exists(&image.local_path)
-        {
+        let path = if !image.local_path.is_empty() && app.store.media_exists(&image.local_path) {
             Some(image.local_path.clone())
-        } else if !image.thumbnail_path.is_empty()
-            && app.store.media_exists(&image.thumbnail_path)
+        } else if !image.thumbnail_path.is_empty() && app.store.media_exists(&image.thumbnail_path)
         {
             Some(image.thumbnail_path.clone())
         } else {
@@ -3389,4 +3385,3 @@ fn render_message(
                 .child(text.to_string()),
         )
 }
-

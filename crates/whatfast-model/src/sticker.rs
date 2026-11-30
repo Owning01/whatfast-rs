@@ -134,4 +134,3 @@ fn webp_is_animated(data: &[u8]) -> bool {
     }
     false
 }
-

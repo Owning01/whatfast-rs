@@ -145,9 +145,9 @@ fn message_menu_icon(action: MessageAction) -> Icon {
         MessageAction::Pin | MessageAction::Unpin => Icon::new(WhatfastIcon::Pin),
         MessageAction::Star | MessageAction::Unstar => Icon::new(IconName::Star),
         MessageAction::SelectMessages => Icon::new(IconName::Check),
-        MessageAction::Download
-        | MessageAction::SaveAs
-        | MessageAction::DownloadGroup => Icon::new(WhatfastIcon::Download),
+        MessageAction::Download | MessageAction::SaveAs | MessageAction::DownloadGroup => {
+            Icon::new(WhatfastIcon::Download)
+        }
     }
 }
 
@@ -348,7 +348,9 @@ impl MessageMenu {
             return;
         }
         let len = items.len();
-        let start = self.highlighted.unwrap_or(if forward { len - 1 } else { 0 });
+        let start = self
+            .highlighted
+            .unwrap_or(if forward { len - 1 } else { 0 });
         for offset in 1..=len {
             let idx = if forward {
                 (start + offset) % len
@@ -427,7 +429,11 @@ impl MessageMenu {
         let has_divider = items.iter().any(|item| item.danger);
         // Each item: font size 13px + py(6px * 2) = ~28px per item
         let item_height = 28.0 * self.scale;
-        let divider_height = if has_divider { (1.0 + MENU_DIVIDER_MARGIN * 2.0) * self.scale } else { 0.0 };
+        let divider_height = if has_divider {
+            (1.0 + MENU_DIVIDER_MARGIN * 2.0) * self.scale
+        } else {
+            0.0
+        };
         let padding_height = (MENU_PADDING * 2.0 + 2.0) * self.scale;
         px(count * item_height + divider_height + padding_height)
     }
@@ -1089,11 +1095,7 @@ impl ForwardPicker {
                     .bg(theme.background)
                     .shadow_lg()
                     .gap_2()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .child(title),
-                    )
+                    .child(div().font_weight(FontWeight::BOLD).child(title))
                     .child(
                         div()
                             .mt(px(FORWARD_SEARCH_MARGIN_TOP))
@@ -1942,15 +1944,16 @@ impl AttachmentBar {
         // selection of the window text starts a selection drag on every
         // press that a component does not claim, and the click of a raw div
         // never arrives (the rail buttons live the same story).
-        let mut bar = h_flex().items_center().gap_2().capture_key_down(cx.listener(
-            |this, event: &KeyDownEvent, _, cx| {
+        let mut bar = h_flex()
+            .items_center()
+            .gap_2()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && this.open {
                     this.set_open(false);
                     cx.stop_propagation();
                     cx.notify();
                 }
-            },
-        ));
+            }));
 
         if self.open {
             // The backdrop closes the popover on a click outside it. The
@@ -2031,7 +2034,11 @@ impl AttachmentBar {
             // The things the app can do that are not files: the picture of
             // the device, the poll and the stickers.
             for (label, icon, action) in [
-                ("Photo or video", WhatfastIcon::Image, AttachmentAction::Photo),
+                (
+                    "Photo or video",
+                    WhatfastIcon::Image,
+                    AttachmentAction::Photo,
+                ),
                 ("Poll", WhatfastIcon::Poll, AttachmentAction::Poll),
                 ("Sticker", WhatfastIcon::Sticker, AttachmentAction::Sticker),
                 (
@@ -2088,4 +2095,3 @@ impl Render for AttachmentBar {
 // ---------------------------------------------------------------------------
 // The tests
 // ---------------------------------------------------------------------------
-

@@ -766,4 +766,3 @@ impl AssetSource for WhatfastAssets {
         self.inner.list(path)
     }
 }
-

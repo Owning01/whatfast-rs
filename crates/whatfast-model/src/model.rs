@@ -777,7 +777,8 @@ impl Store {
         }
     }
 
-    pub fn participant_avatar_path(&self, participant_id: &str) -> Option<&str> {        self.participant_avatar_paths
+    pub fn participant_avatar_path(&self, participant_id: &str) -> Option<&str> {
+        self.participant_avatar_paths
             .get(participant_id)
             .map(String::as_str)
             .filter(|path| !path.is_empty())
@@ -1037,7 +1038,11 @@ impl Store {
 
     /// Keeps the statuses of the profile and the conversation that carries
     /// them.
-    pub fn set_statuses(&mut self, chat_id: String, mut groups: Vec<whatfast_protocol::StatusGroup>) {
+    pub fn set_statuses(
+        &mut self,
+        chat_id: String,
+        mut groups: Vec<whatfast_protocol::StatusGroup>,
+    ) {
         // Los estados que publica este dispositivo (texto y foto) no viajan al
         // backend: viven solo en memoria. Un snapshot del backend no los debe
         // borrar, o el estado que el usuario acaba de subir desaparece de la
@@ -1083,9 +1088,11 @@ impl Store {
             !had_messages || !group.messages.is_empty()
         });
         for group in &mut groups {
-            group
-                .messages
-                .sort_by(|a, b| a.timestamp_ms.cmp(&b.timestamp_ms).then_with(|| a.id.cmp(&b.id)));
+            group.messages.sort_by(|a, b| {
+                a.timestamp_ms
+                    .cmp(&b.timestamp_ms)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
         }
         for group in &groups {
             for message in &group.messages {
@@ -1223,7 +1230,8 @@ impl Store {
         else {
             return updated;
         };
-        let Some(whatfast_protocol::message::Content::Image(image)) = message.content.as_mut() else {
+        let Some(whatfast_protocol::message::Content::Image(image)) = message.content.as_mut()
+        else {
             return updated;
         };
         image.audio_local_path = path;
@@ -1799,4 +1807,3 @@ fn estimated_image_height(image: &whatfast_protocol::ImageContent) -> f32 {
     let scale = (max_edge / source_width).min(max_edge / source_height);
     source_height * scale
 }
-

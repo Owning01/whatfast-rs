@@ -69,4 +69,3 @@ pub fn load_favorites() -> HashSet<String> {
 pub fn save_favorites(favorites: &HashSet<String>) -> std::io::Result<()> {
     save_to(&favorites_path(), favorites)
 }
-

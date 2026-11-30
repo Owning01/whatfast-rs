@@ -122,9 +122,7 @@ fn pack_i18n_key(value: &str) -> Option<&'static str> {
         "From your chats" | "all" => Some("From your chats"),
         "Favorites" | "Favorite" | "Favourites" | "Favourite" | "Favoritos" | "FA"
         | "favorites" => Some("Favorites"),
-        "Recent" | "Recents" | "Recently used" | "Recientes" | "RE" | "recent" => {
-            Some("Recent")
-        }
+        "Recent" | "Recents" | "Recently used" | "Recientes" | "RE" | "recent" => Some("Recent"),
         "Frequent" | "Frequently used" | "Frecuentes" | "FR" | "frequent" => Some("Frequent"),
         _ => None,
     }
@@ -566,8 +564,8 @@ impl StickerTray {
         let entity_id = cx.entity_id();
         cx.defer(move |app| {
             let created = app.with_window(entity_id, |window, cx| {
-                let input =
-                    cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(SEARCH_PLACEHOLDER)));
+                let input = cx
+                    .new(|cx| InputState::new(window, cx).placeholder(i18n::t(SEARCH_PLACEHOLDER)));
                 // Los cambios del campo son los de la busqueda.
                 weak.update(cx, |_this, cx| {
                     let subscription = cx.observe(&input, {
@@ -599,4 +597,3 @@ impl StickerTray {
         });
     }
 }
-

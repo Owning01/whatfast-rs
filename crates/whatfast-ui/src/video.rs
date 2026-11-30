@@ -557,6 +557,8 @@ fn play_session(
 /// 85 ms, asi que la cola cubre varios segundos de video sin crecer.
 const AUDIO_QUEUE: usize = 64;
 
+#[cfg(not(windows))]
+use unix_ffmpeg::AudioReader;
 /// El sonido del video que `rodio` va sacando de la cola.
 ///
 /// El decodificador es el de Media Foundation, el mismo del cuadro: `rodio`
@@ -568,8 +570,6 @@ const AUDIO_QUEUE: usize = 64;
 /// aca solo se entrega a la salida del sistema.
 #[cfg(windows)]
 use windows_mf::AudioReader;
-#[cfg(not(windows))]
-use unix_ffmpeg::AudioReader;
 
 struct VideoAudio {
     chunks: async_channel::Receiver<Vec<f32>>,
@@ -961,7 +961,9 @@ mod unix_ffmpeg {
             let mut child = Command::new(&ffmpeg)
                 .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
                 .arg(path)
-                .args(["-vf", &scale, "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"])
+                .args([
+                    "-vf", &scale, "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1",
+                ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -1041,16 +1043,7 @@ mod unix_ffmpeg {
             let mut child = Command::new(ffmpeg)
                 .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
                 .arg(path)
-                .args([
-                    "-vn",
-                    "-ac",
-                    "2",
-                    "-ar",
-                    "48000",
-                    "-f",
-                    "f32le",
-                    "pipe:1",
-                ])
+                .args(["-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -1423,8 +1416,10 @@ mod windows_mf {
 
         pub(super) fn duration_seconds(&self) -> Option<f32> {
             let prop = unsafe {
-                self.reader
-                    .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+                self.reader.GetPresentationAttribute(
+                    MF_SOURCE_READER_MEDIASOURCE.0 as u32,
+                    &MF_PD_DURATION,
+                )
             }
             .ok()?;
             let duration_100ns = unsafe {
@@ -1697,4 +1692,3 @@ pub(crate) fn trim_video(
     }
     Ok(())
 }
-

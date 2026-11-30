@@ -756,4 +756,3 @@ pub fn remove_yaml(text: &str, key: &str, name: &str) -> String {
 fn escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
-

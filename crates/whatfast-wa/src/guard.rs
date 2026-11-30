@@ -470,4 +470,3 @@ pub fn hello_agent(envelope: &whatfast_protocol::Envelope) -> Option<(String, St
         _ => None,
     }
 }
-

@@ -21,9 +21,8 @@ use std::time::{Duration, Instant};
 use async_channel::{Receiver, Sender, bounded, unbounded};
 use tokio::io::AsyncWriteExt as _;
 use whatfast_protocol::{
-    Envelope, HelloRequest, ReconnectRequest, RpcError, RpcRequest, ShutdownRequest,
-    backend_event, envelope, local, rpc_request, rpc_response::Result as RpcResult,
-    transport::PROTOCOL_VERSION,
+    Envelope, HelloRequest, ReconnectRequest, RpcError, RpcRequest, ShutdownRequest, backend_event,
+    envelope, local, rpc_request, rpc_response::Result as RpcResult, transport::PROTOCOL_VERSION,
 };
 
 use crate::IDLE_EXIT;
@@ -368,10 +367,9 @@ impl Client {
                 }
                 Ok(())
             }
-            Ok(RpcResult::Error(RpcError { code, message, .. })) => Err(Error::Remote {
-                code,
-                message,
-            }),
+            Ok(RpcResult::Error(RpcError { code, message, .. })) => {
+                Err(Error::Remote { code, message })
+            }
             Ok(_) => Err(Error::Protocol(
                 "the reconnect answered with another result".into(),
             )),

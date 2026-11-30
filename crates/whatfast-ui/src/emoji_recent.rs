@@ -94,4 +94,3 @@ fn save(list: &[String]) {
 
 // The tests do not read or write the profile of the user who runs them: each
 // one points the module at a throwaway file.
-

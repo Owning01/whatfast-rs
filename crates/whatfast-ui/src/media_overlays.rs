@@ -179,7 +179,15 @@ fn draw_shape(image: &mut RgbaImage, shape: &ShapeOverlay, scale: f64) {
     let border = (SHAPE_BORDER as f64 / scale).max(1.0);
     match shape.kind {
         ShapeKind::Rectangle => {
-            stroke_rect(image, shape.x, shape.y, shape.width, shape.height, border, shape.color);
+            stroke_rect(
+                image,
+                shape.x,
+                shape.y,
+                shape.width,
+                shape.height,
+                border,
+                shape.color,
+            );
         }
         ShapeKind::Circle => {
             stroke_ellipse(
@@ -260,7 +268,13 @@ fn stroke_ellipse(
             let distance = dx.hypot(dy);
             let ring = (distance - 1.0).abs() * radius_x.min(radius_y);
             if ring <= half {
-                blend(image, pixel_x as i64, pixel_y as i64, color, color[3] as f32 / 255.0);
+                blend(
+                    image,
+                    pixel_x as i64,
+                    pixel_y as i64,
+                    color,
+                    color[3] as f32 / 255.0,
+                );
             }
         }
     }
@@ -343,10 +357,7 @@ fn draw_emoji(
     let mut left = overlay.x - size / 2.0;
     let top = overlay.y - size / 2.0;
     for emoji in emojis_in(&overlay.emoji) {
-        let Some(character) = emoji
-            .chars()
-            .find(|character| *character != '\u{fe0f}')
-        else {
+        let Some(character) = emoji.chars().find(|character| *character != '\u{fe0f}') else {
             continue;
         };
         let Some(glyph) = face.glyph_index(character) else {
@@ -407,4 +418,3 @@ fn blend(image: &mut RgbaImage, x: i64, y: i64, color: [u8; 4], alpha: f32) {
     }
     pixel[3] = 255;
 }
-

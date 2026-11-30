@@ -478,4 +478,3 @@ impl Render for NavRail {
 pub(crate) fn column_width(scale: f32) -> Pixels {
     px(RAIL_WIDTH * normalized_ui_scale(scale))
 }
-

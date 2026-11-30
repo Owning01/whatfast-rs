@@ -136,9 +136,8 @@ impl GifTray {
         let search_entity = {
             let mut st = self.state.borrow_mut();
             if st.search_input.is_none() {
-                let input = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder(i18n::t("Search GIFs"))
-                });
+                let input =
+                    cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("Search GIFs")));
                 let state_ref = self.state.clone();
                 let tray = self.clone();
                 let sub = cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
@@ -263,49 +262,49 @@ impl GifTray {
                                 .child(i18n::t("No GIFs found")),
                         )
                     })
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(items.into_iter().enumerate().map(|(idx, item)| {
-                                let gif_id = item.id.clone();
-                                let media_url = item.media_url.clone();
-                                let local = item.local_path.clone();
-                                let label = if item.title.is_empty() {
-                                    "GIF".to_string()
-                                } else {
-                                    item.title.clone()
-                                };
-                                div()
-                                    .id(("gif-cell", idx))
-                                    .w(px(104. * scale))
-                                    .h(px(88. * scale))
-                                    .rounded_md()
-                                    .overflow_hidden()
-                                    .bg(secondary)
-                                    .cursor_pointer()
-                                    .hover(|s| s.opacity(0.85))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send_gif_item(gif_id.clone(), media_url.clone(), local.clone(), cx);
-                                    }))
-                                    .map(|cell| {
-                                        if let Some(path) = item.local_path {
-                                            cell.child(
-                                                img(path)
-                                                    .size_full()
-                                                    .object_fit(ObjectFit::Cover),
-                                            )
-                                        } else {
-                                            cell.flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child(label)
-                                        }
-                                    })
-                            })),
-                    ),
+                    .child(h_flex().flex_wrap().gap_2().children(
+                        items.into_iter().enumerate().map(|(idx, item)| {
+                            let gif_id = item.id.clone();
+                            let media_url = item.media_url.clone();
+                            let local = item.local_path.clone();
+                            let label = if item.title.is_empty() {
+                                "GIF".to_string()
+                            } else {
+                                item.title.clone()
+                            };
+                            div()
+                                .id(("gif-cell", idx))
+                                .w(px(104. * scale))
+                                .h(px(88. * scale))
+                                .rounded_md()
+                                .overflow_hidden()
+                                .bg(secondary)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.send_gif_item(
+                                        gif_id.clone(),
+                                        media_url.clone(),
+                                        local.clone(),
+                                        cx,
+                                    );
+                                }))
+                                .map(|cell| {
+                                    if let Some(path) = item.local_path {
+                                        cell.child(
+                                            img(path).size_full().object_fit(ObjectFit::Cover),
+                                        )
+                                    } else {
+                                        cell.flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(label)
+                                    }
+                                })
+                        }),
+                    )),
             )
             .child(app.render_panel_tabs(cx))
     }
@@ -347,9 +346,7 @@ fn prune_gif_cache() {
         .collect();
     files.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     for (index, (modified, path)) in files.into_iter().enumerate() {
-        let too_old = now
-            .duration_since(modified)
-            .is_ok_and(|age| age > max_age);
+        let too_old = now.duration_since(modified).is_ok_and(|age| age > max_age);
         if index >= 64 || too_old {
             let _ = std::fs::remove_file(path);
         }
@@ -491,7 +488,9 @@ impl Whatfast {
         cx.spawn(async move |view, cx| {
             let path = cx
                 .background_executor()
-                .spawn(async move { download_sendable_gif(&id, &media_url, local_preview.as_deref()) })
+                .spawn(
+                    async move { download_sendable_gif(&id, &media_url, local_preview.as_deref()) },
+                )
                 .await;
             let _ = view.update(cx, |this, cx| {
                 match path {
@@ -554,4 +553,3 @@ fn download_sendable_gif(
 
     Err("Could not download GIF".to_string())
 }
-

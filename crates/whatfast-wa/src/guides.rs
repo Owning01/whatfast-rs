@@ -103,4 +103,3 @@ fn answer(result: rpc_response::Result) -> RpcResponse {
         result: Some(result),
     }
 }
-

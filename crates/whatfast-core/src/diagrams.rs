@@ -286,7 +286,9 @@ fn read_flow_statement(chart: &mut FlowChart, statement: &str) {
 
 /// Splits a line into the statements it carries: Mermaid ends one with `;`.
 fn split_statements(line: &str) -> impl Iterator<Item = &str> {
-    line.split(';').map(str::trim).filter(|part| !part.is_empty())
+    line.split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
 }
 
 /// The identifier of a node, and its box.
@@ -456,7 +458,12 @@ fn parse_sequence<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Sequence> 
 /// Adds a column when the diagram does not have it yet.
 fn push_participant(sequence: &mut Sequence, name: &str) {
     let name = name.trim();
-    if name.is_empty() || sequence.participants.iter().any(|participant| participant == name) {
+    if name.is_empty()
+        || sequence
+            .participants
+            .iter()
+            .any(|participant| participant == name)
+    {
         return;
     }
     sequence.participants.push(name.to_string());
@@ -521,7 +528,9 @@ fn parse_entities<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Entities> 
         let Some((left, right)) = line.split_once("--") else {
             continue;
         };
-        let label = right.split_once(':').map(|(_, label)| label.trim().to_string());
+        let label = right
+            .split_once(':')
+            .map(|(_, label)| label.trim().to_string());
         let Some(label) = label else {
             continue;
         };
@@ -764,7 +773,8 @@ fn layout_flow(chart: &FlowChart) -> Layout {
         .map(|node| {
             let width = label_width(&node.label);
             // A long label wraps at the widest box instead of growing it.
-            let rows = (node.label.chars().count() as f32 * CHAR_WIDTH / (width - BOX_PADDING * 2.))
+            let rows = (node.label.chars().count() as f32 * CHAR_WIDTH
+                / (width - BOX_PADDING * 2.))
                 .ceil()
                 .max(1.);
             (width, rows * LINE_HEIGHT + BOX_PADDING * 2.)
@@ -773,10 +783,7 @@ fn layout_flow(chart: &FlowChart) -> Layout {
     let layer_extent: Vec<f32> = members
         .iter()
         .map(|indices| {
-            indices
-                .iter()
-                .map(|index| sizes[*index].0)
-                .sum::<f32>()
+            indices.iter().map(|index| sizes[*index].0).sum::<f32>()
                 + NODE_GAP * (indices.len().saturating_sub(1)) as f32
         })
         .collect();
@@ -856,17 +863,32 @@ fn layout_flow(chart: &FlowChart) -> Layout {
             vec![
                 LaidSegment {
                     from: Point { x: right, y: top },
-                    to: Point { x: right + 18., y: top },
+                    to: Point {
+                        x: right + 18.,
+                        y: top,
+                    },
                     dashed: edge.dashed,
                 },
                 LaidSegment {
-                    from: Point { x: right + 18., y: top },
-                    to: Point { x: right + 18., y: top + 22. },
+                    from: Point {
+                        x: right + 18.,
+                        y: top,
+                    },
+                    to: Point {
+                        x: right + 18.,
+                        y: top + 22.,
+                    },
                     dashed: edge.dashed,
                 },
                 LaidSegment {
-                    from: Point { x: right + 18., y: top + 22. },
-                    to: Point { x: right, y: top + 22. },
+                    from: Point {
+                        x: right + 18.,
+                        y: top + 22.,
+                    },
+                    to: Point {
+                        x: right,
+                        y: top + 22.,
+                    },
                     dashed: edge.dashed,
                 },
             ]
@@ -961,16 +983,28 @@ fn cross_segments(start: Point, end: Point, horizontal: bool, dashed: bool) -> V
         vec![
             LaidSegment {
                 from: start,
-                to: Point { x: middle, y: start.y },
+                to: Point {
+                    x: middle,
+                    y: start.y,
+                },
                 dashed,
             },
             LaidSegment {
-                from: Point { x: middle, y: start.y },
-                to: Point { x: middle, y: end.y },
+                from: Point {
+                    x: middle,
+                    y: start.y,
+                },
+                to: Point {
+                    x: middle,
+                    y: end.y,
+                },
                 dashed,
             },
             LaidSegment {
-                from: Point { x: middle, y: end.y },
+                from: Point {
+                    x: middle,
+                    y: end.y,
+                },
                 to: end,
                 dashed,
             },
@@ -980,16 +1014,28 @@ fn cross_segments(start: Point, end: Point, horizontal: bool, dashed: bool) -> V
         vec![
             LaidSegment {
                 from: start,
-                to: Point { x: start.x, y: middle },
+                to: Point {
+                    x: start.x,
+                    y: middle,
+                },
                 dashed,
             },
             LaidSegment {
-                from: Point { x: start.x, y: middle },
-                to: Point { x: end.x, y: middle },
+                from: Point {
+                    x: start.x,
+                    y: middle,
+                },
+                to: Point {
+                    x: end.x,
+                    y: middle,
+                },
                 dashed,
             },
             LaidSegment {
-                from: Point { x: end.x, y: middle },
+                from: Point {
+                    x: end.x,
+                    y: middle,
+                },
                 to: end,
                 dashed,
             },
@@ -1062,10 +1108,7 @@ fn layout_sequence(sequence: &Sequence) -> Layout {
             vec![
                 LaidSegment {
                     from: Point { x: from, y },
-                    to: Point {
-                        x: from + 26.,
-                        y,
-                    },
+                    to: Point { x: from + 26., y },
                     dashed: message.dashed,
                 },
                 LaidSegment {
@@ -1168,10 +1211,7 @@ fn layout_entities(entities: &Entities) -> Layout {
     let mut arrows = Vec::new();
     let mut texts = Vec::new();
     for relation in &entities.relations {
-        let (Some(from), Some(to)) = (
-            boxes.get(relation.from),
-            boxes.get(relation.to),
-        ) else {
+        let (Some(from), Some(to)) = (boxes.get(relation.from), boxes.get(relation.to)) else {
             continue;
         };
         let start = Point {
@@ -1216,4 +1256,3 @@ fn layout_entities(entities: &Entities) -> Layout {
         truncated: false,
     }
 }
-

@@ -324,7 +324,9 @@ impl Settings {
             self.bubble_radius = -1.0;
         }
         if self.bubble_radius >= 0.0 {
-            self.bubble_radius = self.bubble_radius.clamp(MIN_BUBBLE_RADIUS, MAX_BUBBLE_RADIUS);
+            self.bubble_radius = self
+                .bubble_radius
+                .clamp(MIN_BUBBLE_RADIUS, MAX_BUBBLE_RADIUS);
         }
         if !self.bubble_width.is_finite() {
             self.bubble_width = -1.0;
@@ -490,4 +492,3 @@ pub fn save_ui_scale(scale: f32) -> std::io::Result<()> {
     settings.normalize();
     save_to(&settings_path(), &settings)
 }
-

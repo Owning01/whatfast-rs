@@ -96,4 +96,3 @@ pub fn filtered(category: EmojiCategory, query: &str) -> Vec<&'static Emoji> {
     }
     result
 }
-

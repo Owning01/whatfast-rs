@@ -483,4 +483,3 @@ fn render_participant(
         .ok();
     })
 }
-

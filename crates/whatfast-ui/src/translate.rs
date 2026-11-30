@@ -24,8 +24,16 @@ pub(crate) fn cached(message_id: &str, target_lang: &str) -> Option<String> {
 }
 
 /// Translates `text` into `target_lang` (e.g. `"es"`, `"en"`) synchronously on a worker thread.
-pub(crate) fn translate_sync(message_id: &str, text: &str, target_lang: &str) -> Result<String, String> {
-    let lang = if target_lang.is_empty() { "en" } else { target_lang };
+pub(crate) fn translate_sync(
+    message_id: &str,
+    text: &str,
+    target_lang: &str,
+) -> Result<String, String> {
+    let lang = if target_lang.is_empty() {
+        "en"
+    } else {
+        target_lang
+    };
     if let Some(hit) = cached(message_id, lang) {
         return Ok(hit);
     }
@@ -35,9 +43,7 @@ pub(crate) fn translate_sync(message_id: &str, text: &str, target_lang: &str) ->
     }
     let langpair = format!("autodetect|{lang}");
     let encoded_q = crate::helpers::percent_encode(trimmed);
-    let url = format!(
-        "https://api.mymemory.translated.net/get?q={encoded_q}&langpair={langpair}"
-    );
+    let url = format!("https://api.mymemory.translated.net/get?q={encoded_q}&langpair={langpair}");
     let resp = ureq::get(&url)
         .call()
         .map_err(|e| format!("Translation request failed: {e}"))?;

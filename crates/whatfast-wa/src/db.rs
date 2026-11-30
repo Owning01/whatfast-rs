@@ -65,11 +65,15 @@ impl ChatRow {
         if self.address_jid.ends_with("@g.us") {
             return self.name.clone();
         }
-        [self.contact_name.as_str(), self.business_name.as_str(), self.name.as_str()]
-            .into_iter()
-            .find(|candidate| !candidate.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.phone_label())
+        [
+            self.contact_name.as_str(),
+            self.business_name.as_str(),
+            self.name.as_str(),
+        ]
+        .into_iter()
+        .find(|candidate| !candidate.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| self.phone_label())
     }
 
     /// The number of the conversation, with the plus and the groups of its
@@ -489,10 +493,7 @@ CREATE TABLE IF NOT EXISTS outbox(
 fn open_readers(path: &Path, count: usize) -> rusqlite::Result<Vec<Mutex<Connection>>> {
     let mut connections = Vec::with_capacity(count);
     for _ in 0..count {
-        let conn = Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         // The same wait the writer has: a checkpoint of the WAL can hold a
         // read for a moment.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -561,7 +562,10 @@ impl Store {
         // already there are indexed once; from then on the triggers keep it.
         if version < 4 {
             let tx = conn.unchecked_transaction()?;
-            tx.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", [])?;
+            tx.execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')",
+                [],
+            )?;
             tx.execute("UPDATE schema_version SET version=4", [])?;
             tx.commit()?;
         }
@@ -828,22 +832,22 @@ impl Store {
         message: &MessageRow,
         timestamp: i64,
     ) -> rusqlite::Result<bool> {
-            if let Some(old) = conn
-                .query_row(
-                    &format!("{MESSAGE_SELECT} WHERE m.chat_jid=?1 AND m.id=?2"),
-                    params![message.chat_jid, message.id],
-                    message_from_row,
-                )
-                .optional()?
-            {
-                let merged = merge_message(&old, message, timestamp);
-                update_message_row(conn, &merged)?;
-                return finish_message_write(conn, &merged, merged.timestamp, false);
-            }
-            // The insert runs through a closure so a foreign-key miss can
-            // adopt the chat and retry once instead of losing the write.
-            let insert = |conn: &Connection| {
-                conn.execute(
+        if let Some(old) = conn
+            .query_row(
+                &format!("{MESSAGE_SELECT} WHERE m.chat_jid=?1 AND m.id=?2"),
+                params![message.chat_jid, message.id],
+                message_from_row,
+            )
+            .optional()?
+        {
+            let merged = merge_message(&old, message, timestamp);
+            update_message_row(conn, &merged)?;
+            return finish_message_write(conn, &merged, merged.timestamp, false);
+        }
+        // The insert runs through a closure so a foreign-key miss can
+        // adopt the chat and retry once instead of losing the write.
+        let insert = |conn: &Connection| {
+            conn.execute(
                 "INSERT OR IGNORE INTO messages(
                    id,chat_jid,transport_jid,sender_jid,text,timestamp,from_me,status,kind,
                    reply_to_id,reply_to_chat_id,edited_at,revoked,forwarding_score,unread,
@@ -883,22 +887,23 @@ impl Store {
                     message.link_preview_width, message.link_preview_height,
                     message.payload
                 ],
-            )};
-            let changed = match insert(conn) {
-                Ok(changed) => changed,
-                // `INSERT OR IGNORE` does not ignore a foreign-key miss: the
-                // error is hard. Adopt the chat and retry once instead of
-                // losing the write; anything else propagates.
-                Err(error) if is_missing_chat(&error) => {
-                    ensure_chat_in(conn, &message.chat_jid, &message.chat_jid)?;
-                    insert(conn)?
-                }
-                Err(error) => return Err(error),
-            };
-            if changed == 0 {
-                return Ok(false);
+            )
+        };
+        let changed = match insert(conn) {
+            Ok(changed) => changed,
+            // `INSERT OR IGNORE` does not ignore a foreign-key miss: the
+            // error is hard. Adopt the chat and retry once instead of
+            // losing the write; anything else propagates.
+            Err(error) if is_missing_chat(&error) => {
+                ensure_chat_in(conn, &message.chat_jid, &message.chat_jid)?;
+                insert(conn)?
             }
-            finish_message_write(conn, message, timestamp, true)
+            Err(error) => return Err(error),
+        };
+        if changed == 0 {
+            return Ok(false);
+        }
+        finish_message_write(conn, message, timestamp, true)
     }
 
     /// Reserva un mensaje saliente y su fila de `outgoing_requests` en una sola
@@ -1429,12 +1434,15 @@ impl Store {
                     if phone_number.is_empty() && jid.ends_with("@s.whatsapp.net") {
                         phone_number = crate::wire::phone_digits(&jid);
                     }
-                    let display_name =
-                        [contact_name.as_str(), business_name.as_str(), push_name.as_str()]
-                            .into_iter()
-                            .find(|name| !name.is_empty())
-                            .unwrap_or("")
-                            .to_owned();
+                    let display_name = [
+                        contact_name.as_str(),
+                        business_name.as_str(),
+                        push_name.as_str(),
+                    ]
+                    .into_iter()
+                    .find(|name| !name.is_empty())
+                    .unwrap_or("")
+                    .to_owned();
                     Ok(ContactRow {
                         jid,
                         chat_id,
@@ -1468,7 +1476,9 @@ impl Store {
         let mut unique: Vec<ContactRow> = Vec::new();
         for (_, contact) in ranked {
             let repeated = unique.iter().any(|existing| {
-                existing.display_name.eq_ignore_ascii_case(&contact.display_name)
+                existing
+                    .display_name
+                    .eq_ignore_ascii_case(&contact.display_name)
                     && (existing.phone_number == contact.phone_number
                         || existing.phone_number.is_empty()
                         || contact.phone_number.is_empty())
@@ -1621,11 +1631,8 @@ impl Store {
             let message = self.message(&hit.chat_jid, &hit.message_id)?;
             if let (Some(chat), Some(message)) = (chat, message) {
                 if let Some(ref from_q) = from_filter {
-                    let hay = format!(
-                        "{} {} {}",
-                        chat.name, message.sender_jid, chat.jid
-                    )
-                    .to_ascii_lowercase();
+                    let hay = format!("{} {} {}", chat.name, message.sender_jid, chat.jid)
+                        .to_ascii_lowercase();
                     if !hay.contains(from_q.as_str()) {
                         continue;
                     }
@@ -3818,7 +3825,9 @@ fn adopt_hd_child_in(
         "video" => {
             parent.media_mime.clone_from(&child.media_mime);
             parent.media_file_name.clone_from(&child.media_file_name);
-            parent.media_direct_path.clone_from(&child.media_direct_path);
+            parent
+                .media_direct_path
+                .clone_from(&child.media_direct_path);
             parent.media_media_key.clone_from(&child.media_media_key);
             parent
                 .media_file_sha256
@@ -3836,7 +3845,9 @@ fn adopt_hd_child_in(
         "image" => {
             parent.image_mime.clone_from(&child.image_mime);
             parent.image_thumbnail.clone_from(&child.image_thumbnail);
-            parent.image_direct_path.clone_from(&child.image_direct_path);
+            parent
+                .image_direct_path
+                .clone_from(&child.image_direct_path);
             parent.image_media_key.clone_from(&child.image_media_key);
             parent
                 .image_file_sha256

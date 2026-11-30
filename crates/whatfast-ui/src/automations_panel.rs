@@ -361,7 +361,10 @@ impl AutomationsPanel {
             PendingRequest::ScheduleRemove { .. } => "The task could not be removed: {error}",
             _ => return false,
         };
-        self.fail(i18n::t_args(key, &[("error", crate::helpers::user_error(message))]));
+        self.fail(i18n::t_args(
+            key,
+            &[("error", crate::helpers::user_error(message))],
+        ));
         true
     }
 
@@ -1084,4 +1087,3 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
 }
-

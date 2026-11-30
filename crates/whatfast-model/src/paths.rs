@@ -95,4 +95,3 @@ pub fn data_dir() -> PathBuf {
         env::temp_dir(),
     )
 }
-

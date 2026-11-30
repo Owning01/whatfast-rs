@@ -46,7 +46,9 @@ impl MediaKind {
             .unwrap_or("")
             .to_ascii_lowercase();
         match extension.as_str() {
-            "jpg" | "jpeg" | "png" | "webp" | "gif" | "heic" | "bmp" | "tif" | "tiff" => Self::Photo,
+            "jpg" | "jpeg" | "png" | "webp" | "gif" | "heic" | "bmp" | "tif" | "tiff" => {
+                Self::Photo
+            }
             "mp4" | "mov" | "m4v" | "webm" | "mkv" | "3gp" | "3gpp" | "avi" => Self::Video,
             "ogg" | "oga" | "opus" | "mp3" | "m4a" | "aac" | "wav" | "flac" | "amr" => Self::Audio,
             "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "csv" | "zip"
@@ -196,10 +198,7 @@ pub fn prune_expired_media(media_dir: &Path, max_age: std::time::Duration) -> (u
         if !metadata.is_file() {
             continue;
         }
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         // Avatars have their own byte-budgeted cache (`prune_avatar_cache`),
         // and favorite stickers (`fav-`) are user-pinned assets.
         if name.starts_with("avatar-") || name.starts_with("fav-") || name.starts_with('.') {
@@ -256,4 +255,3 @@ fn kind_slot(kind: MediaKind) -> usize {
         MediaKind::Other => 5,
     }
 }
-

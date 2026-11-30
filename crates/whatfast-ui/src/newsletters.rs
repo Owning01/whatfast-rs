@@ -479,14 +479,9 @@ impl NewsletterPanel {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .truncate()
-                                            .text_sm()
-                                            .text_color(muted)
-                                            .child(i18n::t_args(
-                                                "{n} followers",
-                                                &[("n", followers)],
-                                            )),
+                                        div().truncate().text_sm().text_color(muted).child(
+                                            i18n::t_args("{n} followers", &[("n", followers)]),
+                                        ),
                                     ),
                             )
                             // El boton verde de seguir, a la derecha de la fila.
@@ -1058,4 +1053,3 @@ fn render_post(post: &Message, scale: f32, cx: &mut Context<Whatfast>) -> gpui::
             .child(message_text(post).to_string()),
     )
 }
-

@@ -227,10 +227,7 @@ pub fn finish(
     {
         return Err(Denied {
             code: "failed_precondition",
-            message: format!(
-                "the draft {} changed while it was finishing",
-                draft.id
-            ),
+            message: format!("the draft {} changed while it was finishing", draft.id),
         });
     }
     let mut draft = draft;

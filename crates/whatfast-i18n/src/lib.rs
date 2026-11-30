@@ -120,4 +120,3 @@ pub fn t_args(key: &'static str, args: &[(&str, &str)]) -> String {
     }
     text
 }
-

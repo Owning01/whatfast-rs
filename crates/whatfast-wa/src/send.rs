@@ -451,7 +451,8 @@ pub async fn send_text(
     // The stanza already left: a bookkeeping failure is not a failed send, and
     // answering an error here made the desktop restore the draft and send the
     // same message twice.
-    if let Err(error) = store.set_message_status(&request.chat_id, &row.id, MessageStatus::Sent as i64)
+    if let Err(error) =
+        store.set_message_status(&request.chat_id, &row.id, MessageStatus::Sent as i64)
     {
         tracing::error!(chat = %request.chat_id, id = %row.id, %error, "the sent status could not be stored");
     }
@@ -798,4 +799,3 @@ pub async fn forward_message(
     store.refresh_chat_pointer(target_chat).map_err(internal)?;
     Ok(row)
 }
-

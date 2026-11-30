@@ -340,4 +340,3 @@ pub fn cached_avatar_path(media_dir: &std::path::Path, jid: &str) -> String {
     best.map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
-

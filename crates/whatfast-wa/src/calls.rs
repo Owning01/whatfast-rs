@@ -545,12 +545,7 @@ impl CallsInner {
             .expect("self ref lock")
             .upgrade()
             .expect("the registry outlives its calls");
-        spawn_call_watcher(
-            registry,
-            handle,
-            events.clone(),
-            call_id.clone(),
-        );
+        spawn_call_watcher(registry, handle, events.clone(), call_id.clone());
         spawn_speaker_drain(out_rx, events.clone(), call_id.clone());
         if let Some((_, peer_rx)) = video_ports {
             spawn_video_drain(peer_rx, events, call_id.clone());
@@ -623,12 +618,7 @@ impl CallsInner {
             .expect("self ref lock")
             .upgrade()
             .expect("the registry outlives its calls");
-        spawn_call_watcher(
-            registry,
-            handle,
-            events.clone(),
-            call_id.to_owned(),
-        );
+        spawn_call_watcher(registry, handle, events.clone(), call_id.to_owned());
         spawn_speaker_drain(out_rx, events.clone(), call_id.to_owned());
         if let Some((_, peer_rx)) = video_ports {
             spawn_video_drain(peer_rx, events, call_id.to_owned());
@@ -722,4 +712,3 @@ impl CallsInner {
         }
     }
 }
-

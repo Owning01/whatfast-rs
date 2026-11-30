@@ -340,7 +340,11 @@ fn push_segment(html: &mut String, segment: &crate::whatsapp_formatting::WhatsAp
 
     let body = match segment {
         WhatsAppInlineSegment::Link { text, href, .. } => {
-            format!("<a href=\"{}\">{}</a>", escape_html(href), escape_html(text))
+            format!(
+                "<a href=\"{}\">{}</a>",
+                escape_html(href),
+                escape_html(text)
+            )
         }
         // A mention is not a link to anywhere: the label is what the person
         // reads, and the window does not open a chat from the bubble.
@@ -586,4 +590,3 @@ fn align_of(cell: &str) -> Align {
         (false, false) => Align::Default,
     }
 }
-

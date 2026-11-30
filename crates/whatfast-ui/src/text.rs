@@ -253,4 +253,3 @@ pub(crate) fn format_typing_label(
         [] => None,
     }
 }
-

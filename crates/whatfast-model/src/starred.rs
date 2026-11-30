@@ -92,4 +92,3 @@ pub fn load_starred() -> HashMap<String, HashSet<String>> {
 pub fn save_starred(starred: &HashMap<String, HashSet<String>>) -> std::io::Result<()> {
     save_to(&starred_path(), starred)
 }
-
