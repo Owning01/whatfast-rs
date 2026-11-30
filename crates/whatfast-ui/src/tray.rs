@@ -661,6 +661,10 @@ pub(crate) fn set_autostart(enabled: bool) {
             }
         }
     }
+    // macOS no arranca la app por este medio: el parametro se consume para que
+    // la firma sea la misma en los tres sistemas.
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = enabled;
 }
 
 /// Updates the taskbar/dock unread badge count where supported.
