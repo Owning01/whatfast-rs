@@ -1227,7 +1227,13 @@ impl Store {
         message_id: &str,
         path: &str,
     ) -> rusqlite::Result<()> {
-        self.set_kind_local_path(chat_jid, message_id, path, "media_local_path", "('sticker')")
+        self.set_kind_local_path(
+            chat_jid,
+            message_id,
+            path,
+            "media_local_path",
+            "('sticker')",
+        )
     }
 
     /// Points one message's image or sticker at the cache file the download
