@@ -87,6 +87,8 @@
         "Historial local en SQLite",
         "Llamadas de voz y videollamadas",
         "Estados, canales, grupos y stickers",
+        "Stickers con sonido que se reproducen al tocarlos",
+        "Archivos arrastrados al chat, con bandeja y texto al pie",
         "Servidor MCP para agentes de IA",
         "Código abierto"
       ],
@@ -173,6 +175,22 @@
           "acceptedAnswer": {
             "@type": "Answer",
             "text": "Sí. Whatfast trae un servidor MCP: un clic lo registra en Claude Code, Codex, OpenCode, Cursor, Claude Desktop, VS Code, Antigravity, Pi o Hermes. De entrada el agente solo lee; para escribir o mandar mensajes hay que darle permiso."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "¿Se escuchan los stickers con sonido?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Sí. Algunos stickers de WhatsApp traen un clip de audio adentro. Whatfast los marca con un altavoz en la esquina y suenan cuando los tocás: la primera vez baja el clip y lo guarda en tu disco, las siguientes suena al instante. Ninguno se reproduce solo."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "¿Puedo arrastrar archivos a la conversación?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Sí. Arrastrá una foto, un video o un documento sobre el chat: queda en la bandeja del pie con nombre y tamaño, podés sumar más y enviar todo junto con el botón Enviar. El texto que escribas va como pie del primer adjunto."
           }
         }
       ]
@@ -1423,6 +1441,7 @@
         <div class="nav-links">
           <a href="#workbench" class="nav-link">Recorrido</a>
           <a href="#caracteristicas" class="nav-link">Ventajas</a>
+          <a href="#novedades" class="nav-link">Novedades</a>
           <a href="#agentes" class="nav-link">Agentes</a>
           <a href="#preguntas" class="nav-link">Preguntas</a>
           <a href="#descargar" class="nav-link">Descargar</a>
@@ -1608,6 +1627,49 @@
     </section>
 
 
+    <!-- Novedades: lo que cambio en esta version, en el orden en que se usa -->
+    <section id="novedades" class="section novedades-section">
+      <div class="container">
+
+        <div class="section-header motion-enter">
+          <h2 class="section-title">Lo último que se sumó a Whatfast</h2>
+          <p class="section-desc">
+            Tres cosas del día a día que ya funcionan en la versión nueva: el sticker que suena, los archivos que se sueltan sobre el chat y los estados con su autor.
+          </p>
+        </div>
+
+        <div class="agents-abilities">
+          <article class="ability-card motion-enter motion-delay-2">
+            <span class="ability-kicker kicker-send">Stickers</span>
+            <h3 class="ability-title">El sticker con sonido se escucha</h3>
+            <p class="ability-text">
+              WhatsApp manda algunos stickers con un clip de audio adentro. Whatfast los marca con un altavoz en la esquina: al tocar el sticker baja el sonido la primera vez y lo reproduce; otro toque lo frena. El clip queda en tu disco, así que la próxima suena sin esperar.
+            </p>
+            <code class="ability-tools">altavoz &#183; reproducción bajo demanda</code>
+          </article>
+
+          <article class="ability-card motion-enter motion-delay-3">
+            <span class="ability-kicker kicker-draft">Adjuntos</span>
+            <h3 class="ability-title">Los archivos esperan en el pie</h3>
+            <p class="ability-text">
+              Arrastrá uno o varios archivos sobre la conversación y quedan en una bandeja arriba del campo, con nombre, tamaño y una cruz para sacarlos. Escribís el texto, tocás Enviar y sale todo junto: el texto va como pie del primer adjunto. Si el envío falla, el archivo vuelve a la bandeja y el texto al campo.
+            </p>
+            <code class="ability-tools">arrastrar &#183; varios archivos &#183; Enviar</code>
+          </article>
+
+          <article class="ability-card motion-enter motion-delay-4">
+            <span class="ability-kicker kicker-read">Estados y grupos</span>
+            <h3 class="ability-title">La galería de estados y la ficha del grupo</h3>
+            <p class="ability-text">
+              La tira de estados abre una galería con la foto completa y el autor de la respuesta citada. En los grupos, tocar a un miembro abre su ficha con el número y las acciones del chat. Los estados arrancan en silencio: el sonido lo ponés vos.
+            </p>
+            <code class="ability-tools">estados &#183; miembros &#183; silencio</code>
+          </article>
+        </div>
+
+      </div>
+    </section>
+
     <!-- Agentes de IA: el servidor MCP que la app registra sola -->
     <section id="agentes" class="section agents-section">
       <div class="container">
@@ -1757,6 +1819,14 @@
           <details class="faq-item">
             <summary>¿Se conecta con agentes de IA?</summary>
             <p>Sí. Whatfast trae un servidor MCP: un clic lo registra en Claude Code, Codex, OpenCode, Cursor, Claude Desktop, VS Code, Antigravity, Pi o Hermes. De entrada el agente solo lee; para escribir o mandar mensajes hay que darle permiso.</p>
+          </details>
+          <details class="faq-item">
+            <summary>¿Se escuchan los stickers con sonido?</summary>
+            <p>Sí. Algunos stickers de WhatsApp traen un clip de audio adentro. Whatfast los marca con un altavoz en la esquina y suenan cuando los tocás: la primera vez baja el clip y lo guarda en tu disco, las siguientes suena al instante. Ninguno se reproduce solo.</p>
+          </details>
+          <details class="faq-item">
+            <summary>¿Puedo arrastrar archivos a la conversación?</summary>
+            <p>Sí. Arrastrá una foto, un video o un documento sobre el chat: queda en la bandeja del pie con nombre y tamaño, podés sumar más y enviar todo junto con el botón Enviar. El texto que escribas va como pie del primer adjunto.</p>
           </details>
         </div>
       </div>
