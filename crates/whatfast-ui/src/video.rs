@@ -938,7 +938,7 @@ mod unix_ffmpeg {
                 return Ok(parsed);
             }
         }
-        Err(i18n::t("Could not read video stream metadata").to_string())
+        Err(whatfast_i18n::t("Could not read video stream metadata").to_string())
     }
 
     pub(super) struct Source {

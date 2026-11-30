@@ -211,8 +211,8 @@ fn write_png_clipboard(png: &[u8]) -> Result<(), String> {
             return Ok(());
         }
     }
-    Err(
-        i18n::t("Install wl-copy (Wayland) or xclip (X11) to copy images to the clipboard")
-            .to_string(),
+    Err(whatfast_i18n::t(
+        "Install wl-copy (Wayland) or xclip (X11) to copy images to the clipboard",
     )
+    .to_string())
 }
