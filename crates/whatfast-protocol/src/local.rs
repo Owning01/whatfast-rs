@@ -34,6 +34,7 @@ pub fn endpoint(data_dir: &Path) -> String {
 ///
 /// The hash is not a security boundary: it exists so two data directories
 /// never collide on one pipe name without carrying the whole path.
+#[cfg(windows)]
 fn fingerprint(data_dir: &Path) -> u64 {
     let text = data_dir.to_string_lossy().to_lowercase();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
