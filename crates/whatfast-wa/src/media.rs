@@ -1963,7 +1963,9 @@ fn set_media_path(
     target: MediaTarget,
 ) -> Result<(), (String, String, bool)> {
     let changed = match target {
-        MediaTarget::StickerSound => store.set_media_local_path(&row.chat_jid, &row.id, path),
+        MediaTarget::StickerSound => {
+            store.set_sticker_sound_local_path(&row.chat_jid, &row.id, path)
+        }
         MediaTarget::Main if row.kind == "image" || row.kind == "sticker" => {
             store.set_image_local_path(&row.chat_jid, &row.id, path)
         }

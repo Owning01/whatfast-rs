@@ -1216,6 +1216,20 @@ impl Store {
         )
     }
 
+    /// Points one sound sticker at the clip the download wrote.
+    ///
+    /// The clip lives in `media_local_path`: the sticker image has its own
+    /// column (`image_local_path`) and the row keeps `kind='sticker'`, so the
+    /// filter of the other kinds never matches it.
+    pub fn set_sticker_sound_local_path(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        path: &str,
+    ) -> rusqlite::Result<()> {
+        self.set_kind_local_path(chat_jid, message_id, path, "media_local_path", "('sticker')")
+    }
+
     /// Points one message's image or sticker at the cache file the download
     /// wrote: the full-resolution entry the image viewer opens.
     pub fn set_image_local_path(
