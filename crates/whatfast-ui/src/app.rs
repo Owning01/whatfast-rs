@@ -73,12 +73,14 @@ use crate::message_actions::{
 use crate::navrail::{LinkState, NavAction, NavRail, SidebarView};
 use crate::newsletters::NewsletterPanel;
 use crate::notifications::{Note, Notifier};
-use crate::sounds::{Builtin as BuiltinSound, Choice as SoundChoice, Incoming as IncomingSound, SoundEvent, Sounds};
 use crate::quick_ask::QuickAsk;
 use crate::recording::{MAX_DURATION_SECONDS, MIN_DURATION_SECONDS, RecorderEvent, VoiceRecorder};
 use crate::rpc::{
     BridgeMessage, OutgoingAttachment, PROTOCOL_VERSION, PendingRequest, REACTION_REPAIR_RETRY,
     RpcClient, RpcIncoming, TIMEOUT_SWEEP_INTERVAL, avatar_retry, reaction_retry,
+};
+use crate::sounds::{
+    Builtin as BuiltinSound, Choice as SoundChoice, Incoming as IncomingSound, SoundEvent, Sounds,
 };
 use crate::statuses::StatusStrip;
 use crate::stickers::StickerTray;
@@ -2104,7 +2106,11 @@ impl Whatfast {
 
     /// Sends a request to the backend, or shows the fatal screen when the
     /// request could not even be queued.
-    pub(crate) fn request(&mut self, request: rpc_request::Request, pending: PendingRequest) -> bool {
+    pub(crate) fn request(
+        &mut self,
+        request: rpc_request::Request,
+        pending: PendingRequest,
+    ) -> bool {
         let sent = self.rpc.send(request, pending);
         let queued = sent.is_ok();
         report_failed_request(&mut self.store, sent);
@@ -2239,10 +2245,7 @@ impl Whatfast {
                     // A row of the tray that timed out is marked failed, and
                     // its text does not come back to the field of the message:
                     // the row of the tray is where the user tries again.
-                    if self
-                        .agents_panel
-                        .fail_send(draft_id, &chat_id, &draft_text)
-                    {
+                    if self.agents_panel.fail_send(draft_id, &chat_id, &draft_text) {
                         self.store.toast_error =
                             Some(i18n::t("Sending timed out. Try again.").into());
                         continue;
@@ -2533,7 +2536,9 @@ impl Whatfast {
             .messages
             .iter()
             .filter(|m| {
-                crate::attachments::bubble_text(m).to_lowercase().contains(&query_lower)
+                crate::attachments::bubble_text(m)
+                    .to_lowercase()
+                    .contains(&query_lower)
             })
             .map(|m| m.id.clone())
             .collect();
@@ -2586,7 +2591,8 @@ impl Whatfast {
         self.chat_search_matches.clear();
         self.chat_search_current = 0;
         self.search_target_message_id = None;
-        self.chat_search_input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.chat_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
     }
 
@@ -2632,7 +2638,8 @@ impl Whatfast {
         }
         if self.store.selected_chat_id.is_some() {
             self.chat_search_open = true;
-            self.chat_search_input.update(cx, |input, cx| input.focus(window, cx));
+            self.chat_search_input
+                .update(cx, |input, cx| input.focus(window, cx));
             cx.notify();
             return;
         }
@@ -2783,8 +2790,7 @@ impl Whatfast {
                 // error para que corra el rollback del pendiente: antes solo
                 // aparecía un toast y el mensaje optimista quedaba pegado en
                 // la pantalla.
-                self.store.toast_error =
-                    Some(i18n::t("Backend returned an empty response").into());
+                self.store.toast_error = Some(i18n::t("Backend returned an empty response").into());
                 rpc_response::Result::Error(whatfast_protocol::RpcError {
                     code: "empty_response".into(),
                     message: "the backend answered without a result".into(),
@@ -3073,12 +3079,14 @@ impl Whatfast {
             {
                 self.sticker_sound_wanted
                     .remove(&(chat_id.clone(), message_id.clone()));
-                self.store.toast_error = Some(if error.retryable {
-                    i18n::t("The sound could not be downloaded. Try again.")
-                } else {
-                    i18n::t("That sticker has no sound")
-                }
-                .into());
+                self.store.toast_error = Some(
+                    if error.retryable {
+                        i18n::t("The sound could not be downloaded. Try again.")
+                    } else {
+                        i18n::t("That sticker has no sound")
+                    }
+                    .into(),
+                );
                 return;
             }
             if let PendingRequest::MarkRead {
@@ -3582,8 +3590,7 @@ impl Whatfast {
                 if let Some(state) = self.chat_info.as_mut()
                     && state.chat_id == chat_id
                 {
-                    state.media_counts =
-                        Some((resp.media_count, resp.doc_count, resp.link_count));
+                    state.media_counts = Some((resp.media_count, resp.doc_count, resp.link_count));
                     if state.media_tab == category {
                         state.media_loading = false;
                         state.media_items = resp.messages;
@@ -3927,8 +3934,7 @@ impl Whatfast {
                 let key = (chat_id.clone(), message_id.clone());
                 if response.local_path.is_empty() {
                     self.sticker_sound_wanted.remove(&key);
-                    self.store.toast_error =
-                        Some(i18n::t("That sticker has no sound").into());
+                    self.store.toast_error = Some(i18n::t("That sticker has no sound").into());
                 } else {
                     self.store.set_message_audio_sticker_path(
                         &chat_id,
@@ -4395,12 +4401,11 @@ impl Whatfast {
         let (stored, fallback) = match event {
             SoundEvent::Received => (&self.settings.sound_received, BuiltinSound::Pop),
             SoundEvent::Sent => (&self.settings.sound_sent, BuiltinSound::Ping),
-            SoundEvent::Notification => {
-                (&self.settings.sound_notification, BuiltinSound::Bell)
-            }
+            SoundEvent::Notification => (&self.settings.sound_notification, BuiltinSound::Bell),
         };
         if self.settings.sounds_enabled {
-            self.sounds.play(&SoundChoice::from_setting(stored, fallback));
+            self.sounds
+                .play(&SoundChoice::from_setting(stored, fallback));
         }
         self.save_settings();
         cx.notify();
@@ -4961,14 +4966,16 @@ impl Whatfast {
                                 .collect::<Vec<_>>();
                             let (wire_text, mentioned_jids) = encode_mentions(&text, &entries);
                             let accepted = self.request(
-                                rpc_request::Request::SendText(whatfast_protocol::SendTextRequest {
-                                    client_message_id: Uuid::new_v4().to_string(),
-                                    chat_id: chat_id.clone(),
-                                    text: wire_text,
-                                    reply_to_message_id: reply_to.clone().unwrap_or_default(),
-                                    mentioned_jids,
-                                    reply_to_chat_id: reply_to_chat,
-                                }),
+                                rpc_request::Request::SendText(
+                                    whatfast_protocol::SendTextRequest {
+                                        client_message_id: Uuid::new_v4().to_string(),
+                                        chat_id: chat_id.clone(),
+                                        text: wire_text,
+                                        reply_to_message_id: reply_to.clone().unwrap_or_default(),
+                                        mentioned_jids,
+                                        reply_to_chat_id: reply_to_chat,
+                                    },
+                                ),
                                 PendingRequest::SendText {
                                     chat_id,
                                     draft_text: text,
@@ -5590,8 +5597,7 @@ impl Whatfast {
                 item.sender_avatar = avatar.clone();
             }
         }
-        let album_ids =
-            crate::render::album_ids_for_message(&self.store.messages, &message_id);
+        let album_ids = crate::render::album_ids_for_message(&self.store.messages, &message_id);
         let mut viewer = ImageViewer {
             chat_id,
             message_id,
@@ -6212,10 +6218,9 @@ impl Whatfast {
     pub(crate) fn scroll_to_message(&mut self, message_id: &str) {
         // `scroll_to_item` cuenta filas de la lista virtual, no mensajes: una
         // foto dentro de un album de tres o mas esta en la fila del album.
-        if let Some(index) = crate::render::display_index_for_message(
-            &self.store.messages,
-            message_id,
-        ) {
+        if let Some(index) =
+            crate::render::display_index_for_message(&self.store.messages, message_id)
+        {
             self.stop_smooth_scroll(ScrollSurface::Messages);
             self.message_scroll
                 .scroll_to_item(index, ScrollStrategy::Center);
@@ -6438,7 +6443,10 @@ impl Whatfast {
     pub(crate) fn check_auto_lock(&mut self, cx: &mut Context<Self>) {
         if self.locked
             || self.settings.app_lock_hash.is_empty()
-            || !crate::app_lock::should_auto_lock(self.last_activity, self.settings.auto_lock_minutes)
+            || !crate::app_lock::should_auto_lock(
+                self.last_activity,
+                self.settings.auto_lock_minutes,
+            )
         {
             return;
         }
@@ -6477,11 +6485,8 @@ impl Whatfast {
         let messages = self.store.messages.clone();
         match crate::export::export_chat_file(&title, &messages, format) {
             Ok(path) => {
-                self.store.toast_info = Some(format!(
-                    "{}: {}",
-                    i18n::t("Exported"),
-                    path.display()
-                ));
+                self.store.toast_info =
+                    Some(format!("{}: {}", i18n::t("Exported"), path.display()));
             }
             Err(err) => {
                 self.store.toast_error = Some(format!("Export failed: {err}"));
@@ -6932,9 +6937,10 @@ impl Whatfast {
                     }
                     Err(restart) => {
                         self.update_error = format!("{error} · {restart}");
-                        self.store.toast_error = Some(
-                            i18n::t_args("The update failed: {error}", &[("error", &self.update_error)]),
-                        );
+                        self.store.toast_error = Some(i18n::t_args(
+                            "The update failed: {error}",
+                            &[("error", &self.update_error)],
+                        ));
                     }
                 }
                 cx.notify();
@@ -7463,11 +7469,7 @@ impl Whatfast {
     }
 
     /// Writes to the member of the card in the direct conversation.
-    pub(crate) fn message_participant(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn message_participant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.participant_menu.take() else {
             return;
         };
@@ -7495,11 +7497,7 @@ impl Whatfast {
     }
 
     /// Opens the direct conversation with the message of the group quoted.
-    pub(crate) fn reply_privately(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn reply_privately(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.participant_menu.take() else {
             return;
         };
@@ -7804,9 +7802,8 @@ impl Whatfast {
         self.chat_list_menu = false;
         let name = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("Group name")));
         name.update(cx, |input, cx| input.focus(window, cx));
-        let filter = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(i18n::t("Search participants"))
-        });
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("Search participants")));
         self.create_group = Some(CreateGroupState {
             name,
             filter,
@@ -8037,19 +8034,14 @@ impl Whatfast {
     /// cabecera de la burbuja: la agenda del grupo, el titulo de su chat y,
     /// si no hay nombre, nada (el llamador decide el texto).
     fn participant_display_name(&self, chat_id: &str, sender_id: &str) -> Option<String> {
-        if let Some(participant) = self
-            .mention_directories
-            .get(chat_id)
-            .and_then(|members| {
-                members.iter().find(|m| {
-                    m.participant_id == sender_id
-                        || (!m.phone_number.is_empty() && sender_id.starts_with(&m.phone_number))
-                        || (!m.participant_id.is_empty()
-                            && sender_id.split('@').next()
-                                == m.participant_id.split('@').next())
-                })
+        if let Some(participant) = self.mention_directories.get(chat_id).and_then(|members| {
+            members.iter().find(|m| {
+                m.participant_id == sender_id
+                    || (!m.phone_number.is_empty() && sender_id.starts_with(&m.phone_number))
+                    || (!m.participant_id.is_empty()
+                        && sender_id.split('@').next() == m.participant_id.split('@').next())
             })
-        {
+        }) {
             let name = crate::text::mention_display_name(participant);
             if !name.trim().is_empty() {
                 return Some(name);
@@ -8913,9 +8905,8 @@ impl Whatfast {
             self.clear_active_draft();
             self.composer
                 .update(cx, |input, cx| input.set_value("", window, cx));
-            self.store.toast_info = Some(
-                i18n::t("Offline: message queued and will send on reconnect").into(),
-            );
+            self.store.toast_info =
+                Some(i18n::t("Offline: message queued and will send on reconnect").into());
             cx.notify();
             return;
         }
@@ -9001,7 +8992,12 @@ impl Whatfast {
     /// writes a text. The tray keeps the row it closes and takes the answer in
     /// [`Whatfast::handle_response`], so a failure marks the draft and leaves
     /// the field of the message alone.
-    pub(crate) fn send_agent_draft(&mut self, draft_id: i64, chat_id: String, text: String) -> bool {
+    pub(crate) fn send_agent_draft(
+        &mut self,
+        draft_id: i64,
+        chat_id: String,
+        text: String,
+    ) -> bool {
         if self.store.connection != ConnectionState::Connected {
             self.agents_panel
                 .fail(i18n::t("Reconnect to WhatsApp before sending").into());
@@ -9198,11 +9194,7 @@ impl Whatfast {
     /// sidecar sends one media per call and carries the caption inside each
     /// one, so the caption travels with the first item and the rest go
     /// without it.
-    pub(crate) fn send_pending_attachments(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn send_pending_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chat_id) = self.store.selected_chat_id.clone() else {
             self.store.toast_error = Some(i18n::t("Choose a conversation before sending").into());
             return;
@@ -9280,7 +9272,11 @@ impl Whatfast {
                         chat_id: chat_id.clone(),
                         file_path: file_path.clone(),
                         kind: file.kind,
-                        caption: if first { caption.clone() } else { String::new() },
+                        caption: if first {
+                            caption.clone()
+                        } else {
+                            String::new()
+                        },
                         reply_to_message_id: if first {
                             reply_to_message_id.clone().unwrap_or_default()
                         } else {
@@ -9290,7 +9286,11 @@ impl Whatfast {
                         reply_to_chat_id: String::new(),
                     },
                     // A failed send gives the caption and the file back.
-                    if first { draft_text.clone() } else { String::new() },
+                    if first {
+                        draft_text.clone()
+                    } else {
+                        String::new()
+                    },
                     if first {
                         reply_to_message_id.clone()
                     } else {
@@ -9311,14 +9311,9 @@ impl Whatfast {
         if path.is_empty() || !self.pending_images.can_add_more() {
             return;
         }
-        if self
-            .pending_images
-            .stage(PathBuf::from(path))
-            .is_ok()
-        {
-            self.store.toast_error = Some(
-                i18n::t("The photo could not be sent; it is back in the tray").into(),
-            );
+        if self.pending_images.stage(PathBuf::from(path)).is_ok() {
+            self.store.toast_error =
+                Some(i18n::t("The photo could not be sent; it is back in the tray").into());
         }
     }
 
@@ -9725,13 +9720,11 @@ impl Whatfast {
         cx: &mut Context<Self>,
     ) {
         let Some(chat_id) = self.store.selected_chat_id.clone() else {
-            self.store.toast_error =
-                Some(i18n::t("Choose a conversation before sending").into());
+            self.store.toast_error = Some(i18n::t("Choose a conversation before sending").into());
             return;
         };
         if self.store.connection != ConnectionState::Connected {
-            self.store.toast_error =
-                Some(i18n::t("Reconnect to WhatsApp before sending").into());
+            self.store.toast_error = Some(i18n::t("Reconnect to WhatsApp before sending").into());
             return;
         }
         let mut landed: Vec<(String, u64)> = Vec::new();
@@ -9842,13 +9835,12 @@ impl Whatfast {
         }
         // A file answers the message the composer was quoting, like a text
         // does. Without this the reply bar stayed on and the quote was lost.
-        let reply_to_message_id = if self.store.selected_chat_id.as_deref()
-            == Some(chat_id.as_str())
-        {
-            self.replying_to_message_id.clone()
-        } else {
-            None
-        };
+        let reply_to_message_id =
+            if self.store.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
+                self.replying_to_message_id.clone()
+            } else {
+                None
+            };
         self.store.toast_error = None;
         report_failed_request(
             &mut self.store,
@@ -9993,9 +9985,7 @@ impl Whatfast {
             }
             match event {
                 RecorderEvent::Started { .. } => {}
-                RecorderEvent::Finished {
-                    path, duration, ..
-                } => {
+                RecorderEvent::Finished { path, duration, .. } => {
                     let state = self.recording.take();
                     let target = note_target(state.as_ref()).map(str::to_owned);
                     match target {
@@ -10184,6 +10174,28 @@ impl Whatfast {
     /// Downloads the file of one attachment into the local cache.
     pub(crate) fn load_message_attachment(&mut self, chat_id: String, message_id: String) {
         self.enqueue_message_attachment(chat_id, message_id, true);
+    }
+
+    /// One tap on a sound sticker: the clip plays from the local cache, or it
+    /// is downloaded and plays as soon as it lands.
+    ///
+    /// The whole sticker answers the tap, like WhatsApp, and the speaker in
+    /// the corner is only the visible hint.
+    pub(crate) fn tap_sticker_sound(
+        &mut self,
+        chat_id: &str,
+        message_id: &str,
+        path: &str,
+        cached: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cached {
+            self.toggle_sticker_sound(chat_id, message_id, path, window, cx);
+        } else {
+            self.request_sticker_sound(chat_id.to_owned(), message_id.to_owned());
+            cx.notify();
+        }
     }
 
     /// The user tapped the speaker of a sound sticker: the clip is downloaded
@@ -10435,7 +10447,11 @@ impl Whatfast {
     }
 
     /// Unblocks a video that waited for an attachment that never arrived.
-    fn fail_waiting_video(&mut self, key: &(String, String), message: impl Into<gpui::SharedString>) {
+    fn fail_waiting_video(
+        &mut self,
+        key: &(String, String),
+        message: impl Into<gpui::SharedString>,
+    ) {
         if self.attachment_play_requested.as_ref() == Some(key) {
             self.attachment_play_requested = None;
             self.video.waiting = false;
@@ -11014,7 +11030,11 @@ impl Whatfast {
                     cleaned
                 }
             };
-            let raw_path = if viewer_path.is_empty() { row_path } else { viewer_path };
+            let raw_path = if viewer_path.is_empty() {
+                row_path
+            } else {
+                viewer_path
+            };
             // La extension es la del archivo en disco. Si la foto todavia no
             // se descargo no hay formato que copiar, y el nombre queda sin
             // extension: `copy_image_for_batch` le pone la del archivo que
@@ -11305,11 +11325,7 @@ impl Whatfast {
 
     /// Starts the multiple selection of the messages of the open conversation
     /// with one message marked.
-    pub(crate) fn start_message_selection(
-        &mut self,
-        message_id: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn start_message_selection(&mut self, message_id: String, cx: &mut Context<Self>) {
         let Some(chat_id) = self.store.selected_chat_id.clone() else {
             return;
         };
@@ -11337,11 +11353,7 @@ impl Whatfast {
     }
 
     /// Marks or unmarks one message of the multiple selection.
-    pub(crate) fn toggle_message_selection(
-        &mut self,
-        message_id: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn toggle_message_selection(&mut self, message_id: String, cx: &mut Context<Self>) {
         let Some(selection) = self.message_selection.as_mut() else {
             return;
         };
@@ -11482,11 +11494,7 @@ impl Whatfast {
     ///
     /// The selection goes away with the deletion: the user already chose the
     /// messages and the dialog confirmed them.
-    pub(crate) fn delete_messages(
-        &mut self,
-        message_ids: Vec<String>,
-        delete_for_everyone: bool,
-    ) {
+    pub(crate) fn delete_messages(&mut self, message_ids: Vec<String>, delete_for_everyone: bool) {
         for message_id in message_ids {
             self.delete_message(message_id, delete_for_everyone);
         }
@@ -12097,9 +12105,7 @@ impl Whatfast {
         let edited = cx.background_spawn(async move {
             std::fs::create_dir_all(parent)
                 .map_err(|error| error.to_string())
-                .and_then(|()| {
-                    crate::media_editor::apply_media_edit(&task_edit, &destination)
-                })?;
+                .and_then(|()| crate::media_editor::apply_media_edit(&task_edit, &destination))?;
             Ok::<std::path::PathBuf, String>(destination)
         });
         let state = self.status_strip.state();
@@ -12112,11 +12118,7 @@ impl Whatfast {
                         if let Ok(destination) = prepared {
                             let path_str = destination.to_string_lossy().into_owned();
                             crate::statuses::publish_photo_status_with_caption(
-                                this,
-                                &state,
-                                &path_str,
-                                &caption,
-                                cx,
+                                this, &state, &path_str, &caption, cx,
                             );
                         }
                     })
@@ -12143,7 +12145,11 @@ impl Whatfast {
             groups.retain(|g| !g.messages.is_empty());
             self.store.set_statuses(chat_id, groups);
             if !message_id.starts_with("local-status-") {
-                let _ = self.rpc.request_delete_message("status@broadcast".to_string(), message_id.to_string(), true);
+                let _ = self.rpc.request_delete_message(
+                    "status@broadcast".to_string(),
+                    message_id.to_string(),
+                    true,
+                );
             }
             let state = self.status_strip.state();
             let mut inner = state.borrow_mut();
@@ -12201,9 +12207,7 @@ impl Whatfast {
         let edited = cx.background_spawn(async move {
             std::fs::create_dir_all(parent)
                 .map_err(|error| error.to_string())
-                .and_then(|()| {
-                    crate::media_editor::apply_media_edit(&task_edit, &destination)
-                })?;
+                .and_then(|()| crate::media_editor::apply_media_edit(&task_edit, &destination))?;
             Ok::<std::path::PathBuf, String>(destination)
         });
         let view = cx.entity().downgrade();
@@ -12267,14 +12271,22 @@ impl Whatfast {
         let scale = self.ui_scale;
         let view = cx.entity();
         let menu = cx.new(|_| {
-            MessageMenu::new(chat_id, &message, pinned, starred, now_ms(), scale, album_size)
-                .at(position)
-                .on_action(move |action, window, cx| {
-                    view.update(cx, |this, cx| {
-                        this.on_message_action(action, window, cx);
-                        cx.notify();
-                    });
-                })
+            MessageMenu::new(
+                chat_id,
+                &message,
+                pinned,
+                starred,
+                now_ms(),
+                scale,
+                album_size,
+            )
+            .at(position)
+            .on_action(move |action, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.on_message_action(action, window, cx);
+                    cx.notify();
+                });
+            })
         });
         self.message_menu = Some(menu);
     }
@@ -12311,12 +12323,10 @@ impl Whatfast {
             MessageAction::Edit => self.start_edit(message_id, window, cx),
             MessageAction::SelectMessages => self.start_message_selection(message_id, cx),
             MessageAction::Delete => {
-                self.confirm_delete_message =
-                    Some(ConfirmDeleteMessage::single(message_id, false));
+                self.confirm_delete_message = Some(ConfirmDeleteMessage::single(message_id, false));
             }
             MessageAction::DeleteForEveryone => {
-                self.confirm_delete_message =
-                    Some(ConfirmDeleteMessage::single(message_id, true));
+                self.confirm_delete_message = Some(ConfirmDeleteMessage::single(message_id, true));
             }
             MessageAction::Copy => self.copy_message(message_id, text, cx),
             MessageAction::Download => {
@@ -12349,25 +12359,42 @@ impl Whatfast {
         let next = match (self.active_focus_zone, reverse) {
             (FocusZone::NavRail, false) => FocusZone::ChatList,
             (FocusZone::NavRail, true) => {
-                if has_chat { FocusZone::Composer } else { FocusZone::ChatList }
+                if has_chat {
+                    FocusZone::Composer
+                } else {
+                    FocusZone::ChatList
+                }
             }
             (FocusZone::ChatList, false) => {
-                if has_chat { FocusZone::MessageList } else { FocusZone::NavRail }
+                if has_chat {
+                    FocusZone::MessageList
+                } else {
+                    FocusZone::NavRail
+                }
             }
             (FocusZone::ChatList, true) => FocusZone::NavRail,
             (FocusZone::MessageList, false) => {
-                if has_chat { FocusZone::Composer } else { FocusZone::NavRail }
+                if has_chat {
+                    FocusZone::Composer
+                } else {
+                    FocusZone::NavRail
+                }
             }
             (FocusZone::MessageList, true) => FocusZone::ChatList,
             (FocusZone::Composer, false) => FocusZone::NavRail,
             (FocusZone::Composer, true) => {
-                if has_chat { FocusZone::MessageList } else { FocusZone::ChatList }
+                if has_chat {
+                    FocusZone::MessageList
+                } else {
+                    FocusZone::ChatList
+                }
             }
         };
         self.active_focus_zone = next;
         match next {
             FocusZone::Composer if has_chat => {
-                self.composer.update(cx, |input, cx| input.focus(window, cx));
+                self.composer
+                    .update(cx, |input, cx| input.focus(window, cx));
             }
             FocusZone::MessageList => {
                 self.focus_handle.focus(window, cx);
@@ -12444,13 +12471,12 @@ impl Whatfast {
         let Some(message) = self.store.message(&msg_id).cloned() else {
             return false;
         };
-        let action = if action == MessageAction::Star
-            && self.store.message_is_starred(&chat_id, &msg_id)
-        {
-            MessageAction::Unstar
-        } else {
-            action
-        };
+        let action =
+            if action == MessageAction::Star && self.store.message_is_starred(&chat_id, &msg_id) {
+                MessageAction::Unstar
+            } else {
+                action
+            };
         let text = whatfast_model::model::message_text(&message).to_string();
         self.dispatch_message_action(chat_id, msg_id, text, action, window, cx);
         true
@@ -12470,12 +12496,12 @@ impl Whatfast {
         }
         self.store.toast_info = Some(i18n::t("Translating…").into());
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    crate::translate::translate_sync(&message_id, &text, &target_lang)
-                })
-                .await;
+            let res =
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::translate::translate_sync(&message_id, &text, &target_lang)
+                    })
+                    .await;
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(translated) => this.store.toast_info = Some(translated),
@@ -12692,11 +12718,7 @@ enum AutoDownload {
 /// visible messages, manual clicks, and retries) move ahead of background
 /// auto-downloads so the conversation the user is looking at never waits
 /// behind other chats.
-fn enqueue_download(
-    queue: &mut VecDeque<(String, String)>,
-    key: (String, String),
-    front: bool,
-) {
+fn enqueue_download(queue: &mut VecDeque<(String, String)>, key: (String, String), front: bool) {
     if front {
         if let Some(pos) = queue.iter().position(|existing| existing == &key) {
             queue.remove(pos);
@@ -12961,11 +12983,7 @@ fn sanitize_file_name(name: &str) -> String {
 /// atomica en los tres sistemas: dos copias del mismo album nunca eligen el
 /// mismo destino. El archivo vacio queda como reserva hasta que el `rename` de
 /// la copia lo reemplaza; si la copia falla, el llamador lo borra.
-fn reserve_destination(
-    directory: &Path,
-    stem: &str,
-    extension: &str,
-) -> std::io::Result<PathBuf> {
+fn reserve_destination(directory: &Path, stem: &str, extension: &str) -> std::io::Result<PathBuf> {
     let mut counter = 1;
     loop {
         let candidate = if counter == 1 {

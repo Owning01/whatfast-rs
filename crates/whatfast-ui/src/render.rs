@@ -23,7 +23,8 @@ use gpui::{
     div, img, point, px, relative, rgb, rgba, size, uniform_list,
 };
 use gpui_component::{
-    ActiveTheme as _, Colorize as _, Disableable as _, Icon, IconName, IconNamed as _, Sizable as _,
+    ActiveTheme as _, Colorize as _, Disableable as _, Icon, IconName, IconNamed as _,
+    Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
@@ -54,19 +55,16 @@ use whatfast_model::model::{
 };
 
 use crate::app::{
-    ConfirmDeleteMessage, ACCENT_SWATCHES, ChatContextAction, ChatMenuAction, CyclePaneFocus,
-    CyclePaneFocusReverse, CycleRecentChat, CycleRecentChatReverse,
-    DARK_GREEN, EMOJI_COLUMNS, EmojiTarget, EscapeAction, FocusComposerAction, FocusSearch,
-    FocusZone, LockAppAction, MAX_UI_SCALE, MIN_UI_SCALE, OpenCommandPalette, OpenDevStats,
-    OpenQuickAsk, OpenSettingsAction, PANEL,
-    PageDownMessages,
-    PageUpMessages, PanelTab, ParticipantMenu, PinDialogMode, ScrollSurface, ScrollToBottomAction,
-    ScrollToTopAction, SearchResultRow, SelectNextChat, SelectPreviousChat, ToggleAgents,
-    ToggleArchived, ToggleChannels, ToggleShortcutsHelp, ToggleStates, UI_SCALE_STEP, UpdatePhase,
-    Whatfast, ZoomInAction, ZoomOutAction, ZoomResetAction,
+    ACCENT_SWATCHES, ChatContextAction, ChatMenuAction, ConfirmDeleteMessage, CyclePaneFocus,
+    CyclePaneFocusReverse, CycleRecentChat, CycleRecentChatReverse, DARK_GREEN, EMOJI_COLUMNS,
+    EmojiTarget, EscapeAction, FocusComposerAction, FocusSearch, FocusZone, LockAppAction,
+    MAX_UI_SCALE, MIN_UI_SCALE, OpenCommandPalette, OpenDevStats, OpenQuickAsk, OpenSettingsAction,
+    PANEL, PageDownMessages, PageUpMessages, PanelTab, ParticipantMenu, PinDialogMode,
+    ScrollSurface, ScrollToBottomAction, ScrollToTopAction, SearchResultRow, SelectNextChat,
+    SelectPreviousChat, ToggleAgents, ToggleArchived, ToggleChannels, ToggleShortcutsHelp,
+    ToggleStates, UI_SCALE_STEP, UpdatePhase, Whatfast, ZoomInAction, ZoomOutAction,
+    ZoomResetAction,
 };
-use crate::message_actions::MessageAction;
-use crate::navrail::SidebarView;
 use crate::emoji_recent;
 use crate::helpers::{
     StatusGlyph, avatar_element, avatar_element_of, connection_label, format_disappearing_timer,
@@ -74,6 +72,8 @@ use crate::helpers::{
     image_render_size, image_source_candidates, message_preview, message_status_glyph, one_line,
     qr_canvas,
 };
+use crate::message_actions::MessageAction;
+use crate::navrail::SidebarView;
 use crate::rpc::PendingRequest;
 use crate::sounds::{Builtin as BuiltinSound, Choice as SoundChoice, SoundEvent};
 use crate::text::{is_safe_web_url, link_preview_host, mention_display_name, split_url_token};
@@ -178,9 +178,7 @@ fn album_placeholder_has_children(messages: &[proto::Message], index: usize) -> 
             && (album.from_me || candidate.sender_id == album.sender_id)
             && match candidate.content.as_ref() {
                 Some(proto::message::Content::Image(image)) => !image.sticker,
-                Some(proto::message::Content::Attachment(attachment)) => {
-                    attachment.kind == "video"
-                }
+                Some(proto::message::Content::Attachment(attachment)) => attachment.kind == "video",
                 _ => false,
             }
     };
@@ -376,10 +374,7 @@ pub(crate) fn display_index_for_message(
 }
 
 /// Los ids de las fotos del album al que pertenece un mensaje.
-pub(crate) fn album_ids_for_message(
-    messages: &[proto::Message],
-    message_id: &str,
-) -> Vec<String> {
+pub(crate) fn album_ids_for_message(messages: &[proto::Message], message_id: &str) -> Vec<String> {
     photo_albums(messages)
         .iter()
         .find(|row| row.matches_id(messages, message_id))
@@ -577,8 +572,10 @@ impl Whatfast {
                     }
                     let rail = crate::navrail::column_width(this.ui_scale);
                     let width = (f32::from(event.position.x) - f32::from(rail)) / this.ui_scale;
-                    let max_ratio = ((f32::from(viewport_w) - f32::from(rail)) * 0.45) / this.ui_scale;
-                    let max_allowed = crate::app::MAX_SIDEBAR_WIDTH.min(max_ratio.max(crate::app::MIN_SIDEBAR_WIDTH));
+                    let max_ratio =
+                        ((f32::from(viewport_w) - f32::from(rail)) * 0.45) / this.ui_scale;
+                    let max_allowed = crate::app::MAX_SIDEBAR_WIDTH
+                        .min(max_ratio.max(crate::app::MIN_SIDEBAR_WIDTH));
                     this.sidebar_width = width.clamp(crate::app::MIN_SIDEBAR_WIDTH, max_allowed);
                     cx.notify();
                 });
@@ -1404,11 +1401,16 @@ impl Whatfast {
                 // La foto lleva el circulo verde cuando la persona subio un
                 // estado que todavia no se abrio, y ese circulo se clickea
                 // para verlo: el clic no abre la conversacion.
-                let (unseen_status, segments) = if let Some(group) = crate::statuses::group_of_chat(self.store.statuses(), &chat) {
+                let (unseen_status, segments) = if let Some(group) =
+                    crate::statuses::group_of_chat(self.store.statuses(), &chat)
+                {
                     let state = self.status_strip.state();
                     let has_unseen = crate::statuses::has_unseen(&state.borrow(), group);
                     let last_seen = state.borrow().seen.get(&group.sender_id).copied();
-                    (has_unseen, crate::statuses::status_segments(group, last_seen))
+                    (
+                        has_unseen,
+                        crate::statuses::status_segments(group, last_seen),
+                    )
                 } else {
                     (false, Vec::new())
                 };
@@ -1828,11 +1830,7 @@ impl Whatfast {
             .x
             .min(viewport.width - width - px(8.))
             .max(px(8.));
-        let top = menu
-            .position
-            .y
-            .min(viewport.height - px(80.))
-            .max(px(8.));
+        let top = menu.position.y.min(viewport.height - px(80.)).max(px(8.));
 
         // The row of one choice: the label, the value it stores and whether
         // it is the one the chat has now.
@@ -1876,9 +1874,16 @@ impl Whatfast {
                 .text_color(color)
                 .when(active, |row| row.font_weight(FontWeight::SEMIBOLD))
                 .child(
-                    div().w(px(16. * ui_scale)).flex_none().when(active, |slot| {
-                        slot.child(Icon::new(IconName::Check).with_size(px(14. * ui_scale)).text_color(color))
-                    }),
+                    div()
+                        .w(px(16. * ui_scale))
+                        .flex_none()
+                        .when(active, |slot| {
+                            slot.child(
+                                Icon::new(IconName::Check)
+                                    .with_size(px(14. * ui_scale))
+                                    .text_color(color),
+                            )
+                        }),
                 )
                 .child(div().flex_1().truncate().child(label))
                 .child(
@@ -1893,11 +1898,13 @@ impl Whatfast {
                         }),
                 );
             let chat_id = chat_id.clone();
-            rows = rows.child(row.cursor_pointer().hover(move |style| style.bg(hover)).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.set_chat_sound(chat_id.clone(), value.clone(), cx);
-                }),
-            ));
+            rows = rows.child(
+                row.cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_chat_sound(chat_id.clone(), value.clone(), cx);
+                    })),
+            );
         }
 
         // The file of the user: the name it has, or the invitation to pick.
@@ -2180,7 +2187,13 @@ impl Whatfast {
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .child(icon.with_size(px(16. * scale)).text_color(foreground))
-                .child(div().flex_1().truncate().text_color(foreground).child(label))
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(foreground)
+                        .child(label),
+                )
         };
 
         let mut panel = v_flex()
@@ -2378,13 +2391,12 @@ impl Whatfast {
                                             .rounded(px(9999.))
                                             .icon(IconName::Settings)
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.sidebar_view = if this.sidebar_view
-                                                    == SidebarView::Settings
-                                                {
-                                                    SidebarView::Chats
-                                                } else {
-                                                    SidebarView::Settings
-                                                };
+                                                this.sidebar_view =
+                                                    if this.sidebar_view == SidebarView::Settings {
+                                                        SidebarView::Chats
+                                                    } else {
+                                                        SidebarView::Settings
+                                                    };
                                                 this.reaction_details = None;
                                                 this.image_viewer = None;
                                                 cx.notify();
@@ -2670,16 +2682,13 @@ impl Whatfast {
     /// La barra de la seleccion multiple de los mensajes: el contador, la
     /// salida y el borrado de todo lo marcado.
     fn render_message_selection_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self
-            .message_selection
-            .as_ref()
-            .map_or(0, |selection| {
-                self.store
-                    .messages
-                    .iter()
-                    .filter(|message| selection.ids.contains(&message.id))
-                    .count()
-            });
+        let count = self.message_selection.as_ref().map_or(0, |selection| {
+            self.store
+                .messages
+                .iter()
+                .filter(|message| selection.ids.contains(&message.id))
+                .count()
+        });
         let enabled = count > 0;
         let has_text = self.selection_has_copyable();
         let forwardable = self.selection_has_forwardable();
@@ -2985,12 +2994,7 @@ impl Whatfast {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(description),
-                    )
+                    .child(div().text_sm().text_color(muted).child(description))
                     .child(
                         h_flex()
                             .justify_end()
@@ -3039,10 +3043,7 @@ impl Whatfast {
             .into_any_element()
     }
 
-    fn render_confirm_delete_status(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    fn render_confirm_delete_status(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(message_id) = self.confirm_delete_status.clone() else {
             return div().into_any_element();
         };
@@ -3081,12 +3082,9 @@ impl Whatfast {
                             .font_weight(FontWeight::BOLD)
                             .child(i18n::t("Delete status?")),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(i18n::t("This status update will be deleted for you and your contacts.")),
-                    )
+                    .child(div().text_sm().text_color(muted).child(i18n::t(
+                        "This status update will be deleted for you and your contacts.",
+                    )))
                     .child(
                         h_flex()
                             .justify_end()
@@ -4177,8 +4175,7 @@ impl Whatfast {
             });
         }
         if let Some((anchor_id, old_offset)) = self.pending_prepend_anchor.take()
-            && let Some(anchor_index) =
-                display_index_for_message(&self.store.messages, &anchor_id)
+            && let Some(anchor_index) = display_index_for_message(&self.store.messages, &anchor_id)
         {
             self.stop_smooth_scroll(ScrollSurface::Messages);
             let inserted_height = sizes[..anchor_index]
@@ -4299,9 +4296,7 @@ impl Whatfast {
                             i18n::t("Message unavailable").to_string(),
                         )
                     },
-                    |message| {
-                        (self.quoted_author_name(message), message_preview(message))
-                    },
+                    |message| (self.quoted_author_name(message), message_preview(message)),
                 )
             })
         };
@@ -4351,7 +4346,11 @@ impl Whatfast {
             }
             let matched: Vec<(String, String)> = items
                 .into_iter()
-                .filter(|(n, _)| q.is_empty() || "templates".starts_with(&q) || n.to_ascii_lowercase().contains(&q))
+                .filter(|(n, _)| {
+                    q.is_empty()
+                        || "templates".starts_with(&q)
+                        || n.to_ascii_lowercase().contains(&q)
+                })
                 .take(6)
                 .collect();
             if !matched.is_empty() {
@@ -4772,20 +4771,21 @@ impl Whatfast {
                                         .bg(cx.theme().background)
                                         .child(self.chat_search_input.clone()),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(if self.chat_search_matches.is_empty() {
-                                            if self.chat_search_query.trim().is_empty() {
-                                                String::new()
-                                            } else {
-                                                i18n::t("No matches").to_string()
-                                            }
+                                .child(div().text_xs().text_color(muted).child(
+                                    if self.chat_search_matches.is_empty() {
+                                        if self.chat_search_query.trim().is_empty() {
+                                            String::new()
                                         } else {
-                                            format!("{} / {}", self.chat_search_current, self.chat_search_matches.len())
-                                        }),
-                                )
+                                            i18n::t("No matches").to_string()
+                                        }
+                                    } else {
+                                        format!(
+                                            "{} / {}",
+                                            self.chat_search_current,
+                                            self.chat_search_matches.len()
+                                        )
+                                    },
+                                ))
                                 .child(
                                     Button::new("chat-search-prev")
                                         .ghost()
@@ -4853,9 +4853,8 @@ impl Whatfast {
                                     // album visible descarga las fotos de
                                     // todas sus celdas.
                                     let mut indices = Vec::new();
-                                    for row in range
-                                        .clone()
-                                        .filter_map(|di| this.display_rows.get(di))
+                                    for row in
+                                        range.clone().filter_map(|di| this.display_rows.get(di))
                                     {
                                         match row {
                                             ChatDisplayRow::Single(index) => indices.push(*index),
@@ -4892,7 +4891,8 @@ impl Whatfast {
                                             )) if attachments::audio_needs_download(
                                                 &this.store,
                                                 attachment,
-                                            ) => {
+                                            ) =>
+                                            {
                                                 Some((message.chat_id.clone(), message.id.clone()))
                                             }
                                             _ => None,
@@ -4936,15 +4936,14 @@ impl Whatfast {
                                     // distintas ("18 Nov 2026" sobre "Today").
                                     let separator_visible =
                                         this.day_separator_label(first_index).is_some();
-                                    this.sticky_date_label = if this.messages_scrolled_up
-                                        && !separator_visible
-                                    {
-                                        this.store.messages.get(first_index).map(|m| {
-                                            message_day_label(m.timestamp_ms, now_ms())
-                                        })
-                                    } else {
-                                        None
-                                    };
+                                    this.sticky_date_label =
+                                        if this.messages_scrolled_up && !separator_visible {
+                                            this.store.messages.get(first_index).map(|m| {
+                                                message_day_label(m.timestamp_ms, now_ms())
+                                            })
+                                        } else {
+                                            None
+                                        };
                                     if range.end == this.display_rows.len()
                                         && (this.store.has_newer_messages
                                             || this.store.newer_activity)
@@ -4971,29 +4970,29 @@ impl Whatfast {
                             .gap(px(3. * self.ui_scale)),
                         ),
                     )
-                    .when(self.store.messages.is_empty() && self.store.sync_active, |area| {
-                        area.child(
-                            v_flex()
-                                .absolute()
-                                .inset_0()
-                                .p_6()
-                                .gap_3()
-                                .justify_end()
-                                .children((0..4).map(|i| {
-                                    let right = i % 2 == 1;
-                                    h_flex()
-                                        .w_full()
-                                        .when(right, |r| r.justify_end())
-                                        .child(
+                    .when(
+                        self.store.messages.is_empty() && self.store.sync_active,
+                        |area| {
+                            area.child(
+                                v_flex()
+                                    .absolute()
+                                    .inset_0()
+                                    .p_6()
+                                    .gap_3()
+                                    .justify_end()
+                                    .children((0..4).map(|i| {
+                                        let right = i % 2 == 1;
+                                        h_flex().w_full().when(right, |r| r.justify_end()).child(
                                             div()
                                                 .w(px(if i % 2 == 0 { 240. } else { 190. }))
                                                 .h(px(44.))
                                                 .rounded_lg()
                                                 .bg(cx.theme().secondary.opacity(0.6)),
                                         )
-                                })),
-                        )
-                    })
+                                    })),
+                            )
+                        },
+                    )
                     .when_some(self.sticky_date_label.clone(), |area, date_label| {
                         area.child(
                             div()
@@ -5176,50 +5175,44 @@ impl Whatfast {
                                     gpui::Hsla::from(rgba(0x00000000))
                                 };
                                 footer.child(
-                                    h_flex()
-                                        .p_2()
-                                        .w_full()
-                                        .justify_center()
-                                        .child(
-                                            h_flex()
-                                                .id("composer-pill")
-                                                .w_full()
-                                                .min_h(px(48. * self.ui_scale))
-                                                .px(px(8. * self.ui_scale))
-                                                .py(px(3. * self.ui_scale))
-                                                .gap(px(6. * self.ui_scale))
-                                                .items_end()
-                                                .rounded(px(24. * self.ui_scale))
-                                                .border_1()
-                                                .border_color(pill_border)
-                                                .bg(pill_background)
-                                                .shadow_lg()
-                                                .child(self.attachment_bar.clone())
-                                                .child(
-                                                    Button::new("emoji-picker")
-                                                        .ghost()
-                                                        .icon(WhatfastIcon::Smile)
-                                                        .tooltip(i18n::t("Emoji"))
-                                                        .disabled(!connected)
-                                                        .on_click(cx.listener(
-                                                            |this, _, _, cx| {
-                                                                this.toggle_composer_emoji();
-                                                                cx.notify();
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    Input::new(&self.composer)
-                                                        .appearance(false)
-                                                        .disabled(!connected)
-                                                        .flex_1(),
-                                                )
-                                                .child(self.render_composer_send(
-                                                    composer_has_content,
-                                                    connected,
-                                                    cx,
-                                                )),
-                                        ),
+                                    h_flex().p_2().w_full().justify_center().child(
+                                        h_flex()
+                                            .id("composer-pill")
+                                            .w_full()
+                                            .min_h(px(48. * self.ui_scale))
+                                            .px(px(8. * self.ui_scale))
+                                            .py(px(3. * self.ui_scale))
+                                            .gap(px(6. * self.ui_scale))
+                                            .items_end()
+                                            .rounded(px(24. * self.ui_scale))
+                                            .border_1()
+                                            .border_color(pill_border)
+                                            .bg(pill_background)
+                                            .shadow_lg()
+                                            .child(self.attachment_bar.clone())
+                                            .child(
+                                                Button::new("emoji-picker")
+                                                    .ghost()
+                                                    .icon(WhatfastIcon::Smile)
+                                                    .tooltip(i18n::t("Emoji"))
+                                                    .disabled(!connected)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_composer_emoji();
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Input::new(&self.composer)
+                                                    .appearance(false)
+                                                    .disabled(!connected)
+                                                    .flex_1(),
+                                            )
+                                            .child(self.render_composer_send(
+                                                composer_has_content,
+                                                connected,
+                                                cx,
+                                            )),
+                                    ),
                                 )
                             }),
                     ),
@@ -5598,7 +5591,12 @@ impl Whatfast {
                         this.apply_mention(index, window, cx);
                         cx.notify();
                     }))
-                    .child(avatar_element(&name, avatar_path, px(24. * self.ui_scale), cx))
+                    .child(avatar_element(
+                        &name,
+                        avatar_path,
+                        px(24. * self.ui_scale),
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -5991,9 +5989,7 @@ impl Whatfast {
                             .justify_center()
                             .cursor_pointer()
                             .text_xs()
-                            .when(active == PanelTab::Gif, |tab| {
-                                tab.bg(accent.opacity(0.18))
-                            })
+                            .when(active == PanelTab::Gif, |tab| tab.bg(accent.opacity(0.18)))
                             .hover(move |style| style.bg(hover))
                             .text_color(if active == PanelTab::Gif {
                                 accent
@@ -6740,7 +6736,13 @@ impl Whatfast {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(theme.name.clone()),
                             )
-                            .child(div().truncate().text_xs().text_color(muted).child(appearance)),
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(appearance),
+                            ),
                     )
                     .when(selected, |this| {
                         this.child(
@@ -7427,12 +7429,9 @@ impl Whatfast {
                 .unwrap_or("media")
                 .to_string();
             let media_loading = state_ref.is_some_and(|s| s.media_loading);
-            let media_items = state_ref
-                .map(|s| s.media_items.clone())
-                .unwrap_or_default();
-            let (media_count, doc_count, link_count) = state_ref
-                .and_then(|s| s.media_counts)
-                .unwrap_or_else(|| {
+            let media_items = state_ref.map(|s| s.media_items.clone()).unwrap_or_default();
+            let (media_count, doc_count, link_count) =
+                state_ref.and_then(|s| s.media_counts).unwrap_or_else(|| {
                     let m = self
                         .store
                         .messages
@@ -7475,7 +7474,9 @@ impl Whatfast {
                     .rounded_md()
                     .cursor_pointer()
                     .text_xs()
-                    .when(is_active, |el| el.bg(accent.opacity(0.18)).text_color(accent))
+                    .when(is_active, |el| {
+                        el.bg(accent.opacity(0.18)).text_color(accent)
+                    })
                     .when(!is_active, |el| el.text_color(muted))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_chat_info_media_tab(key);
@@ -7559,88 +7560,98 @@ impl Whatfast {
                             .overflow_y_scroll()
                             .gap_1()
                             .when(media_loading && media_items.is_empty(), |el| {
-                                el.child(div().text_xs().text_color(muted).child(i18n::t("Loading…")))
-                            })
-                            .when(!media_loading && media_items.is_empty(), |el| {
-                                el.child(div().text_xs().text_color(muted).child(i18n::t("Nothing shared yet")))
-                            })
-                            .when(active_tab == "media" && !media_items.is_empty(), |el| {
                                 el.child(
-                                    h_flex()
-                                        .flex_wrap()
-                                        .gap_1()
-                                        .children(media_items.iter().take(24).enumerate().map(|(i, msg)| {
-                                            let thumb = match msg.content.as_ref() {
-                                                Some(proto::message::Content::Image(img_c)) => {
-                                                    if !img_c.local_path.is_empty() {
-                                                        Some(PathBuf::from(&img_c.local_path))
-                                                    } else if !img_c.thumbnail_path.is_empty() {
-                                                        Some(PathBuf::from(&img_c.thumbnail_path))
-                                                    } else {
-                                                        None
-                                                    }
-                                                }
-                                                Some(proto::message::Content::Attachment(att)) => {
-                                                    if !att.local_path.is_empty() {
-                                                        Some(PathBuf::from(&att.local_path))
-                                                    } else {
-                                                        None
-                                                    }
-                                                }
-                                                _ => None,
-                                            };
-                                            div()
-                                                .id(("chat-info-media-item", i))
-                                                .size(px(64.))
-                                                .rounded_sm()
-                                                .overflow_hidden()
-                                                .bg(cx.theme().background)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .map(|cell| {
-                                                    if let Some(p) = thumb.filter(|p| p.exists()) {
-                                                        cell.child(img(p).size_full().object_fit(ObjectFit::Cover))
-                                                    } else {
-                                                        cell.child(
-                                                            Icon::new(WhatfastIcon::Image)
-                                                                .with_size(px(22.))
-                                                                .text_color(muted),
-                                                        )
-                                                    }
-                                                })
-                                        })),
+                                    div().text_xs().text_color(muted).child(i18n::t("Loading…")),
                                 )
                             })
-                            .when(active_tab != "media" && !media_items.is_empty(), |el| {
-                                el.children(media_items.iter().take(25).enumerate().map(|(i, msg)| {
-                                    let label = match msg.content.as_ref() {
-                                        Some(proto::message::Content::Attachment(att)) => {
-                                            if att.file_name.is_empty() {
-                                                att.kind.clone()
-                                            } else {
-                                                att.file_name.clone()
-                                            }
-                                        }
-                                        _ => crate::attachments::bubble_text(msg)
-                                            .lines()
-                                            .next()
-                                            .unwrap_or_default()
-                                            .chars()
-                                            .take(72)
-                                            .collect(),
-                                    };
+                            .when(!media_loading && media_items.is_empty(), |el| {
+                                el.child(
                                     div()
-                                        .id(("chat-info-doc-link-item", i))
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_sm()
-                                        .bg(cx.theme().background)
                                         .text_xs()
-                                        .text_color(cx.theme().foreground)
-                                        .truncate()
-                                        .child(label)
-                                }))
+                                        .text_color(muted)
+                                        .child(i18n::t("Nothing shared yet")),
+                                )
+                            })
+                            .when(active_tab == "media" && !media_items.is_empty(), |el| {
+                                el.child(h_flex().flex_wrap().gap_1().children(
+                                    media_items.iter().take(24).enumerate().map(|(i, msg)| {
+                                        let thumb = match msg.content.as_ref() {
+                                            Some(proto::message::Content::Image(img_c)) => {
+                                                if !img_c.local_path.is_empty() {
+                                                    Some(PathBuf::from(&img_c.local_path))
+                                                } else if !img_c.thumbnail_path.is_empty() {
+                                                    Some(PathBuf::from(&img_c.thumbnail_path))
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            Some(proto::message::Content::Attachment(att)) => {
+                                                if !att.local_path.is_empty() {
+                                                    Some(PathBuf::from(&att.local_path))
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            _ => None,
+                                        };
+                                        div()
+                                            .id(("chat-info-media-item", i))
+                                            .size(px(64.))
+                                            .rounded_sm()
+                                            .overflow_hidden()
+                                            .bg(cx.theme().background)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .map(|cell| {
+                                                if let Some(p) = thumb.filter(|p| p.exists()) {
+                                                    cell.child(
+                                                        img(p)
+                                                            .size_full()
+                                                            .object_fit(ObjectFit::Cover),
+                                                    )
+                                                } else {
+                                                    cell.child(
+                                                        Icon::new(WhatfastIcon::Image)
+                                                            .with_size(px(22.))
+                                                            .text_color(muted),
+                                                    )
+                                                }
+                                            })
+                                    }),
+                                ))
+                            })
+                            .when(active_tab != "media" && !media_items.is_empty(), |el| {
+                                el.children(media_items.iter().take(25).enumerate().map(
+                                    |(i, msg)| {
+                                        let label = match msg.content.as_ref() {
+                                            Some(proto::message::Content::Attachment(att)) => {
+                                                if att.file_name.is_empty() {
+                                                    att.kind.clone()
+                                                } else {
+                                                    att.file_name.clone()
+                                                }
+                                            }
+                                            _ => crate::attachments::bubble_text(msg)
+                                                .lines()
+                                                .next()
+                                                .unwrap_or_default()
+                                                .chars()
+                                                .take(72)
+                                                .collect(),
+                                        };
+                                        div()
+                                            .id(("chat-info-doc-link-item", i))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(cx.theme().background)
+                                            .text_xs()
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(label)
+                                    },
+                                ))
                             }),
                     ),
             );
@@ -7659,8 +7670,16 @@ impl Whatfast {
                     .border_1()
                     .border_color(border)
                     .bg(cx.theme().secondary)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(i18n::t("Disappearing messages")))
-                    .child(div().text_sm().text_color(muted).child(format!("{}: {}", i18n::t("Timer"), timer_label))),
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(i18n::t("Disappearing messages")),
+                    )
+                    .child(div().text_sm().text_color(muted).child(format!(
+                        "{}: {}",
+                        i18n::t("Timer"),
+                        timer_label
+                    ))),
             );
 
             if !is_group {
@@ -8346,9 +8365,8 @@ impl Whatfast {
                         .on_click(cx.listener({
                             let message_id = message_id.clone();
                             move |this, _, _, cx| {
-                                this.confirm_delete_message = Some(
-                                    ConfirmDeleteMessage::single(message_id.clone(), false),
-                                );
+                                this.confirm_delete_message =
+                                    Some(ConfirmDeleteMessage::single(message_id.clone(), false));
                                 cx.notify();
                             }
                         })),
@@ -8972,10 +8990,14 @@ impl Whatfast {
                                                     .hover(|style| style.bg(rgba(0xffffff1a)))
                                                     .text_color(rgb(0xffffff))
                                                     .child("-5s")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.step_active_video(-5.0, window, cx);
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.step_active_video(
+                                                                -5.0, window, cx,
+                                                            );
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 div()
@@ -8987,10 +9009,12 @@ impl Whatfast {
                                                     .hover(|style| style.bg(rgba(0xffffff1a)))
                                                     .text_color(rgb(0xffffff))
                                                     .child("+5s")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.step_active_video(5.0, window, cx);
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.step_active_video(5.0, window, cx);
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 div()
@@ -9216,16 +9240,18 @@ impl Whatfast {
                                 hover,
                                 scale,
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let keys = group_ids
-                                    .clone()
-                                    .into_iter()
-                                    .map(|id| (group_chat.clone(), id))
-                                    .collect::<Vec<_>>();
-                                this.save_image_album(keys, false, window, cx);
-                                this.image_context_menu = None;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    let keys = group_ids
+                                        .clone()
+                                        .into_iter()
+                                        .map(|id| (group_chat.clone(), id))
+                                        .collect::<Vec<_>>();
+                                    this.save_image_album(keys, false, window, cx);
+                                    this.image_context_menu = None;
+                                    cx.notify();
+                                },
+                            )),
                         )
                     })
                     .child(
@@ -9406,19 +9432,19 @@ impl Whatfast {
         if !target.sender_phone_number.trim().is_empty() {
             return whatfast_core::phone::format(target.sender_phone_number.trim());
         }
-        if let Some(participant) = self
-            .mention_directories
-            .get(&target.chat_id)
-            .and_then(|members| {
-                members.iter().find(|member| {
-                    member.participant_id == target.sender_id
-                        || (!member.phone_number.is_empty()
-                            && target.sender_id.starts_with(&member.phone_number))
-                        || (!member.participant_id.is_empty()
-                            && target.sender_id.split('@').next()
-                                == member.participant_id.split('@').next())
+        if let Some(participant) =
+            self.mention_directories
+                .get(&target.chat_id)
+                .and_then(|members| {
+                    members.iter().find(|member| {
+                        member.participant_id == target.sender_id
+                            || (!member.phone_number.is_empty()
+                                && target.sender_id.starts_with(&member.phone_number))
+                            || (!member.participant_id.is_empty()
+                                && target.sender_id.split('@').next()
+                                    == member.participant_id.split('@').next())
+                    })
                 })
-            })
         {
             return crate::text::mention_display_name(participant);
         }
@@ -9496,17 +9522,13 @@ impl Whatfast {
         // A status is not in the open thread: the reply still names it, and
         // the strip of the profile is where its preview lives.
         let status_reply = answers_a_status(message, self.store.statuses_chat_id());
-        let reply_target = self
-            .store
-            .message(&reply_target_id)
-            .cloned()
-            .or_else(|| {
-                if status_reply {
-                    status_message(self.store.statuses(), &reply_target_id).cloned()
-                } else {
-                    None
-                }
-            });
+        let reply_target = self.store.message(&reply_target_id).cloned().or_else(|| {
+            if status_reply {
+                status_message(self.store.statuses(), &reply_target_id).cloned()
+            } else {
+                None
+            }
+        });
         let reply_count = self.store.reply_count(&message.id);
         let first_reply_id = self.store.first_reply_id(&message.id).map(str::to_owned);
         let chat_id = message.chat_id.clone();
@@ -9605,9 +9627,7 @@ impl Whatfast {
             .id(("message-bubble", index))
             .max_w(bubble_width)
             .when(!sticker, |bubble| {
-                bubble
-                    .px(px(12. * self.ui_scale))
-                    .py(vertical_padding)
+                bubble.px(px(12. * self.ui_scale)).py(vertical_padding)
             })
             .when(starts_cluster, |bubble| {
                 if message.from_me {
@@ -9680,19 +9700,19 @@ impl Whatfast {
                 )
             })
             .when(group_incoming, |bubble| {
-                let directory_member = self
-                    .mention_directories
-                    .get(&message.chat_id)
-                    .and_then(|members| {
-                        members.iter().find(|m| {
-                            m.participant_id == message.sender_id
-                                || (!m.phone_number.is_empty()
-                                    && message.sender_id.starts_with(&m.phone_number))
-                                || (!m.participant_id.is_empty()
-                                    && message.sender_id.split('@').next()
-                                        == m.participant_id.split('@').next())
-                        })
-                    });
+                let directory_member =
+                    self.mention_directories
+                        .get(&message.chat_id)
+                        .and_then(|members| {
+                            members.iter().find(|m| {
+                                m.participant_id == message.sender_id
+                                    || (!m.phone_number.is_empty()
+                                        && message.sender_id.starts_with(&m.phone_number))
+                                    || (!m.participant_id.is_empty()
+                                        && message.sender_id.split('@').next()
+                                            == m.participant_id.split('@').next())
+                            })
+                        });
                 let sender_name = if !message.sender_name.trim().is_empty() {
                     message.sender_name.trim().to_string()
                 } else if !message.sender_phone_number.trim().is_empty() {
@@ -9723,8 +9743,7 @@ impl Whatfast {
                 // ficha solo muestra y copia lo que el formateador reconoce
                 // como numero.
                 let has_phone = !participant_phone.trim().is_empty()
-                    && whatfast_core::phone::format(&participant_phone)
-                        != participant_phone.trim();
+                    && whatfast_core::phone::format(&participant_phone) != participant_phone.trim();
                 let identity_key = if !message.sender_id.is_empty() {
                     &message.sender_id
                 } else {
@@ -9806,9 +9825,7 @@ impl Whatfast {
                                 i18n::t("Message unavailable").to_string(),
                             )
                         },
-                        |target| {
-                            (self.quoted_author_name(target), message_preview(target))
-                        },
+                        |target| (self.quoted_author_name(target), message_preview(target)),
                     )
                 };
                 let reply_thumb = reply_target
@@ -9848,9 +9865,7 @@ impl Whatfast {
                                         .child(preview),
                                 ),
                         )
-                        .when_some(reply_thumb, |quote, thumb| {
-                            quote.child(thumb)
-                        })
+                        .when_some(reply_thumb, |quote, thumb| quote.child(thumb))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if status_reply {
                                 // Tapping the quote opens the status it
@@ -9886,6 +9901,11 @@ impl Whatfast {
                     .voice
                     .is_on(&(sound_chat_id.clone(), sound_message_id.clone()))
                     && !self.voice.paused;
+                // El clip se esta bajando: el altavoz lo dice en vez de
+                // quedarse mudo ante el toque.
+                let sound_wanted = self
+                    .sticker_sound_wanted
+                    .contains(&(sound_chat_id.clone(), sound_message_id.clone()));
                 // El sticker animado se pinta desde el archivo
                 // entero: el thumbnail es un solo cuadro y con
                 // el no se mueve nada.
@@ -9981,7 +10001,28 @@ impl Whatfast {
                                     }),
                             )
                         })
-                        .when(image_is_cached, |container| {
+                        // Un sticker con sonido suena al tocarlo: el toque
+                        // entero del sticker es el boton. El resto de las
+                        // fotos y stickers abre el visor.
+                        .when(image_is_cached && has_sound, |container| {
+                            let chat = sound_chat_id.clone();
+                            let message_id = sound_message_id.clone();
+                            let path = sound_path.clone();
+                            container.cursor_pointer().on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.tap_sticker_sound(
+                                        &chat,
+                                        &message_id,
+                                        &path,
+                                        sound_cached,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                },
+                            ))
+                        })
+                        .when(image_is_cached && !has_sound, |container| {
                             container.cursor_pointer().on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.open_chat_image(
@@ -10046,26 +10087,20 @@ impl Whatfast {
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
-                                        if sound_cached {
-                                            this.toggle_sticker_sound(
-                                                &sound_chat,
-                                                &sound_message,
-                                                &path,
-                                                window,
-                                                cx,
-                                            );
-                                        } else {
-                                            // El archivo no esta en el disco: se
-                                            // baja y suena apenas llega.
-                                            this.request_sticker_sound(
-                                                sound_chat.clone(),
-                                                sound_message.clone(),
-                                            );
-                                        }
+                                        this.tap_sticker_sound(
+                                            &sound_chat,
+                                            &sound_message,
+                                            &path,
+                                            sound_cached,
+                                            window,
+                                            cx,
+                                        );
                                     }))
                                     .child(
                                         Icon::new(if sound_active {
                                             WhatfastIcon::Pause
+                                        } else if sound_wanted {
+                                            WhatfastIcon::Download
                                         } else {
                                             WhatfastIcon::Volume
                                         })
@@ -10151,24 +10186,21 @@ impl Whatfast {
                             .into_any_element()
                     };
                     bubble.child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(body)
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_end()
-                                    .items_center()
-                                    .gap_1()
-                                    .when(starred, |row| {
-                                        row.child(
-                                            Icon::new(IconName::StarFill)
-                                                .with_size(px(11. * scale))
-                                                .text_color(cx.theme().accent),
-                                        )
-                                    })
-                                    .child(time_and_status),
-                            ),
+                        v_flex().gap_0p5().child(body).child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .items_center()
+                                .gap_1()
+                                .when(starred, |row| {
+                                    row.child(
+                                        Icon::new(IconName::StarFill)
+                                            .with_size(px(11. * scale))
+                                            .text_color(cx.theme().accent),
+                                    )
+                                })
+                                .child(time_and_status),
+                        ),
                     )
                 } else {
                     bubble.child(
@@ -10449,10 +10481,7 @@ impl Whatfast {
                                 .inset_0()
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_message_selection(
-                                        selection_message_id.clone(),
-                                        cx,
-                                    );
+                                    this.toggle_message_selection(selection_message_id.clone(), cx);
                                     cx.notify();
                                 })),
                         )
@@ -10559,7 +10588,13 @@ impl Whatfast {
                     .child(Icon::new(WhatfastIcon::Download).with_size(px(15. * scale)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.save_message_image(save_chat_id.clone(), save_message_id.clone(), false, window, cx);
+                        this.save_message_image(
+                            save_chat_id.clone(),
+                            save_message_id.clone(),
+                            false,
+                            window,
+                            cx,
+                        );
                         cx.notify();
                     })),
             )
@@ -10680,8 +10715,14 @@ impl Whatfast {
                     h_flex()
                         .w_full()
                         .gap(px(ALBUM_GAP * scale))
-                        .child(self.render_album_cell(indices[1], bottom_h, None, cx).flex_1())
-                        .child(self.render_album_cell(indices[2], bottom_h, None, cx).flex_1()),
+                        .child(
+                            self.render_album_cell(indices[1], bottom_h, None, cx)
+                                .flex_1(),
+                        )
+                        .child(
+                            self.render_album_cell(indices[2], bottom_h, None, cx)
+                                .flex_1(),
+                        ),
                 )
                 .into_any_element()
         } else {
@@ -10693,14 +10734,23 @@ impl Whatfast {
                     h_flex()
                         .w_full()
                         .gap(px(ALBUM_GAP * scale))
-                        .child(self.render_album_cell(indices[0], cell_h, None, cx).flex_1())
-                        .child(self.render_album_cell(indices[1], cell_h, None, cx).flex_1()),
+                        .child(
+                            self.render_album_cell(indices[0], cell_h, None, cx)
+                                .flex_1(),
+                        )
+                        .child(
+                            self.render_album_cell(indices[1], cell_h, None, cx)
+                                .flex_1(),
+                        ),
                 )
                 .child(
                     h_flex()
                         .w_full()
                         .gap(px(ALBUM_GAP * scale))
-                        .child(self.render_album_cell(indices[2], cell_h, None, cx).flex_1())
+                        .child(
+                            self.render_album_cell(indices[2], cell_h, None, cx)
+                                .flex_1(),
+                        )
                         .child(
                             self.render_album_cell(
                                 indices[3],
@@ -10815,9 +10865,7 @@ impl Whatfast {
                             i18n::t("Message unavailable").to_string(),
                         )
                     },
-                    |target| {
-                        (self.quoted_author_name(target), message_preview(target))
-                    },
+                    |target| (self.quoted_author_name(target), message_preview(target)),
                 );
                 bubble.child(
                     div().w_full().px(px(8. * scale)).child(
@@ -10861,13 +10909,14 @@ impl Whatfast {
             .child(grid)
             .when(!caption.is_empty(), |bubble| {
                 bubble.child(
-                    div().w_full().px(px(8. * scale)).child(
-                        self.render_linkified_text(
+                    div()
+                        .w_full()
+                        .px(px(8. * scale))
+                        .child(self.render_linkified_text(
                             &format!("album-caption-{}", first.id),
                             &caption,
                             caption_width,
-                        ),
-                    ),
+                        )),
                 )
             })
             .child(
@@ -11039,26 +11088,21 @@ impl Whatfast {
                                 }),
                         )
                     });
-                row.child(
-                    div()
-                        .relative()
-                        .child(bubble)
-                        .when(selecting, |wrapper| {
-                            wrapper.child(
-                                div()
-                                    .id(("message-selection", first_index))
-                                    .absolute()
-                                    .inset_0()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        for id in selection_ids.clone() {
-                                            this.toggle_message_selection(id, cx);
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
-                )
+                row.child(div().relative().child(bubble).when(selecting, |wrapper| {
+                    wrapper.child(
+                        div()
+                            .id(("message-selection", first_index))
+                            .absolute()
+                            .inset_0()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                for id in selection_ids.clone() {
+                                    this.toggle_message_selection(id, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                }))
             })
     }
 
@@ -11096,16 +11140,11 @@ impl Whatfast {
                             .font_weight(FontWeight::BOLD)
                             .child(poll.question.clone()),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(if single_choice {
-                                i18n::t("Select one option").to_string()
-                            } else {
-                                i18n::t("Select one or more options").to_string()
-                            }),
-                    ),
+                    .child(div().text_xs().text_color(muted).child(if single_choice {
+                        i18n::t("Select one option").to_string()
+                    } else {
+                        i18n::t("Select one or more options").to_string()
+                    })),
             )
             .child(
                 v_flex()
@@ -11127,7 +11166,11 @@ impl Whatfast {
                             .rounded_md()
                             .border_1()
                             .border_color(if is_selected { accent } else { border })
-                            .bg(if is_selected { cx.theme().selection } else { cx.theme().secondary })
+                            .bg(if is_selected {
+                                cx.theme().selection
+                            } else {
+                                cx.theme().secondary
+                            })
                             .relative()
                             .overflow_hidden()
                             .cursor_pointer()
@@ -11143,10 +11186,18 @@ impl Whatfast {
                             .child(
                                 div()
                                     .size(px(18. * scale))
-                                    .rounded(if single_choice { px(9. * scale) } else { px(4. * scale) })
+                                    .rounded(if single_choice {
+                                        px(9. * scale)
+                                    } else {
+                                        px(4. * scale)
+                                    })
                                     .border_1()
                                     .border_color(if is_selected { accent } else { muted })
-                                    .bg(if is_selected { accent } else { gpui::transparent_black() })
+                                    .bg(if is_selected {
+                                        accent
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -11163,7 +11214,11 @@ impl Whatfast {
                                     .flex_1()
                                     .min_w_0()
                                     .text_sm()
-                                    .font_weight(if is_selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                    .font_weight(if is_selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
                                     .child(opt_name.clone()),
                             )
                             .when(vote_count > 0, |row| {
@@ -11177,7 +11232,9 @@ impl Whatfast {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let mut desired: Vec<String> = all_options
                                     .iter()
-                                    .filter(|o| o.selected_by_me && (!single_choice || o.name != opt_name))
+                                    .filter(|o| {
+                                        o.selected_by_me && (!single_choice || o.name != opt_name)
+                                    })
                                     .map(|o| o.name.clone())
                                     .collect();
                                 if !is_selected {
@@ -11372,14 +11429,12 @@ impl Whatfast {
             } else {
                 px(0.)
             };
-            let cluster_extra = if first > 0
-                && self.starts_cluster(first)
-                && !self.starts_a_day(first)
-            {
-                px(CLUSTER_SEPARATOR_GAP * scale)
-            } else {
-                px(0.)
-            };
+            let cluster_extra =
+                if first > 0 && self.starts_cluster(first) && !self.starts_a_day(first) {
+                    px(CLUSTER_SEPARATOR_GAP * scale)
+                } else {
+                    px(0.)
+                };
             let bottom_slack = if display_index + 1 == rows.len() {
                 px(8. * scale)
             } else {
@@ -11427,7 +11482,8 @@ impl Whatfast {
                             font_size,
                             window,
                         ));
-                        self.store.cache_message_height(key.clone(), width_bucket, height);
+                        self.store
+                            .cache_message_height(key.clone(), width_bucket, height);
                         height
                     };
                     px(base) + separator_height + cluster_extra + bottom_slack
@@ -11698,7 +11754,11 @@ impl Whatfast {
                     px(0.)
                 };
             let separator_height = if self.starts_a_day(index) {
-                let pad = if self.density == Density::Compact { 8. } else { 16. };
+                let pad = if self.density == Density::Compact {
+                    8.
+                } else {
+                    16.
+                };
                 px((DAY_SEPARATOR_HEIGHT + pad) * self.ui_scale)
             } else {
                 px(0.)
@@ -11745,7 +11805,8 @@ impl Whatfast {
                 // offset per cell keeps it from looking like a table.
                 let offset_x = ((gpui::hash(&index) % 21) as f32 - 10.) * 2.5;
                 let offset_y = ((gpui::hash(&(index + 1)) % 15) as f32 - 7.) * 2.5;
-                let glyph_size = f32::from(WALLPAPER_GLYPH_SIZE) * (0.85 + (index % 4) as f32 * 0.1);
+                let glyph_size =
+                    f32::from(WALLPAPER_GLYPH_SIZE) * (0.85 + (index % 4) as f32 * 0.1);
                 cells.push((
                     f32::from(WALLPAPER_STEP_X) * column as f32 + offset_x,
                     f32::from(WALLPAPER_STEP_Y) * row as f32 + offset_y,
@@ -11754,11 +11815,8 @@ impl Whatfast {
                 ));
             }
         }
-        div()
-            .absolute()
-            .inset_0()
-            .overflow_hidden()
-            .child(canvas(
+        div().absolute().inset_0().overflow_hidden().child(
+            canvas(
                 move |_, _, _| (cells, glyphs),
                 move |bounds, (cells, glyphs), window, cx| {
                     for (left, top, glyph_size, glyph) in cells {
@@ -11778,7 +11836,8 @@ impl Whatfast {
                 },
             )
             .absolute()
-            .inset_0())
+            .inset_0(),
+        )
     }
 
     /// Whether the message is the first one of its day.
@@ -12055,12 +12114,12 @@ impl Render for Whatfast {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .on_drop::<gpui::ExternalPaths>(
-                cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+            .on_drop::<gpui::ExternalPaths>(cx.listener(
+                |this, paths: &gpui::ExternalPaths, window, cx| {
                     this.handle_dropped_paths(paths.paths(), window, cx);
                     cx.stop_propagation();
-                }),
-            )
+                },
+            ))
             .on_action(cx.listener(|this, _: &FocusComposerAction, window, cx| {
                 if this.store.selected_chat_id.is_some() {
                     this.composer
@@ -12173,7 +12232,8 @@ impl Render for Whatfast {
                             return;
                         }
                         "enter" | "space" => {
-                            let activated = menu.update(cx, |m, cx| m.activate_highlighted(window, cx));
+                            let activated =
+                                menu.update(cx, |m, cx| m.activate_highlighted(window, cx));
                             if activated {
                                 cx.stop_propagation();
                                 cx.notify();
@@ -12219,12 +12279,14 @@ impl Render for Whatfast {
                     if event.keystroke.key == "escape" {
                         this.stop_video();
                         this.status_strip.close_viewer(cx);
-                        this.composer.update(cx, |input, cx| input.set_value("", window, cx));
+                        this.composer
+                            .update(cx, |input, cx| input.set_value("", window, cx));
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
-                    let composer_focused = this.composer.read(cx).focus_handle(cx).is_focused(window);
+                    let composer_focused =
+                        this.composer.read(cx).focus_handle(cx).is_focused(window);
                     if !composer_focused {
                         if event.keystroke.key == "arrowleft" || event.keystroke.key == "left" {
                             this.previous_status_viewer(cx);
@@ -12333,8 +12395,13 @@ impl Render for Whatfast {
                     cx.notify();
                     return;
                 }
-                if composer_focused && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform) {
-                    let wrap = match (event.keystroke.key.as_str(), event.keystroke.modifiers.shift) {
+                if composer_focused
+                    && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+                {
+                    let wrap = match (
+                        event.keystroke.key.as_str(),
+                        event.keystroke.modifiers.shift,
+                    ) {
                         ("b" | "B", false) => Some("*"),
                         ("i" | "I", false) => Some("_"),
                         ("x" | "X", true) => Some("~"),
@@ -12405,7 +12472,12 @@ impl Render for Whatfast {
                         // tiene: el clic no la actualiza.
                         if this.composer.read(cx).focus_handle(cx).is_focused(window) {
                             this.active_focus_zone = FocusZone::Composer;
-                        } else if this.search_input.read(cx).focus_handle(cx).is_focused(window) {
+                        } else if this
+                            .search_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                        {
                             this.active_focus_zone = FocusZone::ChatList;
                         }
                         this.cycle_pane_focus(shift, window, cx);
@@ -12506,28 +12578,45 @@ impl Render for Whatfast {
                                 cx.notify();
                             }
                             "r" => {
-                                if this.trigger_focused_message_action(MessageAction::Reply, window, cx) {
+                                if this.trigger_focused_message_action(
+                                    MessageAction::Reply,
+                                    window,
+                                    cx,
+                                ) {
                                     this.active_focus_zone = FocusZone::Composer;
-                                    this.composer.update(cx, |input, cx| input.focus(window, cx));
+                                    this.composer
+                                        .update(cx, |input, cx| input.focus(window, cx));
                                     cx.stop_propagation();
                                     cx.notify();
                                 }
                             }
                             "e" => {
-                                if this.trigger_focused_message_action(MessageAction::Edit, window, cx) {
+                                if this.trigger_focused_message_action(
+                                    MessageAction::Edit,
+                                    window,
+                                    cx,
+                                ) {
                                     this.active_focus_zone = FocusZone::Composer;
                                     cx.stop_propagation();
                                     cx.notify();
                                 }
                             }
                             "s" => {
-                                if this.trigger_focused_message_action(MessageAction::Star, window, cx) {
+                                if this.trigger_focused_message_action(
+                                    MessageAction::Star,
+                                    window,
+                                    cx,
+                                ) {
                                     cx.stop_propagation();
                                     cx.notify();
                                 }
                             }
                             "delete" => {
-                                if this.trigger_focused_message_action(MessageAction::Delete, window, cx) {
+                                if this.trigger_focused_message_action(
+                                    MessageAction::Delete,
+                                    window,
+                                    cx,
+                                ) {
                                     cx.stop_propagation();
                                     cx.notify();
                                 }
@@ -12535,7 +12624,8 @@ impl Render for Whatfast {
                             "i" => {
                                 this.active_focus_zone = FocusZone::Composer;
                                 if this.store.selected_chat_id.is_some() {
-                                    this.composer.update(cx, |input, cx| input.focus(window, cx));
+                                    this.composer
+                                        .update(cx, |input, cx| input.focus(window, cx));
                                 }
                                 cx.stop_propagation();
                                 cx.notify();
@@ -13508,7 +13598,8 @@ fn call_contact(
             chat.map(|chat| chat.title.trim())
                 .filter(|title| !title.is_empty())
                 .map(SharedString::from),
-            chat.map(|chat| chat.avatar_path.clone()).unwrap_or_default(),
+            chat.map(|chat| chat.avatar_path.clone())
+                .unwrap_or_default(),
             chat.is_some_and(|chat| chat.kind() == proto::ChatKind::Group),
         )
     };
@@ -13653,11 +13744,7 @@ fn render_call_card(
                         .child(
                             Icon::new(WhatfastIcon::Mic)
                                 .with_size(px(19. * scale))
-                                .text_color(if muted {
-                                    rgb(0xf15c6d)
-                                } else {
-                                    rgb(0xffffff)
-                                }),
+                                .text_color(if muted { rgb(0xf15c6d) } else { rgb(0xffffff) }),
                         ),
                 )
                 .child(
@@ -13952,4 +14039,3 @@ fn conversation_bubble_width(available: gpui::Pixels, scale: f32) -> gpui::Pixel
     let unscaled = (f32::from(available) / scale).clamp(160., max_unscaled);
     px(unscaled * scale).min(available)
 }
-

@@ -993,13 +993,8 @@ impl Server {
                 let session = self.session.clone().ok_or_else(|| {
                     Failure::retryable("not_connected", "WhatsApp is not connected")
                 })?;
-                calls_call_helper_accept(
-                    &session,
-                    &self.events,
-                    &request.call_id,
-                    request.video,
-                )
-                .await?;
+                calls_call_helper_accept(&session, &self.events, &request.call_id, request.video)
+                    .await?;
                 Ok(Handled {
                     result: rpc_response::Result::CallAccept(
                         whatfast_protocol::CallAcceptResponse {},
@@ -1077,13 +1072,14 @@ impl Server {
                 let session = self.session.clone().ok_or_else(|| {
                     Failure::retryable("not_connected", "WhatsApp is not connected")
                 })?;
-                session.calls.video_in(&request.call_id, request.data).map_err(
-                    |(code, message, retryable)| Failure {
+                session
+                    .calls
+                    .video_in(&request.call_id, request.data)
+                    .map_err(|(code, message, retryable)| Failure {
                         code,
                         message,
                         retryable,
-                    },
-                )?;
+                    })?;
                 Ok(Handled {
                     result: rpc_response::Result::CallVideo(
                         whatfast_protocol::CallVideoResponse {},
@@ -1229,9 +1225,10 @@ impl Server {
                 if let Some(subject) = created.metadata.subject.as_deref() {
                     self.store.set_chat_name(&jid, subject)?;
                 }
-                let chat = self.store.chat(&jid)?.ok_or_else(|| {
-                    Failure::retryable("internal", "the group was not stored")
-                })?;
+                let chat = self
+                    .store
+                    .chat(&jid)?
+                    .ok_or_else(|| Failure::retryable("internal", "the group was not stored"))?;
                 self.push_event(crate::ingest::chat_upserted(chat.clone()));
                 Ok(Handled {
                     result: rpc_response::Result::CreateGroup(
@@ -1256,13 +1253,11 @@ impl Server {
                 if request.chat_id.is_empty() {
                     return Err(Failure::fatal("invalid_argument", "chat_id is required"));
                 }
-                let (rows, media_count, doc_count, link_count) = self
-                    .store
-                    .list_chat_media(
-                        &request.chat_id,
-                        &request.category,
-                        request.limit as usize,
-                    )?;
+                let (rows, media_count, doc_count, link_count) = self.store.list_chat_media(
+                    &request.chat_id,
+                    &request.category,
+                    request.limit as usize,
+                )?;
                 let messages = rows
                     .iter()
                     .map(crate::wire::wire_message)
@@ -1405,7 +1400,7 @@ impl Server {
                 let session = self.session.clone().ok_or_else(|| {
                     Failure::retryable("not_connected", "WhatsApp is not connected")
                 })?;
-                let path = crate::media::fetch_message_sound(
+                let path = match crate::media::fetch_message_sound(
                     &session,
                     &self.store,
                     &self.media_dir,
@@ -1413,11 +1408,27 @@ impl Server {
                     &request.message_id,
                 )
                 .await
-                .map_err(|(code, message, retryable)| Failure {
-                    code,
-                    message,
-                    retryable,
-                })?;
+                {
+                    Ok(path) => path,
+                    Err((code, message, retryable)) => {
+                        // El clip de un sticker es chico: un fallo aca es del
+                        // descriptor o del disco, y el log es lo unico que lo
+                        // explica despues.
+                        tracing::warn!(
+                            chat = %request.chat_id,
+                            message_id = %request.message_id,
+                            %code,
+                            %message,
+                            retryable,
+                            "the sound of the sticker could not be fetched"
+                        );
+                        return Err(Failure {
+                            code,
+                            message,
+                            retryable,
+                        });
+                    }
+                };
                 Ok(Handled {
                     result: rpc_response::Result::GetMessageSound(
                         whatfast_protocol::GetMessageSoundResponse {
@@ -2052,9 +2063,7 @@ impl Server {
             Some(rpc_request::Request::StorageUsage(_)) => {
                 let usage = crate::storage::scan(&self.media_dir);
                 Ok(Handled {
-                    result: rpc_response::Result::StorageUsage(
-                        usage.to_response(&self.media_dir),
-                    ),
+                    result: rpc_response::Result::StorageUsage(usage.to_response(&self.media_dir)),
                     exit_after: false,
                 })
             }
@@ -2584,10 +2593,7 @@ impl Server {
             let client = session.client.clone();
             tokio::spawn(async move {
                 let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-                if let Err(error) = client
-                    .mark_as_read(&chat, sender_jid.as_ref(), &ids)
-                    .await
-                {
+                if let Err(error) = client.mark_as_read(&chat, sender_jid.as_ref(), &ids).await {
                     tracing::warn!("WhatsApp mark_as_read network call failed: {error}");
                 }
             });
@@ -2707,10 +2713,7 @@ impl Server {
             return Ok(None);
         };
         let target = self.media_dir.join(format!("fav-{}.webp", favorite.id));
-        if target
-            .metadata()
-            .is_ok_and(|metadata| metadata.len() > 0)
-        {
+        if target.metadata().is_ok_and(|metadata| metadata.len() > 0) {
             return Ok(Some(target.to_string_lossy().into_owned()));
         }
         if !favorite.local_path.is_empty()
@@ -2784,7 +2787,8 @@ impl Server {
         // La fila de origen se busca siempre, aunque el archivo salga del
         // cache de favoritos: es la unica que puede traer el sonido.
         let mut source = None;
-        if let Some((chat_id, message_id)) = self.store.message_by_sticker_id(&request.sticker_id)?
+        if let Some((chat_id, message_id)) =
+            self.store.message_by_sticker_id(&request.sticker_id)?
             && let Some(row) = self.store.message(&chat_id, &message_id)?
         {
             if path.is_none()
@@ -2881,15 +2885,16 @@ impl Server {
             .iter()
             .map(|favorite| {
                 let target = self.media_dir.join(format!("fav-{}.webp", favorite.id));
-                let mut local_path = if target.exists() && target.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                    target.to_string_lossy().into_owned()
-                } else if !favorite.local_path.is_empty()
-                    && std::path::Path::new(&favorite.local_path).exists()
-                {
-                    favorite.local_path.clone()
-                } else {
-                    String::new()
-                };
+                let mut local_path =
+                    if target.exists() && target.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                        target.to_string_lossy().into_owned()
+                    } else if !favorite.local_path.is_empty()
+                        && std::path::Path::new(&favorite.local_path).exists()
+                    {
+                        favorite.local_path.clone()
+                    } else {
+                        String::new()
+                    };
                 let mut source_chat_id = String::new();
                 let mut source_message_id = String::new();
                 if local_path.is_empty()
@@ -3108,11 +3113,9 @@ impl Server {
                 let _ = events
                     .send(whatfast_protocol::BackendEvent {
                         sequence: 0,
-                        event: Some(
-                            whatfast_protocol::backend_event::Event::StickersChanged(
-                                whatfast_protocol::StickersChanged {},
-                            ),
-                        ),
+                        event: Some(whatfast_protocol::backend_event::Event::StickersChanged(
+                            whatfast_protocol::StickersChanged {},
+                        )),
                     })
                     .await;
             }
@@ -4340,4 +4343,3 @@ fn receipt_participant(transport: &str, sender: &str) -> Option<whatsapp_rust::J
     }
     sender.parse::<whatsapp_rust::Jid>().ok()
 }
-
