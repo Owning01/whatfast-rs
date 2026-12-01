@@ -24,8 +24,8 @@ use whatfast_i18n as i18n;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement as _,
-    ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, div, img, px,
+    ObjectFit, ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, div, img, px,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
@@ -159,6 +159,8 @@ pub(crate) fn sticker_local_path<'a>(pack: &'a StickerPack, sticker_id: &str) ->
 pub(crate) struct StickerTray {
     /// The state of the tray.
     state: Rc<RefCell<StickerTrayState>>,
+    /// La posicion de la rejilla de stickers.
+    grid_scroll: ScrollHandle,
 }
 
 impl StickerTray {
@@ -369,89 +371,100 @@ impl StickerTray {
         // (`ListStickers` arranca el prefetch) y avisa con `StickersChanged`.
         // Pedir cien imagenes desde la rejilla saturaba el loop del backend:
         // cada descarga fallida lo retenia segundos y todo lo demas vencia.
-        h_flex()
-            .id("sticker-grid")
+        v_flex()
+            .id("sticker-grid-wrap")
+            .relative()
             .flex_1()
             .min_h_0()
-            .flex_wrap()
-            // Las celdas arrancan arriba: la rejilla no se estira en el alto
-            // que sobra.
-            .items_start()
-            .content_start()
-            .gap(px(CELL_GAP * scale))
-            .px(px(10. * scale))
-            .pt(px(10. * scale))
-            // El hueco de abajo deja la ultima fila entera por encima de la
-            // barra de pestañas del pie, que no debe cortarla a la mitad.
-            .pb(px(18. * scale))
-            .overflow_hidden()
-            .overflow_y_scroll()
-            // La primera celda es el boton de crear un sticker.
-            .child(self.render_create(app, cx))
-            .children(stickers.iter().enumerate().map(|(index, sticker)| {
-                let sticker_id = sticker.id.clone();
-                let path = sticker_local_path(pack, &sticker.id).map(PathBuf::from);
-                let busy = sending == sticker.id;
-                let state = self.state.clone();
-                div()
-                    .id(ElementId::named_usize("sticker-cell", index))
-                    .size(px(CELL_SIZE * scale))
-                    .flex_none()
-                    .rounded_sm()
-                    .p(px(CELL_PADDING * scale))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|style| style.bg(cx.theme().muted))
-                    .when(busy, |cell| cell.opacity(0.5))
-                    .child(match path {
-                        // La rejilla pide el archivo como cuadro quieto: son
-                        // cientos de celdas y animarlas todas cuesta CPU y
-                        // memoria. El chat y el visor si animan.
-                        Some(path) => div().child(
-                            img(crate::image_cache::still_image_source(&path))
-                                .size(px((CELL_SIZE - 2. * CELL_PADDING) * scale))
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                        None => div()
-                            .size(px((CELL_SIZE - 2. * CELL_PADDING) * scale))
+            .child(
+                h_flex()
+                    .id("sticker-grid")
+                    .size_full()
+                    .flex_wrap()
+                    // Las celdas arrancan arriba: la rejilla no se estira en el alto
+                    // que sobra.
+                    .items_start()
+                    .content_start()
+                    .gap(px(CELL_GAP * scale))
+                    .px(px(10. * scale))
+                    .pt(px(10. * scale))
+                    // El hueco de abajo deja la ultima fila entera por encima de la
+                    // barra de pestañas del pie, que no debe cortarla a la mitad.
+                    .pb(px(18. * scale))
+                    .overflow_hidden()
+                    .overflow_y_scroll()
+                    // La primera celda es el boton de crear un sticker.
+                    .child(self.render_create(app, cx))
+                    .children(stickers.iter().enumerate().map(|(index, sticker)| {
+                        let sticker_id = sticker.id.clone();
+                        let path = sticker_local_path(pack, &sticker.id).map(PathBuf::from);
+                        let busy = sending == sticker.id;
+                        let state = self.state.clone();
+                        div()
+                            .id(ElementId::named_usize("sticker-cell", index))
+                            .size(px(CELL_SIZE * scale))
+                            .flex_none()
                             .rounded_sm()
-                            .bg(cx.theme().muted)
+                            .p(px(CELL_PADDING * scale))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(
-                                Icon::new(IconName::GalleryVerticalEnd)
-                                    .with_size(px(20. * scale))
-                                    .text_color(cx.theme().muted_foreground),
-                            ),
-                    })
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if !state.borrow().sending.is_empty() {
-                            return;
-                        }
-                        state.borrow_mut().sending = sticker_id.clone();
-                        app.send_sticker_from_library(sticker_id.clone());
-                        // port: the origin waits for the answer of the backend
-                        // before it lets the user send another sticker. The
-                        // request of the client does not wait, so the cell
-                        // is released at the end of the turn.
-                        let released = state.clone();
-                        cx.defer(move |_cx| {
-                            released.borrow_mut().sending.clear();
-                        });
-                        cx.notify();
+                            .hover(|style| style.bg(cx.theme().muted))
+                            .when(busy, |cell| cell.opacity(0.5))
+                            .child(match path {
+                                // La rejilla pide el archivo como cuadro quieto: son
+                                // cientos de celdas y animarlas todas cuesta CPU y
+                                // memoria. El chat y el visor si animan.
+                                Some(path) => div().child(
+                                    img(crate::image_cache::still_image_source(&path))
+                                        .size(px((CELL_SIZE - 2. * CELL_PADDING) * scale))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                                None => div()
+                                    .size(px((CELL_SIZE - 2. * CELL_PADDING) * scale))
+                                    .rounded_sm()
+                                    .bg(cx.theme().muted)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::GalleryVerticalEnd)
+                                            .with_size(px(20. * scale))
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                            })
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if !state.borrow().sending.is_empty() {
+                                    return;
+                                }
+                                state.borrow_mut().sending = sticker_id.clone();
+                                app.send_sticker_from_library(sticker_id.clone());
+                                // port: the origin waits for the answer of the backend
+                                // before it lets the user send another sticker. The
+                                // request of the client does not wait, so the cell
+                                // is released at the end of the turn.
+                                let released = state.clone();
+                                cx.defer(move |_cx| {
+                                    released.borrow_mut().sending.clear();
+                                });
+                                cx.notify();
+                            }))
                     }))
-            }))
-            .when(stickers.is_empty(), |grid| {
-                grid.child(
-                    div()
-                        .w_full()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(i18n::t("No stickers found.")),
-                )
-            })
+                    .when(stickers.is_empty(), |grid| {
+                        grid.child(
+                            div()
+                                .w_full()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(i18n::t("No stickers found.")),
+                        )
+                    })
+                    .track_scroll(&self.grid_scroll),
+            )
+            .child(crate::scrollbar::overlay(
+                "sticker-grid-scrollbar",
+                &self.grid_scroll,
+            ))
     }
 
     /// The first cell of the grid: the button that turns a picture of the

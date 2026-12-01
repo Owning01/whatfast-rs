@@ -108,6 +108,9 @@ NO_ES_TEXTO = {
     "From your chats",
     # El registro del arranque, que no se ve en la ventana.
     "Whatfast could not open its window.",
+    # La descripcion del esquema en el registro de Windows: la muestra el
+    # sistema en sus propios dialogos, no la ventana de la aplicacion.
+    "URL:WhatsApp protocol",
     # Las teclas de los atajos: se escriben igual en los tres idiomas.
     "F6 / Shift+F6",
     "Tab / Shift+Tab",

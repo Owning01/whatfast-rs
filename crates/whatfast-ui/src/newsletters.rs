@@ -24,9 +24,9 @@ use whatfast_i18n as i18n;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, ElementId, Entity, FontWeight, InteractiveElement as _, ObjectFit,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, Window, div, img, px,
+    AppContext as _, Context, ElementId, Entity, FontWeight, InteractiveElement as _,
+    IntoElement as _, ObjectFit, ParentElement as _, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Subscription, Window, div, img, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
@@ -183,6 +183,10 @@ pub(crate) struct NewsletterPanel {
     search_input: Entity<InputState>,
     /// The subscriptions of the inputs.
     _subscriptions: Vec<Subscription>,
+    /// La posicion de la lista de canales.
+    list_scroll: ScrollHandle,
+    /// La posicion de la lista de publicaciones del canal abierto.
+    posts_scroll: ScrollHandle,
 }
 
 impl NewsletterPanel {
@@ -236,6 +240,8 @@ impl NewsletterPanel {
             description_input,
             search_input,
             _subscriptions: vec![invite_subscription, create_subscription],
+            list_scroll: ScrollHandle::new(),
+            posts_scroll: ScrollHandle::new(),
         }
     }
 
@@ -303,7 +309,7 @@ impl NewsletterPanel {
         &self,
         app: &Whatfast,
         cx: &mut Context<Whatfast>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> gpui::AnyElement {
         let scale = app.ui_scale;
         let newsletters = app.store.newsletters();
         let selected = app.selected_newsletter.clone();
@@ -317,90 +323,103 @@ impl NewsletterPanel {
             .cloned()
             .collect();
         let hover = cx.theme().muted;
+        // La lista va dentro de un contenedor que lleva la barra: la barra
+        // tiene que quedar fuera del nodo que se desplaza.
         v_flex()
-            .id("newsletter-list")
+            .relative()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .children(visible.iter().enumerate().map(|(index, newsletter)| {
-                let active = selected.as_deref() == Some(newsletter.jid.as_str());
-                let jid = newsletter.jid.clone();
-                let badge = self.state.borrow().local.contains_key(&jid);
-                let preview = channel_preview(app, newsletter);
-                // La hora de la suscripcion va a la derecha de la fila, y no
-                // pegada al nombre, como la dibuja la referencia.
-                let time = message_time(newsletter.subscribed_at_ms);
-                h_flex()
-                    .id(ElementId::named_usize("newsletter-row", index))
-                    .w_full()
-                    .gap(px(12. * scale))
-                    .px(px(12. * scale))
-                    .py(px(8. * scale))
-                    .items_center()
-                    .rounded_md()
-                    .bg(if active {
-                        cx.theme().accent.opacity(0.12)
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .hover(move |style| style.bg(hover))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.select_newsletter(jid.clone());
-                        cx.notify();
-                    }))
-                    .child(avatar_element(&newsletter.name, "", px(48. * scale), cx))
-                    .child(
-                        // El texto del canal: el nombre con la hora a la
-                        // derecha de la fila y el preview abajo.
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2. * scale))
+            .child(
+                v_flex()
+                    .id("newsletter-list")
+                    .size_full()
+                    .track_scroll(&self.list_scroll)
+                    .overflow_y_scroll()
+                    .children(visible.iter().enumerate().map(|(index, newsletter)| {
+                        let active = selected.as_deref() == Some(newsletter.jid.as_str());
+                        let jid = newsletter.jid.clone();
+                        let badge = self.state.borrow().local.contains_key(&jid);
+                        let preview = channel_preview(app, newsletter);
+                        // La hora de la suscripcion va a la derecha de la fila, y no
+                        // pegada al nombre, como la dibuja la referencia.
+                        let time = message_time(newsletter.subscribed_at_ms);
+                        h_flex()
+                            .id(ElementId::named_usize("newsletter-row", index))
+                            .w_full()
+                            .gap(px(12. * scale))
+                            .px(px(12. * scale))
+                            .py(px(8. * scale))
+                            .items_center()
+                            .rounded_md()
+                            .bg(if active {
+                                cx.theme().accent.opacity(0.12)
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(move |style| style.bg(hover))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.select_newsletter(jid.clone());
+                                cx.notify();
+                            }))
+                            .child(avatar_element(&newsletter.name, "", px(48. * scale), cx))
                             .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap(px(8. * scale))
-                                    .items_center()
+                                // El texto del canal: el nombre con la hora a la
+                                // derecha de la fila y el preview abajo.
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2. * scale))
                                     .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(newsletter.name.clone()),
+                                        h_flex()
+                                            .w_full()
+                                            .gap(px(8. * scale))
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(newsletter.name.clone()),
+                                            )
+                                            .when(badge, |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(6.))
+                                                        .py(px(3.))
+                                                        .rounded_sm()
+                                                        .bg(cx.theme().accent.opacity(0.12))
+                                                        .text_color(cx.theme().accent)
+                                                        .text_xs()
+                                                        .child(i18n::t("local")),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(time),
+                                            ),
                                     )
-                                    .when(badge, |row| {
-                                        row.child(
-                                            div()
-                                                .flex_none()
-                                                .px(px(6.))
-                                                .py(px(3.))
-                                                .rounded_sm()
-                                                .bg(cx.theme().accent.opacity(0.12))
-                                                .text_color(cx.theme().accent)
-                                                .text_xs()
-                                                .child(i18n::t("local")),
-                                        )
-                                    })
                                     .child(
                                         div()
-                                            .flex_none()
-                                            .text_xs()
+                                            .truncate()
+                                            .text_sm()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(time),
+                                            .child(preview),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(preview),
-                            ),
-                    )
-            }))
-            // La seccion de los canales que se pueden seguir, bajo la lista.
-            .child(self.render_suggestions(app, cx))
+                    }))
+                    // La seccion de los canales que se pueden seguir, bajo la lista.
+                    .child(self.render_suggestions(app, cx)),
+            )
+            .child(crate::scrollbar::overlay(
+                "newsletter-list-scrollbar",
+                &self.list_scroll,
+            ))
+            .into_any_element()
     }
 
     /// The section of the channels that the account can follow.
@@ -689,7 +708,7 @@ impl NewsletterPanel {
         posts: &[Message],
         loading: bool,
         cx: &mut Context<Whatfast>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> gpui::AnyElement {
         let scale = app.ui_scale;
         let name = selected.map(|newsletter| newsletter.name.clone());
         if loading {
@@ -701,7 +720,8 @@ impl NewsletterPanel {
                 .justify_center()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child(i18n::t("Loading channel posts…"));
+                .child(i18n::t("Loading channel posts…"))
+                .into_any_element();
         }
         if posts.is_empty() {
             return v_flex()
@@ -712,42 +732,54 @@ impl NewsletterPanel {
                 .justify_center()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child(i18n::t("This channel has no posts yet."));
+                .child(i18n::t("This channel has no posts yet."))
+                .into_any_element();
         }
         v_flex()
-            .id("newsletter-posts")
+            .relative()
             .flex_1()
             .min_h_0()
-            .gap(px(16. * scale))
-            .p(px(12. * scale))
-            .overflow_y_scroll()
-            .children(posts.iter().map(|post| {
+            .child(
                 v_flex()
-                    .gap(px(6. * scale))
-                    .p(px(10. * scale))
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().popover)
-                    .child(
-                        h_flex()
-                            .gap(px(8. * scale))
-                            .items_center()
+                    .id("newsletter-posts")
+                    .size_full()
+                    .gap(px(16. * scale))
+                    .p(px(12. * scale))
+                    .track_scroll(&self.posts_scroll)
+                    .overflow_y_scroll()
+                    .children(posts.iter().map(|post| {
+                        v_flex()
+                            .gap(px(6. * scale))
+                            .p(px(10. * scale))
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().popover)
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(name.clone().unwrap_or_default()),
+                                h_flex()
+                                    .gap(px(8. * scale))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(name.clone().unwrap_or_default()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(message_time(post.timestamp_ms)),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(message_time(post.timestamp_ms)),
-                            ),
-                    )
-                    .child(render_post(post, scale, cx))
-            }))
+                            .child(render_post(post, scale, cx))
+                    })),
+            )
+            .child(crate::scrollbar::overlay(
+                "newsletter-posts-scrollbar",
+                &self.posts_scroll,
+            ))
+            .into_any_element()
     }
 
     /// The buttons that follow a channel or that create one.

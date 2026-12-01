@@ -23,8 +23,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AppContext as _, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, PathPromptOptions, StatefulInteractiveElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px, uniform_list,
+    IntoElement as _, ParentElement as _, PathPromptOptions, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window, div,
+    prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
@@ -174,6 +175,10 @@ pub(crate) struct AgentsPanel {
     per_hour: Entity<InputState>,
     /// The working hours of the grant being edited.
     hours: Entity<InputState>,
+    /// La posicion del panel de la derecha.
+    panel_scroll: ScrollHandle,
+    /// La posicion de la lista de chats del formulario de permisos.
+    chat_picker_scroll: UniformListScrollHandle,
 }
 
 impl AgentsPanel {
@@ -193,6 +198,8 @@ impl AgentsPanel {
             state: Rc::new(RefCell::new(AgentsState::new())),
             per_hour,
             hours,
+            panel_scroll: ScrollHandle::new(),
+            chat_picker_scroll: UniformListScrollHandle::new(),
         }
     }
 
@@ -639,19 +646,13 @@ impl AgentsPanel {
     }
 
     /// Draws the pane of the right: the permissions and the tray of drafts.
-    pub(crate) fn render_panel(
-        &self,
-        app: &Whatfast,
-        cx: &mut Context<Whatfast>,
-    ) -> gpui::Stateful<gpui::Div> {
+    pub(crate) fn render_panel(&self, app: &Whatfast, cx: &mut Context<Whatfast>) -> gpui::Div {
         let scale = app.ui_scale;
         let selected = self.state.borrow().selected.clone();
         let mut pane = v_flex()
             .id("agents-panel")
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
+            .size_full()
+            .track_scroll(&self.panel_scroll)
             .overflow_y_scroll()
             .gap_4()
             .p(px(16. * scale))
@@ -662,10 +663,23 @@ impl AgentsPanel {
             pane = pane.child(self.render_permissions(&id, app, scale, cx));
             pane = pane.child(self.render_audit_log(&id, app, scale, cx));
         }
-        pane.child(self.render_drafts(app, cx))
-            // The automations sit under the drafts: both are the work the
-            // agents do while the user is not in front of the window.
-            .child(app.automations_panel.render(app, cx))
+        v_flex()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .child(
+                pane.child(self.render_drafts(app, cx))
+                    // The automations sit under the drafts: both are the work
+                    // the agents do while the user is not in front of the
+                    // window.
+                    .child(app.automations_panel.render(app, cx)),
+            )
+            .child(crate::scrollbar::overlay(
+                "agents-panel-scrollbar",
+                &self.panel_scroll,
+            ))
     }
 
     /// Audit log card showing recent `agent_calls` and hourly send quota usage.
@@ -1437,6 +1451,7 @@ impl AgentsPanel {
         let total = ids.len();
         let list_ids = ids.clone();
         div()
+            .relative()
             .w_full()
             .h(px(CHAT_LIST_HEIGHT * scale))
             .rounded_md()
@@ -1453,8 +1468,13 @@ impl AgentsPanel {
                             .collect::<Vec<_>>()
                     }),
                 )
-                .h_full(),
+                .h_full()
+                .track_scroll(&self.chat_picker_scroll),
             )
+            .child(crate::scrollbar::overlay(
+                "agent-chat-picker-scrollbar",
+                &self.chat_picker_scroll,
+            ))
     }
 
     /// The tray of the drafts that wait for the user.

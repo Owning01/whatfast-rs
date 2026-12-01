@@ -125,55 +125,66 @@ impl Whatfast {
                     )
                     .child(
                         v_flex()
-                            .id("shortcuts-help-body")
-                            .p_4()
-                            .gap_3()
+                            .relative()
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .children(groups.into_iter().map(|(heading, rows)| {
+                            .child(
                                 v_flex()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.primary)
-                                            .child(i18n::t(heading)),
-                                    )
-                                    .children(rows.iter().map(|(keys, desc)| {
-                                        let key_label = if *keys == "Up / Down (or K / J)" {
-                                            i18n::t("Up / Down (or K / J)")
-                                        } else {
-                                            *keys
-                                        };
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .py_1()
-                                            .px_2()
-                                            .rounded_md()
-                                            .bg(theme.secondary.opacity(0.4))
+                                    .id("shortcuts-help-body")
+                                    .p_4()
+                                    .gap_3()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .children(groups.into_iter().map(|(heading, rows)| {
+                                        v_flex()
+                                            .gap_1p5()
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(theme.foreground)
-                                                    .child(i18n::t(desc)),
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.primary)
+                                                    .child(i18n::t(heading)),
                                             )
-                                            .child(
-                                                div()
+                                            .children(rows.iter().map(|(keys, desc)| {
+                                                let key_label = if *keys == "Up / Down (or K / J)" {
+                                                    i18n::t("Up / Down (or K / J)")
+                                                } else {
+                                                    *keys
+                                                };
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .py_1()
                                                     .px_2()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .bg(theme.background)
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(key_label),
-                                            )
+                                                    .rounded_md()
+                                                    .bg(theme.secondary.opacity(0.4))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.foreground)
+                                                            .child(i18n::t(desc)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .border_1()
+                                                            .border_color(theme.border)
+                                                            .bg(theme.background)
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(key_label),
+                                                    )
+                                            }))
                                     }))
-                            })),
+                                    .track_scroll(&self.shortcuts_help_scroll),
+                            )
+                            .child(crate::scrollbar::overlay(
+                                "shortcuts-help-scrollbar",
+                                &self.shortcuts_help_scroll,
+                            )),
                     ),
             )
     }

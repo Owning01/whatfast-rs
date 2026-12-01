@@ -1723,6 +1723,62 @@ impl Server {
                     exit_after: false,
                 })
             }
+            Some(rpc_request::Request::SendInteractiveReply(request)) => {
+                if request.client_message_id.is_empty()
+                    || request.chat_id.is_empty()
+                    || request.message_id.is_empty()
+                    || request.label.trim().is_empty()
+                {
+                    return Err(Failure::fatal(
+                        "invalid_argument",
+                        "client_message_id, chat_id, message_id and label are required",
+                    ));
+                }
+                if !is_uuid(&request.client_message_id) {
+                    return Err(Failure::fatal(
+                        "invalid_argument",
+                        "client_message_id must be a UUID",
+                    ));
+                }
+                if !self.connected() {
+                    return Err(Failure::retryable(
+                        "not_connected",
+                        "WhatsApp is not connected",
+                    ));
+                }
+                if self
+                    .store
+                    .message(&request.chat_id, &request.message_id)?
+                    .is_none()
+                {
+                    return Err(Failure::fatal(
+                        "not_found",
+                        "the interactive message is not stored",
+                    ));
+                }
+                let session = self.session.clone().ok_or_else(|| {
+                    Failure::retryable("not_connected", "WhatsApp is not connected")
+                })?;
+                let row = crate::send::send_interactive_reply(&session, &self.store, &request)
+                    .await
+                    .map_err(|(code, message, retryable)| Failure {
+                        code,
+                        message,
+                        retryable,
+                    })?;
+                let chat = crate::send::refresh_chat_pointer(&self.store, &row.chat_jid)
+                    .map_err(Failure::from)?;
+                self.push_event(crate::ingest::message_upserted(&row));
+                self.push_event(crate::ingest::chat_upserted(chat));
+                Ok(Handled {
+                    result: rpc_response::Result::SendInteractiveReply(
+                        whatfast_protocol::SendInteractiveReplyResponse {
+                            message: Some(crate::wire::wire_message(&row)),
+                        },
+                    ),
+                    exit_after: false,
+                })
+            }
             Some(rpc_request::Request::ForwardMessage(request)) => {
                 if request.client_message_id.is_empty()
                     || request.source_chat_id.is_empty()
@@ -3880,6 +3936,7 @@ fn normalize_chat_id(request: &mut rpc_request::Request, store: &Store) {
         rpc_request::Request::SendSticker(r) => &mut r.chat_id,
         rpc_request::Request::SendStickerFromLibrary(r) => &mut r.chat_id,
         rpc_request::Request::CreatePoll(r) => &mut r.chat_id,
+        rpc_request::Request::SendInteractiveReply(r) => &mut r.chat_id,
         rpc_request::Request::ForwardMessage(r) => {
             if let Ok(canonical) = store.resolve_chat_id(&r.target_chat_id) {
                 r.target_chat_id = canonical;

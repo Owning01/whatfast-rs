@@ -6,9 +6,11 @@
 
 use whatfast_protocol::{
     AttachmentContent, Chat as WireChat, ChatKind, ContactContent, ContactsContent, ImageContent,
-    LocationContent, Message as WireMessage, PollContent, PollOption, PollVoter,
-    Reaction as WireReaction, TextContent, UnsupportedContent,
+    InteractiveContent, InteractiveOption, LocationContent, Message as WireMessage, PollContent,
+    PollOption, PollVoter, Reaction as WireReaction, TextContent, UnsupportedContent,
 };
+
+use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::db::{ChatRow, MessageRow, PollSnapshot, ReactionRow};
 
@@ -301,11 +303,156 @@ fn wire_content(
                 fallback_text: normalize_newlines(&message.text),
             }),
         },
+        // Un mensaje de un bot de negocios: el texto y, cuando los trae, los
+        // botones o las filas de la lista que el usuario puede tocar.
+        "interactive" => match interactive_content(message) {
+            Some(content) => C::Interactive(content),
+            None => C::Unsupported(UnsupportedContent {
+                type_name: message.kind.clone(),
+                fallback_text: normalize_newlines(&message.text),
+            }),
+        },
         _ => C::Unsupported(UnsupportedContent {
             type_name: message.kind.clone(),
             fallback_text: normalize_newlines(&message.text),
         }),
     }
+}
+
+/// The string of an optional proto field, empty when it is not set.
+fn field(value: &Option<String>) -> String {
+    value.clone().unwrap_or_default()
+}
+
+/// The payload without its envelopes: an ephemeral wrapper hides the same
+/// message the top level carries.
+fn peel(message: &wa::Message) -> wa::Message {
+    if let Some(inner) = message.ephemeral_message.as_option() {
+        let inner = inner.message.as_option().cloned().unwrap_or_default();
+        return peel(&inner);
+    }
+    message.clone()
+}
+
+/// The options of an interactive message of a business bot.
+///
+/// The payload is decoded here and not at ingest time because the reply has to
+/// echo the id or the JSON of the button that was pressed, and only the wire
+/// proto carries them.
+fn interactive_content(message: &MessageRow) -> Option<InteractiveContent> {
+    if message.payload.is_empty() {
+        return None;
+    }
+    let proto = whatsapp_rust::waproto::codec::message_decode(&message.payload).ok()?;
+    let content = peel(&proto);
+    let mut content_out = InteractiveContent::default();
+    if let Some(buttons) = content.buttons_message.as_option() {
+        content_out.text = field(&buttons.content_text);
+        content_out.footer = field(&buttons.footer_text);
+        for button in buttons.buttons.iter() {
+            let label = button
+                .button_text
+                .as_option()
+                .map(|text| field(&text.display_text))
+                .unwrap_or_default();
+            if label.is_empty() {
+                continue;
+            }
+            let native = button.native_flow_info.as_option();
+            content_out.options.push(InteractiveOption {
+                label,
+                description: String::new(),
+                section: String::new(),
+                kind: if native.is_some() {
+                    "native_flow".into()
+                } else {
+                    "button".into()
+                },
+                flow_name: native.map(|info| field(&info.name)).unwrap_or_default(),
+                payload_json: native
+                    .map(|info| field(&info.params_json))
+                    .unwrap_or_default(),
+                id: field(&button.button_id),
+            });
+        }
+    } else if let Some(interactive) = content.interactive_message.as_option() {
+        content_out.title = interactive
+            .header
+            .as_option()
+            .map(|header| field(&header.title))
+            .unwrap_or_default();
+        content_out.text = interactive
+            .body
+            .as_option()
+            .map(|body| field(&body.text))
+            .unwrap_or_default();
+        content_out.footer = interactive
+            .footer
+            .as_option()
+            .map(|footer| field(&footer.text))
+            .unwrap_or_default();
+        if let Some(wa::message::interactive_message::InteractiveMessage::NativeFlowMessage(flow)) =
+            interactive.interactive_message.as_ref()
+        {
+            for button in flow.buttons.iter() {
+                let params = field(&button.button_params_json);
+                let name = field(&button.name);
+                let label = display_text_of(&params).unwrap_or_else(|| name.clone());
+                if label.is_empty() {
+                    continue;
+                }
+                content_out.options.push(InteractiveOption {
+                    label,
+                    description: String::new(),
+                    section: String::new(),
+                    kind: "native_flow".into(),
+                    flow_name: name,
+                    payload_json: params.clone(),
+                    id: params,
+                });
+            }
+        }
+    } else if let Some(list) = content.list_message.as_option() {
+        content_out.title = field(&list.title);
+        content_out.text = field(&list.description);
+        content_out.footer = field(&list.footer_text);
+        content_out.button_text = field(&list.button_text);
+        for section in list.sections.iter() {
+            let section_title = field(&section.title);
+            for row in section.rows.iter() {
+                let label = field(&row.title);
+                if label.is_empty() {
+                    continue;
+                }
+                content_out.options.push(InteractiveOption {
+                    label,
+                    description: field(&row.description),
+                    section: section_title.clone(),
+                    kind: "list".into(),
+                    flow_name: String::new(),
+                    payload_json: String::new(),
+                    id: field(&row.row_id),
+                });
+            }
+        }
+    }
+    if content_out.options.is_empty() {
+        return None;
+    }
+    Some(content_out)
+}
+
+/// The label a native flow button shows, which travels in its JSON.
+fn display_text_of(params: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(params).ok()?;
+    for key in ["display_text", "text", "title"] {
+        if let Some(text) = parsed.get(key).and_then(|value| value.as_str())
+            && !text.is_empty()
+        {
+            return Some(text.to_owned());
+        }
+    }
+    None
 }
 
 /// The text message's link preview, when the row carries one.

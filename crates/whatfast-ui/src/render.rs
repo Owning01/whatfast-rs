@@ -1076,7 +1076,20 @@ impl Whatfast {
                             ),
                     ),
             )
-            .child(self.status_strip.render_view(self, cx))
+            // La barra de los estados, siempre a la vista: se arrastra o
+            // se hace clic en el carril.
+            .child(
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.status_strip.render_view(self, cx))
+                    .child(crate::scrollbar::overlay(
+                        "statuses-scrollbar",
+                        self.status_strip
+                            .view_scroll(self.settings.statuses_gallery),
+                    )),
+            )
     }
 
     /// The view of the channels, the column that replaces the chats.
@@ -1346,17 +1359,25 @@ impl Whatfast {
                     ))),
             )
             .child(
-                div().relative().flex_1().min_h_0().child(
-                    uniform_list(
-                        list_id,
-                        visible_for_list.len(),
-                        cx.processor(move |this, range: Range<usize>, _, cx| {
-                            this.render_chat_row(&visible_for_list, range, cx)
-                        }),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            list_id,
+                            visible_for_list.len(),
+                            cx.processor(move |this, range: Range<usize>, _, cx| {
+                                this.render_chat_row(&visible_for_list, range, cx)
+                            }),
+                        )
+                        .h_full()
+                        .track_scroll(&self.chat_scroll),
                     )
-                    .h_full()
-                    .track_scroll(&self.chat_scroll),
-                ),
+                    .child(crate::scrollbar::overlay(
+                        "archived-chat-scrollbar",
+                        &self.chat_scroll,
+                    )),
             )
     }
 
@@ -2589,6 +2610,15 @@ impl Whatfast {
                     })
                     .when(search_active, |list| {
                         list.child(self.render_search_results(cx))
+                    })
+                    // La barra queda a la vista aunque no haya rueda de
+                    // raton: se arrastra o se hace clic en el carril. Con el
+                    // buscador abierto manda la barra de los resultados.
+                    .when(!search_active, |list| {
+                        list.child(crate::scrollbar::overlay(
+                            "chat-list-scrollbar",
+                            &self.chat_scroll,
+                        ))
                     }),
             )
             // El pie de la columna lleva el estado de la sincronizacion, como
@@ -3604,72 +3634,91 @@ impl Whatfast {
                         )
                         .child(
                             v_flex()
-                                .id("create-group-contacts")
-                                .flex_1()
-                                .min_h_0()
+                                .relative()
+                                .w_full()
                                 .max_h(px(300. * scale))
-                                .overflow_y_scroll()
-                                .pb(px(8. * scale))
-                                .gap(px(2. * scale))
-                                .when(!has_candidates, |list| {
-                                    list.child(
-                                        div()
-                                            .py_4()
-                                            .text_sm()
-                                            .text_color(muted)
-                                            .child(i18n::t("There is no direct chat to add yet")),
-                                    )
-                                })
-                                .children(candidates.into_iter().map(
-                                    |(jid, title, avatar, selected)| {
-                                        let click_jid = jid.clone();
-                                        h_flex()
-                                            .id(format!("group-contact-{jid}"))
-                                            .w_full()
-                                            .h(px(44. * scale))
-                                            .px(px(6. * scale))
-                                            .gap_3()
-                                            .items_center()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .hover(move |style| style.bg(hover))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_group_participant(
-                                                    click_jid.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(avatar_element(
-                                                &title,
-                                                &avatar,
-                                                px(30. * scale),
-                                                cx,
-                                            ))
-                                            .child(div().flex_1().truncate().text_sm().child(title))
-                                            .child(
-                                                div()
-                                                    .flex_none()
-                                                    .size(px(20. * scale))
-                                                    .rounded_full()
-                                                    .border_1()
-                                                    .border_color(if selected {
-                                                        accent
-                                                    } else {
-                                                        muted
-                                                    })
-                                                    .bg(if selected { accent } else { background })
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .when(selected, |dot| {
-                                                        dot.child(
-                                                            Icon::new(IconName::Check)
-                                                                .with_size(px(12. * scale))
-                                                                .text_color(gpui::white()),
-                                                        )
-                                                    }),
+                                .child(
+                                    v_flex()
+                                        .id("create-group-contacts")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .max_h(px(300. * scale))
+                                        .track_scroll(&self.create_group_scroll)
+                                        .overflow_y_scroll()
+                                        .pb(px(8. * scale))
+                                        .gap(px(2. * scale))
+                                        .when(!has_candidates, |list| {
+                                            list.child(
+                                                div().py_4().text_sm().text_color(muted).child(
+                                                    i18n::t("There is no direct chat to add yet"),
+                                                ),
                                             )
-                                    },
+                                        })
+                                        .children(candidates.into_iter().map(
+                                            |(jid, title, avatar, selected)| {
+                                                let click_jid = jid.clone();
+                                                h_flex()
+                                                    .id(format!("group-contact-{jid}"))
+                                                    .w_full()
+                                                    .h(px(44. * scale))
+                                                    .px(px(6. * scale))
+                                                    .gap_3()
+                                                    .items_center()
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .hover(move |style| style.bg(hover))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_group_participant(
+                                                            click_jid.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(avatar_element(
+                                                        &title,
+                                                        &avatar,
+                                                        px(30. * scale),
+                                                        cx,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .truncate()
+                                                            .text_sm()
+                                                            .child(title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .size(px(20. * scale))
+                                                            .rounded_full()
+                                                            .border_1()
+                                                            .border_color(if selected {
+                                                                accent
+                                                            } else {
+                                                                muted
+                                                            })
+                                                            .bg(if selected {
+                                                                accent
+                                                            } else {
+                                                                background
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .when(selected, |dot| {
+                                                                dot.child(
+                                                                    Icon::new(IconName::Check)
+                                                                        .with_size(px(12. * scale))
+                                                                        .text_color(gpui::white()),
+                                                                )
+                                                            }),
+                                                    )
+                                            },
+                                        )),
+                                )
+                                .child(crate::scrollbar::overlay(
+                                    "create-group-scrollbar",
+                                    &self.create_group_scroll,
                                 )),
                         )
                         .child(
@@ -5222,7 +5271,13 @@ impl Whatfast {
                                 ),
                             ),
                         )
-                    }),
+                    })
+                    // La barra de los mensajes, siempre a la vista: se
+                    // arrastra o se hace clic en el carril.
+                    .child(crate::scrollbar::overlay(
+                        "messages-scrollbar",
+                        &self.message_scroll,
+                    )),
             )
             .when(!self.offline_outbox.is_empty(), |column| {
                 column.child(
@@ -5949,34 +6004,94 @@ impl Whatfast {
             // La rejilla: la seccion de los recientes, el titulo de la
             // seccion y los emojis de la categoria.
             .child(
-                div().flex_1().min_h_0().child(
-                    uniform_list(
-                        "emoji-results",
-                        total_rows,
-                        cx.processor(move |this, rows: Range<usize>, _, cx| {
-                            rows.map(|row| {
-                                // El titulo de la seccion de los
-                                // recientes.
-                                if show_recent && row == 0 {
-                                    return h_flex().h(cell).px(padding).items_center().child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(foreground)
-                                            .child(i18n::t("Recent")),
-                                    );
-                                }
-                                // Los emojis usados hace poco.
-                                if show_recent && row <= recent_rows {
-                                    let first = (row - 1) * columns;
-                                    return h_flex().h(cell).px(padding).gap(gap).children(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            "emoji-results",
+                            total_rows,
+                            cx.processor(move |this, rows: Range<usize>, _, cx| {
+                                rows.map(|row| {
+                                    // El titulo de la seccion de los
+                                    // recientes.
+                                    if show_recent && row == 0 {
+                                        return h_flex().h(cell).px(padding).items_center().child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(foreground)
+                                                .child(i18n::t("Recent")),
+                                        );
+                                    }
+                                    // Los emojis usados hace poco.
+                                    if show_recent && row <= recent_rows {
+                                        let first = (row - 1) * columns;
+                                        return h_flex().h(cell).px(padding).gap(gap).children(
+                                            (0..columns).filter_map(|column| {
+                                                let index = first + column;
+                                                let value = recent.get(index)?.clone();
+                                                let picked = value.clone();
+                                                Some(
+                                                    div()
+                                                        .id(("recent-emoji", index))
+                                                        .size(cell)
+                                                        .rounded_md()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(EMOJI_GLYPH * scale))
+                                                        .cursor_pointer()
+                                                        .hover(move |style| style.bg(hover))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                emoji_recent::remember_emoji(
+                                                                    &picked,
+                                                                );
+                                                                this.choose_emoji(
+                                                                    &picked, window, cx,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(value),
+                                                )
+                                            }),
+                                        );
+                                    }
+                                    // El titulo de la seccion.
+                                    if row == title_row {
+                                        if empty {
+                                            return h_flex()
+                                                .h(cell)
+                                                .px(padding)
+                                                .items_center()
+                                                .justify_center()
+                                                .text_sm()
+                                                .text_color(muted_foreground)
+                                                .child(i18n::t("No emoji found"));
+                                        }
+                                        return h_flex().h(cell).px(padding).items_center().child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(foreground)
+                                                .child(label),
+                                        );
+                                    }
+                                    // La rejilla de los emojis de la
+                                    // categoria.
+                                    let grid_row = row - title_row - 1;
+                                    h_flex().h(cell).px(padding).gap(gap).children(
                                         (0..columns).filter_map(|column| {
-                                            let index = first + column;
-                                            let value = recent.get(index)?.clone();
+                                            let index = grid_row * columns + column;
+                                            let emoji = this.emoji_results.get(index)?;
+                                            let value = emoji.as_str().to_string();
                                             let picked = value.clone();
                                             Some(
                                                 div()
-                                                    .id(("recent-emoji", index))
+                                                    .id(("emoji", index))
                                                     .size(cell)
                                                     .rounded_md()
                                                     .flex()
@@ -5995,65 +6110,18 @@ impl Whatfast {
                                                     .child(value),
                                             )
                                         }),
-                                    );
-                                }
-                                // El titulo de la seccion.
-                                if row == title_row {
-                                    if empty {
-                                        return h_flex()
-                                            .h(cell)
-                                            .px(padding)
-                                            .items_center()
-                                            .justify_center()
-                                            .text_sm()
-                                            .text_color(muted_foreground)
-                                            .child(i18n::t("No emoji found"));
-                                    }
-                                    return h_flex().h(cell).px(padding).items_center().child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(foreground)
-                                            .child(label),
-                                    );
-                                }
-                                // La rejilla de los emojis de la
-                                // categoria.
-                                let grid_row = row - title_row - 1;
-                                h_flex().h(cell).px(padding).gap(gap).children(
-                                    (0..columns).filter_map(|column| {
-                                        let index = grid_row * columns + column;
-                                        let emoji = this.emoji_results.get(index)?;
-                                        let value = emoji.as_str().to_string();
-                                        let picked = value.clone();
-                                        Some(
-                                            div()
-                                                .id(("emoji", index))
-                                                .size(cell)
-                                                .rounded_md()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(EMOJI_GLYPH * scale))
-                                                .cursor_pointer()
-                                                .hover(move |style| style.bg(hover))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        emoji_recent::remember_emoji(&picked);
-                                                        this.choose_emoji(&picked, window, cx);
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                                .child(value),
-                                        )
-                                    }),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                        }),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                            }),
+                        )
+                        .h_full()
+                        .track_scroll(&self.emoji_scroll),
                     )
-                    .h_full(),
-                ),
+                    .child(crate::scrollbar::overlay(
+                        "emoji-scrollbar",
+                        &self.emoji_scroll,
+                    )),
             )
             .when(reaction_mode, |panel| {
                 panel.child(
@@ -6292,88 +6360,110 @@ impl Whatfast {
                                 )),
                         )
                         .child(
-                            uniform_list(
-                                "reaction-details-reactors",
-                                count,
-                                cx.processor(|this, range: Range<usize>, _, cx| {
-                                    let reactions = this
-                                        .reaction_details
-                                        .as_ref()
-                                        .map(|details| details.reactions.clone())
-                                        .unwrap_or_default();
-                                    let visible = range
-                                        .filter_map(|index| {
-                                            reactions
-                                                .get(index)
-                                                .cloned()
-                                                .map(|reaction| (index, reaction))
-                                        })
-                                        .collect::<Vec<_>>();
-                                    for (_, reaction) in &visible {
-                                        if reaction.sender_avatar_path.is_empty()
-                                            && this
-                                                .store
-                                                .participant_avatar_path(&reaction.sender_id)
-                                                .is_none()
-                                        {
-                                            this.load_participant_avatar(
-                                                reaction.sender_id.clone(),
-                                            );
-                                        }
-                                    }
-                                    visible
-                                        .into_iter()
-                                        .map(|(index, reaction)| {
-                                            let name = reaction_sender_name(&reaction).to_string();
-                                            let detail =
-                                                reaction_sender_detail(&reaction).to_string();
-                                            let cached_avatar = this
-                                                .store
-                                                .participant_avatar_path(&reaction.sender_id)
+                            v_flex()
+                                .relative()
+                                .h(list_height)
+                                .child(
+                                    uniform_list(
+                                        "reaction-details-reactors",
+                                        count,
+                                        cx.processor(|this, range: Range<usize>, _, cx| {
+                                            let reactions = this
+                                                .reaction_details
+                                                .as_ref()
+                                                .map(|details| details.reactions.clone())
                                                 .unwrap_or_default();
-                                            let avatar_path =
-                                                if reaction.sender_avatar_path.is_empty() {
-                                                    cached_avatar
-                                                } else {
-                                                    reaction.sender_avatar_path.as_str()
-                                                };
-                                            let avatar =
-                                                avatar_element(&name, avatar_path, px(38.), cx);
-                                            h_flex()
-                                                .id(("reaction-detail-row", index))
-                                                .h(px(58.))
-                                                .px_4()
-                                                .gap_3()
-                                                .items_center()
-                                                .child(avatar)
-                                                .child(
-                                                    v_flex()
-                                                        .min_w_0()
-                                                        .child(
-                                                            div()
-                                                                .truncate()
-                                                                .font_weight(if reaction.from_me {
-                                                                    FontWeight::SEMIBOLD
-                                                                } else {
-                                                                    FontWeight::NORMAL
-                                                                })
-                                                                .child(name),
+                                            let visible = range
+                                                .filter_map(|index| {
+                                                    reactions
+                                                        .get(index)
+                                                        .cloned()
+                                                        .map(|reaction| (index, reaction))
+                                                })
+                                                .collect::<Vec<_>>();
+                                            for (_, reaction) in &visible {
+                                                if reaction.sender_avatar_path.is_empty()
+                                                    && this
+                                                        .store
+                                                        .participant_avatar_path(
+                                                            &reaction.sender_id,
                                                         )
+                                                        .is_none()
+                                                {
+                                                    this.load_participant_avatar(
+                                                        reaction.sender_id.clone(),
+                                                    );
+                                                }
+                                            }
+                                            visible
+                                                .into_iter()
+                                                .map(|(index, reaction)| {
+                                                    let name =
+                                                        reaction_sender_name(&reaction).to_string();
+                                                    let detail = reaction_sender_detail(&reaction)
+                                                        .to_string();
+                                                    let cached_avatar = this
+                                                        .store
+                                                        .participant_avatar_path(
+                                                            &reaction.sender_id,
+                                                        )
+                                                        .unwrap_or_default();
+                                                    let avatar_path =
+                                                        if reaction.sender_avatar_path.is_empty() {
+                                                            cached_avatar
+                                                        } else {
+                                                            reaction.sender_avatar_path.as_str()
+                                                        };
+                                                    let avatar = avatar_element(
+                                                        &name,
+                                                        avatar_path,
+                                                        px(38.),
+                                                        cx,
+                                                    );
+                                                    h_flex()
+                                                        .id(("reaction-detail-row", index))
+                                                        .h(px(58.))
+                                                        .px_4()
+                                                        .gap_3()
+                                                        .items_center()
+                                                        .child(avatar)
                                                         .child(
-                                                            div()
-                                                                .truncate()
-                                                                .text_xs()
-                                                                .text_color(
-                                                                    cx.theme().muted_foreground,
+                                                            v_flex()
+                                                                .min_w_0()
+                                                                .child(
+                                                                    div()
+                                                                        .truncate()
+                                                                        .font_weight(
+                                                                            if reaction.from_me {
+                                                                                FontWeight::SEMIBOLD
+                                                                            } else {
+                                                                                FontWeight::NORMAL
+                                                                            },
+                                                                        )
+                                                                        .child(name),
                                                                 )
-                                                                .child(detail),
-                                                        ),
-                                                )
-                                        })
-                                        .collect::<Vec<_>>()
-                                }),
-                            )
-                            .h(list_height),
+                                                                .child(
+                                                                    div()
+                                                                        .truncate()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            cx.theme()
+                                                                                .muted_foreground,
+                                                                        )
+                                                                        .child(detail),
+                                                                ),
+                                                        )
+                                                })
+                                                .collect::<Vec<_>>()
+                                        }),
+                                    )
+                                    .h_full()
+                                    .track_scroll(&self.reaction_details_scroll),
+                                )
+                                .child(crate::scrollbar::overlay(
+                                    "reaction-details-scrollbar",
+                                    &self.reaction_details_scroll,
+                                )),
                         ),
                 ),
             0.0,
@@ -7259,6 +7349,11 @@ impl Whatfast {
                     )
                     .child(
                         v_flex()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                        v_flex()
                             .id("settings-sections")
                             .flex_1()
                             .min_h_0()
@@ -7491,6 +7586,11 @@ impl Whatfast {
                                 i18n::t("Whatfast keeps the messages on this device."),
                                 about_control,
                             )),
+                            )
+                            .child(crate::scrollbar::overlay(
+                                "settings-scrollbar",
+                                &self.settings_scroll,
+                            )),
                     ),
             )
     }
@@ -7699,97 +7799,110 @@ impl Whatfast {
                     .child(label)
             };
 
-            body = body.child(
-                v_flex()
-                    .gap_2()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .bg(cx.theme().secondary)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(muted)
-                            .child(i18n::t("Media, links and docs")),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(tab_pill(
-                                "chat-info-tab-media",
-                                "media",
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(
-                                        Icon::new(WhatfastIcon::Image)
-                                            .with_size(px(12.))
-                                            .text_color(muted),
-                                    )
-                                    .child(format!("{media_count} {}", i18n::t("Photos")))
-                                    .into_any_element(),
-                            ))
-                            .child(tab_pill(
-                                "chat-info-tab-docs",
-                                "docs",
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(
-                                        Icon::new(WhatfastIcon::Document)
-                                            .with_size(px(12.))
-                                            .text_color(muted),
-                                    )
-                                    .child(if doc_count == 1 {
-                                        i18n::t("1 document").to_string()
-                                    } else {
-                                        i18n::t_args(
-                                            "{count} documents",
-                                            &[("count", &doc_count.to_string())],
+            body =
+                body.child(
+                    v_flex()
+                        .gap_2()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(border)
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(muted)
+                                .child(i18n::t("Media, links and docs")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(tab_pill(
+                                    "chat-info-tab-media",
+                                    "media",
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(WhatfastIcon::Image)
+                                                .with_size(px(12.))
+                                                .text_color(muted),
                                         )
-                                    })
-                                    .into_any_element(),
-                            ))
-                            .child(tab_pill(
-                                "chat-info-tab-links",
-                                "links",
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(
-                                        Icon::new(IconName::ExternalLink)
-                                            .with_size(px(12.))
-                                            .text_color(muted),
-                                    )
-                                    .child(format!("{link_count} {}", i18n::t("Links")))
-                                    .into_any_element(),
-                            )),
-                    )
-                    .child(
-                        v_flex()
-                            .id("chat-info-media-list")
-                            .max_h(px(210.))
-                            .overflow_y_scroll()
-                            .gap_1()
-                            .when(media_loading && media_items.is_empty(), |el| {
-                                el.child(
-                                    div().text_xs().text_color(muted).child(i18n::t("Loading…")),
-                                )
-                            })
-                            .when(!media_loading && media_items.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(i18n::t("Nothing shared yet")),
-                                )
-                            })
-                            .when(active_tab == "media" && !media_items.is_empty(), |el| {
-                                el.child(h_flex().flex_wrap().gap_1().children(
-                                    media_items.iter().take(24).enumerate().map(|(i, msg)| {
-                                        let thumb = match msg.content.as_ref() {
+                                        .child(format!("{media_count} {}", i18n::t("Photos")))
+                                        .into_any_element(),
+                                ))
+                                .child(tab_pill(
+                                    "chat-info-tab-docs",
+                                    "docs",
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(WhatfastIcon::Document)
+                                                .with_size(px(12.))
+                                                .text_color(muted),
+                                        )
+                                        .child(if doc_count == 1 {
+                                            i18n::t("1 document").to_string()
+                                        } else {
+                                            i18n::t_args(
+                                                "{count} documents",
+                                                &[("count", &doc_count.to_string())],
+                                            )
+                                        })
+                                        .into_any_element(),
+                                ))
+                                .child(tab_pill(
+                                    "chat-info-tab-links",
+                                    "links",
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::ExternalLink)
+                                                .with_size(px(12.))
+                                                .text_color(muted),
+                                        )
+                                        .child(format!("{link_count} {}", i18n::t("Links")))
+                                        .into_any_element(),
+                                )),
+                        )
+                        .child(
+                            v_flex()
+                                .relative()
+                                .w_full()
+                                .max_h(px(210.))
+                                .child(
+                                    v_flex()
+                                        .id("chat-info-media-list")
+                                        .max_h(px(210.))
+                                        .track_scroll(&self.chat_info_media_scroll)
+                                        .overflow_y_scroll()
+                                        .gap_1()
+                                        .when(media_loading && media_items.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(i18n::t("Loading…")),
+                                            )
+                                        })
+                                        .when(!media_loading && media_items.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(i18n::t("Nothing shared yet")),
+                                            )
+                                        })
+                                        .when(
+                                            active_tab == "media" && !media_items.is_empty(),
+                                            |el| {
+                                                el.child(h_flex().flex_wrap().gap_1().children(
+                                                    media_items.iter().take(24).enumerate().map(
+                                                        |(i, msg)| {
+                                                            let thumb = match msg.content.as_ref() {
                                             Some(proto::message::Content::Image(img_c)) => {
                                                 if !img_c.local_path.is_empty() {
                                                     Some(PathBuf::from(&img_c.local_path))
@@ -7808,37 +7921,48 @@ impl Whatfast {
                                             }
                                             _ => None,
                                         };
-                                        div()
-                                            .id(("chat-info-media-item", i))
-                                            .size(px(64.))
-                                            .rounded_sm()
-                                            .overflow_hidden()
-                                            .bg(cx.theme().background)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .map(|cell| {
-                                                if let Some(p) = thumb.filter(|p| p.exists()) {
-                                                    cell.child(
-                                                        img(p)
-                                                            .size_full()
-                                                            .object_fit(ObjectFit::Cover),
-                                                    )
-                                                } else {
-                                                    cell.child(
-                                                        Icon::new(WhatfastIcon::Image)
-                                                            .with_size(px(22.))
-                                                            .text_color(muted),
-                                                    )
-                                                }
-                                            })
-                                    }),
-                                ))
-                            })
-                            .when(active_tab != "media" && !media_items.is_empty(), |el| {
-                                el.children(media_items.iter().take(25).enumerate().map(
-                                    |(i, msg)| {
-                                        let label = match msg.content.as_ref() {
+                                                            div()
+                                                                .id(("chat-info-media-item", i))
+                                                                .size(px(64.))
+                                                                .rounded_sm()
+                                                                .overflow_hidden()
+                                                                .bg(cx.theme().background)
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .map(|cell| {
+                                                                    if let Some(p) =
+                                                                        thumb.filter(|p| p.exists())
+                                                                    {
+                                                                        cell.child(
+                                                                            img(p)
+                                                                                .size_full()
+                                                                                .object_fit(
+                                                                                ObjectFit::Cover,
+                                                                            ),
+                                                                        )
+                                                                    } else {
+                                                                        cell.child(
+                                                                            Icon::new(
+                                                                                WhatfastIcon::Image,
+                                                                            )
+                                                                            .with_size(px(22.))
+                                                                            .text_color(muted),
+                                                                        )
+                                                                    }
+                                                                })
+                                                        },
+                                                    ),
+                                                ))
+                                            },
+                                        )
+                                        .when(
+                                            active_tab != "media" && !media_items.is_empty(),
+                                            |el| {
+                                                el.children(
+                                                    media_items.iter().take(25).enumerate().map(
+                                                        |(i, msg)| {
+                                                            let label = match msg.content.as_ref() {
                                             Some(proto::message::Content::Attachment(att)) => {
                                                 if att.file_name.is_empty() {
                                                     att.kind.clone()
@@ -7854,21 +7978,28 @@ impl Whatfast {
                                                 .take(72)
                                                 .collect(),
                                         };
-                                        div()
-                                            .id(("chat-info-doc-link-item", i))
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .bg(cx.theme().background)
-                                            .text_xs()
-                                            .text_color(cx.theme().foreground)
-                                            .truncate()
-                                            .child(label)
-                                    },
-                                ))
-                            }),
-                    ),
-            );
+                                                            div()
+                                                                .id(("chat-info-doc-link-item", i))
+                                                                .px_2()
+                                                                .py_1()
+                                                                .rounded_sm()
+                                                                .bg(cx.theme().background)
+                                                                .text_xs()
+                                                                .text_color(cx.theme().foreground)
+                                                                .truncate()
+                                                                .child(label)
+                                                        },
+                                                    ),
+                                                )
+                                            },
+                                        ),
+                                )
+                                .child(crate::scrollbar::overlay(
+                                    "chat-info-media-scrollbar",
+                                    &self.chat_info_media_scroll,
+                                )),
+                        ),
+                );
 
             let timer_label = match info.disappearing_timer_seconds {
                 86400 => i18n::t("24 hours"),
@@ -8203,7 +8334,9 @@ impl Whatfast {
                                 }),
                             )),
                     )
-                    .child(body),
+                    .child(v_flex().relative().flex_1().min_h_0().child(body).child(
+                        crate::scrollbar::overlay("chat-info-scrollbar", &self.chat_info_scroll),
+                    )),
                 -18.0,
                 crate::motion::DIALOG_MS,
             ))
@@ -9743,6 +9876,16 @@ impl Whatfast {
             Some(proto::message::Content::Poll(poll)) => Some(poll.clone()),
             _ => None,
         };
+        // Las opciones de un mensaje de un bot de negocios: los botones o las
+        // filas de la lista que el usuario puede tocar.
+        let interactive_content = match message.content.as_ref() {
+            Some(proto::message::Content::Interactive(interactive))
+                if !interactive.options.is_empty() =>
+            {
+                Some(interactive.clone())
+            }
+            _ => None,
+        };
         // El mensaje de visualizacion unica no trae el contenido: la burbuja
         // es el aviso de WhatsApp.
         let view_once = is_view_once_message(message);
@@ -10373,6 +10516,9 @@ impl Whatfast {
             )
             .when_some(poll_content.clone(), |bubble, poll| {
                 bubble.child(self.render_poll_card(index, message, &poll, cx))
+            })
+            .when_some(interactive_content.clone(), |bubble, interactive| {
+                bubble.child(self.render_interactive_options(index, message, &interactive, cx))
             })
             .when(!text.is_empty(), |bubble| {
                 let scale = self.ui_scale;
@@ -11519,6 +11665,85 @@ impl Whatfast {
             )
     }
 
+    /// Draws the buttons or the rows of a message of a business bot.
+    ///
+    /// port: WhatsApp draws them under the text, one per line, with the title
+    /// of the group above the rows of a list. Pressing one answers the message
+    /// with the option it carries.
+    fn render_interactive_options(
+        &self,
+        index: usize,
+        message: &proto::Message,
+        interactive: &proto::InteractiveContent,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let accent = cx.theme().accent;
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let card_bg = cx.theme().secondary;
+        let hover = cx.theme().selection;
+        let message_id = message.id.clone();
+        let button_text = interactive.button_text.clone();
+        // La misma forma de las opciones de una encuesta: una fila por opcion,
+        // con el borde suave y el fondo de tarjeta. La etiqueta va en el color
+        // del acento, que es el que WhatsApp usa para lo que se puede tocar.
+        let mut card = v_flex().w_full().gap_1();
+        let mut last_section = String::new();
+        for (option_index, option) in interactive.options.iter().enumerate() {
+            if !option.section.is_empty() && option.section != last_section {
+                last_section = option.section.clone();
+                card = card.child(
+                    div()
+                        .px_1()
+                        .pt_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(option.section.clone()),
+                );
+            }
+            let chosen = option.clone();
+            let message_for_click = message_id.clone();
+            let button_for_click = button_text.clone();
+            card = card.child(
+                v_flex()
+                    .id(format!("interactive-option-{index}-{option_index}"))
+                    .w_full()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .bg(card_bg)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(accent)
+                            .child(option.label.clone()),
+                    )
+                    .when(!option.description.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(option.description.clone()),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.answer_interactive_option(
+                            &message_for_click,
+                            &chosen,
+                            &button_for_click,
+                        );
+                        cx.notify();
+                    })),
+            );
+        }
+        card
+    }
+
     fn render_view_once(&self, index: usize, cx: &mut Context<Self>) -> gpui::Div {
         let scale = self.ui_scale;
         let muted = cx.theme().muted_foreground;
@@ -11878,6 +12103,30 @@ impl Whatfast {
                     }
                     _ => px(0.),
                 };
+                // Las opciones de un bot: cada fila trae su texto, la
+                // descripcion cuando la tiene, el relleno y el borde.
+                let interactive_height = match self.store.messages[index].content.as_ref() {
+                    Some(proto::message::Content::Interactive(interactive))
+                        if !interactive.options.is_empty() =>
+                    {
+                        let mut rows = 0.0f32;
+                        let mut last_section = String::new();
+                        for option in interactive.options.iter() {
+                            if !option.section.is_empty() && option.section != last_section {
+                                last_section = option.section.clone();
+                                rows += 22.;
+                            }
+                            rows += 36.;
+                            if !option.description.is_empty() {
+                                rows += 20.;
+                            }
+                        }
+                        // Los huecos entre las filas.
+                        rows += 4. * interactive.options.len() as f32;
+                        px(rows * self.ui_scale)
+                    }
+                    _ => px(0.),
+                };
                 let reaction_height = if reaction_counts(&self.store.messages[index]).is_empty() {
                     px(0.)
                 } else {
@@ -11986,6 +12235,9 @@ impl Whatfast {
                 if card_height > px(0.) {
                     blocks += 1;
                 }
+                if interactive_height > px(0.) {
+                    blocks += 1;
+                }
                 if !text.is_empty() || time_fallback > px(0.) {
                     blocks += 1;
                 }
@@ -12003,6 +12255,7 @@ impl Whatfast {
                     + link_preview_height
                     + attachment_height
                     + card_height
+                    + interactive_height
                     + view_once_height
                     + bubble_vertical_padding
                     + time_fallback

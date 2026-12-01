@@ -116,6 +116,12 @@ pub(crate) enum PendingRequest {
         image_path: String,
     },
     SendSticker,
+    /// La respuesta a un mensaje de un bot de negocios.
+    InteractiveReply {
+        chat_id: String,
+        message_id: String,
+        label: String,
+    },
     MessageImage {
         chat_id: String,
         message_id: String,
@@ -345,6 +351,7 @@ impl PendingRequest {
             | Self::SendText { .. }
             | Self::SendImage { .. }
             | Self::SendSticker
+            | Self::InteractiveReply { .. }
             | Self::SendReaction { .. }
             | Self::RepairRecentReactions { .. }
             | Self::MarkRead { .. }
@@ -874,6 +881,40 @@ impl RpcClient {
                 selectable_options_count,
             }),
             PendingRequest::CreatePoll { chat_id },
+        )
+    }
+
+    /// Answers one option of an interactive message of a business bot.
+    ///
+    /// The sidecar builds the payload WhatsApp expects for that kind of
+    /// option; the desktop only names the message and the option pressed.
+    pub(crate) fn request_interactive_reply(
+        &mut self,
+        client_message_id: String,
+        chat_id: String,
+        message_id: String,
+        option: &whatfast_protocol::InteractiveOption,
+        button_text: String,
+    ) -> Result<u64> {
+        self.send(
+            rpc_request::Request::SendInteractiveReply(
+                whatfast_protocol::SendInteractiveReplyRequest {
+                    client_message_id,
+                    chat_id: chat_id.clone(),
+                    message_id: message_id.clone(),
+                    label: option.label.clone(),
+                    kind: option.kind.clone(),
+                    flow_name: option.flow_name.clone(),
+                    payload_json: option.payload_json.clone(),
+                    option_id: option.id.clone(),
+                    button_text,
+                },
+            ),
+            PendingRequest::InteractiveReply {
+                chat_id,
+                message_id,
+                label: option.label.clone(),
+            },
         )
     }
 

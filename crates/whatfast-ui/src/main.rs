@@ -66,6 +66,7 @@ mod clipboard_image;
 mod command_palette;
 mod composer_attachments;
 mod composer_drafts;
+mod deeplink;
 mod dev_stats;
 mod document;
 mod emoji_font;
@@ -91,6 +92,7 @@ mod quick_ask;
 mod recording;
 mod render;
 mod rpc;
+mod scrollbar;
 mod shortcuts_help;
 mod sounds;
 mod spellcheck;
@@ -121,14 +123,27 @@ fn main() {
     // ones, and the copy that was waiting for the restart is not needed: the
     // profile of this run shows `ready.json` when it still is.
     update::cleanup();
+    // El enlace con el que el sistema abrio la aplicacion (`whatsapp://`).
+    let startup_link = deeplink::url_from_args();
     // One instance only: two sidecars with the same device session would
     // confuse the server and could invalidate the session of the phone.
     let Some(_lock) = instance::InstanceLock::acquire(&whatfast_model::paths::data_dir()) else {
+        // El enlace de esta apertura es de la instancia que ya corre: se deja
+        // en el perfil y el barrido de ella lo abre.
+        if let Some(link) = startup_link.as_deref() {
+            deeplink::queue(link);
+        }
         // The window of the other instance may be hidden in the tray: this
         // launch is the request to show it.
         instance::show_running_instance();
         std::process::exit(1);
     };
+    // El esquema `whatsapp://` apunta al ejecutable de esta corrida: el
+    // registro se reescribe solo cuando el comando guardado es otro.
+    deeplink::register_scheme();
+    if let Some(link) = startup_link.as_deref() {
+        deeplink::remember_startup(link);
+    }
     // The source of the assets is the one of `gpui_component` plus the icons
     // of Whatfast: without it the icons of the app are not painted.
     gpui_platform::application()

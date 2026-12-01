@@ -729,6 +729,164 @@ pub async fn create_poll(
     Ok(row)
 }
 
+/// Answers an interactive message of a business bot: the button or the row
+/// of the list the user pressed.
+///
+/// The three shapes the phones send are the ones the client answers: a dynamic
+/// button echoes its id, a native flow echoes the name and the JSON of the
+/// button, and a list row echoes its id under the title of the menu. The answer
+/// quotes the message that asked, the way WhatsApp does.
+pub async fn send_interactive_reply(
+    session: &Session,
+    store: &Store,
+    request: &whatfast_protocol::SendInteractiveReplyRequest,
+) -> Result<MessageRow, (String, String, bool)> {
+    let jid = chat_jid(&request.chat_id)
+        .map_err(|message| ("invalid_argument".into(), message, false))?;
+    if request.label.trim().is_empty() {
+        return Err((
+            "invalid_argument".into(),
+            "the answer needs the text of the option".into(),
+            false,
+        ));
+    }
+    let context = reply_context(
+        store,
+        &request.chat_id,
+        &request.chat_id,
+        &request.message_id,
+    )?;
+    store
+        .ensure_chat(&request.chat_id, &request.chat_id)
+        .map_err(internal)?;
+    let staged = MessageRow {
+        chat_jid: request.chat_id.clone(),
+        transport_jid: request.chat_id.clone(),
+        sender_jid: own_sender_jid(session),
+        text: request.label.clone(),
+        timestamp: db::now_ms(),
+        from_me: true,
+        kind: "text".into(),
+        reply_to_id: request.message_id.clone(),
+        reply_to_chat_id: request.chat_id.clone(),
+        ..MessageRow::default()
+    };
+    let fingerprint = format!(
+        "interactive\0{}\0{}\0{}\0{}",
+        request.message_id, request.kind, request.flow_name, request.option_id
+    );
+    let (mut row, already_reserved) = reserve_outgoing(
+        session,
+        store,
+        &request.client_message_id,
+        &request.chat_id,
+        &fingerprint,
+        staged,
+    )?;
+    if already_reserved {
+        return Ok(row);
+    }
+    let message = interactive_reply_message(request, context);
+    session
+        .client
+        .send(SendRequest::new(&jid, message).with_options(
+            SendOptions::default().with_message_id(
+                MessageId::new(row.id.as_str()).map_err(|error| {
+                    ("internal".into(), format!("bad message id: {error}"), false)
+                })?,
+            ),
+        ))
+        .await
+        .map_err(|error| {
+            let _ =
+                store.set_message_status(&request.chat_id, &row.id, MessageStatus::Failed as i64);
+            ("send_failed".into(), format!("{error}"), true)
+        })?;
+    row.status = MessageStatus::Sent as i64;
+    if let Err(error) =
+        store.set_message_status(&request.chat_id, &row.id, MessageStatus::Sent as i64)
+    {
+        tracing::error!(chat = %request.chat_id, id = %row.id, %error, "the sent status could not be stored");
+    }
+    if let Err(error) = store.refresh_chat_pointer(&request.chat_id) {
+        tracing::error!(chat = %request.chat_id, %error, "the chat pointer could not be refreshed");
+    }
+    Ok(row)
+}
+
+/// The message WhatsApp expects for one option of an interactive message.
+fn interactive_reply_message(
+    request: &whatfast_protocol::SendInteractiveReplyRequest,
+    context: Option<wa::ContextInfo>,
+) -> wa::Message {
+    use whatsapp_rust::waproto::buffa::MessageField;
+    let mut message = wa::Message::default();
+    match request.kind.as_str() {
+        // The bot sent a native flow: the answer echoes the name of the flow
+        // and the JSON of the button, with the text the user saw.
+        "native_flow" => {
+            let mut body = wa::message::interactive_response_message::Body::default();
+            body.text = Some(request.label.clone());
+            let mut flow =
+                wa::message::interactive_response_message::NativeFlowResponseMessage::default();
+            flow.name = Some(request.flow_name.clone());
+            flow.params_json = Some(request.payload_json.clone());
+            flow.version = Some(1);
+            let mut response = wa::message::InteractiveResponseMessage::default();
+            response.body = MessageField::some(body);
+            response.interactive_response_message = Some(
+                wa::message::interactive_response_message::InteractiveResponseMessage::NativeFlowResponseMessage(
+                    Box::new(flow),
+                ),
+            );
+            if let Some(context) = context.clone() {
+                response.context_info = MessageField::some(context);
+            }
+            message.interactive_response_message = MessageField::some(response);
+        }
+        // A row of a list: the menu as the title and the id of the row.
+        "list" => {
+            let mut reply = wa::message::list_response_message::SingleSelectReply::default();
+            reply.selected_row_id = Some(request.option_id.clone());
+            let mut response = wa::message::ListResponseMessage::default();
+            response.title = Some(request.label.clone());
+            response.description = Some(request.button_text.clone());
+            response.list_type = Some(wa::message::list_response_message::ListType::SingleSelect);
+            response.single_select_reply = MessageField::some(reply);
+            if let Some(context) = context.clone() {
+                response.context_info = MessageField::some(context);
+            }
+            message.list_response_message = MessageField::some(response);
+        }
+        // A hydrated template answers with the id of its button.
+        "template" => {
+            let mut reply = wa::message::TemplateButtonReplyMessage::default();
+            reply.selected_id = Some(request.option_id.clone());
+            reply.selected_display_text = Some(request.label.clone());
+            if let Some(context) = context.clone() {
+                reply.context_info = MessageField::some(context);
+            }
+            message.template_button_reply_message = MessageField::some(reply);
+        }
+        // A dynamic button of a buttons message: its id and the text.
+        _ => {
+            let mut reply = wa::message::ButtonsResponseMessage::default();
+            reply.selected_button_id = Some(request.option_id.clone());
+            reply.response = Some(
+                wa::message::buttons_response_message::Response::SelectedDisplayText(
+                    request.label.clone(),
+                ),
+            );
+            reply.r#type = Some(wa::message::buttons_response_message::Type::DisplayText);
+            if let Some(context) = context.clone() {
+                reply.context_info = MessageField::some(context);
+            }
+            message.buttons_response_message = MessageField::some(reply);
+        }
+    }
+    message
+}
+
 /// Forwards one stored message to another conversation: the raw payload is
 /// replayed through the library's forward preparation (it strips the quote
 /// chain, bumps the forwarding score and re-encrypts for the target).

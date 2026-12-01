@@ -56,6 +56,8 @@ struct GifTrayState {
 #[derive(Clone, Default)]
 pub(crate) struct GifTray {
     state: Rc<RefCell<GifTrayState>>,
+    /// La posicion de la rejilla de GIFs.
+    grid_scroll: gpui::ScrollHandle,
 }
 
 impl GifTray {
@@ -207,104 +209,116 @@ impl GifTray {
             )
             .child(
                 v_flex()
-                    .id("gif-grid-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .p_2()
-                    .gap_2()
-                    .when(loading && items.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .py_8()
-                                .text_center()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(i18n::t("Loading GIFs…")),
-                        )
-                    })
-                    .when_some(error, |el, err| {
-                        el.child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
+                    .child(
+                        v_flex()
+                            .id("gif-grid-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .p_2()
+                            .gap_2()
+                            .when(loading && items.is_empty(), |el| {
+                                el.child(
                                     div()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(secondary)
+                                        .py_8()
+                                        .text_center()
                                         .text_xs()
                                         .text_color(muted)
-                                        .child(err),
+                                        .child(i18n::t("Loading GIFs…")),
                                 )
-                                .child(
-                                    div()
-                                        .id("gif-retry")
-                                        .px_1()
-                                        .py_1()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            retry_tray.ensure_loaded(cx);
-                                            cx.notify();
-                                        }))
-                                        .child(i18n::t("Retry")),
-                                ),
-                        )
-                    })
-                    .when(!loading && items.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .py_8()
-                                .text_center()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(i18n::t("No GIFs found")),
-                        )
-                    })
-                    .child(h_flex().flex_wrap().gap_2().children(
-                        items.into_iter().enumerate().map(|(idx, item)| {
-                            let gif_id = item.id.clone();
-                            let media_url = item.media_url.clone();
-                            let local = item.local_path.clone();
-                            let label = if item.title.is_empty() {
-                                "GIF".to_string()
-                            } else {
-                                item.title.clone()
-                            };
-                            div()
-                                .id(("gif-cell", idx))
-                                .w(px(104. * scale))
-                                .h(px(88. * scale))
-                                .rounded_md()
-                                .overflow_hidden()
-                                .bg(secondary)
-                                .cursor_pointer()
-                                .hover(|s| s.opacity(0.85))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.send_gif_item(
-                                        gif_id.clone(),
-                                        media_url.clone(),
-                                        local.clone(),
-                                        cx,
-                                    );
-                                }))
-                                .map(|cell| {
-                                    if let Some(path) = item.local_path {
-                                        cell.child(
-                                            img(path).size_full().object_fit(ObjectFit::Cover),
+                            })
+                            .when_some(error, |el, err| {
+                                el.child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_md()
+                                                .bg(secondary)
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(err),
                                         )
+                                        .child(
+                                            div()
+                                                .id("gif-retry")
+                                                .px_1()
+                                                .py_1()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    retry_tray.ensure_loaded(cx);
+                                                    cx.notify();
+                                                }))
+                                                .child(i18n::t("Retry")),
+                                        ),
+                                )
+                            })
+                            .when(!loading && items.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .py_8()
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(i18n::t("No GIFs found")),
+                                )
+                            })
+                            .child(h_flex().flex_wrap().gap_2().children(
+                                items.into_iter().enumerate().map(|(idx, item)| {
+                                    let gif_id = item.id.clone();
+                                    let media_url = item.media_url.clone();
+                                    let local = item.local_path.clone();
+                                    let label = if item.title.is_empty() {
+                                        "GIF".to_string()
                                     } else {
-                                        cell.flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(label)
-                                    }
-                                })
-                        }),
+                                        item.title.clone()
+                                    };
+                                    div()
+                                        .id(("gif-cell", idx))
+                                        .w(px(104. * scale))
+                                        .h(px(88. * scale))
+                                        .rounded_md()
+                                        .overflow_hidden()
+                                        .bg(secondary)
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.85))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.send_gif_item(
+                                                gif_id.clone(),
+                                                media_url.clone(),
+                                                local.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .map(|cell| {
+                                            if let Some(path) = item.local_path {
+                                                cell.child(
+                                                    img(path)
+                                                        .size_full()
+                                                        .object_fit(ObjectFit::Cover),
+                                                )
+                                            } else {
+                                                cell.flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(label)
+                                            }
+                                        })
+                                }),
+                            ))
+                            .track_scroll(&self.grid_scroll),
+                    )
+                    .child(crate::scrollbar::overlay(
+                        "gif-grid-scrollbar",
+                        &self.grid_scroll,
                     )),
             )
             .child(app.render_panel_tabs(cx))

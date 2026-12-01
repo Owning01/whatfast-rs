@@ -201,6 +201,14 @@ pub(crate) const NEWSLETTER_PAGE_SIZE: i32 = 25;
 /// port: the origin polls the store every forty five seconds, because the
 /// statuses arrive without a push event.
 pub(crate) const STATUS_REFRESH: Duration = Duration::from_secs(45);
+
+/// El barrido vuelve a pedir la conversacion de un enlace cuando la respuesta
+/// no llego: el pedido se repite cada diez segundos y no en cada barrido.
+pub(crate) const LINK_OPEN_RETRY: Duration = Duration::from_secs(10);
+
+/// Cuando el barrido pregunta por el enlace de afuera: el archivo que deja una
+/// segunda instancia se lee una vez por segundo, junto con lo que ya espera.
+pub(crate) const LINK_CHECK: Duration = Duration::from_secs(1);
 /// The moment a conversation muted without an end stops being muted.
 ///
 /// port: the origin uses the last moment of the calendar of JavaScript,
@@ -940,6 +948,22 @@ fn remap_recent_chat_ids(history: &mut Vec<String>, old_id: &str, new_id: &str) 
     history.truncate(MAX_RECENT_CHATS);
 }
 
+/// Los digitos del numero de una conversacion directa, cuando los tiene.
+///
+/// El id de un chat es el jid: `5491122334455@s.whatsapp.net`. Un grupo no
+/// tiene numero y devuelve `None`.
+fn phone_of_chat(chat_id: &str) -> Option<&str> {
+    let (user, server) = chat_id.split_once('@')?;
+    if server != "s.whatsapp.net" && server != "c.us" {
+        return None;
+    }
+    let phone = user.split(':').next().unwrap_or(user);
+    if phone.is_empty() {
+        return None;
+    }
+    Some(phone)
+}
+
 /// The jid that opens the direct conversation of a member of a group.
 ///
 /// The member may be written with a lid; the phone number of the directory of
@@ -1088,7 +1112,25 @@ pub(crate) struct Whatfast {
     pub(crate) emoji_category: EmojiCategory,
     pub(crate) emoji_results: Rc<Vec<&'static emojis::Emoji>>,
     pub(crate) emoji_target: Option<EmojiTarget>,
+    /// La posicion de la rejilla de emojis del panel del compositor.
+    pub(crate) emoji_scroll: UniformListScrollHandle,
     pub(crate) reaction_details: Option<ReactionDetails>,
+    /// La posicion de la lista de quienes reaccionaron.
+    pub(crate) reaction_details_scroll: UniformListScrollHandle,
+    /// La posicion de los resultados de la paleta de comandos.
+    pub(crate) command_palette_scroll: ScrollHandle,
+    /// La posicion de la lista de los atajos.
+    pub(crate) shortcuts_help_scroll: ScrollHandle,
+    /// La posicion del registro de las estadisticas de desarrollo.
+    pub(crate) dev_stats_scroll: ScrollHandle,
+    /// La posicion de la lista de contactos del dialogo de crear grupo.
+    pub(crate) create_group_scroll: ScrollHandle,
+    /// La posicion de la lista de archivos compartidos de la info del chat.
+    pub(crate) chat_info_media_scroll: ScrollHandle,
+    /// La posicion de la lista de canales de las newsletters.
+    pub(crate) newsletter_list_scroll: ScrollHandle,
+    /// La posicion de la lista de publicaciones del canal abierto.
+    pub(crate) newsletter_posts_scroll: ScrollHandle,
     pub(crate) image_viewer: Option<ImageViewer>,
     pub(crate) image_context_menu: Option<ImageContextMenu>,
     /// Whether the row of quick reactions of the viewer is open.
@@ -1356,6 +1398,15 @@ pub(crate) struct Whatfast {
     pub(crate) selected_newsletter: Option<String>,
     /// When the statuses of the profile were read the last time.
     pub(crate) last_status_refresh: Instant,
+    /// El enlace de WhatsApp que llego de afuera y todavia no abrio su
+    /// conversacion.
+    pub(crate) pending_link: Option<crate::deeplink::Link>,
+    /// Cuando salio el ultimo pedido de abrir la conversacion del enlace, para
+    /// no repetirlo en cada barrido mientras la respuesta viaja.
+    pub(crate) pending_link_at: Option<Instant>,
+    /// Cuando se miro el perfil por ultimo en busca de un enlace que dejo otra
+    /// instancia.
+    pub(crate) pending_link_check_at: Instant,
     /// The column of icons at the left of the window.
     pub(crate) nav_rail: Entity<NavRail>,
     /// The strip of the open chats.
@@ -1850,6 +1901,15 @@ impl Whatfast {
             chat_info_smooth_scroll: SmoothScrollState::default(),
             settings_scroll: ScrollHandle::new(),
             settings_smooth_scroll: SmoothScrollState::default(),
+            emoji_scroll: UniformListScrollHandle::new(),
+            reaction_details_scroll: UniformListScrollHandle::new(),
+            command_palette_scroll: ScrollHandle::new(),
+            shortcuts_help_scroll: ScrollHandle::new(),
+            dev_stats_scroll: ScrollHandle::new(),
+            create_group_scroll: ScrollHandle::new(),
+            chat_info_media_scroll: ScrollHandle::new(),
+            newsletter_list_scroll: ScrollHandle::new(),
+            newsletter_posts_scroll: ScrollHandle::new(),
             scroll_to_bottom_generation: None,
             messages_scrolled_up: false,
             sticky_date_label: None,
@@ -1926,6 +1986,9 @@ impl Whatfast {
             storage_clearing: false,
             sticker_library_loading: false,
             sticker_refresh_pending: false,
+            pending_link: None,
+            pending_link_at: None,
+            pending_link_check_at: Instant::now(),
             newsletters_loading: false,
             selected_newsletter: None,
             last_status_refresh: Instant::now(),
@@ -2121,6 +2184,75 @@ impl Whatfast {
         queued
     }
 
+    /// Abre la conversacion de un enlace de WhatsApp que llego de afuera.
+    ///
+    /// El barrido de un segundo lo busca: el enlace del arranque ya espera en
+    /// memoria, y el que deja una segunda instancia se lee del perfil. La
+    /// conversacion espera a que la cuenta este conectada, y cuando la lista
+    /// todavia no la conoce, se le pide al sidecar que la abra.
+    pub(crate) fn poll_pending_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_link_check_at.elapsed() >= LINK_CHECK {
+            self.pending_link_check_at = Instant::now();
+            if self.pending_link.is_none()
+                && let Some(raw) = crate::deeplink::take_pending()
+                && let Some(link) = crate::deeplink::parse(&raw)
+            {
+                self.pending_link = Some(link);
+                self.pending_link_at = None;
+            }
+        }
+        let Some(link) = self.pending_link.clone() else {
+            return;
+        };
+        // La pantalla del PIN tapa la aplicacion: el enlace espera detras.
+        if self.locked || self.store.connection != ConnectionState::Connected {
+            return;
+        }
+        if let Some(chat_id) = self.chat_of_phone(&link.phone) {
+            self.pending_link = None;
+            self.pending_link_at = None;
+            self.apply_link_draft(&chat_id, &link.text);
+            self.open_chat(chat_id, window, cx);
+            return;
+        }
+        if self
+            .pending_link_at
+            .is_none_or(|at| at.elapsed() >= LINK_OPEN_RETRY)
+        {
+            self.pending_link_at = Some(Instant::now());
+            self.request(
+                rpc_request::Request::OpenContact(whatfast_protocol::OpenContactRequest {
+                    contact_jid: format!("{}@s.whatsapp.net", link.phone),
+                }),
+                PendingRequest::OpenContact,
+            );
+        }
+    }
+
+    /// La conversacion directa de un numero, cuando la lista ya la conoce.
+    fn chat_of_phone(&self, phone: &str) -> Option<String> {
+        self.store
+            .chats
+            .iter()
+            .find(|chat| phone_of_chat(&chat.id) == Some(phone))
+            .map(|chat| chat.id.clone())
+    }
+
+    /// Deja el texto del enlace en el compositor de la conversacion.
+    ///
+    /// Un borrador que ya estaba no se pisa: lo que el usuario escribio vale
+    /// mas que lo que trajo la web.
+    fn apply_link_draft(&mut self, chat_id: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let draft = self.chat_drafts.entry(chat_id.to_owned()).or_default();
+        if draft.text.is_empty() {
+            draft.text = text.to_owned();
+            self.drafts_dirty = true;
+        }
+    }
+
     /// Sweeps the requests that outlived their deadline and undoes what they
     /// had already changed locally.
     pub(crate) fn expire_stalled_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2130,6 +2262,8 @@ impl Whatfast {
         // La tarjeta del link tambien espera una pausa: el barrido pide la
         // que quedo quieta.
         self.poll_composer_link();
+        // Un enlace `whatsapp://` de afuera abre su conversacion.
+        self.poll_pending_link(window, cx);
         // La bandeja de stickers refresca una vez por barrido y no una vez
         // por aviso: una biblioteca de cientos de stickers avisa cada seis
         // descargas, y una lista por aviso era el relampago de la rejilla.
@@ -3424,6 +3558,17 @@ impl Whatfast {
                 if let Some(chat) = opened.chat {
                     let chat_id = chat.id.clone();
                     self.store.upsert_chat(chat);
+                    // La conversacion que pidio el enlace de afuera abre con el
+                    // texto que trajo la web en el compositor.
+                    if self
+                        .pending_link
+                        .as_ref()
+                        .is_some_and(|link| phone_of_chat(&chat_id) == Some(link.phone.as_str()))
+                        && let Some(link) = self.pending_link.take()
+                    {
+                        self.pending_link_at = None;
+                        self.apply_link_draft(&chat_id, &link.text);
+                    }
                     self.clear_search(window, cx);
                     self.open_chat(chat_id, window, cx);
                     if let Some(private) = self.pending_private_reply.take() {
@@ -3562,6 +3707,16 @@ impl Whatfast {
                 }
             }
             (PendingRequest::SendText { .. }, rpc_response::Result::SendText(sent)) => {
+                if let Some(message) = sent.message {
+                    self.store.upsert_message(message);
+                    self.scroll_to_bottom_generation = Some(self.message_generation);
+                    self.play_sent_sound();
+                }
+            }
+            (
+                PendingRequest::InteractiveReply { .. },
+                rpc_response::Result::SendInteractiveReply(sent),
+            ) => {
                 if let Some(message) = sent.message {
                     self.store.upsert_message(message);
                     self.scroll_to_bottom_generation = Some(self.message_generation);
@@ -11692,6 +11847,31 @@ impl Whatfast {
         );
     }
 
+    /// Answers one option of an interactive message of a business bot.
+    ///
+    /// The button or the row stays where it is: the answer is a message of its
+    /// own, quoted onto the one that asked, the way the phone does it.
+    pub(crate) fn answer_interactive_option(
+        &mut self,
+        message_id: &str,
+        option: &whatfast_protocol::InteractiveOption,
+        button_text: &str,
+    ) {
+        let Some(chat_id) = self.store.selected_chat_id.clone() else {
+            return;
+        };
+        report_failed_request(
+            &mut self.store,
+            self.rpc.request_interactive_reply(
+                Uuid::new_v4().to_string(),
+                chat_id,
+                message_id.to_owned(),
+                option,
+                button_text.to_owned(),
+            ),
+        );
+    }
+
     /// Votes one poll of the open conversation.
     ///
     /// port: the origin reduces the vote on the message right away and keeps
@@ -13009,6 +13189,13 @@ fn notification_body(message: &Message, show_preview: bool) -> String {
                     unsupported.fallback_text.clone()
                 } else if !unsupported.type_name.is_empty() {
                     unsupported.type_name.clone()
+                } else {
+                    i18n::t("Message").to_string()
+                }
+            }
+            Content::Interactive(interactive) => {
+                if !interactive.text.is_empty() {
+                    interactive.text.clone()
                 } else {
                     i18n::t("Message").to_string()
                 }

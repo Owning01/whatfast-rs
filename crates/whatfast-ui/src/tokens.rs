@@ -22,6 +22,7 @@
 //! against the literals of `lib/theme.ts`.
 
 use gpui::{Pixels, Rgba, Window, px};
+use gpui_component::scroll::ScrollbarShow;
 use gpui_component::theme::ThemeColor;
 use whatfast_core::theme::{Theme, ThemeAppearance, ThemeToken, ThemeVisualStyle};
 
@@ -634,7 +635,10 @@ impl ThemeColors {
         colors.slider_bar = self.bg_elevated.into();
         colors.slider_thumb = self.accent.into();
 
-        colors.scrollbar = self.bg_panel.into();
+        // El carril de la barra no se pinta: el pulgar solo, o una franja
+        // opaca sobre la lista, se ve como un borde sucio. El tema de
+        // `gpui_component` usa un carril transparente por la misma razon.
+        colors.scrollbar = self.bg_panel.opacity(0.0).into();
         colors.scrollbar_thumb = self.fg_subtle.into();
         colors.scrollbar_thumb_hover = self.fg_muted.into();
     }
@@ -707,6 +711,10 @@ pub(crate) fn apply_theme(theme: &Theme, scale: f32, cx: &mut gpui::App) {
     global.radius_lg = metrics.radii.lg;
     global.font_size = fonts.font_size;
     global.mono_font_size = fonts.mono_font_size;
+    // Las barras de desplazamiento quedan siempre a la vista. Por defecto
+    // `gpui_component` las muestra solo mientras se desplaza, y con eso una
+    // persona sin rueda de raton no tiene como recorrer una lista larga.
+    global.scrollbar_show = ScrollbarShow::Always;
 }
 
 /// Applies high-contrast accessibility overrides to the active theme colors.

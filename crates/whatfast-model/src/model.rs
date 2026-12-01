@@ -1508,6 +1508,9 @@ pub fn message_text(message: &whatfast_protocol::Message) -> &str {
             unsupported.fallback_text.as_str()
         }
         Some(whatfast_protocol::message::Content::Poll(poll)) => poll.question.as_str(),
+        Some(whatfast_protocol::message::Content::Interactive(interactive)) => {
+            interactive.text.as_str()
+        }
         None => "Unsupported message",
     }
 }

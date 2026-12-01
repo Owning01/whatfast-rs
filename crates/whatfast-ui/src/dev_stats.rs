@@ -396,8 +396,12 @@ impl Whatfast {
                             )
                             .child(
                                 v_flex()
-                                    .id("dev-stats-logs")
+                                    .relative()
                                     .h(px(220. * scale))
+                                    .child(
+                                v_flex()
+                                    .id("dev-stats-logs")
+                                    .size_full()
                                     .overflow_y_scroll()
                                     .p_2()
                                     .pb_3()
@@ -420,7 +424,13 @@ impl Whatfast {
                                             .text_size(px(11. * scale))
                                             .text_color(theme.foreground)
                                             .child(line)
-                                    })),
+                                    }))
+                                    .track_scroll(&self.dev_stats_scroll),
+                                )
+                                .child(crate::scrollbar::overlay(
+                                    "dev-stats-scrollbar",
+                                    &self.dev_stats_scroll,
+                                )),
                             ),
                     ),
             )

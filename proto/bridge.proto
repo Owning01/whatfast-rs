@@ -114,6 +114,9 @@ message RpcRequest {
     ListChatMediaRequest list_chat_media = 83;
     // v25: the sound of a sound sticker.
     GetMessageSoundRequest get_message_sound = 84;
+    // The answer to an interactive message of a business bot: the button or
+    // the row of the list the user pressed.
+    SendInteractiveReplyRequest send_interactive_reply = 85;
   }
 }
 
@@ -196,6 +199,7 @@ message RpcResponse {
     GetLinkPreviewResponse get_link_preview = 82;
     ListChatMediaResponse list_chat_media = 83;
     GetMessageSoundResponse get_message_sound = 84;
+    SendInteractiveReplyResponse send_interactive_reply = 85;
   }
 }
 
@@ -596,6 +600,30 @@ message SendTextResponse {
   Message message = 1;
 }
 
+// The answer to an interactive message: the desktop names the message that
+// asked and the option the user pressed, and the sidecar builds the payload
+// WhatsApp expects for that kind of option.
+message SendInteractiveReplyRequest {
+  // Stable UUID with the same idempotency contract as SendTextRequest.
+  string client_message_id = 1;
+  string chat_id = 2;
+  // The interactive message being answered: it is quoted in the answer.
+  string message_id = 3;
+  // The visible text of the answer: the label of the option.
+  string label = 4;
+  // "native_flow", "quick_reply", "template" or "list".
+  string kind = 5;
+  string flow_name = 6;
+  string payload_json = 7;
+  // The id of the button or of the row, for the kinds that answer with one.
+  string option_id = 8;
+  // The menu of the list, which the answer uses as its title.
+  string button_text = 9;
+}
+message SendInteractiveReplyResponse {
+  Message message = 1;
+}
+
 message ForwardMessageRequest {
   // Stable UUID with the same idempotency contract as SendTextRequest.
   string client_message_id = 1;
@@ -981,6 +1009,9 @@ message Message {
     ContactsContent contacts = 24;
     LocationContent location = 25;
     PollContent poll = 26;
+    // A message of a business bot with buttons or a list: the options the
+    // user can press travel with the text.
+    InteractiveContent interactive = 27;
   }
 }
 
@@ -1121,6 +1152,38 @@ message PollContent {
   repeated PollOption options = 2;
   uint32 selectable_options_count = 3;
   uint32 total_voters = 4;
+}
+
+// One option of a message of a business bot.
+message InteractiveOption {
+  // The text the user reads on the button or on the row of the list.
+  string label = 1;
+  // The line under the label of a row of a list; empty on a button.
+  string description = 2;
+  // The group of a list the row belongs to; empty on a button.
+  string section = 3;
+  // How the answer of this option is sent back: "native_flow",
+  // "quick_reply", "template" or "list".
+  string kind = 4;
+  // The name of the native flow the button runs; empty for the other kinds.
+  string flow_name = 5;
+  // The JSON the button carries, echoed back in the answer.
+  string payload_json = 6;
+  // The id of the button or of the row, for the kinds that answer with one.
+  string id = 7;
+  // "button" is the dynamic button of a buttons message; the sidecar answers
+  // it with a buttons response that echoes the id.
+}
+
+// The content of a message of a business bot: the text it shows and, when it
+// has them, the buttons or the rows of the list the user can press.
+message InteractiveContent {
+  string title = 1;
+  string text = 2;
+  string footer = 3;
+  repeated InteractiveOption options = 4;
+  // The label of the menu of the list, when the message is a list.
+  string button_text = 5;
 }
 
 message ConnectionChanged {

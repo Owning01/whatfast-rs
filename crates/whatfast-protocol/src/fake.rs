@@ -1670,6 +1670,20 @@ pub fn fake_loop(
                     message: Some(message),
                 })
             }
+            Some(rpc_request::Request::SendInteractiveReply(request)) => {
+                let mut message = fake_message(&request.chat_id, 1_002, &profile_dir);
+                message.id = request.client_message_id;
+                message.from_me = true;
+                message.content = Some(proto_message::Content::Text(TextContent {
+                    text: request.label,
+                    link_preview: None,
+                }));
+                message.reply_to_message_id = request.message_id;
+                message.reply_to_chat_id = request.chat_id.clone();
+                rpc_response::Result::SendInteractiveReply(crate::SendInteractiveReplyResponse {
+                    message: Some(message),
+                })
+            }
             Some(rpc_request::Request::VotePoll(request)) => {
                 let mut message = fake_message(&request.chat_id, 1_001, &profile_dir);
                 message.id = request.poll_message_id;

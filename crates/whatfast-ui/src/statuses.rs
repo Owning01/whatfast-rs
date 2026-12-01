@@ -656,6 +656,17 @@ pub(crate) struct StatusStrip {
 }
 
 impl StatusStrip {
+    /// The scroll that is in use: the gallery has its own.
+    pub(crate) fn view_scroll(&self, gallery: bool) -> &ScrollHandle {
+        if gallery {
+            &self.gallery_scroll
+        } else {
+            &self.list_scroll
+        }
+    }
+}
+
+impl StatusStrip {
     /// Creates the strip with the input of the text status.
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Whatfast>) -> Self {
         let state = Rc::new(RefCell::new(StatusStripState::with_marks(

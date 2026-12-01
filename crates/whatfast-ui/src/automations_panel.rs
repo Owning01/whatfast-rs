@@ -16,8 +16,8 @@ use std::rc::Rc;
 
 use gpui::{
     AppContext as _, Context, ElementId, Entity, FontWeight, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px, uniform_list,
+    IntoElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
@@ -153,6 +153,8 @@ pub(crate) struct AutomationsPanel {
     prompt: Entity<InputState>,
     /// The window of hours of the task.
     hours: Entity<InputState>,
+    /// La posicion de la lista de chats del formulario.
+    chat_picker_scroll: UniformListScrollHandle,
 }
 
 impl AutomationsPanel {
@@ -190,6 +192,7 @@ impl AutomationsPanel {
             at,
             prompt,
             hours,
+            chat_picker_scroll: UniformListScrollHandle::new(),
         }
     }
 
@@ -667,6 +670,7 @@ impl AutomationsPanel {
         let rows = choices.clone();
         div()
             .id("automation-chats")
+            .relative()
             .w_full()
             .h(px(CHAT_LIST_HEIGHT * app.ui_scale))
             .rounded_md()
@@ -683,8 +687,13 @@ impl AutomationsPanel {
                             .collect::<Vec<_>>()
                     }),
                 )
-                .h_full(),
+                .h_full()
+                .track_scroll(&self.chat_picker_scroll),
             )
+            .child(crate::scrollbar::overlay(
+                "automation-chat-picker-scrollbar",
+                &self.chat_picker_scroll,
+            ))
     }
 
     /// One task of the profile, with its two buttons.

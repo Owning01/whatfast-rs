@@ -34,7 +34,7 @@ use whatfast_i18n as i18n;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, PathPromptOptions, Pixels, Point, Render,
+    KeyDownEvent, ParentElement as _, PathPromptOptions, Pixels, Point, Render, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, point, px,
 };
 use gpui_component::{
@@ -219,6 +219,8 @@ pub(crate) struct MessageMenu {
     highlighted: Option<usize>,
     /// The handler the rows report to.
     on_action: MessageActionHandler,
+    /// La posicion de la lista del menu.
+    menu_scroll: ScrollHandle,
 }
 
 /// The corner of a floating panel: where the pointer is, moved inside the
@@ -337,6 +339,7 @@ impl MessageMenu {
             position: point(px(0.), px(0.)),
             highlighted: None,
             on_action: None,
+            menu_scroll: ScrollHandle::new(),
         }
     }
 
@@ -613,15 +616,14 @@ impl MessageMenu {
         let left = origin.x;
         let top = origin.y;
 
+        // El menu va dentro de un contenedor que lleva la barra: la barra
+        // tiene que quedar fuera de la lista que se desplaza.
         let mut menu = v_flex()
             .id("message-context-menu")
-            .absolute()
-            .left(left)
-            .top(top)
-            .w(width)
-            .min_w(px(MENU_MIN_WIDTH * self.scale))
+            .w_full()
             .max_h(available_height)
             .overflow_y_scroll()
+            .track_scroll(&self.menu_scroll)
             .p(px(MENU_PADDING))
             .rounded(radius)
             .border_1()
@@ -682,6 +684,21 @@ impl MessageMenu {
             );
         }
 
+        // El contenedor flotante lleva la barra: tiene que quedar fuera de la
+        // lista que se desplaza. Sin barra, un menu que no entra en la
+        // ventana no se puede recorrer sin rueda.
+        let menu = div()
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(width)
+            .min_w(px(MENU_MIN_WIDTH * self.scale))
+            .max_h(available_height)
+            .child(menu)
+            .child(crate::scrollbar::overlay(
+                "message-menu-scrollbar",
+                &self.menu_scroll,
+            ));
         // El menu nace del mensaje y se asienta: aparece 3 px arriba de su
         // lugar definitivo, sin saltar de la nada.
         crate::motion::enter(
@@ -842,6 +859,8 @@ pub(crate) struct ForwardPicker {
     on_action: ForwardActionHandler,
     /// The subscription to the field of the search.
     _search_subscription: Subscription,
+    /// La posicion de la lista de las conversaciones.
+    list_scroll: ScrollHandle,
 }
 
 impl std::fmt::Debug for ForwardPicker {
@@ -895,6 +914,7 @@ impl ForwardPicker {
             scale: 1.0,
             on_action: None,
             _search_subscription: subscription,
+            list_scroll: ScrollHandle::new(),
         }
     }
 
@@ -1000,9 +1020,9 @@ impl ForwardPicker {
         let mut list = v_flex()
             .id("forward-chat-list")
             .min_h(px(FORWARD_LIST_MIN_HEIGHT))
-            .mt(px(FORWARD_LIST_MARGIN_TOP))
             .flex_1()
             .overflow_y_scroll()
+            .track_scroll(&self.list_scroll)
             .border_y_1()
             .border_color(theme.border);
 
@@ -1114,7 +1134,18 @@ impl ForwardPicker {
                             .bg(theme.background)
                             .child(Input::new(&self.search_input).w_full()),
                     )
-                    .child(list)
+                    .child(
+                        v_flex()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .mt(px(FORWARD_LIST_MARGIN_TOP))
+                            .child(list)
+                            .child(crate::scrollbar::overlay(
+                                "forward-list-scrollbar",
+                                &self.list_scroll,
+                            )),
+                    )
                     .child(
                         h_flex()
                             .justify_end()

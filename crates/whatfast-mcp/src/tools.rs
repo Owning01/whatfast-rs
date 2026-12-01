@@ -944,6 +944,9 @@ fn body_of(message: &Message) -> (String, &'static str) {
             "location",
         ),
         Some(message::Content::Poll(poll)) => (format!("[poll] {}", poll.question), "poll"),
+        Some(message::Content::Interactive(interactive)) => {
+            (format!("[buttons] {}", interactive.text), "interactive")
+        }
         Some(message::Content::Unsupported(_)) | None => (String::new(), "other"),
     }
 }
