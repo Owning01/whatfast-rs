@@ -427,7 +427,8 @@ impl NavRail {
             // El circulo verde de los no leidos: el numero va blanco sobre el
             // verde de WhatsApp, como en la referencia.
             .when(button.badge > 0, |this| {
-                this.child(
+                this.child(crate::motion::pop(
+                    format!("nav-badge-{}-{}", action.label(), button.badge),
                     div()
                         .absolute()
                         .top(px(-3. * scale))
@@ -448,11 +449,14 @@ impl NavRail {
                         } else {
                             button.badge.to_string()
                         }),
-                )
+                    -4.0,
+                    crate::motion::QUICK_MS,
+                ))
             })
             // El punto del mismo verde: hay estados sin ver.
             .when(button.dot, |this| {
-                this.child(
+                this.child(crate::motion::pulse(
+                    format!("nav-dot-{}", action.label()),
                     div()
                         .absolute()
                         .top(px(1. * scale))
@@ -460,7 +464,7 @@ impl NavRail {
                         .size(px(9. * scale))
                         .rounded_full()
                         .bg(rgba(0x25d366ff)),
-                )
+                ))
             })
     }
 }

@@ -267,7 +267,8 @@ impl Whatfast {
                 this.command_palette.open = false;
                 cx.notify();
             }))
-            .child(
+            .child(crate::motion::enter(
+                "command-palette-modal-in",
                 v_flex()
                     .id("command-palette-modal")
                     .w(px(540. * scale))
@@ -431,6 +432,8 @@ impl Whatfast {
                                 )
                             }),
                     ),
-            )
+                -10.0,
+                crate::motion::DIALOG_MS,
+            ))
     }
 }

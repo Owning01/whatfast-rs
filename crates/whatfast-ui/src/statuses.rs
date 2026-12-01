@@ -1917,7 +1917,12 @@ impl StatusStrip {
                             ),
                     );
                 }
-                actions.child(self.render_close(cx))
+                actions.child(crate::motion::enter(
+                    "status-close-in",
+                    self.render_close(cx),
+                    -4.0,
+                    crate::motion::QUICK_MS,
+                ))
             });
 
         let transition_id = self.state.borrow().transition_id;
@@ -1995,7 +2000,12 @@ impl StatusStrip {
         }
 
         if groups.len() > 1 || group.messages.len() > 1 {
-            viewer_root = viewer_root.child(self.render_navs(cx));
+            viewer_root = viewer_root.child(crate::motion::enter(
+                "status-navs-in",
+                self.render_navs(cx),
+                0.0,
+                crate::motion::QUICK_MS,
+            ));
         }
         Some(viewer_root)
     }

@@ -1612,7 +1612,8 @@ impl Whatfast {
                                         )
                                     })
                                     .when(chat.unread_count > 0, |line| {
-                                        line.child(
+                                        line.child(crate::motion::pop(
+                                            format!("unread-pop-{}-{}", chat.id, chat.unread_count),
                                             div()
                                                 .flex_shrink_0()
                                                 .min_w(px(18.))
@@ -1627,7 +1628,9 @@ impl Whatfast {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0x0b141a))
                                                 .child(chat.unread_count.to_string()),
-                                        )
+                                            -5.0,
+                                            crate::motion::QUICK_MS,
+                                        ))
                                     }),
                             ),
                     )
@@ -1793,7 +1796,12 @@ impl Whatfast {
                 this.close_chat_menu(cx);
                 cx.stop_propagation();
             }))
-            .child(panel.absolute().left(left).top(top))
+            .child(crate::motion::enter(
+                "chat-menu-panel-in",
+                panel.absolute().left(left).top(top),
+                3.0,
+                crate::motion::QUICK_MS,
+            ))
     }
 
     /// The picker of the sound of one conversation.
@@ -1959,7 +1967,12 @@ impl Whatfast {
                 this.close_chat_sound_menu(cx);
                 cx.stop_propagation();
             }))
-            .child(panel.absolute().left(left).top(top))
+            .child(crate::motion::enter(
+                "chat-menu-panel-in",
+                panel.absolute().left(left).top(top),
+                3.0,
+                crate::motion::QUICK_MS,
+            ))
     }
 
     /// The menu that the right click opens on a row of the list of
@@ -2139,7 +2152,12 @@ impl Whatfast {
                 this.close_chat_context_menu(cx);
                 cx.stop_propagation();
             }))
-            .child(panel.absolute().left(left).top(top))
+            .child(crate::motion::enter(
+                "chat-menu-panel-in",
+                panel.absolute().left(left).top(top),
+                3.0,
+                crate::motion::QUICK_MS,
+            ))
     }
 
     /// The card of a member of a group: who wrote, and what can be done with
@@ -2279,7 +2297,12 @@ impl Whatfast {
                 this.close_participant_menu(cx);
                 cx.stop_propagation();
             }))
-            .child(panel.absolute().left(left).top(top))
+            .child(crate::motion::enter(
+                "chat-menu-panel-in",
+                panel.absolute().left(left).top(top),
+                3.0,
+                crate::motion::QUICK_MS,
+            ))
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -2617,71 +2640,76 @@ impl Whatfast {
             .as_ref()
             .map_or(0, |selection| selection.ids.len());
         let enabled = count > 0;
-        h_flex()
-            .items_center()
-            .gap_1()
-            .py_1()
-            .child(
-                Button::new("cancel-chat-selection")
-                    .small()
-                    .icon(WhatfastIcon::Close)
-                    .tooltip(i18n::t("Cancel"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.cancel_chat_selection(cx);
-                    })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(i18n::t_args(
-                        "{count} selected",
-                        &[("count", &count.to_string())],
-                    )),
-            )
-            .child(
-                Button::new("selection-mark-read")
-                    .small()
-                    .icon(IconName::Check)
-                    .tooltip(i18n::t("Mark as read"))
-                    .disabled(!enabled)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.selection_mark_read(cx);
-                    })),
-            )
-            .child(
-                Button::new("selection-mute")
-                    .small()
-                    .icon(WhatfastIcon::Bell)
-                    .tooltip(i18n::t("Mute"))
-                    .disabled(!enabled)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.selection_mute(cx);
-                    })),
-            )
-            .child(
-                Button::new("selection-archive")
-                    .small()
-                    .icon(WhatfastIcon::Archive)
-                    .tooltip(i18n::t("Archive"))
-                    .disabled(!enabled)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.selection_archive(cx);
-                    })),
-            )
-            .child(
-                Button::new("selection-pin")
-                    .small()
-                    .icon(WhatfastIcon::Pin)
-                    .tooltip(i18n::t("Pin"))
-                    .disabled(!enabled)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.selection_pin(cx);
-                    })),
-            )
+        crate::motion::enter(
+            format!("chat-selection-bar-in-{count}"),
+            h_flex()
+                .items_center()
+                .gap_1()
+                .py_1()
+                .child(
+                    Button::new("cancel-chat-selection")
+                        .small()
+                        .icon(WhatfastIcon::Close)
+                        .tooltip(i18n::t("Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_chat_selection(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(i18n::t_args(
+                            "{count} selected",
+                            &[("count", &count.to_string())],
+                        )),
+                )
+                .child(
+                    Button::new("selection-mark-read")
+                        .small()
+                        .icon(IconName::Check)
+                        .tooltip(i18n::t("Mark as read"))
+                        .disabled(!enabled)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.selection_mark_read(cx);
+                        })),
+                )
+                .child(
+                    Button::new("selection-mute")
+                        .small()
+                        .icon(WhatfastIcon::Bell)
+                        .tooltip(i18n::t("Mute"))
+                        .disabled(!enabled)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.selection_mute(cx);
+                        })),
+                )
+                .child(
+                    Button::new("selection-archive")
+                        .small()
+                        .icon(WhatfastIcon::Archive)
+                        .tooltip(i18n::t("Archive"))
+                        .disabled(!enabled)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.selection_archive(cx);
+                        })),
+                )
+                .child(
+                    Button::new("selection-pin")
+                        .small()
+                        .icon(WhatfastIcon::Pin)
+                        .tooltip(i18n::t("Pin"))
+                        .disabled(!enabled)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.selection_pin(cx);
+                        })),
+                ),
+            -8.0,
+            crate::motion::QUICK_MS,
+        )
     }
 
     /// La barra de la seleccion multiple de los mensajes: el contador, la
@@ -2697,75 +2725,80 @@ impl Whatfast {
         let enabled = count > 0;
         let has_text = self.selection_has_copyable();
         let forwardable = self.selection_has_forwardable();
-        h_flex()
-            .flex_none()
-            .h(px(52. * self.ui_scale))
-            .px_4()
-            .gap_2()
-            .items_center()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .child(
-                Button::new("cancel-message-selection")
-                    .small()
-                    .icon(WhatfastIcon::Close)
-                    .tooltip(i18n::t("Cancel"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.cancel_message_selection(cx);
-                    })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(i18n::t_args(
-                        "{count} selected",
-                        &[("count", &count.to_string())],
-                    )),
-            )
-            .child(
-                Button::new("copy-selected-messages")
-                    .small()
-                    .icon(WhatfastIcon::Copy)
-                    .tooltip(i18n::t("Copy"))
-                    .disabled(!has_text)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.copy_selected_messages(cx);
-                    })),
-            )
-            .child(
-                Button::new("forward-selected-messages")
-                    .small()
-                    .icon(WhatfastIcon::Forward)
-                    .tooltip(i18n::t("Forward"))
-                    .disabled(!forwardable)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.forward_selected_messages(window, cx);
-                    })),
-            )
-            .child(
-                Button::new("delete-selected-messages")
-                    .small()
-                    .danger()
-                    .icon(WhatfastIcon::Trash)
-                    .tooltip(i18n::t("Delete"))
-                    .disabled(!enabled)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let message_ids = this.selected_message_ids();
-                        if message_ids.is_empty() {
-                            return;
-                        }
-                        this.confirm_delete_message = Some(ConfirmDeleteMessage {
-                            message_ids,
-                            delete_for_everyone: false,
-                        });
-                        cx.notify();
-                    })),
-            )
+        crate::motion::enter(
+            format!("message-selection-bar-in-{count}"),
+            h_flex()
+                .flex_none()
+                .h(px(52. * self.ui_scale))
+                .px_4()
+                .gap_2()
+                .items_center()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary)
+                .child(
+                    Button::new("cancel-message-selection")
+                        .small()
+                        .icon(WhatfastIcon::Close)
+                        .tooltip(i18n::t("Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_message_selection(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(i18n::t_args(
+                            "{count} selected",
+                            &[("count", &count.to_string())],
+                        )),
+                )
+                .child(
+                    Button::new("copy-selected-messages")
+                        .small()
+                        .icon(WhatfastIcon::Copy)
+                        .tooltip(i18n::t("Copy"))
+                        .disabled(!has_text)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.copy_selected_messages(cx);
+                        })),
+                )
+                .child(
+                    Button::new("forward-selected-messages")
+                        .small()
+                        .icon(WhatfastIcon::Forward)
+                        .tooltip(i18n::t("Forward"))
+                        .disabled(!forwardable)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.forward_selected_messages(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("delete-selected-messages")
+                        .small()
+                        .danger()
+                        .icon(WhatfastIcon::Trash)
+                        .tooltip(i18n::t("Delete"))
+                        .disabled(!enabled)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let message_ids = this.selected_message_ids();
+                            if message_ids.is_empty() {
+                                return;
+                            }
+                            this.confirm_delete_message = Some(ConfirmDeleteMessage {
+                                message_ids,
+                                delete_for_everyone: false,
+                            });
+                            cx.notify();
+                        })),
+                ),
+            -8.0,
+            crate::motion::QUICK_MS,
+        )
     }
 
     /// El menu de tres puntos de la columna de los chats, con las acciones
@@ -2908,7 +2941,12 @@ impl Whatfast {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .child(panel)
+            .child(crate::motion::enter(
+                "chat-list-menu-in",
+                panel,
+                3.0,
+                crate::motion::QUICK_MS,
+            ))
     }
 
     /// La confirmacion de "Cerrar sesion", cuando sale del menu de la columna
@@ -3241,12 +3279,17 @@ impl Whatfast {
             .child(h_flex().h(px(40. * scale)).gap_3().items_center().children(
                 (0..crate::app_lock::MIN_PIN_LENGTH.max(self.pin_buffer.len())).map(|index| {
                     let filled = index < self.pin_buffer.len();
-                    div()
-                        .size(px(12. * scale))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(muted)
-                        .when(filled, |dot| dot.bg(cx.theme().foreground))
+                    crate::motion::pop(
+                        format!("pin-dot-{index}-{filled}"),
+                        div()
+                            .size(px(12. * scale))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(muted)
+                            .when(filled, |dot| dot.bg(cx.theme().foreground)),
+                        -3.0,
+                        crate::motion::QUICK_MS,
+                    )
                 }),
             ))
             .when_some(error, |column, error| {
@@ -4376,10 +4419,18 @@ impl Whatfast {
             );
         }
         if self.gif_tray_open {
-            composer_overlays.push(self.gif_tray.render(self, window, cx).into_any_element());
+            composer_overlays.push(
+                crate::motion::enter(
+                    "gif-tray-in",
+                    self.gif_tray.render(self, window, cx),
+                    -6.0,
+                    crate::motion::QUICK_MS,
+                )
+                .into_any_element(),
+            );
         }
         if self.mention_popup_visible() {
-            composer_overlays.push(self.render_mention_picker(cx).into_any_element());
+            composer_overlays.push(self.render_mention_picker(cx));
         }
         let composer_val = self.composer.read(cx).value().to_string();
         if let Some(slash_q) = composer_val.strip_prefix('/') {
@@ -4449,23 +4500,36 @@ impl Whatfast {
                             .child(format!("/{name}")),
                     );
                 }
-                composer_overlays.push(bar.into_any_element());
+                composer_overlays.push(
+                    crate::motion::enter(
+                        format!("slash-bar-in-{q}"),
+                        bar,
+                        -4.0,
+                        crate::motion::QUICK_MS,
+                    )
+                    .into_any_element(),
+                );
             }
         }
         if let Some(typing) = composer_typing_line.clone() {
             composer_overlays.push(
-                div()
-                    .h(px(24. * self.ui_scale))
-                    .px_4()
-                    .pt_1()
-                    .text_xs()
-                    .text_color(if dark {
-                        gpui::Hsla::from(rgb(0x25d366))
-                    } else {
-                        gpui::Hsla::from(rgb(DARK_GREEN))
-                    })
-                    .child(typing)
-                    .into_any_element(),
+                crate::motion::enter(
+                    format!("typing-line-{typing}"),
+                    div()
+                        .h(px(24. * self.ui_scale))
+                        .px_4()
+                        .pt_1()
+                        .text_xs()
+                        .text_color(if dark {
+                            gpui::Hsla::from(rgb(0x25d366))
+                        } else {
+                            gpui::Hsla::from(rgb(DARK_GREEN))
+                        })
+                        .child(typing),
+                    -4.0,
+                    crate::motion::QUICK_MS,
+                )
+                .into_any_element(),
             );
         }
         if let Some((sender, preview)) = reply_context.clone() {
@@ -5097,39 +5161,44 @@ impl Whatfast {
                                 // port: the reference draws a round button
                                 // with an arrow at the bottom right of the
                                 // list, not a wide bar in the middle.
-                                div()
-                                    .id("jump-latest")
-                                    .relative()
-                                    .size(px(40. * self.ui_scale))
-                                    .rounded_full()
-                                    .bg(cx.theme().accent)
-                                    .shadow_md()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .child(
-                                        Icon::new(IconName::ArrowDown)
-                                            .with_size(px(20. * self.ui_scale))
-                                            .text_color(cx.theme().accent_foreground),
-                                    )
-                                    .when(unread_badge > 0, |btn| {
-                                        btn.child(
-                                            div()
-                                                .absolute()
-                                                .top(px(-6.))
-                                                .right(px(-4.))
-                                                .px_1p5()
-                                                .rounded_full()
-                                                .bg(cx.theme().danger)
-                                                .text_xs()
-                                                .text_color(gpui::white())
-                                                .child(unread_badge.to_string()),
+                                crate::motion::pop(
+                                    format!("jump-latest-pop-{unread_badge}"),
+                                    div()
+                                        .id("jump-latest")
+                                        .relative()
+                                        .size(px(40. * self.ui_scale))
+                                        .rounded_full()
+                                        .bg(cx.theme().accent)
+                                        .shadow_md()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .child(
+                                            Icon::new(IconName::ArrowDown)
+                                                .with_size(px(20. * self.ui_scale))
+                                                .text_color(cx.theme().accent_foreground),
                                         )
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.jump_to_bottom(window, cx);
-                                    })),
+                                        .when(unread_badge > 0, |btn| {
+                                            btn.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(-6.))
+                                                    .right(px(-4.))
+                                                    .px_1p5()
+                                                    .rounded_full()
+                                                    .bg(cx.theme().danger)
+                                                    .text_xs()
+                                                    .text_color(gpui::white())
+                                                    .child(unread_badge.to_string()),
+                                            )
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.jump_to_bottom(window, cx);
+                                        })),
+                                    -6.0,
+                                    crate::motion::QUICK_MS,
+                                ),
                             ),
                         )
                     }),
@@ -5302,7 +5371,8 @@ impl Whatfast {
         };
         let url = self.composer_link.url.clone();
         let accent = cx.theme().accent;
-        div().px_2().pb_2().child(
+        div().px_2().pb_2().child(crate::motion::enter(
+            format!("composer-link-in-{}", self.composer_link.url),
             h_flex()
                 .id("composer-link-preview")
                 .w_full()
@@ -5344,7 +5414,9 @@ impl Whatfast {
                             cx.notify();
                         })),
                 ),
-        )
+            -6.0,
+            crate::motion::QUICK_MS,
+        ))
     }
 
     /// The round button at the right of the field: the arrow of the send
@@ -5356,65 +5428,77 @@ impl Whatfast {
         composer_has_content: bool,
         connected: bool,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> gpui::AnyElement {
         let scale = self.ui_scale;
         if !composer_has_content {
-            return div()
-                .id("record-voice-note")
+            return crate::motion::pop(
+                "composer-mic-in",
+                div()
+                    .id("record-voice-note")
+                    .size(px(42. * scale))
+                    .flex_none()
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(!connected, |button| button.opacity(0.5))
+                    .child(
+                        Icon::new(WhatfastIcon::Mic)
+                            .with_size(px(20. * scale))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !connected {
+                            return;
+                        }
+                        this.start_voice_recording(window, cx);
+                        cx.notify();
+                    })),
+                -4.0,
+                crate::motion::QUICK_MS,
+            )
+            .into_any_element();
+        }
+        crate::motion::pop(
+            "composer-send-in",
+            div()
+                .id("composer-send")
                 .size(px(42. * scale))
                 .flex_none()
                 .rounded_full()
+                .bg(cx.theme().accent)
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
                 .when(!connected, |button| button.opacity(0.5))
+                .hover(|style| style.opacity(0.9))
                 .child(
-                    Icon::new(WhatfastIcon::Mic)
-                        .with_size(px(20. * scale))
-                        .text_color(cx.theme().muted_foreground),
+                    Icon::new(WhatfastIcon::Send)
+                        .with_size(px(18. * scale))
+                        .text_color(cx.theme().accent_foreground),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if !connected {
                         return;
                     }
-                    this.start_voice_recording(window, cx);
-                    cx.notify();
-                }));
-        }
-        div()
-            .id("composer-send")
-            .size(px(42. * scale))
-            .flex_none()
-            .rounded_full()
-            .bg(cx.theme().accent)
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .when(!connected, |button| button.opacity(0.5))
-            .hover(|style| style.opacity(0.9))
-            .child(
-                Icon::new(WhatfastIcon::Send)
-                    .with_size(px(18. * scale))
-                    .text_color(cx.theme().accent_foreground),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if !connected {
-                    return;
-                }
-                this.submit_composer(window, cx);
-            }))
+                    this.submit_composer(window, cx);
+                })),
+            -4.0,
+            crate::motion::QUICK_MS,
+        )
+        .into_any_element()
     }
 
     /// La pildora del grabador: el tacho a la izquierda, el punto y el reloj,
     /// la onda en el centro y los botones de pausa y de mandar a la derecha.
     /// Flota centrada en el pie, como la de WhatsApp, en vez de ocupar el
     /// ancho entero del campo.
-    fn render_recording_pill(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_recording_pill(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let scale = self.ui_scale;
         let Some(state) = self.recording.as_ref() else {
-            return h_flex();
+            return h_flex().into_any_element();
         };
         let dark = cx.theme().mode.is_dark();
         let danger = cx.theme().danger;
@@ -5441,164 +5525,176 @@ impl Whatfast {
             rgba(0x00000059)
         };
         let hover = rgba(0xffffff1f);
-        h_flex().p_2().w_full().justify_center().child(
-            h_flex()
-                .id("recording-pill")
-                .w(px(420. * scale))
-                .max_w_full()
-                .h(px(48. * scale))
-                .px(px(8. * scale))
-                .gap(px(6. * scale))
-                .items_center()
-                .rounded_full()
-                .bg(background)
-                .shadow_lg()
-                .when(!finishing, |pill| {
-                    pill.child(
-                        div()
-                            .id("recording-trash")
-                            .size(px(34. * scale))
-                            .flex_none()
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(hover))
-                            .child(
-                                Icon::new(WhatfastIcon::TrashOutline)
-                                    .with_size(px(19. * scale))
-                                    .text_color(muted),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_voice_recording(cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(6. * scale))
-                            .child(
-                                div()
-                                    .size(px(8. * scale))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .bg(if paused { muted } else { danger }),
-                            )
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(foreground)
-                                    .child(timer.clone()),
-                            ),
-                    )
-                    // La onda: la barra mas nueva entra por la derecha y la
-                    // mas vieja sale por la izquierda. Pausada, la onda queda
-                    // quieta y apagada.
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w(px(60. * scale))
-                            .h(px(26. * scale))
-                            .items_center()
-                            .gap(px(2. * scale))
-                            .overflow_hidden()
-                            .children((0..bars).map(|index| {
-                                let level = levels
-                                    .get(levels.len().saturating_sub(bars) + index)
-                                    .copied()
-                                    .unwrap_or(0.08);
-                                let height = (4. + level.clamp(0.08, 1.) * 20.) * scale;
-                                div()
-                                    .w(px(3. * scale))
-                                    .flex_none()
-                                    .h(px(height))
-                                    .rounded_full()
-                                    .bg(if paused { rgba(0xffffff2e) } else { wave_color })
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("recording-pause")
-                            .size(px(34. * scale))
-                            .flex_none()
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(hover))
-                            .child(
-                                Icon::new(if paused {
-                                    WhatfastIcon::Play
-                                } else {
-                                    WhatfastIcon::Pause
+        crate::motion::enter(
+            "recording-pill-in",
+            h_flex().p_2().w_full().justify_center().child(
+                h_flex()
+                    .id("recording-pill")
+                    .w(px(420. * scale))
+                    .max_w_full()
+                    .h(px(48. * scale))
+                    .px(px(8. * scale))
+                    .gap(px(6. * scale))
+                    .items_center()
+                    .rounded_full()
+                    .bg(background)
+                    .shadow_lg()
+                    .when(!finishing, |pill| {
+                        pill.child(
+                            div()
+                                .id("recording-trash")
+                                .size(px(34. * scale))
+                                .flex_none()
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover))
+                                .child(
+                                    Icon::new(WhatfastIcon::TrashOutline)
+                                        .with_size(px(19. * scale))
+                                        .text_color(muted),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_voice_recording(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(6. * scale))
+                                .child({
+                                    let dot = div()
+                                        .size(px(8. * scale))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(if paused { muted } else { danger });
+                                    if paused {
+                                        dot.into_any_element()
+                                    } else {
+                                        crate::motion::pulse("recording-dot", dot)
+                                            .into_any_element()
+                                    }
                                 })
-                                .with_size(px(18. * scale))
-                                .text_color(coral),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.recording.as_ref().is_some_and(|state| state.paused) {
-                                    this.resume_voice_recording(cx);
-                                } else {
-                                    this.pause_voice_recording(cx);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("recording-send")
-                            .size(px(38. * scale))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(cx.theme().accent)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|style| style.opacity(0.9))
-                            .child(
-                                Icon::new(WhatfastIcon::Send)
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(foreground)
+                                        .child(timer.clone()),
+                                ),
+                        )
+                        // La onda: la barra mas nueva entra por la derecha y la
+                        // mas vieja sale por la izquierda. Pausada, la onda queda
+                        // quieta y apagada.
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w(px(60. * scale))
+                                .h(px(26. * scale))
+                                .items_center()
+                                .gap(px(2. * scale))
+                                .overflow_hidden()
+                                .children((0..bars).map(|index| {
+                                    let level = levels
+                                        .get(levels.len().saturating_sub(bars) + index)
+                                        .copied()
+                                        .unwrap_or(0.08);
+                                    let height = (4. + level.clamp(0.08, 1.) * 20.) * scale;
+                                    div()
+                                        .w(px(3. * scale))
+                                        .flex_none()
+                                        .h(px(height))
+                                        .rounded_full()
+                                        .bg(if paused { rgba(0xffffff2e) } else { wave_color })
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("recording-pause")
+                                .size(px(34. * scale))
+                                .flex_none()
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover))
+                                .child(
+                                    Icon::new(if paused {
+                                        WhatfastIcon::Play
+                                    } else {
+                                        WhatfastIcon::Pause
+                                    })
                                     .with_size(px(18. * scale))
-                                    .text_color(cx.theme().accent_foreground),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.stop_voice_recording(cx);
-                                cx.notify();
-                            })),
-                    )
-                })
-                .when(finishing, |pill| {
-                    pill.child(
-                        h_flex()
-                            .flex_1()
-                            .justify_center()
-                            .gap(px(6. * scale))
-                            .items_center()
-                            .child(div().size(px(8. * scale)).rounded_full().bg(danger))
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(foreground)
-                                    .child(timer.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child(i18n::t("Sending voice note…")),
-                            ),
-                    )
-                }),
+                                    .text_color(coral),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.recording.as_ref().is_some_and(|state| state.paused) {
+                                        this.resume_voice_recording(cx);
+                                    } else {
+                                        this.pause_voice_recording(cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("recording-send")
+                                .size(px(38. * scale))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(cx.theme().accent)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|style| style.opacity(0.9))
+                                .child(
+                                    Icon::new(WhatfastIcon::Send)
+                                        .with_size(px(18. * scale))
+                                        .text_color(cx.theme().accent_foreground),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stop_voice_recording(cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(finishing, |pill| {
+                        pill.child(
+                            h_flex()
+                                .flex_1()
+                                .justify_center()
+                                .gap(px(6. * scale))
+                                .items_center()
+                                .child(div().size(px(8. * scale)).rounded_full().bg(danger))
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(foreground)
+                                        .child(timer.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(muted)
+                                        .child(i18n::t("Sending voice note…")),
+                                ),
+                        )
+                    }),
+            ),
+            -10.0,
+            crate::motion::QUICK_MS,
         )
+        .into_any_element()
     }
 
-    fn render_mention_picker(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_mention_picker(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let matches = self.mention_matches();
         let highlighted = self
             .mention_picker
@@ -5607,83 +5703,89 @@ impl Whatfast {
         let selected_background = cx.theme().secondary;
         let dark = cx.theme().mode.is_dark();
         let hover_background = if dark { rgb(0x2a3942) } else { rgb(0xf0f2f5) };
-        v_flex()
-            .mx_3()
-            .mb_2()
-            .mt_2()
-            .max_w(px(380. * self.ui_scale))
-            .rounded_xl()
-            .border_1()
-            .border_color(cx.theme().border)
-            .shadow_lg()
-            .bg(cx.theme().background)
-            // La lista flota sobre la conversacion: el clic en una mencion no
-            // debe llegar al mensaje que queda detras.
-            .occlude()
-            .when(matches.is_empty(), |column| {
-                column.child(
-                    div()
+        crate::motion::enter(
+            "mention-picker-in",
+            v_flex()
+                .mx_3()
+                .mb_2()
+                .mt_2()
+                .max_w(px(380. * self.ui_scale))
+                .rounded_xl()
+                .border_1()
+                .border_color(cx.theme().border)
+                .shadow_lg()
+                .bg(cx.theme().background)
+                // La lista flota sobre la conversacion: el clic en una mencion no
+                // debe llegar al mensaje que queda detras.
+                .occlude()
+                .when(matches.is_empty(), |column| {
+                    column.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(i18n::t("Loading group members…")),
+                    )
+                })
+                .children(matches.into_iter().enumerate().map(|(index, participant)| {
+                    let name = mention_display_name(&participant);
+                    // Los sufijos tecnicos del jid no son un telefono: se quitan
+                    // antes de formatear para no mostrar "@s.whatsapp.net"/"@lid".
+                    let phone_raw = participant.phone_number.clone();
+                    let phone_base = phone_raw.split('@').next().unwrap_or("").trim();
+                    let phone = if phone_base.is_empty() {
+                        String::new()
+                    } else {
+                        whatfast_core::phone::format(phone_base)
+                    };
+                    let avatar_path = self
+                        .store
+                        .participant_avatar_path(&participant.participant_id)
+                        .filter(|path| !path.is_empty())
+                        .unwrap_or_default();
+                    h_flex()
+                        .id(("mention-row", index))
                         .px_3()
                         .py_2()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(i18n::t("Loading group members…")),
-                )
-            })
-            .children(matches.into_iter().enumerate().map(|(index, participant)| {
-                let name = mention_display_name(&participant);
-                // Los sufijos tecnicos del jid no son un telefono: se quitan
-                // antes de formatear para no mostrar "@s.whatsapp.net"/"@lid".
-                let phone_raw = participant.phone_number.clone();
-                let phone_base = phone_raw.split('@').next().unwrap_or("").trim();
-                let phone = if phone_base.is_empty() {
-                    String::new()
-                } else {
-                    whatfast_core::phone::format(phone_base)
-                };
-                let avatar_path = self
-                    .store
-                    .participant_avatar_path(&participant.participant_id)
-                    .filter(|path| !path.is_empty())
-                    .unwrap_or_default();
-                h_flex()
-                    .id(("mention-row", index))
-                    .px_3()
-                    .py_2()
-                    .gap_3()
-                    .items_center()
-                    .cursor_pointer()
-                    .when(index == highlighted, |row| row.bg(selected_background))
-                    .hover(move |style| style.bg(hover_background))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.apply_mention(index, window, cx);
-                        cx.notify();
-                    }))
-                    .child(avatar_element(
-                        &name,
-                        avatar_path,
-                        px(24. * self.ui_scale),
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(name),
-                    )
-                    .when(!phone.is_empty(), |row| {
-                        row.child(
+                        .gap_3()
+                        .items_center()
+                        .cursor_pointer()
+                        .when(index == highlighted, |row| row.bg(selected_background))
+                        .hover(move |style| style.bg(hover_background))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_mention(index, window, cx);
+                            cx.notify();
+                        }))
+                        .child(avatar_element(
+                            &name,
+                            avatar_path,
+                            px(24. * self.ui_scale),
+                            cx,
+                        ))
+                        .child(
                             div()
-                                .flex_none()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(phone),
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(name),
                         )
-                    })
-            }))
+                        .when(!phone.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(phone),
+                            )
+                        })
+                })),
+            -6.0,
+            crate::motion::QUICK_MS,
+        )
+        .into_any_element()
     }
 
     /// The panel of the emojis.
@@ -6099,141 +6201,152 @@ impl Whatfast {
             )
     }
 
-    fn render_reaction_details(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_reaction_details(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(details) = self.reaction_details.as_ref() else {
-            return div();
+            return div().into_any_element();
         };
         let emoji = details.emoji.clone();
         let count = details.reactions.len();
         let list_height = px((count.clamp(1, 7) as f32) * 58.);
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_4()
-            .bg(rgba(0x00000088))
-            .child(
-                v_flex()
-                    .w(px(420.))
-                    .max_w_full()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-                    .child(
-                        h_flex()
-                            .h(px(58.))
-                            .px_4()
-                            .items_center()
-                            .justify_between()
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                v_flex()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(format!("{emoji} Reactions")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(format!(
-                                                "{count} {}",
-                                                if count == 1 { "person" } else { "people" }
-                                            )),
-                                    ),
-                            )
-                            .child(Button::new("close-reaction-details").label("×").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.reaction_details = None;
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(
-                        uniform_list(
-                            "reaction-details-reactors",
-                            count,
-                            cx.processor(|this, range: Range<usize>, _, cx| {
-                                let reactions = this
-                                    .reaction_details
-                                    .as_ref()
-                                    .map(|details| details.reactions.clone())
-                                    .unwrap_or_default();
-                                let visible = range
-                                    .filter_map(|index| {
-                                        reactions
-                                            .get(index)
-                                            .cloned()
-                                            .map(|reaction| (index, reaction))
-                                    })
-                                    .collect::<Vec<_>>();
-                                for (_, reaction) in &visible {
-                                    if reaction.sender_avatar_path.is_empty()
-                                        && this
-                                            .store
-                                            .participant_avatar_path(&reaction.sender_id)
-                                            .is_none()
-                                    {
-                                        this.load_participant_avatar(reaction.sender_id.clone());
-                                    }
-                                }
-                                visible
-                                    .into_iter()
-                                    .map(|(index, reaction)| {
-                                        let name = reaction_sender_name(&reaction).to_string();
-                                        let detail = reaction_sender_detail(&reaction).to_string();
-                                        let cached_avatar = this
-                                            .store
-                                            .participant_avatar_path(&reaction.sender_id)
-                                            .unwrap_or_default();
-                                        let avatar_path = if reaction.sender_avatar_path.is_empty()
-                                        {
-                                            cached_avatar
-                                        } else {
-                                            reaction.sender_avatar_path.as_str()
-                                        };
-                                        let avatar =
-                                            avatar_element(&name, avatar_path, px(38.), cx);
-                                        h_flex()
-                                            .id(("reaction-detail-row", index))
-                                            .h(px(58.))
-                                            .px_4()
-                                            .gap_3()
-                                            .items_center()
-                                            .child(avatar)
-                                            .child(
-                                                v_flex()
-                                                    .min_w_0()
-                                                    .child(
-                                                        div()
-                                                            .truncate()
-                                                            .font_weight(if reaction.from_me {
-                                                                FontWeight::SEMIBOLD
-                                                            } else {
-                                                                FontWeight::NORMAL
-                                                            })
-                                                            .child(name),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_xs()
-                                                            .text_color(cx.theme().muted_foreground)
-                                                            .child(detail),
-                                                    ),
-                                            )
-                                    })
-                                    .collect::<Vec<_>>()
-                            }),
+        crate::motion::enter(
+            "reaction-details-in",
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .bg(rgba(0x00000088))
+                .child(
+                    v_flex()
+                        .w(px(420.))
+                        .max_w_full()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .child(
+                            h_flex()
+                                .h(px(58.))
+                                .px_4()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    v_flex()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(format!("{emoji} Reactions")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!(
+                                                    "{count} {}",
+                                                    if count == 1 { "person" } else { "people" }
+                                                )),
+                                        ),
+                                )
+                                .child(Button::new("close-reaction-details").label("×").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.reaction_details = None;
+                                        cx.notify();
+                                    }),
+                                )),
                         )
-                        .h(list_height),
-                    ),
-            )
+                        .child(
+                            uniform_list(
+                                "reaction-details-reactors",
+                                count,
+                                cx.processor(|this, range: Range<usize>, _, cx| {
+                                    let reactions = this
+                                        .reaction_details
+                                        .as_ref()
+                                        .map(|details| details.reactions.clone())
+                                        .unwrap_or_default();
+                                    let visible = range
+                                        .filter_map(|index| {
+                                            reactions
+                                                .get(index)
+                                                .cloned()
+                                                .map(|reaction| (index, reaction))
+                                        })
+                                        .collect::<Vec<_>>();
+                                    for (_, reaction) in &visible {
+                                        if reaction.sender_avatar_path.is_empty()
+                                            && this
+                                                .store
+                                                .participant_avatar_path(&reaction.sender_id)
+                                                .is_none()
+                                        {
+                                            this.load_participant_avatar(
+                                                reaction.sender_id.clone(),
+                                            );
+                                        }
+                                    }
+                                    visible
+                                        .into_iter()
+                                        .map(|(index, reaction)| {
+                                            let name = reaction_sender_name(&reaction).to_string();
+                                            let detail =
+                                                reaction_sender_detail(&reaction).to_string();
+                                            let cached_avatar = this
+                                                .store
+                                                .participant_avatar_path(&reaction.sender_id)
+                                                .unwrap_or_default();
+                                            let avatar_path =
+                                                if reaction.sender_avatar_path.is_empty() {
+                                                    cached_avatar
+                                                } else {
+                                                    reaction.sender_avatar_path.as_str()
+                                                };
+                                            let avatar =
+                                                avatar_element(&name, avatar_path, px(38.), cx);
+                                            h_flex()
+                                                .id(("reaction-detail-row", index))
+                                                .h(px(58.))
+                                                .px_4()
+                                                .gap_3()
+                                                .items_center()
+                                                .child(avatar)
+                                                .child(
+                                                    v_flex()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .font_weight(if reaction.from_me {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::NORMAL
+                                                                })
+                                                                .child(name),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                )
+                                                                .child(detail),
+                                                        ),
+                                                )
+                                        })
+                                        .collect::<Vec<_>>()
+                                }),
+                            )
+                            .h(list_height),
+                        ),
+                ),
+            0.0,
+            crate::motion::DIALOG_MS,
+        )
+        .into_any_element()
     }
 
     /// The panel of the settings.
@@ -8025,7 +8138,8 @@ impl Whatfast {
                 this.chat_info = None;
                 cx.notify();
             }))
-            .child(
+            .child(crate::motion::enter(
+                "chat-info-panel-in",
                 v_flex()
                     .w(px(400. * scale))
                     .max_w_full()
@@ -8057,7 +8171,9 @@ impl Whatfast {
                             )),
                     )
                     .child(body),
-            )
+                -8.0,
+                crate::motion::DIALOG_MS,
+            ))
     }
 
     fn render_chat_switcher(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -8089,7 +8205,8 @@ impl Whatfast {
             .justify_center()
             .p_4()
             .bg(rgba(0x00000088))
-            .child(
+            .child(crate::motion::enter(
+                "chat-switcher-panel-in",
                 v_flex()
                     .w(px(500. * self.ui_scale))
                     .max_w_full()
@@ -8191,7 +8308,9 @@ impl Whatfast {
                             .text_color(cx.theme().muted_foreground)
                             .child(i18n::t("Release Ctrl to switch · Esc to cancel")),
                     ),
-            )
+                -10.0,
+                crate::motion::DIALOG_MS,
+            ))
     }
 
     /// La foto a pantalla completa, como la abre WhatsApp: el encabezado con
@@ -8782,23 +8901,28 @@ impl Whatfast {
                     )),
             );
 
-        div()
-            .id("image-viewer-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .flex_col()
-            .bg(rgb(VIEWER_BACKGROUND))
-            .text_color(rgb(0xffffff))
-            .child(header)
-            .when(self.viewer_reactions_open, |overlay| {
-                overlay.child(reactions)
-            })
-            .child(body)
-            .when(total > 1, |overlay| overlay.child(footer))
-            .when(self.viewer_info_open, |overlay| overlay.child(info_card))
-            .into_any_element()
+        crate::motion::enter(
+            "image-viewer-in",
+            div()
+                .id("image-viewer-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .flex_col()
+                .bg(rgb(VIEWER_BACKGROUND))
+                .text_color(rgb(0xffffff))
+                .child(header)
+                .when(self.viewer_reactions_open, |overlay| {
+                    overlay.child(reactions)
+                })
+                .child(body)
+                .when(total > 1, |overlay| overlay.child(footer))
+                .when(self.viewer_info_open, |overlay| overlay.child(info_card)),
+            0.0,
+            crate::motion::DIALOG_MS,
+        )
+        .into_any_element()
     }
 
     /// El visor del video: el cuadro ocupa la ventana y los controles van
@@ -8847,98 +8971,115 @@ impl Whatfast {
         let play_chat_id = key.0.clone();
         let play_message_id = key.1.clone();
 
-        div()
-            .id("video-viewer-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x0b0f10))
-            .text_color(rgb(0xffffff))
-            .child(
-                h_flex()
-                    .flex_none()
-                    .h(px(64. * scale))
-                    .px(px(20. * scale))
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .id("video-viewer-close")
-                            .p(px(6. * scale))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgba(0xffffff1a)))
-                            .child(
-                                Icon::new(WhatfastIcon::Close)
-                                    .with_size(px(20. * scale))
-                                    .text_color(rgb(0xffffff)),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_video_fullscreen(cx);
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .id("video-viewer-body")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .px(px(24. * scale))
-                    // El fondo que rodea al cuadro lo cierra con un clic.
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.video_seek_suppress_click {
-                            this.video_seek_suppress_click = false;
-                            return;
-                        }
-                        this.close_video_fullscreen(cx);
-                    }))
-                    .child(
-                        div()
-                            .id("video-viewer-frame")
-                            .relative()
-                            .w(px(width))
-                            .max_w_full()
-                            .h(px(height))
-                            .max_h_full()
-                            .rounded_lg()
-                            .overflow_hidden()
-                            .bg(rgb(0x000000))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                if this.video_seek_suppress_click {
-                                    this.video_seek_suppress_click = false;
-                                    return;
-                                }
-                                this.toggle_video_playback(
-                                    play_chat_id.clone(),
-                                    play_message_id.clone(),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .when_some(frame, |player, frame| {
-                                player.child(
-                                    img(frame).w_full().h_full().object_fit(ObjectFit::Contain),
+        crate::motion::enter(
+            "video-viewer-in",
+            div()
+                .id("video-viewer-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .flex_col()
+                .bg(rgb(0x0b0f10))
+                .text_color(rgb(0xffffff))
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .h(px(64. * scale))
+                        .px(px(20. * scale))
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .id("video-viewer-close")
+                                .p(px(6. * scale))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgba(0xffffff1a)))
+                                .child(
+                                    Icon::new(WhatfastIcon::Close)
+                                        .with_size(px(20. * scale))
+                                        .text_color(rgb(0xffffff)),
                                 )
-                            })
-                            .when(!has_frame, |player| {
-                                player.child(
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_video_fullscreen(cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("video-viewer-body")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(24. * scale))
+                        // El fondo que rodea al cuadro lo cierra con un clic.
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.video_seek_suppress_click {
+                                this.video_seek_suppress_click = false;
+                                return;
+                            }
+                            this.close_video_fullscreen(cx);
+                        }))
+                        .child(
+                            div()
+                                .id("video-viewer-frame")
+                                .relative()
+                                .w(px(width))
+                                .max_w_full()
+                                .h(px(height))
+                                .max_h_full()
+                                .rounded_lg()
+                                .overflow_hidden()
+                                .bg(rgb(0x000000))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if this.video_seek_suppress_click {
+                                        this.video_seek_suppress_click = false;
+                                        return;
+                                    }
+                                    this.toggle_video_playback(
+                                        play_chat_id.clone(),
+                                        play_message_id.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .when_some(frame, |player, frame| {
+                                    player.child(
+                                        img(frame).w_full().h_full().object_fit(ObjectFit::Contain),
+                                    )
+                                })
+                                .when(!has_frame, |player| {
+                                    player.child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(WhatfastIcon::Video)
+                                                    .with_size(px(56. * scale))
+                                                    .text_color(rgba(0xffffff59)),
+                                            ),
+                                    )
+                                })
+                                // El boton del centro: reproducir o pausar.
+                                .child(
                                     div()
                                         .absolute()
                                         .inset_0()
@@ -8946,209 +9087,200 @@ impl Whatfast {
                                         .items_center()
                                         .justify_center()
                                         .child(
-                                            Icon::new(WhatfastIcon::Video)
-                                                .with_size(px(56. * scale))
-                                                .text_color(rgba(0xffffff59)),
+                                            div()
+                                                .size(px(68. * scale))
+                                                .rounded_full()
+                                                .bg(rgba(0x00000099))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    Icon::new(if playing {
+                                                        WhatfastIcon::Pause
+                                                    } else {
+                                                        WhatfastIcon::Play
+                                                    })
+                                                    .with_size(px(32. * scale))
+                                                    .text_color(rgb(0xffffff)),
+                                                ),
                                         ),
                                 )
-                            })
-                            // El boton del centro: reproducir o pausar.
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        div()
-                                            .size(px(68. * scale))
-                                            .rounded_full()
-                                            .bg(rgba(0x00000099))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                Icon::new(if playing {
-                                                    WhatfastIcon::Pause
-                                                } else {
-                                                    WhatfastIcon::Play
-                                                })
-                                                .with_size(px(32. * scale))
-                                                .text_color(rgb(0xffffff)),
-                                            ),
-                                    ),
-                            )
-                            // El reloj y la barra, pegados al borde de abajo.
-                            .child({
-                                let toggle_chat = key.0.clone();
-                                let toggle_message = key.1.clone();
-                                v_flex()
-                                    .id("video-viewer-controls")
-                                    .absolute()
-                                    .bottom_0()
-                                    .left_0()
-                                    .right_0()
-                                    .bg(rgba(0x000000aa))
-                                    .px(px(14. * scale))
-                                    .pt(px(8. * scale))
-                                    .pb(px(10. * scale))
-                                    .gap(px(6. * scale))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|_, _, _, cx| {
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.stop_propagation();
-                                    }))
-                                    .child(Self::render_video_seek_bar(
-                                        "video-viewer-seekbar",
-                                        key.clone(),
-                                        duration,
-                                        progress,
-                                        self.video_seek_dragging.as_ref() == Some(&key),
-                                        scale,
-                                        rgba(0xffffff38).into(),
-                                        rgb(0x25d366).into(),
-                                        true,
-                                        cx,
-                                    ))
-                                    .child(
-                                        h_flex()
-                                            .id("video-viewer-volume")
-                                            .gap(px(6. * scale))
-                                            .items_center()
-                                            .text_xs()
-                                            .text_color(rgba(0xffffffcc))
-                                            .child(
-                                                div()
-                                                    .id("video-viewer-toggle")
-                                                    .p(px(4. * scale))
-                                                    .rounded_md()
-                                                    .cursor_pointer()
-                                                    .hover(|style| style.bg(rgba(0xffffff1a)))
-                                                    .child(
-                                                        Icon::new(if playing {
-                                                            WhatfastIcon::Pause
-                                                        } else {
-                                                            WhatfastIcon::Play
-                                                        })
-                                                        .with_size(px(16. * scale))
-                                                        .text_color(rgb(0xffffff)),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.toggle_video_playback(
-                                                                toggle_chat.clone(),
-                                                                toggle_message.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("video-viewer-back-5")
-                                                    .px(px(6. * scale))
-                                                    .py(px(3. * scale))
-                                                    .rounded_md()
-                                                    .cursor_pointer()
-                                                    .hover(|style| style.bg(rgba(0xffffff1a)))
-                                                    .text_color(rgb(0xffffff))
-                                                    .child("-5s")
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.step_active_video(
-                                                                -5.0, window, cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("video-viewer-fwd-5")
-                                                    .px(px(6. * scale))
-                                                    .py(px(3. * scale))
-                                                    .rounded_md()
-                                                    .cursor_pointer()
-                                                    .hover(|style| style.bg(rgba(0xffffff1a)))
-                                                    .text_color(rgb(0xffffff))
-                                                    .child("+5s")
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.step_active_video(5.0, window, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("video-viewer-mute")
-                                                    .p(px(4. * scale))
-                                                    .rounded_md()
-                                                    .cursor_pointer()
-                                                    .hover(|style| style.bg(rgba(0xffffff1a)))
-                                                    .tooltip({
-                                                        let label: gpui::SharedString = if silent {
-                                                            i18n::t("Unmute")
-                                                        } else {
-                                                            i18n::t("Mute")
-                                                        }
-                                                        .into();
-                                                        move |window, cx| {
-                                                            Tooltip::new(label.clone())
-                                                                .build(window, cx)
-                                                        }
-                                                    })
-                                                    .child(
-                                                        Icon::new(if silent {
-                                                            WhatfastIcon::VolumeMute
-                                                        } else {
-                                                            WhatfastIcon::Volume
-                                                        })
-                                                        .with_size(px(18. * scale))
-                                                        .text_color(rgb(0xffffff)),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.toggle_video_mute(window, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .child(div().w(px(108. * scale)).child(
-                                                Slider::new(&self.volume_slider).horizontal(),
-                                            ))
-                                            .child(div().flex_1())
-                                            .child(format!(
-                                                "{} / {}",
-                                                attachments::format_clock(position),
-                                                attachments::format_clock(duration)
-                                            ))
-                                            .when(waiting, |row| {
-                                                row.child(i18n::t("Downloading the video"))
+                                // El reloj y la barra, pegados al borde de abajo.
+                                .child({
+                                    let toggle_chat = key.0.clone();
+                                    let toggle_message = key.1.clone();
+                                    v_flex()
+                                        .id("video-viewer-controls")
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .bg(rgba(0x000000aa))
+                                        .px(px(14. * scale))
+                                        .pt(px(8. * scale))
+                                        .pb(px(10. * scale))
+                                        .gap(px(6. * scale))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|_, _, _, cx| {
+                                                cx.stop_propagation();
                                             }),
-                                    )
-                            }),
-                    ),
-            )
-            .when_some(error, |viewer, error| {
-                viewer.child(
-                    div()
-                        .flex_none()
-                        .px(px(20. * scale))
-                        .pb(px(12. * scale))
-                        .text_sm()
-                        .text_color(rgba(0xff8a8aff))
-                        .child(error),
+                                        )
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(Self::render_video_seek_bar(
+                                            "video-viewer-seekbar",
+                                            key.clone(),
+                                            duration,
+                                            progress,
+                                            self.video_seek_dragging.as_ref() == Some(&key),
+                                            scale,
+                                            rgba(0xffffff38).into(),
+                                            rgb(0x25d366).into(),
+                                            true,
+                                            cx,
+                                        ))
+                                        .child(
+                                            h_flex()
+                                                .id("video-viewer-volume")
+                                                .gap(px(6. * scale))
+                                                .items_center()
+                                                .text_xs()
+                                                .text_color(rgba(0xffffffcc))
+                                                .child(
+                                                    div()
+                                                        .id("video-viewer-toggle")
+                                                        .p(px(4. * scale))
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .hover(|style| style.bg(rgba(0xffffff1a)))
+                                                        .child(
+                                                            Icon::new(if playing {
+                                                                WhatfastIcon::Pause
+                                                            } else {
+                                                                WhatfastIcon::Play
+                                                            })
+                                                            .with_size(px(16. * scale))
+                                                            .text_color(rgb(0xffffff)),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.toggle_video_playback(
+                                                                    toggle_chat.clone(),
+                                                                    toggle_message.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("video-viewer-back-5")
+                                                        .px(px(6. * scale))
+                                                        .py(px(3. * scale))
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .hover(|style| style.bg(rgba(0xffffff1a)))
+                                                        .text_color(rgb(0xffffff))
+                                                        .child("-5s")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.step_active_video(
+                                                                    -5.0, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("video-viewer-fwd-5")
+                                                        .px(px(6. * scale))
+                                                        .py(px(3. * scale))
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .hover(|style| style.bg(rgba(0xffffff1a)))
+                                                        .text_color(rgb(0xffffff))
+                                                        .child("+5s")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.step_active_video(
+                                                                    5.0, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("video-viewer-mute")
+                                                        .p(px(4. * scale))
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .hover(|style| style.bg(rgba(0xffffff1a)))
+                                                        .tooltip({
+                                                            let label: gpui::SharedString =
+                                                                if silent {
+                                                                    i18n::t("Unmute")
+                                                                } else {
+                                                                    i18n::t("Mute")
+                                                                }
+                                                                .into();
+                                                            move |window, cx| {
+                                                                Tooltip::new(label.clone())
+                                                                    .build(window, cx)
+                                                            }
+                                                        })
+                                                        .child(
+                                                            Icon::new(if silent {
+                                                                WhatfastIcon::VolumeMute
+                                                            } else {
+                                                                WhatfastIcon::Volume
+                                                            })
+                                                            .with_size(px(18. * scale))
+                                                            .text_color(rgb(0xffffff)),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.toggle_video_mute(window, cx);
+                                                            },
+                                                        )),
+                                                )
+                                                .child(div().w(px(108. * scale)).child(
+                                                    Slider::new(&self.volume_slider).horizontal(),
+                                                ))
+                                                .child(div().flex_1())
+                                                .child(format!(
+                                                    "{} / {}",
+                                                    attachments::format_clock(position),
+                                                    attachments::format_clock(duration)
+                                                ))
+                                                .when(waiting, |row| {
+                                                    row.child(i18n::t("Downloading the video"))
+                                                }),
+                                        )
+                                }),
+                        ),
                 )
-            })
-            .into_any_element()
+                .when_some(error, |viewer, error| {
+                    viewer.child(
+                        div()
+                            .flex_none()
+                            .px(px(20. * scale))
+                            .pb(px(12. * scale))
+                            .text_sm()
+                            .text_color(rgba(0xff8a8aff))
+                            .child(error),
+                    )
+                }),
+            0.0,
+            crate::motion::DIALOG_MS,
+        )
+        .into_any_element()
     }
 
     /// El menu de tres puntos del visor, con las mismas acciones que ofrece
@@ -9190,7 +9322,8 @@ impl Whatfast {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .child(
+            .child(crate::motion::enter(
+                "image-menu-in",
                 v_flex()
                     .id("image-context-menu")
                     .absolute()
@@ -9338,7 +9471,9 @@ impl Whatfast {
                             cx.notify();
                         })),
                     ),
-            )
+                3.0,
+                crate::motion::QUICK_MS,
+            ))
             .into_any_element()
     }
 
@@ -10369,44 +10504,49 @@ impl Whatfast {
                                 } else {
                                     format!("{emoji} {}", reaction.count)
                                 };
-                                div()
-                                    .id(format!("reaction-chip-{index}-{chip_index}"))
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(if reaction.from_me {
-                                        cx.theme().accent
-                                    } else {
-                                        cx.theme().border
-                                    })
-                                    .bg(if reaction.from_me {
-                                        own_reaction_background
-                                    } else {
-                                        cx.theme().secondary
-                                    })
-                                    .hover(move |style| style.bg(reaction_hover))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.click_reaction_chip(
-                                            click_chat.clone(),
-                                            click_message.clone(),
-                                            click_emoji.clone(),
-                                            mine,
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    }))
-                                    .on_aux_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_reaction_details(
-                                            aux_chat.clone(),
-                                            aux_message.clone(),
-                                            aux_emoji.clone(),
-                                        );
-                                        cx.notify();
-                                    }))
+                                crate::motion::pop(
+                                    format!("reaction-pop-{index}-{chip_index}-{}", reaction.count),
+                                    div()
+                                        .id(format!("reaction-chip-{index}-{chip_index}"))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(if reaction.from_me {
+                                            cx.theme().accent
+                                        } else {
+                                            cx.theme().border
+                                        })
+                                        .bg(if reaction.from_me {
+                                            own_reaction_background
+                                        } else {
+                                            cx.theme().secondary
+                                        })
+                                        .hover(move |style| style.bg(reaction_hover))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.click_reaction_chip(
+                                                click_chat.clone(),
+                                                click_message.clone(),
+                                                click_emoji.clone(),
+                                                mine,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .on_aux_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_reaction_details(
+                                                aux_chat.clone(),
+                                                aux_message.clone(),
+                                                aux_emoji.clone(),
+                                            );
+                                            cx.notify();
+                                        })),
+                                    -6.0,
+                                    crate::motion::QUICK_MS,
+                                )
                             },
                         )),
                 )
@@ -11084,35 +11224,43 @@ impl Whatfast {
                             let click_chat = reaction_chat_id.clone();
                             let click_message = reaction.message_id.clone();
                             let click_emoji = emoji.clone();
-                            div()
-                                .id(format!("album-reaction-{first_index}-{chip_index}"))
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .border_1()
-                                .border_color(if mine {
-                                    cx.theme().accent
-                                } else {
-                                    cx.theme().border
-                                })
-                                .bg(if mine {
-                                    own_reaction_background
-                                } else {
-                                    cx.theme().secondary
-                                })
-                                .cursor_pointer()
-                                .text_xs()
-                                .child(label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.click_reaction_chip(
-                                        click_chat.clone(),
-                                        click_message.clone(),
-                                        click_emoji.clone(),
-                                        mine,
-                                        cx,
-                                    );
-                                    cx.notify();
-                                }))
+                            crate::motion::pop(
+                                format!(
+                                    "album-reaction-pop-{first_index}-{chip_index}-{}",
+                                    reaction.count
+                                ),
+                                div()
+                                    .id(format!("album-reaction-{first_index}-{chip_index}"))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(if mine {
+                                        cx.theme().accent
+                                    } else {
+                                        cx.theme().border
+                                    })
+                                    .bg(if mine {
+                                        own_reaction_background
+                                    } else {
+                                        cx.theme().secondary
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.click_reaction_chip(
+                                            click_chat.clone(),
+                                            click_message.clone(),
+                                            click_emoji.clone(),
+                                            mine,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    })),
+                                -6.0,
+                                crate::motion::QUICK_MS,
+                            )
                         })),
                 )
             });
@@ -12731,7 +12879,8 @@ impl Render for Whatfast {
             }))
             .child(content)
             .when_some(self.store.toast_info.clone(), |root, info| {
-                root.child(
+                root.child(crate::motion::enter(
+                    format!("toast-info-in-{info}"),
                     div()
                         .id("toast-info")
                         .absolute()
@@ -12748,7 +12897,9 @@ impl Render for Whatfast {
                             cx.notify();
                         }))
                         .child(info),
-                )
+                    -8.0,
+                    crate::motion::DIALOG_MS,
+                ))
             })
             .when_some(self.store.toast_error.clone(), |root, error| {
                 // El aviso sube desde el borde: aparece cada tanto, asi que se
@@ -13741,173 +13892,178 @@ fn render_call_card(
     })
     .with_size(px(15. * scale))
     .text_color(white());
-    v_flex()
-        .w(width)
-        .p(px(20. * scale))
-        .gap(px(16. * scale))
-        .rounded_xl()
-        .border_1()
-        .border_color(white().opacity(0.09))
-        .bg(rgb(0x111b21))
-        .shadow_xl()
-        .text_color(white())
-        // El encabezado de la ventana de WhatsApp: el icono de la aplicacion
-        // y la cruz para cerrar, que rechaza la llamada.
-        .child(
-            h_flex()
-                .items_center()
-                .gap(px(9. * scale))
-                .child(
-                    div()
-                        .size(px(26. * scale))
-                        .rounded_full()
-                        .bg(rgb(0x25d366))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(call_type),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(14. * scale))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(SharedString::from(i18n::t("WhatsApp"))),
-                )
-                .child(
-                    div()
-                        .id("call-close")
-                        .size(px(26. * scale))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(white().opacity(0.08)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.call_reject();
-                            cx.notify();
-                        }))
-                        .child(
-                            Icon::new(WhatfastIcon::Close)
-                                .with_size(px(16. * scale))
-                                .text_color(white().opacity(0.6)),
-                        ),
-                ),
-        )
-        .child(
-            v_flex()
-                .items_center()
-                .gap(px(3. * scale))
-                .child(avatar_element_of(
-                    &name,
-                    &avatar,
-                    px(96. * scale),
-                    group,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .mt(px(7. * scale))
-                        .text_size(px(22. * scale))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(name.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(px(14. * scale))
-                        .text_color(white().opacity(0.65))
-                        .child(kind),
-                ),
-        )
-        .child(
-            v_flex()
-                .items_center()
-                .gap(px(14. * scale))
-                // El microfono se apaga en este equipo: la llamada todavia no
-                // existe en el backend y el silencio arranca con el audio
-                // cuando se contesta.
-                .child(
-                    div()
-                        .id("call-mute-incoming")
-                        .size(px(44. * scale))
-                        .rounded_full()
-                        .bg(rgb(0x2a3942))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0x3b4a54)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(call) = this.store.call.as_mut() {
-                                call.muted = !call.muted;
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            Icon::new(WhatfastIcon::Mic)
-                                .with_size(px(19. * scale))
-                                .text_color(if muted { rgb(0xf15c6d) } else { rgb(0xffffff) }),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap(px(12. * scale))
-                        .items_center()
-                        .child(
-                            div()
-                                .id("call-answer")
-                                .flex_1()
-                                .h(px(50. * scale))
-                                .rounded_full()
-                                .bg(rgb(0x25d366))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(8. * scale))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(0x2ee06f)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.call_accept();
-                                    cx.notify();
-                                }))
-                                .child(
-                                    Icon::new(WhatfastIcon::Phone)
-                                        .with_size(px(19. * scale))
-                                        .text_color(white()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(16. * scale))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(i18n::t("Answer")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("call-decline")
-                                .size(px(50. * scale))
-                                .rounded_full()
-                                .bg(rgb(0xe74c3c))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(0xf15c6d)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.call_reject();
-                                    cx.notify();
-                                }))
-                                .child(
-                                    Icon::new(WhatfastIcon::Phone)
-                                        .with_size(px(21. * scale))
-                                        .text_color(white()),
-                                ),
-                        ),
-                ),
-        )
-        .into_any_element()
+    crate::motion::enter(
+        "call-card-in",
+        v_flex()
+            .w(width)
+            .p(px(20. * scale))
+            .gap(px(16. * scale))
+            .rounded_xl()
+            .border_1()
+            .border_color(white().opacity(0.09))
+            .bg(rgb(0x111b21))
+            .shadow_xl()
+            .text_color(white())
+            // El encabezado de la ventana de WhatsApp: el icono de la aplicacion
+            // y la cruz para cerrar, que rechaza la llamada.
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(9. * scale))
+                    .child(
+                        div()
+                            .size(px(26. * scale))
+                            .rounded_full()
+                            .bg(rgb(0x25d366))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(call_type),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(14. * scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(SharedString::from(i18n::t("WhatsApp"))),
+                    )
+                    .child(
+                        div()
+                            .id("call-close")
+                            .size(px(26. * scale))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(white().opacity(0.08)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.call_reject();
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(WhatfastIcon::Close)
+                                    .with_size(px(16. * scale))
+                                    .text_color(white().opacity(0.6)),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap(px(3. * scale))
+                    .child(avatar_element_of(
+                        &name,
+                        &avatar,
+                        px(96. * scale),
+                        group,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .mt(px(7. * scale))
+                            .text_size(px(22. * scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14. * scale))
+                            .text_color(white().opacity(0.65))
+                            .child(kind),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap(px(14. * scale))
+                    // El microfono se apaga en este equipo: la llamada todavia no
+                    // existe en el backend y el silencio arranca con el audio
+                    // cuando se contesta.
+                    .child(
+                        div()
+                            .id("call-mute-incoming")
+                            .size(px(44. * scale))
+                            .rounded_full()
+                            .bg(rgb(0x2a3942))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x3b4a54)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(call) = this.store.call.as_mut() {
+                                    call.muted = !call.muted;
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(WhatfastIcon::Mic)
+                                    .with_size(px(19. * scale))
+                                    .text_color(if muted { rgb(0xf15c6d) } else { rgb(0xffffff) }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(12. * scale))
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("call-answer")
+                                    .flex_1()
+                                    .h(px(50. * scale))
+                                    .rounded_full()
+                                    .bg(rgb(0x25d366))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(8. * scale))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(0x2ee06f)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.call_accept();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(WhatfastIcon::Phone)
+                                            .with_size(px(19. * scale))
+                                            .text_color(white()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(16. * scale))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(i18n::t("Answer")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("call-decline")
+                                    .size(px(50. * scale))
+                                    .rounded_full()
+                                    .bg(rgb(0xe74c3c))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(0xf15c6d)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.call_reject();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(WhatfastIcon::Phone)
+                                            .with_size(px(21. * scale))
+                                            .text_color(white()),
+                                    ),
+                            ),
+                    ),
+            ),
+        -8.0,
+        crate::motion::QUICK_MS,
+    )
+    .into_any_element()
 }
 
 /// La barra de una llamada viva: quien llama, la fase, silencio y cortar; o
@@ -14032,7 +14188,7 @@ fn render_call_bar(
                 })),
         )
     };
-    pill.into_any_element()
+    crate::motion::enter("call-bar-in", pill, -8.0, crate::motion::QUICK_MS).into_any_element()
 }
 
 /// El panel del video de una llamada: la imagen del otro lado, la vista chica
@@ -14045,73 +14201,78 @@ fn render_call_video(this: &mut Whatfast, _cx: &mut gpui::Context<Whatfast>) -> 
     let has_remote = remote.is_some();
     let width = 480. * scale;
     let height = 270. * scale;
-    div()
-        .relative()
-        .w(px(width))
-        .h(px(height))
-        .rounded_lg()
-        .overflow_hidden()
-        .shadow_lg()
-        .bg(rgb(0x111111))
-        .when_some(remote, |panel, frame| {
-            panel.child(img(frame).w_full().h_full().object_fit(ObjectFit::Cover))
-        })
-        .when(!has_remote, |panel| {
-            panel.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(WhatfastIcon::Video)
-                            .with_size(px(34. * scale))
-                            .text_color(rgb(0xffffff66)),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0xffffff99))
-                            .child(i18n::t("Waiting for video")),
-                    ),
-            )
-        })
-        // La camara propia, chica, sobre la esquina de la imagen del otro.
-        .when_some(local, |panel, frame| {
-            panel.child(
-                div()
-                    .absolute()
-                    .bottom(px(8. * scale))
-                    .right(px(8. * scale))
-                    .w(px(144. * scale))
-                    .h(px(81. * scale))
-                    .rounded_md()
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(rgba(0xffffff44))
-                    .bg(rgb(0x000000))
-                    .child(img(frame).w_full().h_full().object_fit(ObjectFit::Cover)),
-            )
-        })
-        .when_some(error, |panel, message| {
-            panel.child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .px_2()
-                    .py_1()
-                    .bg(rgba(0x000000b3))
-                    .text_xs()
-                    .text_color(rgb(0xffffffcc))
-                    .child(message),
-            )
-        })
-        .into_any_element()
+    crate::motion::enter(
+        "call-video-in",
+        div()
+            .relative()
+            .w(px(width))
+            .h(px(height))
+            .rounded_lg()
+            .overflow_hidden()
+            .shadow_lg()
+            .bg(rgb(0x111111))
+            .when_some(remote, |panel, frame| {
+                panel.child(img(frame).w_full().h_full().object_fit(ObjectFit::Cover))
+            })
+            .when(!has_remote, |panel| {
+                panel.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(WhatfastIcon::Video)
+                                .with_size(px(34. * scale))
+                                .text_color(rgb(0xffffff66)),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(0xffffff99))
+                                .child(i18n::t("Waiting for video")),
+                        ),
+                )
+            })
+            // La camara propia, chica, sobre la esquina de la imagen del otro.
+            .when_some(local, |panel, frame| {
+                panel.child(
+                    div()
+                        .absolute()
+                        .bottom(px(8. * scale))
+                        .right(px(8. * scale))
+                        .w(px(144. * scale))
+                        .h(px(81. * scale))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgba(0xffffff44))
+                        .bg(rgb(0x000000))
+                        .child(img(frame).w_full().h_full().object_fit(ObjectFit::Cover)),
+                )
+            })
+            .when_some(error, |panel, message| {
+                panel.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .px_2()
+                        .py_1()
+                        .bg(rgba(0x000000b3))
+                        .text_xs()
+                        .text_color(rgb(0xffffffcc))
+                        .child(message),
+                )
+            }),
+        0.0,
+        crate::motion::QUICK_MS,
+    )
+    .into_any_element()
 }
 
 /// The width the conversation keeps: the window minus the rail, the column

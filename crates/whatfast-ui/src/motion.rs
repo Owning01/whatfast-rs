@@ -24,6 +24,9 @@ pub(crate) const QUICK_MS: u64 = 120;
 /// Cuanto dura la entrada de un dialogo.
 pub(crate) const DIALOG_MS: u64 = 180;
 
+/// Cuanto dura el latido de un punto que esta grabando.
+pub(crate) const PULSE_MS: u64 = 900;
+
 /// Un panel que entra: opacidad completa y `from` pixeles de recorrido.
 ///
 /// Con `from` positivo el panel empieza arriba y baja; con negativo empieza
@@ -42,5 +45,48 @@ where
         id,
         Animation::new(Duration::from_millis(duration_ms)).with_easing(ease_out),
         move |element, progress| element.opacity(progress).mt(px(from * (progress - 1.0))),
+    )
+}
+
+/// Un panel que llega y rebasa su sitio antes de sentarse.
+///
+/// GPUI exige que la curva devuelva un valor entre 0 y 1, asi que el rebote
+/// se calcula sobre el progreso ya suavizado y no en `with_easing`. Con
+/// `from` negativo el elemento sube desde abajo, pasa un poco el destino y
+/// vuelve: es el golpe de una reaccion nueva o de un badge que cambia.
+pub(crate) fn pop<E>(
+    id: impl Into<ElementId>,
+    panel: E,
+    from: f32,
+    duration_ms: u64,
+) -> impl gpui::IntoElement
+where
+    E: gpui::IntoElement + gpui::Styled + 'static,
+{
+    panel.with_animation(
+        id,
+        Animation::new(Duration::from_millis(duration_ms)).with_easing(ease_out),
+        move |element, progress| {
+            let overshoot = progress + 0.45 * (progress * std::f32::consts::PI).sin();
+            element.opacity(progress).mt(px(from * (overshoot - 1.0)))
+        },
+    )
+}
+
+/// Un punto que late mientras la Grabacion sigue abierta.
+///
+/// La animacion se repite: sube y baja la opacidad sin mover nada, para que
+/// el texto de al lado no se mueva en cada fotograma.
+pub(crate) fn pulse<E>(id: impl Into<ElementId>, panel: E) -> impl gpui::IntoElement
+where
+    E: gpui::IntoElement + gpui::Styled + 'static,
+{
+    panel.with_animation(
+        id,
+        Animation::new(Duration::from_millis(PULSE_MS)).repeat(),
+        |element, progress| {
+            let wave = (progress * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            element.opacity(0.5 + 0.5 * wave)
+        },
     )
 }

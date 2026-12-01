@@ -785,6 +785,20 @@ impl TabStrip {
                         foreground
                     })
                     .cursor_pointer()
+                    .when(active, |tab| {
+                        tab.child(crate::motion::enter(
+                            format!("tab-underline-{chat_id}"),
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2. * scale))
+                                .bg(accent),
+                            2.0,
+                            crate::motion::QUICK_MS,
+                        ))
+                    })
                     .when(dragging, |this| this.opacity(0.5))
                     .when(!active, |this| {
                         this.hover(|style| style.bg(hover).text_color(active_foreground))
@@ -849,7 +863,8 @@ impl TabStrip {
                             .child(title),
                     )
                     .when(entry.unread_count > 0, |this| {
-                        this.child(
+                        this.child(crate::motion::pop(
+                            format!("tab-badge-{chat_id}-{}", entry.unread_count),
                             div()
                                 .flex()
                                 .items_center()
@@ -863,7 +878,9 @@ impl TabStrip {
                                 .text_size(px(BADGE_FONT_SIZE * scale))
                                 .font_weight(FontWeight::BOLD)
                                 .child(entry.unread_count.min(BADGE_MAX).to_string()),
-                        )
+                            -4.0,
+                            crate::motion::QUICK_MS,
+                        ))
                     }),
             )
             .child(self.render_close_button(entry, cx))
