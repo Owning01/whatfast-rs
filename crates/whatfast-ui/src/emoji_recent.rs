@@ -22,6 +22,10 @@ thread_local! {
     static RECENT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Whether the file was already read into `RECENT`.
     static LOADED: Cell<bool> = const { Cell::new(false) };
+    /// El orden que ve el panel mientras esta abierto. Se congela al abrirlo:
+    /// si no, el emoji que se acaba de apretar salta al primer lugar y el
+    /// segundo clic cae sobre otro emoji.
+    static FROZEN: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
 /// The file of the recent emojis in the folder of the profile.
@@ -31,9 +35,32 @@ fn path() -> PathBuf {
 
 /// The emojis that the user used lately: the most recent first and without
 /// repeats.
+///
+/// Con el panel abierto devuelve el orden congelado: el de la ultima vez que
+/// se abrio, sin los emojis que se apretaron despues.
 pub(crate) fn recent_emojis() -> Vec<String> {
     load_once();
+    if let Some(frozen) = FROZEN.with(|frozen| frozen.borrow().clone()) {
+        return frozen;
+    }
     RECENT.with(|recent| recent.borrow().clone())
+}
+
+/// Congela el orden de la seccion mientras el panel esta abierto.
+///
+/// Es idempotente: la llama cada fotograma el panel y solo toma la foto la
+/// primera vez.
+pub(crate) fn hold() {
+    if FROZEN.with(|frozen| frozen.borrow().is_some()) {
+        return;
+    }
+    let list = recent_emojis();
+    FROZEN.with(|frozen| *frozen.borrow_mut() = Some(list));
+}
+
+/// Suelta el orden congelado: la proxima apertura ya muestra lo ultimo usado.
+pub(crate) fn release() {
+    FROZEN.with(|frozen| *frozen.borrow_mut() = None);
 }
 
 /// Puts an emoji at the head of the list of the recent ones.

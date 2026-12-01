@@ -5828,6 +5828,9 @@ impl Whatfast {
         viewport_height: gpui::Pixels,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        // El orden de los recientes se congela al abrir el panel y dura hasta
+        // que se cierra: apretar un emoji varias veces no lo mueve.
+        emoji_recent::hold();
         // The measures of the box and of the grid.
         const EMOJI_CELL: f32 = 44.;
         const EMOJI_GLYPH: f32 = 24.;
@@ -12223,6 +12226,11 @@ fn starts_a_day(messages: &[proto::Message], index: usize) -> bool {
 
 impl Render for Whatfast {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // El panel de los emojis se cerro: la proxima apertura ya puede
+        // mostrar el orden nuevo de los recientes.
+        if self.emoji_target.is_none() {
+            crate::emoji_recent::release();
+        }
         let content = match self.store.screen {
             Screen::Starting => self.render_center(
                 i18n::t("Starting Whatfast"),
