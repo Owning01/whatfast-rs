@@ -16,11 +16,11 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, ClickEvent, Context, CursorStyle, ElementId, Focusable as _,
-    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ModifiersChangedEvent,
-    MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Pixels, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Window, canvas, div, img, point, px, relative, rgb, rgba, size, uniform_list,
+    ClickEvent, Context, CursorStyle, ElementId, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Pixels, Render, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, canvas,
+    div, img, point, px, relative, rgb, rgba, size, uniform_list,
 };
 use gpui_component::{
     ActiveTheme as _, Colorize as _, Disableable as _, Icon, IconName, IconNamed as _,
@@ -744,22 +744,34 @@ impl Whatfast {
                 } else {
                     let dock_info =
                         self.chat_info.is_some() && window.viewport_size().width >= px(1080.);
-                    root.child(self.render_conversation(compact, window, cx))
-                        // The panel of the members is docked next to the
-                        // conversation of a group.
-                        .child(self.member_panel.render(self, cx))
-                        .when(dock_info, |r| {
-                            r.child(
-                                div()
-                                    .w(px(360. * self.ui_scale))
-                                    .h_full()
-                                    .flex_none()
-                                    .border_l_1()
-                                    .border_color(cx.theme().border)
-                                    .bg(cx.theme().background)
-                                    .child(self.render_chat_info(cx)),
-                            )
-                        })
+                    // Cambiar de chat desvanece la conversacion entera: la
+                    // lista de mensajes cambia de golpe y sin esto parece que
+                    // la ventana se reescribio.
+                    let conversacion = format!(
+                        "conversation-in-{}",
+                        self.store.selected_chat_id.clone().unwrap_or_default()
+                    );
+                    root.child(crate::motion::enter(
+                        conversacion,
+                        self.render_conversation(compact, window, cx),
+                        0.0,
+                        crate::motion::QUICK_MS,
+                    ))
+                    // The panel of the members is docked next to the
+                    // conversation of a group.
+                    .child(self.member_panel.render(self, cx))
+                    .when(dock_info, |r| {
+                        r.child(
+                            div()
+                                .w(px(360. * self.ui_scale))
+                                .h_full()
+                                .flex_none()
+                                .border_l_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().background)
+                                .child(self.render_chat_info(cx)),
+                        )
+                    })
                 }
             })
             // El asa del ancho de la columna: seis pixeles sobre su borde
@@ -1628,7 +1640,7 @@ impl Whatfast {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0x0b141a))
                                                 .child(chat.unread_count.to_string()),
-                                            -5.0,
+                                            -15.0,
                                             crate::motion::QUICK_MS,
                                         ))
                                     }),
@@ -1799,7 +1811,7 @@ impl Whatfast {
             .child(crate::motion::enter(
                 "chat-menu-panel-in",
                 panel.absolute().left(left).top(top),
-                3.0,
+                9.0,
                 crate::motion::QUICK_MS,
             ))
     }
@@ -1970,7 +1982,7 @@ impl Whatfast {
             .child(crate::motion::enter(
                 "chat-menu-panel-in",
                 panel.absolute().left(left).top(top),
-                3.0,
+                9.0,
                 crate::motion::QUICK_MS,
             ))
     }
@@ -2155,7 +2167,7 @@ impl Whatfast {
             .child(crate::motion::enter(
                 "chat-menu-panel-in",
                 panel.absolute().left(left).top(top),
-                3.0,
+                9.0,
                 crate::motion::QUICK_MS,
             ))
     }
@@ -2300,7 +2312,7 @@ impl Whatfast {
             .child(crate::motion::enter(
                 "chat-menu-panel-in",
                 panel.absolute().left(left).top(top),
-                3.0,
+                9.0,
                 crate::motion::QUICK_MS,
             ))
     }
@@ -2707,7 +2719,7 @@ impl Whatfast {
                             this.selection_pin(cx);
                         })),
                 ),
-            -8.0,
+            -18.0,
             crate::motion::QUICK_MS,
         )
     }
@@ -2796,7 +2808,7 @@ impl Whatfast {
                             cx.notify();
                         })),
                 ),
-            -8.0,
+            -18.0,
             crate::motion::QUICK_MS,
         )
     }
@@ -2944,7 +2956,7 @@ impl Whatfast {
             .child(crate::motion::enter(
                 "chat-list-menu-in",
                 panel,
-                3.0,
+                9.0,
                 crate::motion::QUICK_MS,
             ))
     }
@@ -3088,7 +3100,7 @@ impl Whatfast {
                         ),
                 ),
             0.0,
-            crate::motion::QUICK_MS,
+            crate::motion::DIALOG_MS,
         )
         .into_any_element()
     }
@@ -3101,65 +3113,70 @@ impl Whatfast {
         let panel = cx.theme().background;
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        div()
-            .id("confirm-delete-status-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x00000088))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.confirm_delete_status = None;
-                cx.notify();
-            }))
-            .child(
-                v_flex()
-                    .id("confirm-delete-status-card")
-                    .w(px(380. * scale))
-                    .max_w(relative(0.92))
-                    .gap_3()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(panel)
-                    .border_1()
-                    .border_color(border)
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .child(i18n::t("Delete status?")),
-                    )
-                    .child(div().text_sm().text_color(muted).child(i18n::t(
-                        "This status update will be deleted for you and your contacts.",
-                    )))
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("delete-status-cancel")
-                                    .label(i18n::t("Cancel"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_delete_status = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("delete-status-confirm")
-                                    .danger()
-                                    .label(i18n::t("Delete"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let id = message_id.clone();
-                                        this.confirm_delete_status = None;
-                                        this.delete_status(&id, cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .into_any_element()
+        crate::motion::enter(
+            "confirm-delete-status-in",
+            div()
+                .id("confirm-delete-status-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000088))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.confirm_delete_status = None;
+                    cx.notify();
+                }))
+                .child(
+                    v_flex()
+                        .id("confirm-delete-status-card")
+                        .w(px(380. * scale))
+                        .max_w(relative(0.92))
+                        .gap_3()
+                        .p_4()
+                        .rounded_lg()
+                        .bg(panel)
+                        .border_1()
+                        .border_color(border)
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::BOLD)
+                                .child(i18n::t("Delete status?")),
+                        )
+                        .child(div().text_sm().text_color(muted).child(i18n::t(
+                            "This status update will be deleted for you and your contacts.",
+                        )))
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("delete-status-cancel")
+                                        .label(i18n::t("Cancel"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_delete_status = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("delete-status-confirm")
+                                        .danger()
+                                        .label(i18n::t("Delete"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let id = message_id.clone();
+                                            this.confirm_delete_status = None;
+                                            this.delete_status(&id, cx);
+                                        })),
+                                ),
+                        ),
+                ),
+            0.0,
+            crate::motion::DIALOG_MS,
+        )
+        .into_any_element()
     }
 
     fn render_logout_confirm(
@@ -3170,7 +3187,9 @@ impl Whatfast {
         let scale = self.ui_scale;
         let muted = cx.theme().muted_foreground;
         let panel = cx.theme().popover;
-        div()
+        crate::motion::enter(
+            "logout-confirm-in",
+            div()
             .id("logout-confirm-backdrop")
             .absolute()
             .inset_0()
@@ -3222,14 +3241,11 @@ impl Whatfast {
                                 })),
                         ),
                     ),
-            )
-            .with_animation(
-                "logout-confirm-in",
-                Animation::new(std::time::Duration::from_millis(crate::motion::QUICK_MS))
-                    .with_easing(crate::motion::ease_out),
-                |element, progress| element.opacity(progress),
-            )
-            .into_any_element()
+            ),
+            0.0,
+            crate::motion::DIALOG_MS,
+        )
+        .into_any_element()
     }
 
     /// La pantalla que cubre la ventana mientras el PIN no se escribe: el
@@ -3287,7 +3303,7 @@ impl Whatfast {
                             .border_1()
                             .border_color(muted)
                             .when(filled, |dot| dot.bg(cx.theme().foreground)),
-                        -3.0,
+                        -9.0,
                         crate::motion::QUICK_MS,
                     )
                 }),
@@ -3388,7 +3404,7 @@ impl Whatfast {
                         ),
                 ),
             0.0,
-            crate::motion::QUICK_MS,
+            crate::motion::DIALOG_MS,
         )
         .into_any_element()
     }
@@ -3399,7 +3415,9 @@ impl Whatfast {
         let scale = self.ui_scale;
         let muted = cx.theme().muted_foreground;
         let panel = cx.theme().popover;
-        div()
+        crate::motion::enter(
+            "view-once-info-in",
+            div()
             .id("view-once-info-backdrop")
             .absolute()
             .inset_0()
@@ -3462,8 +3480,11 @@ impl Whatfast {
                                 })),
                         ),
                     ),
-            )
-            .into_any_element()
+            ),
+            0.0,
+            crate::motion::DIALOG_MS,
+        )
+        .into_any_element()
     }
 
     /// El dialogo que crea un grupo: el nombre y la lista de contactos con
@@ -3680,7 +3701,7 @@ impl Whatfast {
                         ),
                 ),
             0.0,
-            crate::motion::QUICK_MS,
+            crate::motion::DIALOG_MS,
         )
         .into_any_element()
     }
@@ -4399,7 +4420,7 @@ impl Whatfast {
                 crate::motion::enter(
                     "emoji-picker-in",
                     self.render_emoji_picker(window.viewport_size().height, cx),
-                    -6.0,
+                    -18.0,
                     crate::motion::QUICK_MS,
                 )
                 .into_any_element(),
@@ -4412,7 +4433,7 @@ impl Whatfast {
                 crate::motion::enter(
                     "sticker-tray-in",
                     self.sticker_tray.render(self, cx),
-                    -6.0,
+                    -18.0,
                     crate::motion::QUICK_MS,
                 )
                 .into_any_element(),
@@ -4423,7 +4444,7 @@ impl Whatfast {
                 crate::motion::enter(
                     "gif-tray-in",
                     self.gif_tray.render(self, window, cx),
-                    -6.0,
+                    -18.0,
                     crate::motion::QUICK_MS,
                 )
                 .into_any_element(),
@@ -4504,7 +4525,7 @@ impl Whatfast {
                     crate::motion::enter(
                         format!("slash-bar-in-{q}"),
                         bar,
-                        -4.0,
+                        -12.0,
                         crate::motion::QUICK_MS,
                     )
                     .into_any_element(),
@@ -4526,7 +4547,7 @@ impl Whatfast {
                             gpui::Hsla::from(rgb(DARK_GREEN))
                         })
                         .child(typing),
-                    -4.0,
+                    -12.0,
                     crate::motion::QUICK_MS,
                 )
                 .into_any_element(),
@@ -5196,7 +5217,7 @@ impl Whatfast {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.jump_to_bottom(window, cx);
                                         })),
-                                    -6.0,
+                                    -18.0,
                                     crate::motion::QUICK_MS,
                                 ),
                             ),
@@ -5414,7 +5435,7 @@ impl Whatfast {
                             cx.notify();
                         })),
                 ),
-            -6.0,
+            -18.0,
             crate::motion::QUICK_MS,
         ))
     }
@@ -5431,36 +5452,40 @@ impl Whatfast {
     ) -> gpui::AnyElement {
         let scale = self.ui_scale;
         if !composer_has_content {
-            return crate::motion::pop(
-                "composer-mic-in",
-                div()
-                    .id("record-voice-note")
-                    .size(px(42. * scale))
-                    .flex_none()
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .when(!connected, |button| button.opacity(0.5))
-                    .child(
-                        Icon::new(WhatfastIcon::Mic)
-                            .with_size(px(20. * scale))
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if !connected {
-                            return;
-                        }
-                        this.start_voice_recording(window, cx);
-                        cx.notify();
-                    })),
-                -4.0,
-                crate::motion::QUICK_MS,
-            )
-            .into_any_element();
+            // La opacidad del boton apagado va en un envoltorio: la animacion
+            // escribe la opacidad del boton y taparia el 0.5 de desconectado.
+            return div()
+                .flex_none()
+                .when(!connected, |slot| slot.opacity(0.5))
+                .child(crate::motion::pop(
+                    "composer-mic-in",
+                    div()
+                        .id("record-voice-note")
+                        .size(px(42. * scale))
+                        .flex_none()
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child(
+                            Icon::new(WhatfastIcon::Mic)
+                                .with_size(px(20. * scale))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !connected {
+                                return;
+                            }
+                            this.start_voice_recording(window, cx);
+                            cx.notify();
+                        })),
+                    -12.0,
+                    crate::motion::QUICK_MS,
+                ))
+                .into_any_element();
         }
-        crate::motion::pop(
+        let send = crate::motion::pop(
             "composer-send-in",
             div()
                 .id("composer-send")
@@ -5472,7 +5497,6 @@ impl Whatfast {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .when(!connected, |button| button.opacity(0.5))
                 .hover(|style| style.opacity(0.9))
                 .child(
                     Icon::new(WhatfastIcon::Send)
@@ -5485,10 +5509,16 @@ impl Whatfast {
                     }
                     this.submit_composer(window, cx);
                 })),
-            -4.0,
+            -12.0,
             crate::motion::QUICK_MS,
-        )
-        .into_any_element()
+        );
+        // El apagado de desconectado va en el envoltorio: la animacion escribe
+        // la opacidad del boton en cada fotograma.
+        div()
+            .flex_none()
+            .when(!connected, |slot| slot.opacity(0.5))
+            .child(send)
+            .into_any_element()
     }
 
     /// La pildora del grabador: el tacho a la izquierda, el punto y el reloj,
@@ -5688,7 +5718,7 @@ impl Whatfast {
                         )
                     }),
             ),
-            -10.0,
+            -18.0,
             crate::motion::QUICK_MS,
         )
         .into_any_element()
@@ -5782,7 +5812,7 @@ impl Whatfast {
                             )
                         })
                 })),
-            -6.0,
+            -18.0,
             crate::motion::QUICK_MS,
         )
         .into_any_element()
@@ -8171,7 +8201,7 @@ impl Whatfast {
                             )),
                     )
                     .child(body),
-                -8.0,
+                -18.0,
                 crate::motion::DIALOG_MS,
             ))
     }
@@ -8308,7 +8338,7 @@ impl Whatfast {
                             .text_color(cx.theme().muted_foreground)
                             .child(i18n::t("Release Ctrl to switch · Esc to cancel")),
                     ),
-                -10.0,
+                -18.0,
                 crate::motion::DIALOG_MS,
             ))
     }
@@ -9471,7 +9501,7 @@ impl Whatfast {
                             cx.notify();
                         })),
                     ),
-                3.0,
+                9.0,
                 crate::motion::QUICK_MS,
             ))
             .into_any_element()
@@ -10544,7 +10574,7 @@ impl Whatfast {
                                             );
                                             cx.notify();
                                         })),
-                                    -6.0,
+                                    -18.0,
                                     crate::motion::QUICK_MS,
                                 )
                             },
@@ -11258,7 +11288,7 @@ impl Whatfast {
                                         );
                                         cx.notify();
                                     })),
-                                -6.0,
+                                -18.0,
                                 crate::motion::QUICK_MS,
                             )
                         })),
@@ -12897,7 +12927,7 @@ impl Render for Whatfast {
                             cx.notify();
                         }))
                         .child(info),
-                    -8.0,
+                    -18.0,
                     crate::motion::DIALOG_MS,
                 ))
             })
@@ -12923,7 +12953,7 @@ impl Render for Whatfast {
                             cx.notify();
                         }))
                         .child(error),
-                    -8.0,
+                    -18.0,
                     crate::motion::DIALOG_MS,
                 ))
             })
@@ -12965,16 +12995,31 @@ impl Render for Whatfast {
                 root.child(self.render_confirm_delete_status(cx))
             })
             .when(self.sidebar_view == SidebarView::Settings, |root| {
-                root.child(self.render_settings(cx))
+                root.child(crate::motion::enter(
+                    "settings-panel-in",
+                    self.render_settings(cx),
+                    0.0,
+                    crate::motion::QUICK_MS,
+                ))
             })
             .when(self.dev_stats_open, |root| {
-                root.child(self.render_dev_stats_modal(cx))
+                root.child(crate::motion::enter(
+                    "dev-stats-panel-in",
+                    self.render_dev_stats_modal(cx),
+                    0.0,
+                    crate::motion::DIALOG_MS,
+                ))
             })
             .when(self.command_palette.open, |root| {
                 root.child(self.render_command_palette(cx))
             })
             .when(self.show_shortcuts_help, |root| {
-                root.child(self.render_shortcuts_help_modal(cx))
+                root.child(crate::motion::enter(
+                    "shortcuts-help-panel-in",
+                    self.render_shortcuts_help_modal(cx),
+                    0.0,
+                    crate::motion::DIALOG_MS,
+                ))
             })
             .when(
                 self.chat_info.is_some() && window.viewport_size().width < px(1080.),
@@ -14188,7 +14233,7 @@ fn render_call_bar(
                 })),
         )
     };
-    crate::motion::enter("call-bar-in", pill, -8.0, crate::motion::QUICK_MS).into_any_element()
+    crate::motion::enter("call-bar-in", pill, -18.0, crate::motion::QUICK_MS).into_any_element()
 }
 
 /// El panel del video de una llamada: la imagen del otro lado, la vista chica

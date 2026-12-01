@@ -795,7 +795,7 @@ impl TabStrip {
                                 .right_0()
                                 .h(px(2. * scale))
                                 .bg(accent),
-                            2.0,
+                            6.0,
                             crate::motion::QUICK_MS,
                         ))
                     })
@@ -878,7 +878,7 @@ impl TabStrip {
                                 .text_size(px(BADGE_FONT_SIZE * scale))
                                 .font_weight(FontWeight::BOLD)
                                 .child(entry.unread_count.min(BADGE_MAX).to_string()),
-                            -4.0,
+                            -12.0,
                             crate::motion::QUICK_MS,
                         ))
                     }),

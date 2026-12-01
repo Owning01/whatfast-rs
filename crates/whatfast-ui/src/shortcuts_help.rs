@@ -13,7 +13,7 @@ impl Whatfast {
     pub(crate) fn render_shortcuts_help_modal(
         &self,
         cx: &mut Context<Self>,
-    ) -> impl gpui::IntoElement {
+    ) -> gpui::Stateful<gpui::Div> {
         let theme = cx.theme();
         let scale = self.ui_scale;
 

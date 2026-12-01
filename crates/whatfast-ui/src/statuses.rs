@@ -1920,7 +1920,7 @@ impl StatusStrip {
                 actions.child(crate::motion::enter(
                     "status-close-in",
                     self.render_close(cx),
-                    -4.0,
+                    -12.0,
                     crate::motion::QUICK_MS,
                 ))
             });

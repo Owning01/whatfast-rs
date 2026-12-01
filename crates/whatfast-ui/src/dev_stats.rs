@@ -15,8 +15,8 @@ use std::{
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px, rgba,
+    Context, InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, div, px, rgba,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
@@ -207,7 +207,10 @@ impl Whatfast {
         cx.notify();
     }
 
-    pub(crate) fn render_dev_stats_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_dev_stats_modal(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let theme = cx.theme();
         let scale = self.ui_scale;
         let snap = self

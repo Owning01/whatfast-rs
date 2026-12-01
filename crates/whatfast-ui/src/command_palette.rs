@@ -432,7 +432,7 @@ impl Whatfast {
                                 )
                             }),
                     ),
-                -10.0,
+                -18.0,
                 crate::motion::DIALOG_MS,
             ))
     }

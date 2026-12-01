@@ -449,7 +449,7 @@ impl NavRail {
                         } else {
                             button.badge.to_string()
                         }),
-                    -4.0,
+                    -12.0,
                     crate::motion::QUICK_MS,
                 ))
             })

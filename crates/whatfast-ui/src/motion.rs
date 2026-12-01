@@ -6,26 +6,29 @@
 //! repinta sin reacomodar el resto de la ventana.
 //!
 //! La puerta es la frecuencia: un menu que se abre cientos de veces por dia
-//! entra en 120 ms y 3 px; un dialogo, que aparece cada tanto, en 180 ms.
+//! entra en 220 ms y 9 px; un dialogo, que aparece cada tanto, en 320 ms.
+//! El desvanecido corre lineal de punta a punta y el recorrido lleva la curva:
+//! si la curva se aplica tambien a la opacidad, el elemento llega al 87% en la
+//! mitad del tiempo y el ojo no llega a ver que se movio.
 
 use std::time::Duration;
 
 use gpui::{Animation, AnimationExt, ElementId, px};
 
-/// La curva que ya usan los adjuntos y las pestañas: arranca rapido y frena
-/// suave. `ease-in` se siente lento justo en el momento que el usuario mira.
+/// La curva del recorrido: arranca rapido y frena suave. `ease-in` se siente
+/// lento justo en el momento que el usuario mira.
 pub(crate) fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
 /// Cuanto dura el golpe de un panel que aparece todos los dias.
-pub(crate) const QUICK_MS: u64 = 120;
+pub(crate) const QUICK_MS: u64 = 220;
 
 /// Cuanto dura la entrada de un dialogo.
-pub(crate) const DIALOG_MS: u64 = 180;
+pub(crate) const DIALOG_MS: u64 = 320;
 
 /// Cuanto dura el latido de un punto que esta grabando.
-pub(crate) const PULSE_MS: u64 = 900;
+pub(crate) const PULSE_MS: u64 = 1200;
 
 /// Un panel que entra: opacidad completa y `from` pixeles de recorrido.
 ///
@@ -43,17 +46,21 @@ where
 {
     panel.with_animation(
         id,
-        Animation::new(Duration::from_millis(duration_ms)).with_easing(ease_out),
-        move |element, progress| element.opacity(progress).mt(px(from * (progress - 1.0))),
+        Animation::new(Duration::from_millis(duration_ms)),
+        move |element, progress| {
+            let recorrido = ease_out(progress);
+            element.opacity(progress).mt(px(from * (recorrido - 1.0)))
+        },
     )
 }
 
 /// Un panel que llega y rebasa su sitio antes de sentarse.
 ///
-/// GPUI exige que la curva devuelva un valor entre 0 y 1, asi que el rebote
-/// se calcula sobre el progreso ya suavizado y no en `with_easing`. Con
-/// `from` negativo el elemento sube desde abajo, pasa un poco el destino y
-/// vuelve: es el golpe de una reaccion nueva o de un badge que cambia.
+/// GPUI exige que la curva de la animacion devuelva un valor entre 0 y 1, asi
+/// que el rebote se calcula sobre el progreso ya suavizado y no en
+/// `with_easing`. Con `from` negativo el elemento sube desde abajo, pasa un
+/// poco el destino y vuelve: es el golpe de una reaccion nueva o de un badge
+/// que cambia.
 pub(crate) fn pop<E>(
     id: impl Into<ElementId>,
     panel: E,
@@ -65,10 +72,13 @@ where
 {
     panel.with_animation(
         id,
-        Animation::new(Duration::from_millis(duration_ms)).with_easing(ease_out),
+        Animation::new(Duration::from_millis(duration_ms)),
         move |element, progress| {
-            let overshoot = progress + 0.45 * (progress * std::f32::consts::PI).sin();
-            element.opacity(progress).mt(px(from * (overshoot - 1.0)))
+            let recorrido = ease_out(progress);
+            let rebote = recorrido + 0.35 * (recorrido * std::f32::consts::PI).sin();
+            element
+                .opacity((progress * 2.0).min(1.0))
+                .mt(px(from * (rebote - 1.0)))
         },
     )
 }
@@ -85,8 +95,8 @@ where
         id,
         Animation::new(Duration::from_millis(PULSE_MS)).repeat(),
         |element, progress| {
-            let wave = (progress * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-            element.opacity(0.5 + 0.5 * wave)
+            let onda = (progress * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            element.opacity(0.45 + 0.55 * onda)
         },
     )
 }

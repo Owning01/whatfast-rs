@@ -687,7 +687,7 @@ impl MessageMenu {
         crate::motion::enter(
             "message-context-menu-in",
             menu,
-            3.0,
+            9.0,
             crate::motion::QUICK_MS,
         )
     }
@@ -2083,7 +2083,7 @@ impl AttachmentBar {
             anchor = anchor.child(crate::motion::enter(
                 "attachment-menu-in",
                 menu,
-                -4.0,
+                -12.0,
                 crate::motion::QUICK_MS,
             ));
         }
