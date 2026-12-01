@@ -16,11 +16,11 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    ClickEvent, Context, CursorStyle, ElementId, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Pixels, Render, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, canvas,
-    div, img, point, px, relative, rgb, rgba, size, uniform_list,
+    Animation, AnimationExt as _, ClickEvent, Context, CursorStyle, ElementId, Focusable as _,
+    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ModifiersChangedEvent,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Pixels, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    Window, canvas, div, img, point, px, relative, rgb, rgba, size, uniform_list,
 };
 use gpui_component::{
     ActiveTheme as _, Colorize as _, Disableable as _, Icon, IconName, IconNamed as _,
@@ -2971,83 +2971,88 @@ impl Whatfast {
             i18n::t("Delete for me").to_string()
         };
 
-        div()
-            .id("delete-message-confirm-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(rgba(0x000000a6))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.confirm_delete_message = None;
-                cx.stop_propagation();
-                cx.notify();
-            }))
-            .child(
-                v_flex()
-                    .id("delete-message-confirm-card")
-                    .w(px(380. * scale))
-                    .max_w(relative(0.92))
-                    .rounded_lg()
-                    .bg(panel)
-                    .p(px(22. * scale))
-                    .gap_3()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(div().text_sm().text_color(muted).child(description))
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Button::new("delete-message-cancel")
-                                    .label(i18n::t("Cancel"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_delete_message = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            // Una seleccion multiple ofrece las dos formas de
-                            // borrar: solo en este dispositivo o para todos,
-                            // cuando los mensajes son del usuario.
-                            .when(offer_for_everyone, |row| {
-                                let message_ids = target.message_ids.clone();
-                                row.child(
-                                    Button::new("delete-message-confirm-me")
-                                        .label(i18n::t("Delete for me"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+        crate::motion::enter(
+            "delete-message-confirm-in",
+            div()
+                .id("delete-message-confirm-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x000000a6))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.confirm_delete_message = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(
+                    v_flex()
+                        .id("delete-message-confirm-card")
+                        .w(px(380. * scale))
+                        .max_w(relative(0.92))
+                        .rounded_lg()
+                        .bg(panel)
+                        .p(px(22. * scale))
+                        .gap_3()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(div().text_sm().text_color(muted).child(description))
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    Button::new("delete-message-cancel")
+                                        .label(i18n::t("Cancel"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
                                             this.confirm_delete_message = None;
-                                            this.delete_messages(message_ids.clone(), false);
-                                            this.image_viewer = None;
                                             cx.notify();
                                         })),
                                 )
-                            })
-                            .child(
-                                Button::new("delete-message-confirm-button")
-                                    .danger()
-                                    .label(confirm_label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let message_ids = target.message_ids.clone();
-                                        let for_everyone =
-                                            target.delete_for_everyone || offer_for_everyone;
-                                        this.confirm_delete_message = None;
-                                        this.delete_messages(message_ids, for_everyone);
-                                        this.image_viewer = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .into_any_element()
+                                // Una seleccion multiple ofrece las dos formas de
+                                // borrar: solo en este dispositivo o para todos,
+                                // cuando los mensajes son del usuario.
+                                .when(offer_for_everyone, |row| {
+                                    let message_ids = target.message_ids.clone();
+                                    row.child(
+                                        Button::new("delete-message-confirm-me")
+                                            .label(i18n::t("Delete for me"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.confirm_delete_message = None;
+                                                this.delete_messages(message_ids.clone(), false);
+                                                this.image_viewer = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("delete-message-confirm-button")
+                                        .danger()
+                                        .label(confirm_label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let message_ids = target.message_ids.clone();
+                                            let for_everyone =
+                                                target.delete_for_everyone || offer_for_everyone;
+                                            this.confirm_delete_message = None;
+                                            this.delete_messages(message_ids, for_everyone);
+                                            this.image_viewer = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                ),
+            0.0,
+            crate::motion::QUICK_MS,
+        )
+        .into_any_element()
     }
 
     fn render_confirm_delete_status(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -3180,6 +3185,12 @@ impl Whatfast {
                         ),
                     ),
             )
+            .with_animation(
+                "logout-confirm-in",
+                Animation::new(std::time::Duration::from_millis(crate::motion::QUICK_MS))
+                    .with_easing(crate::motion::ease_out),
+                |element, progress| element.opacity(progress),
+            )
             .into_any_element()
     }
 
@@ -3265,76 +3276,78 @@ impl Whatfast {
         let panel = cx.theme().popover;
         let enabling = dialog.mode == PinDialogMode::Enable;
         let error = dialog.error.clone();
-        div()
-            .id("pin-dialog-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(rgba(0x000000a6))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.close_pin_dialog(cx);
-            }))
-            .child(
-                v_flex()
-                    .id("pin-dialog")
-                    .w(px(380. * scale))
-                    .max_w(relative(0.92))
-                    .rounded_lg()
-                    .bg(panel)
-                    .p(px(22. * scale))
-                    .gap_3()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(if enabling {
+        crate::motion::enter(
+            "pin-dialog-in",
+            div()
+                .id("pin-dialog-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x000000a6))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_pin_dialog(cx);
+                }))
+                .child(
+                    v_flex()
+                        .id("pin-dialog")
+                        .w(px(380. * scale))
+                        .max_w(relative(0.92))
+                        .rounded_lg()
+                        .bg(panel)
+                        .p(px(22. * scale))
+                        .gap_3()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(
+                            if enabling {
                                 i18n::t("Turn on the app lock")
                             } else {
                                 i18n::t("Turn off the app lock")
-                            }),
-                    )
-                    .child(div().text_sm().text_color(muted).child(if enabling {
-                        i18n::t("Ask for a PIN of 4 to 8 digits when the app starts.")
-                    } else {
-                        i18n::t("Write the PIN you already have to remove the lock.")
-                    }))
-                    .child(Input::new(&dialog.pin).w_full())
-                    .when(enabling, |column| {
-                        column.child(Input::new(&dialog.repeat).w_full())
-                    })
-                    .when_some(error, |column, error| {
-                        column.child(div().text_sm().text_color(cx.theme().danger).child(error))
-                    })
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("pin-dialog-cancel")
-                                    .label(i18n::t("Cancel"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_pin_dialog(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("pin-dialog-submit")
-                                    .primary()
-                                    .label(if enabling {
-                                        i18n::t("Turn on")
-                                    } else {
-                                        i18n::t("Turn off")
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_pin_dialog(cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .into_any_element()
+                            },
+                        ))
+                        .child(div().text_sm().text_color(muted).child(if enabling {
+                            i18n::t("Ask for a PIN of 4 to 8 digits when the app starts.")
+                        } else {
+                            i18n::t("Write the PIN you already have to remove the lock.")
+                        }))
+                        .child(Input::new(&dialog.pin).w_full())
+                        .when(enabling, |column| {
+                            column.child(Input::new(&dialog.repeat).w_full())
+                        })
+                        .when_some(error, |column, error| {
+                            column.child(div().text_sm().text_color(cx.theme().danger).child(error))
+                        })
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("pin-dialog-cancel")
+                                        .label(i18n::t("Cancel"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_pin_dialog(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("pin-dialog-submit")
+                                        .primary()
+                                        .label(if enabling {
+                                            i18n::t("Turn on")
+                                        } else {
+                                            i18n::t("Turn off")
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_pin_dialog(cx);
+                                        })),
+                                ),
+                        ),
+                ),
+            0.0,
+            crate::motion::QUICK_MS,
+        )
+        .into_any_element()
     }
 
     /// La tarjeta que explica los mensajes de visualizacion unica: el aviso
@@ -3464,152 +3477,169 @@ impl Whatfast {
             }
         }
         let has_candidates = !candidates.is_empty();
-        div()
-            .id("create-group-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(rgba(0x000000a6))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.close_create_group(cx);
-                cx.stop_propagation();
-            }))
-            .child(
-                v_flex()
-                    .id("create-group-dialog")
-                    .w(px(440. * scale))
-                    .max_w(relative(0.92))
-                    .max_h(px(560. * scale))
-                    .rounded_lg()
-                    .bg(panel)
-                    .p(px(20. * scale))
-                    .gap_3()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(i18n::t("New group")),
-                    )
-                    .child(
-                        Input::new(&state.name)
-                            .w_full()
-                            .h(px(40. * scale))
-                            .disabled(pending),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(i18n::t("Participants")),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!("{selected_count}")),
-                            ),
-                    )
-                    .child(
-                        Input::new(&state.filter)
-                            .w_full()
-                            .h(px(36. * scale))
-                            .disabled(pending),
-                    )
-                    .child(
-                        v_flex()
-                            .id("create-group-contacts")
-                            .flex_1()
-                            .min_h_0()
-                            .max_h(px(300. * scale))
-                            .overflow_y_scroll()
-                            .pb(px(8. * scale))
-                            .gap(px(2. * scale))
-                            .when(!has_candidates, |list| {
-                                list.child(
+        crate::motion::enter(
+            "create-group-in",
+            div()
+                .id("create-group-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x000000a6))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_create_group(cx);
+                    cx.stop_propagation();
+                }))
+                .child(
+                    v_flex()
+                        .id("create-group-dialog")
+                        .w(px(440. * scale))
+                        .max_w(relative(0.92))
+                        .max_h(px(560. * scale))
+                        .rounded_lg()
+                        .bg(panel)
+                        .p(px(20. * scale))
+                        .gap_3()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(i18n::t("New group")),
+                        )
+                        .child(
+                            Input::new(&state.name)
+                                .w_full()
+                                .h(px(40. * scale))
+                                .disabled(pending),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
                                     div()
-                                        .py_4()
                                         .text_sm()
-                                        .text_color(muted)
-                                        .child(i18n::t("There is no direct chat to add yet")),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(i18n::t("Participants")),
                                 )
-                            })
-                            .children(candidates.into_iter().map(
-                                |(jid, title, avatar, selected)| {
-                                    let click_jid = jid.clone();
-                                    h_flex()
-                                        .id(format!("group-contact-{jid}"))
-                                        .w_full()
-                                        .h(px(44. * scale))
-                                        .px(px(6. * scale))
-                                        .gap_3()
-                                        .items_center()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .hover(move |style| style.bg(hover))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_group_participant(click_jid.clone(), cx);
-                                        }))
-                                        .child(avatar_element(&title, &avatar, px(30. * scale), cx))
-                                        .child(div().flex_1().truncate().text_sm().child(title))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .size(px(20. * scale))
-                                                .rounded_full()
-                                                .border_1()
-                                                .border_color(if selected { accent } else { muted })
-                                                .bg(if selected { accent } else { background })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .when(selected, |dot| {
-                                                    dot.child(
-                                                        Icon::new(IconName::Check)
-                                                            .with_size(px(12. * scale))
-                                                            .text_color(gpui::white()),
-                                                    )
-                                                }),
-                                        )
-                                },
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("create-group-cancel")
-                                    .label(i18n::t("Cancel"))
-                                    .disabled(pending)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_create_group(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("create-group-submit")
-                                    .primary()
-                                    .label(if pending {
-                                        i18n::t("Creating the group…")
-                                    } else {
-                                        i18n::t("Create group")
-                                    })
-                                    .disabled(!can_create)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_create_group(cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .into_any_element()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(format!("{selected_count}")),
+                                ),
+                        )
+                        .child(
+                            Input::new(&state.filter)
+                                .w_full()
+                                .h(px(36. * scale))
+                                .disabled(pending),
+                        )
+                        .child(
+                            v_flex()
+                                .id("create-group-contacts")
+                                .flex_1()
+                                .min_h_0()
+                                .max_h(px(300. * scale))
+                                .overflow_y_scroll()
+                                .pb(px(8. * scale))
+                                .gap(px(2. * scale))
+                                .when(!has_candidates, |list| {
+                                    list.child(
+                                        div()
+                                            .py_4()
+                                            .text_sm()
+                                            .text_color(muted)
+                                            .child(i18n::t("There is no direct chat to add yet")),
+                                    )
+                                })
+                                .children(candidates.into_iter().map(
+                                    |(jid, title, avatar, selected)| {
+                                        let click_jid = jid.clone();
+                                        h_flex()
+                                            .id(format!("group-contact-{jid}"))
+                                            .w_full()
+                                            .h(px(44. * scale))
+                                            .px(px(6. * scale))
+                                            .gap_3()
+                                            .items_center()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .hover(move |style| style.bg(hover))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_group_participant(
+                                                    click_jid.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(avatar_element(
+                                                &title,
+                                                &avatar,
+                                                px(30. * scale),
+                                                cx,
+                                            ))
+                                            .child(div().flex_1().truncate().text_sm().child(title))
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .size(px(20. * scale))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(if selected {
+                                                        accent
+                                                    } else {
+                                                        muted
+                                                    })
+                                                    .bg(if selected { accent } else { background })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .when(selected, |dot| {
+                                                        dot.child(
+                                                            Icon::new(IconName::Check)
+                                                                .with_size(px(12. * scale))
+                                                                .text_color(gpui::white()),
+                                                        )
+                                                    }),
+                                            )
+                                    },
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("create-group-cancel")
+                                        .label(i18n::t("Cancel"))
+                                        .disabled(pending)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_create_group(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("create-group-submit")
+                                        .primary()
+                                        .label(if pending {
+                                            i18n::t("Creating the group…")
+                                        } else {
+                                            i18n::t("Create group")
+                                        })
+                                        .disabled(!can_create)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_create_group(cx);
+                                        })),
+                                ),
+                        ),
+                ),
+            0.0,
+            crate::motion::QUICK_MS,
+        )
+        .into_any_element()
     }
 
     fn render_search_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -12706,7 +12736,10 @@ impl Render for Whatfast {
                 )
             })
             .when_some(self.store.toast_error.clone(), |root, error| {
-                root.child(
+                // El aviso sube desde el borde: aparece cada tanto, asi que se
+                // toma los 180 ms y se siente que llego, no que salto.
+                root.child(crate::motion::enter(
+                    "toast-error-in",
                     div()
                         .id("toast-error")
                         .absolute()
@@ -12724,7 +12757,9 @@ impl Render for Whatfast {
                             cx.notify();
                         }))
                         .child(error),
-                )
+                    -8.0,
+                    crate::motion::DIALOG_MS,
+                ))
             })
             .when(self.reaction_details.is_some(), |root| {
                 root.child(self.render_reaction_details(cx))

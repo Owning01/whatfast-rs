@@ -83,6 +83,7 @@ mod media_overlays;
 mod members;
 mod message_actions;
 mod mini_player;
+mod motion;
 mod navrail;
 mod newsletters;
 mod notifications;

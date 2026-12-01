@@ -682,7 +682,14 @@ impl MessageMenu {
             );
         }
 
-        menu
+        // El menu nace del mensaje y se asienta: aparece 3 px arriba de su
+        // lugar definitivo, sin saltar de la nada.
+        crate::motion::enter(
+            "message-context-menu-in",
+            menu,
+            3.0,
+            crate::motion::QUICK_MS,
+        )
     }
 }
 
