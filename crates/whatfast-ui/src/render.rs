@@ -876,6 +876,7 @@ impl Whatfast {
                         .id("chat-filter-menu-backdrop")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .on_click(cx.listener(|_this, _, _, cx| {
                             cx.default_global::<ChatFilterMenu>().open = false;
                             // El clic no sigue hacia la fila de la lista:
@@ -1783,6 +1784,7 @@ impl Whatfast {
             .id("chat-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.close_chat_menu(cx);
                 cx.stop_propagation();
@@ -1948,6 +1950,7 @@ impl Whatfast {
             .id("chat-sound-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.close_chat_sound_menu(cx);
                 cx.stop_propagation();
@@ -2127,6 +2130,7 @@ impl Whatfast {
             .id("chat-context-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.close_chat_context_menu(cx);
                 cx.stop_propagation();
@@ -2266,6 +2270,7 @@ impl Whatfast {
             .id("participant-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.close_participant_menu(cx);
                 cx.stop_propagation();
@@ -2892,6 +2897,7 @@ impl Whatfast {
             .id("chat-list-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.chat_list_menu = false;
                 cx.stop_propagation();
@@ -2969,6 +2975,7 @@ impl Whatfast {
             .id("delete-message-confirm-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgba(0x000000a6))
             .flex()
             .items_center()
@@ -3124,6 +3131,7 @@ impl Whatfast {
             .id("logout-confirm-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgba(0x000000a6))
             .flex()
             .items_center()
@@ -3261,6 +3269,7 @@ impl Whatfast {
             .id("pin-dialog-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgba(0x000000a6))
             .flex()
             .items_center()
@@ -3338,6 +3347,7 @@ impl Whatfast {
             .id("view-once-info-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgba(0x000000a6))
             .flex()
             .items_center()
@@ -3458,6 +3468,7 @@ impl Whatfast {
             .id("create-group-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgba(0x000000a6))
             .flex()
             .items_center()
@@ -8027,6 +8038,7 @@ impl Whatfast {
         div()
             .absolute()
             .inset_0()
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
@@ -8673,6 +8685,7 @@ impl Whatfast {
             .id("viewer-info-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgba(0x000000b8))
             .flex()
             .items_center()
@@ -9126,6 +9139,7 @@ impl Whatfast {
             .id("image-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.image_context_menu = None;
                 cx.stop_propagation();
@@ -12795,6 +12809,7 @@ impl Render for Whatfast {
                         .id("message-menu-backdrop")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.message_menu = None;
                             cx.stop_propagation();

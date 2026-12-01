@@ -249,6 +249,7 @@ impl Whatfast {
             .id("dev-stats-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgba(0x00000088))
             .flex()
             .items_center()

@@ -1240,6 +1240,9 @@ pub(crate) struct Whatfast {
     pub(crate) attachment_download_attempted: HashSet<(String, String)>,
     /// Attachments that arrived while the four download slots were busy.
     pub(crate) attachment_download_queue: VecDeque<(String, String)>,
+    /// Audios que llegaron y esperan su turno. Tienen cola propia porque son
+    /// chicos y son lo primero que el usuario toca.
+    pub(crate) audio_download_queue: VecDeque<(String, String)>,
     /// The attachments whose download failed.
     pub(crate) attachment_failures: HashMap<(String, String), String>,
     /// The attachment that the user asked to open and that is not in the
@@ -1874,6 +1877,7 @@ impl Whatfast {
             pin_generations: HashMap::new(),
             attachment_download_attempted: HashSet::new(),
             attachment_download_queue: VecDeque::new(),
+            audio_download_queue: VecDeque::new(),
             attachment_failures: HashMap::new(),
             attachment_open_requested: None,
             attachment_save_requested: None,
@@ -5449,6 +5453,26 @@ impl Whatfast {
     }
 
     pub(crate) fn pump_image_download_queue(&mut self) {
+        // Los audios salen antes que las fotos y con dos lugares propios: el
+        // tope de cuatro es compartido, pero un audio no espera a que bajen
+        // cuatro imagenes de otro chat.
+        while self.rpc.pending_media_count() < 4 && self.pending_audio_downloads() < 2 {
+            let Some((chat_id, message_id)) = self.audio_download_queue.pop_front() else {
+                break;
+            };
+            let key = (chat_id.clone(), message_id.clone());
+            if self.attachment_download_attempted.contains(&key) {
+                continue;
+            }
+            let result = self.rpc.request_message_attachment(chat_id, message_id);
+            if result.is_ok() {
+                self.attachment_download_attempted.insert(key);
+            } else {
+                report_failed_request(&mut self.store, result);
+                self.audio_download_queue.push_back(key);
+                break;
+            }
+        }
         while self.rpc.pending_media_count() < 4 {
             let Some((chat_id, message_id)) = self.image_download_queue.pop_front() else {
                 break;
@@ -8774,6 +8798,7 @@ impl Whatfast {
         self.pin_generations.clear();
         self.attachment_download_attempted.clear();
         self.attachment_download_queue.clear();
+        self.audio_download_queue.clear();
         self.attachment_failures.clear();
         self.attachment_open_requested = None;
         self.attachment_save_requested = None;
@@ -10222,9 +10247,41 @@ impl Whatfast {
         }
     }
 
+    /// Whether the message is an audio: a voice note or an audio file.
+    fn message_is_audio(&self, message_id: &str) -> bool {
+        self.store.message(message_id).is_some_and(|message| {
+            matches!(
+                message.content.as_ref(),
+                Some(whatfast_protocol::message::Content::Attachment(attachment))
+                    if attachment.kind == "audio"
+            )
+        })
+    }
+
+    /// How many audio downloads are in flight.
+    fn pending_audio_downloads(&self) -> usize {
+        self.rpc
+            .pending_requests()
+            .filter(|request| match request {
+                PendingRequest::MessageAttachment { message_id, .. } => {
+                    self.message_is_audio(message_id)
+                }
+                _ => false,
+            })
+            .count()
+    }
+
     fn enqueue_message_attachment(&mut self, chat_id: String, message_id: String, front: bool) {
         let key = (chat_id.clone(), message_id.clone());
         if self.attachment_download_attempted.contains(&key) {
+            return;
+        }
+        // Un audio va a la cola de los audios y adelante: es chico y el
+        // usuario lo toca ni bien llega. El resto de los archivos espera su
+        // turno en la cola general.
+        if self.message_is_audio(&message_id) {
+            enqueue_download(&mut self.audio_download_queue, key, true);
+            self.pump_image_download_queue();
             return;
         }
         if self.rpc.pending_media_count() >= 4 {

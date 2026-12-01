@@ -178,6 +178,7 @@ impl GifTray {
 
         v_flex()
             .id("gif-tray")
+            .occlude()
             .h(px(TRAY_HEIGHT * scale))
             .w(px(TRAY_WIDTH * scale))
             .min_w(px(TRAY_WIDTH * scale))

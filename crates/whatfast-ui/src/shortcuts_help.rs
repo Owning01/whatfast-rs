@@ -67,6 +67,7 @@ impl Whatfast {
             .id("shortcuts-help-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgba(0x00000088))
             .flex()
             .items_center()
