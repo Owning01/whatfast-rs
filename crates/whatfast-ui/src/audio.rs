@@ -832,6 +832,24 @@ fn peaks(samples: &[f32], channels: usize, bars: usize) -> Vec<f32> {
 /// that moves the wave.
 impl crate::app::Whatfast {
     /// Starts, pauses or goes on with the voice note of one message.
+    /// Pide la nota que todavia no esta en el disco y la deja sonando para
+    /// cuando llegue: el toque del usuario no se pierde esperando.
+    pub(crate) fn request_voice_play(
+        &mut self,
+        chat_id: &str,
+        message_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (chat_id.to_string(), message_id.to_string());
+        // El toque tambien reintenta: una descarga que fallo antes no deja la
+        // nota muda para siempre.
+        self.attachment_download_attempted.remove(&key);
+        self.attachment_failures.remove(&key);
+        self.attachment_open_requested = Some(key);
+        self.load_message_attachment(chat_id.to_string(), message_id.to_string());
+        cx.notify();
+    }
+
     pub(crate) fn toggle_voice_note(
         &mut self,
         chat_id: &str,

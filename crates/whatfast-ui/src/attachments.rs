@@ -425,6 +425,12 @@ impl Whatfast {
                          _: &gpui::ClickEvent,
                          window: &mut gpui::Window,
                          cx: &mut Context<Whatfast>| {
+            // Sin el archivo en el disco no hay nada que tocar: el toque pide
+            // la nota y el sonido arranca solo cuando la descarga llega.
+            if play_path.is_empty() || !std::path::Path::new(&play_path).exists() {
+                this.request_voice_play(&play_chat, &play_message, cx);
+                return;
+            }
             this.toggle_voice_note(&play_chat, &play_message, &play_path, window, cx);
         };
         // Cada barra de la onda lleva al segundo que representa: el primer

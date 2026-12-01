@@ -3556,6 +3556,9 @@ impl Whatfast {
                         self.store.upsert_message(message);
                     }
                     self.scroll_to_bottom_generation = Some(generation);
+                    // La conversacion que se acaba de abrir deja sus audios
+                    // pedidos: el primero que el usuario toque ya esta.
+                    self.queue_chat_audios(&chat_id, AUDIO_PREFETCH_PER_CHAT);
                 }
             }
             (PendingRequest::SendText { .. }, rpc_response::Result::SendText(sent)) => {
@@ -10247,6 +10250,31 @@ impl Whatfast {
         }
     }
 
+    /// Los audios del chat que todavia no estan en el disco, del mas nuevo al
+    /// mas viejo y con un tope: se piden apenas se abre la conversacion, asi
+    /// tocar una nota la hace sonar en el acto en vez de esperar la descarga.
+    pub(crate) fn queue_chat_audios(&mut self, chat_id: &str, limit: usize) {
+        let pending: Vec<(String, String)> = self
+            .store
+            .messages
+            .iter()
+            .rev()
+            .filter(|message| message.chat_id == chat_id)
+            .filter_map(|message| match message.content.as_ref() {
+                Some(whatfast_protocol::message::Content::Attachment(attachment))
+                    if crate::attachments::audio_needs_download(&self.store, attachment) =>
+                {
+                    Some((message.chat_id.clone(), message.id.clone()))
+                }
+                _ => None,
+            })
+            .take(limit)
+            .collect();
+        for (chat_id, message_id) in pending {
+            self.enqueue_message_attachment(chat_id, message_id, false);
+        }
+    }
+
     /// Whether the message is an audio: a voice note or an audio file.
     fn message_is_audio(&self, message_id: &str) -> bool {
         self.store.message(message_id).is_some_and(|message| {
@@ -12768,6 +12796,12 @@ impl Whatfast {
         cx.notify();
     }
 }
+
+/// Cuantos audios de un chat se piden apenas se abre la conversacion.
+///
+/// Una nota de voz pesa decenas de kilobytes y el usuario toca la primera que
+/// ve: se adelantan las mas nuevas y el resto espera a que se dibuje el hilo.
+const AUDIO_PREFETCH_PER_CHAT: usize = 25;
 
 /// The media a message that just arrived asks to download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
