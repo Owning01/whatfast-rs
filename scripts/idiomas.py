@@ -111,6 +111,7 @@ NO_ES_TEXTO = {
     # La descripcion del esquema en el registro de Windows: la muestra el
     # sistema en sus propios dialogos, no la ventana de la aplicacion.
     "URL:WhatsApp protocol",
+    "Los mensajes de WhatsApp en una ventana nativa.",
     # Las teclas de los atajos: se escriben igual en los tres idiomas.
     "F6 / Shift+F6",
     "Tab / Shift+Tab",
