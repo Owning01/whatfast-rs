@@ -18,6 +18,8 @@ const INSTRUCTIONS: &str = "\
 Whatfast connects you to the WhatsApp account of the user, through the desktop app.
 
 Read before you write: chats_list gives you the chat_id of every conversation, messages_read gives you what was said.
+Every message says who wrote it: direction \"in\" is the other person and \"out\" is this device, and author carries the name, the phone and the jid.
+bot_guide has the shape of a message and the loop of a bot; call it once before writing one.
 messages_search looks only at the cache of this device. messages_wait blocks until a new message arrives: use it instead of polling.
 message_send sends one text message to one chat, as the linked device. Keep it short, in the language of the chat, and never broadcast.
 In a chat the user did not enable for sending, message_send leaves the text as a draft instead: draft_propose does the same on purpose,

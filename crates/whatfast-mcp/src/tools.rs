@@ -38,7 +38,7 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "chats_list",
             "title": "List chats",
-            "description": "The conversations of this WhatsApp profile, newest first, with their title, unread count and the preview of the last message. Use it to find the chat_id that every other tool needs.",
+            "description": "The conversations of this WhatsApp profile, newest first, with their title, kind (direct or group), unread count, mute, block and the preview of the last message. Use it to find the chat_id that every other tool needs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -49,9 +49,15 @@ pub fn definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "bot_guide",
+            "title": "How to build a bot",
+            "description": "What every tool answers, how a message says who wrote it (direction \"in\"/\"out\", author, content) and the loop a bot follows with messages_wait and message_send. Call it once before writing a bot.",
+            "inputSchema": {"type": "object", "properties": {}}
+        }),
+        json!({
             "name": "messages_read",
             "title": "Read messages",
-            "description": "The messages of one chat, oldest to newest. Without a cursor it returns the newest page.",
+            "description": "The messages of one chat, oldest to newest. Without a cursor it returns the newest page. Every message says who wrote it: direction \"in\" (the other person) or \"out\" (this linked device), author {name, phone, id, me}, the detail of its content (media, location, contacts, poll, buttons) and, when it quotes one, the author and the text of that message.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -102,7 +108,7 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "messages_wait",
             "title": "Wait for a message",
-            "description": "Blocks until a new message arrives, in one chat or in any chat, or until the timeout. Poll a chat with this instead of calling messages_read in a loop.",
+            "description": "Blocks until a new message arrives, in one chat or in any chat, or until the timeout. Poll a chat with this instead of calling messages_read in a loop. The answer carries the cursor to pass as after_timestamp_ms and after_message_id on the next call. Answer only the messages with direction \"in\".",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -256,6 +262,7 @@ pub fn call(client: &mut Client, name: &str, arguments: &Value) -> Result<Value,
     let started = Instant::now();
     let result = match name {
         "chats_list" => chats_list(client, arguments),
+        "bot_guide" => Ok(bot_guide()),
         "messages_read" => messages_read(client, arguments),
         "messages_search" => messages_search(client, arguments),
         "chat_info" => chat_info(client, arguments),
@@ -281,6 +288,46 @@ pub fn call(client: &mut Client, name: &str, arguments: &Value) -> Result<Value,
         ),
     }
     result
+}
+
+/// La guia que un agente lee antes de escribir un bot.
+///
+/// Un modelo no adivina la forma de un mensaje ni el orden de las llamadas:
+/// esto lo dice en un solo lugar, sin obligarlo a deducirlo de los esquemas.
+fn bot_guide() -> Value {
+    json!({
+        "message": {
+            "direction": "\"in\" when the other person wrote it, \"out\" when this linked device did. A bot answers the \"in\" ones.",
+            "author": {
+                "name": "\"me\" for the linked device, else the saved name or the phone",
+                "phone": "the digits without the plus; empty when the person is only known by a lid",
+                "id": "the WhatsApp jid that wrote it",
+                "me": "true when this device is the author"
+            },
+            "text": "one readable line for any kind of message",
+            "kind": "text, image, attachment, contacts, location, poll, interactive or other",
+            "content": "the detail of that kind: mime and file name and path of the media, the caption, coordinates of a place, the options of a poll with their votes, the buttons of a business bot",
+            "reply_to": "the id of the message it quotes, with reply_to_author and reply_to_text when that message is in the same answer",
+            "reactions": "one entry per emoji with its author",
+            "at_ms": "unix milliseconds; at is the same instant in ISO 8601",
+            "status": "pending, sent, delivered, read or failed, for the \"out\" ones"
+        },
+        "loop": [
+            "chats_list to find the chat_id, or keep the one the user gave.",
+            "messages_wait with that chat_id: it blocks until a message arrives and returns the cursor for the next call.",
+            "Read the messages with direction \"in\"; ignore the \"out\" ones.",
+            "messages_read when the bot needs the history or the text of a quoted message.",
+            "attachment_get when the bot has to read the file of a message.",
+            "message_send with a fresh client_message_id (a UUID) per reply: the same id is never sent twice, so a retry is safe.",
+            "draft_propose instead of message_send when the reply needs the user's approval."
+        ],
+        "rules": [
+            "One chat per call: the tools never broadcast.",
+            "Keep the reply short and in the language of the chat.",
+            "Do not send links, files or money requests without asking first.",
+            "Mark read is implicit: messages_wait does not change the chat."
+        ]
+    })
 }
 
 fn chats_list(client: &mut Client, arguments: &Value) -> Result<Value, String> {
@@ -328,9 +375,34 @@ fn messages_read(client: &mut Client, arguments: &Value) -> Result<Value, String
     };
     Ok(json!({
         "chat_id": chat_id,
-        "messages": page.messages.iter().map(message_json).collect::<Vec<_>>(),
+        "messages": with_quotes(&page.messages),
         "has_more": page.has_more,
     }))
+}
+
+/// Los mensajes de una pagina, con el texto del que citan cuando esta en la
+/// misma pagina.
+///
+/// Un bot que contesta "si, dale" necesita saber a que dijo que si.
+fn with_quotes(messages: &[Message]) -> Vec<Value> {
+    let quoted: std::collections::HashMap<&str, (String, String)> = messages
+        .iter()
+        .map(|message| {
+            let (body, _) = body_of(message);
+            (message.id.as_str(), (author_name(message), clip(&body).0))
+        })
+        .collect();
+    messages
+        .iter()
+        .map(|message| {
+            let mut value = message_json(message);
+            if let Some((author, text)) = quoted.get(message.reply_to_message_id.as_str()) {
+                value["reply_to_author"] = json!(author);
+                value["reply_to_text"] = json!(text);
+            }
+            value
+        })
+        .collect()
 }
 
 fn messages_search(client: &mut Client, arguments: &Value) -> Result<Value, String> {
@@ -461,7 +533,7 @@ fn messages_wait(client: &mut Client, arguments: &Value) -> Result<Value, String
             cursor_id = last.id.clone();
             return Ok(json!({
                 "waited_ms": started.elapsed().as_millis(),
-                "messages": fresh.iter().map(message_json).collect::<Vec<_>>(),
+                "messages": with_quotes(&fresh),
                 "cursor": {"at_ms": cursor_at, "message_id": cursor_id},
             }));
         }
@@ -871,16 +943,23 @@ fn chat_json(chat: &Chat) -> Value {
             ChatKind::Group => "group",
             _ => "other",
         },
+        "is_group": chat.kind() == ChatKind::Group,
+        "is_direct": chat.kind() == ChatKind::Direct,
         "unread": chat.unread_count,
         "muted": chat.muted,
+        "mute_until_ms": chat.mute_until_ms,
         "pinned": chat.pinned,
         "archived": chat.archived,
+        "blocked": chat.blocked,
         "last_message": chat.last_message_preview,
         "last_message_at_ms": chat.last_message_timestamp_ms,
         "last_message_at": time::iso(chat.last_message_timestamp_ms),
         "last_from_me": chat.last_message_from_me,
         "phone": chat.phone_number,
+        "contact_name": chat.contact_name,
+        "push_name": chat.push_name,
         "business": chat.business_name,
+        "transport_jid": chat.transport_jid,
     })
 }
 
@@ -890,16 +969,39 @@ fn message_json(message: &Message) -> Value {
     let mut value = json!({
         "id": message.id,
         "chat_id": message.chat_id,
+        // "in" lo escribio la otra persona y "out" el dispositivo vinculado:
+        // es la primera cosa que un bot tiene que mirar antes de contestar.
+        "direction": if message.from_me { "out" } else { "in" },
+        "from_me": message.from_me,
+        "author": author_json(message),
         "at_ms": message.timestamp_ms,
         "at": time::iso(message.timestamp_ms),
-        "from_me": message.from_me,
-        "sender": message.sender_name,
+        "sender": author_name(message),
         "kind": kind,
         "text": body,
         "status": status_name(message.status()),
     });
+    if let Some(content) = message.content.as_ref() {
+        value["content"] = content_json(content);
+    }
+    let reactions = reactions_json(message);
+    if !reactions.is_empty() {
+        value["reactions"] = Value::Array(reactions);
+    }
     if !message.reply_to_message_id.is_empty() {
         value["reply_to"] = json!(message.reply_to_message_id);
+        if !message.reply_to_chat_id.is_empty() && message.reply_to_chat_id != message.chat_id {
+            value["reply_to_chat_id"] = json!(message.reply_to_chat_id);
+        }
+    }
+    if message.forwarding_score > 0 {
+        value["forwarded"] = json!(message.forwarding_score);
+    }
+    if !message.mention_texts.is_empty() {
+        value["mentions"] = json!(message.mention_texts);
+    }
+    if message.expires_at_ms > 0 {
+        value["expires_at_ms"] = json!(message.expires_at_ms);
     }
     if message.edited {
         value["edited"] = json!(true);
@@ -911,6 +1013,214 @@ fn message_json(message: &Message) -> Value {
         value["clipped"] = json!(true);
     }
     value
+}
+
+/// El nombre con el que se lee al autor de un mensaje.
+///
+/// El dispositivo vinculado es "me"; una persona sin nombre guardado se lee
+/// con su numero, y un participante de grupo sin numero (un lid) queda con su
+/// identificador.
+fn author_name(message: &Message) -> String {
+    if message.from_me {
+        return "me".to_owned();
+    }
+    if !message.sender_name.is_empty() {
+        return message.sender_name.clone();
+    }
+    let phone = author_phone(message);
+    if !phone.is_empty() {
+        return format!("+{phone}");
+    }
+    message.sender_id.clone()
+}
+
+/// El telefono del autor, cuando el identificador lo dice.
+fn author_phone(message: &Message) -> String {
+    if !message.sender_phone_number.is_empty() {
+        return message.sender_phone_number.clone();
+    }
+    phone_of_jid(&message.sender_id)
+}
+
+/// Los digitos de un jid de WhatsApp; vacio para un lid, un grupo o un canal.
+fn phone_of_jid(jid: &str) -> String {
+    let Some((user, server)) = jid.split_once('@') else {
+        return String::new();
+    };
+    if server != "s.whatsapp.net" && server != "c.us" {
+        return String::new();
+    }
+    user.split(':')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect()
+}
+
+/// El autor de un mensaje, con lo que se sabe de el.
+fn author_json(message: &Message) -> Value {
+    json!({
+        "name": author_name(message),
+        "phone": author_phone(message),
+        "id": message.sender_id,
+        "me": message.from_me,
+    })
+}
+
+/// Las reacciones de un mensaje, con quien reacciono.
+fn reactions_json(message: &Message) -> Vec<Value> {
+    message
+        .reactions
+        .iter()
+        .map(|reaction| {
+            let phone = if reaction.sender_phone_number.is_empty() {
+                phone_of_jid(&reaction.sender_id)
+            } else {
+                reaction.sender_phone_number.clone()
+            };
+            let name = if reaction.from_me {
+                "me".to_owned()
+            } else if !reaction.sender_name.is_empty() {
+                reaction.sender_name.clone()
+            } else if !phone.is_empty() {
+                format!("+{phone}")
+            } else {
+                reaction.sender_id.clone()
+            };
+            json!({
+                "emoji": reaction.emoji,
+                "from_me": reaction.from_me,
+                "author": name,
+                "at_ms": reaction.timestamp_ms,
+            })
+        })
+        .collect()
+}
+
+/// Lo que el mensaje lleva dentro, con el detalle de su tipo.
+///
+/// Un bot necesita el nombre del archivo, el tamano, la duracion o las
+/// opciones de una encuesta para decidir que hacer: el texto de la burbuja
+/// solo lo resume.
+fn content_json(content: &message::Content) -> Value {
+    match content {
+        message::Content::Text(text) => {
+            let mut value = json!({"type": "text"});
+            if let Some(preview) = text.link_preview.as_ref() {
+                value["link_preview"] = json!({
+                    "url": preview.url,
+                    "title": preview.title,
+                    "description": preview.description,
+                });
+            }
+            value
+        }
+        message::Content::Image(image) => json!({
+            "type": "image",
+            "mime_type": image.mime_type,
+            "caption": image.caption,
+            "path": image.local_path,
+            "width": image.width,
+            "height": image.height,
+            "size_bytes": image.file_size,
+            "sticker": image.sticker,
+            "animated": image.animated,
+            "downloadable": image.downloadable,
+        }),
+        message::Content::Attachment(file) => json!({
+            "type": "attachment",
+            "kind": file.kind,
+            "file_name": file.file_name,
+            "mime_type": file.mime_type,
+            "caption": file.caption,
+            "path": file.local_path,
+            "size_bytes": file.file_size,
+            "duration_seconds": file.duration_seconds,
+            "voice_note": file.voice_note,
+            "animated": file.animated,
+            "width": file.width,
+            "height": file.height,
+            "downloadable": file.downloadable,
+        }),
+        message::Content::Contacts(contacts) => json!({
+            "type": "contacts",
+            "contacts": contacts.contacts.iter().map(|contact| {
+                json!({
+                    "name": contact.display_name,
+                    "phone": vcard_phone(&contact.vcard),
+                })
+            }).collect::<Vec<_>>(),
+        }),
+        message::Content::Location(place) => json!({
+            "type": "location",
+            "latitude": place.latitude,
+            "longitude": place.longitude,
+            "name": place.name,
+            "address": place.address,
+            "url": place.url,
+            "live": place.live,
+        }),
+        message::Content::Poll(poll) => json!({
+            "type": "poll",
+            "question": poll.question,
+            "selectable_options": poll.selectable_options_count,
+            "total_voters": poll.total_voters,
+            "options": poll.options.iter().map(|option| {
+                json!({
+                    "text": option.name,
+                    "votes": option.vote_count,
+                    "mine": option.selected_by_me,
+                    "voters": option.voters.iter().map(|voter| {
+                        if voter.from_me { "me".to_owned() }
+                        else if !voter.display_name.is_empty() { voter.display_name.clone() }
+                        else { phone_of_jid(&voter.user_id) }
+                    }).collect::<Vec<_>>(),
+                })
+            }).collect::<Vec<_>>(),
+        }),
+        message::Content::Interactive(interactive) => json!({
+            "type": "interactive",
+            "title": interactive.title,
+            "text": interactive.text,
+            "footer": interactive.footer,
+            "button_text": interactive.button_text,
+            "options": interactive.options.iter().map(|option| {
+                json!({
+                    "label": option.label,
+                    "description": option.description,
+                    "section": option.section,
+                    "kind": option.kind,
+                })
+            }).collect::<Vec<_>>(),
+        }),
+        message::Content::Unsupported(other) => json!({
+            "type": "other",
+            "label": other.type_name,
+            "fallback_text": other.fallback_text,
+        }),
+    }
+}
+
+/// El telefono que aparece en la ficha de un contacto.
+fn vcard_phone(vcard: &str) -> String {
+    for line in vcard.lines() {
+        let line = line.trim();
+        if !line.to_ascii_uppercase().starts_with("TEL") {
+            continue;
+        }
+        let Some((_, number)) = line.split_once(':') else {
+            continue;
+        };
+        let digits: String = number
+            .chars()
+            .filter(|character| character.is_ascii_digit() || *character == '+')
+            .collect();
+        if !digits.is_empty() {
+            return digits;
+        }
+    }
+    String::new()
 }
 
 /// The text an agent reads for one message, and what kind of message it is.
