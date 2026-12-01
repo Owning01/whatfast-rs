@@ -4350,15 +4350,30 @@ impl Whatfast {
         // arriba y siguen al campo cuando se agranda con un mensaje largo.
         let mut composer_overlays: Vec<gpui::AnyElement> = Vec::new();
         if self.emoji_target.is_some() {
+            // El panel se abre con un golpe desde el campo: se siente que sale
+            // del boton y no que aparece encima de la conversacion.
             composer_overlays.push(
-                self.render_emoji_picker(window.viewport_size().height, cx)
-                    .into_any_element(),
+                crate::motion::enter(
+                    "emoji-picker-in",
+                    self.render_emoji_picker(window.viewport_size().height, cx),
+                    -6.0,
+                    crate::motion::QUICK_MS,
+                )
+                .into_any_element(),
             );
         }
         if self.sticker_tray_open {
             // The tray of the stickers opens over the composer, the same way
             // the panel of the emojis does.
-            composer_overlays.push(self.sticker_tray.render(self, cx).into_any_element());
+            composer_overlays.push(
+                crate::motion::enter(
+                    "sticker-tray-in",
+                    self.sticker_tray.render(self, cx),
+                    -6.0,
+                    crate::motion::QUICK_MS,
+                )
+                .into_any_element(),
+            );
         }
         if self.gif_tray_open {
             composer_overlays.push(self.gif_tray.render(self, window, cx).into_any_element());
@@ -13502,6 +13517,7 @@ fn builtin_label(builtin: BuiltinSound) -> &'static str {
         BuiltinSound::Wood => "Wood",
         BuiltinSound::Pulse => "Pulse",
         BuiltinSound::Sparkle => "Sparkle",
+        BuiltinSound::Trash => "Trash",
     }
 }
 

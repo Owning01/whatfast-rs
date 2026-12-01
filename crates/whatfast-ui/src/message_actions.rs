@@ -2079,7 +2079,13 @@ impl AttachmentBar {
                         .child(i18n::t(label)),
                 );
             }
-            anchor = anchor.child(menu);
+            // El menu de adjuntar sale del clip, con un golpe corto.
+            anchor = anchor.child(crate::motion::enter(
+                "attachment-menu-in",
+                menu,
+                -4.0,
+                crate::motion::QUICK_MS,
+            ));
         }
 
         bar.child(anchor)

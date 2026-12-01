@@ -4381,6 +4381,15 @@ impl Whatfast {
         self.sounds.play(&choice);
     }
 
+    /// El golpe del tacho cuando un mensaje se elimina: el oido confirma lo
+    /// que la lista acaba de hacer. Respeta el interruptor general.
+    fn play_deleted_sound(&self) {
+        if !self.settings.sounds_enabled {
+            return;
+        }
+        self.sounds.play(&SoundChoice::Builtin(BuiltinSound::Trash));
+    }
+
     /// Whether the app plays sounds.
     pub(crate) fn set_sounds_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.settings.sounds_enabled == enabled {
@@ -11618,6 +11627,7 @@ impl Whatfast {
         let Some(previous) = self.store.revoke_message(&chat_id, &message_id) else {
             return;
         };
+        self.play_deleted_sound();
         self.pending_message_deletes
             .insert((chat_id.clone(), message_id.clone()), previous);
         report_failed_request(

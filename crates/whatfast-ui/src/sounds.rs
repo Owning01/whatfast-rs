@@ -73,6 +73,8 @@ pub(crate) enum Builtin {
     Pulse,
     /// Three bright notes that sparkle.
     Sparkle,
+    /// El golpe seco del tacho: un mensaje que se va.
+    Trash,
 }
 
 impl Builtin {
@@ -103,6 +105,7 @@ impl Builtin {
             Self::Wood => "wood",
             Self::Pulse => "pulse",
             Self::Sparkle => "sparkle",
+            Self::Trash => "trash",
         }
     }
 
@@ -160,6 +163,14 @@ impl Builtin {
                 notes.extend(tone(1318.5, 1318.5, 0.05, 2.0, 0.16));
                 notes.extend(tone(1568.0, 1568.0, 0.07, 2.0, 0.16));
                 notes
+            }
+            Self::Trash => {
+                // El golpe del tacho: un cuerpo grave que cae y un resto
+                // metalico arriba. Suena a que algo se fue, no a un aviso.
+                let mut knock = tone(260.0, 90.0, 0.16, 3.6, 0.30);
+                mix(&mut knock, &tone(1480.0, 620.0, 0.05, 6.0, 0.10));
+                mix(&mut knock, &tone(130.0, 60.0, 0.10, 3.0, 0.14));
+                knock
             }
         }
     }
