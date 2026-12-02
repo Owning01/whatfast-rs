@@ -10,14 +10,16 @@ use std::rc::Rc;
 use whatfast_i18n as i18n;
 
 use gpui::{
-    App, FontWeight, ObjectFit, ParentElement as _, Pixels, Styled as _, StyledImage as _, canvas,
-    div, img, point, px, rgb, size,
+    App, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
+    ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    Window, canvas, div, img, point, px, rgb, size,
 };
 use gpui_component::{ActiveTheme as _, Colorize as _, Icon, IconName, Sizable as _};
 use qrcode::{Color, QrCode};
 
 use whatfast_model::model::message_text;
 
+use crate::app::Whatfast;
 use crate::local_time::local_offset_minutes;
 use whatfast_protocol::{ConnectionState, ImageContent, Message, MessageStatus};
 
@@ -337,6 +339,47 @@ pub(crate) fn avatar_element_of(
                     .text_color(cx.theme().muted_foreground),
             ),
     }
+}
+
+/// Le pone a una foto de perfil el gesto de WhatsApp: el toque abre lo que
+/// corresponda y mantenerla apretada la amplia.
+///
+/// La duracion se mide entre el boton y el clic (`AVATAR_HOLD`), asi que no
+/// hace falta un temporizador ni estado que sobreviva al gesto. Una foto sin
+/// archivo (las iniciales) no se amplia: el gesto cae en el toque.
+pub(crate) fn avatar_gesture<F>(
+    inner: impl IntoElement,
+    key: String,
+    path: String,
+    name: String,
+    on_short: F,
+    cx: &mut Context<Whatfast>,
+) -> gpui::Stateful<gpui::Div>
+where
+    F: Fn(&mut Whatfast, &mut Window, &mut Context<Whatfast>) + 'static,
+{
+    let press_key = key.clone();
+    let id_key = key.clone();
+    div()
+        .id(gpui::ElementId::Name(id_key.into()))
+        .flex_shrink_0()
+        .relative()
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |app, _, _, _| app.start_avatar_press(press_key.clone())),
+        )
+        .on_click(cx.listener(move |app, _, window, cx| {
+            let held = app.take_avatar_hold(&key);
+            if held && !path.is_empty() {
+                app.open_avatar_viewer(path.clone(), name.clone());
+            } else {
+                on_short(app, window, cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }))
+        .child(inner)
 }
 
 /// Civil-date conversion (Howard Hinnant's algorithm). Renders a date like

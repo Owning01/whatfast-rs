@@ -1435,6 +1435,9 @@ impl Whatfast {
                 // La foto lleva el circulo verde cuando la persona subio un
                 // estado que todavia no se abrio, y ese circulo se clickea
                 // para verlo: el clic no abre la conversacion.
+                let has_status =
+                    crate::statuses::group_of_chat(self.store.statuses(), &chat).is_some();
+                let status_gesture = has_status && !selecting;
                 let (unseen_status, segments) = if let Some(group) =
                     crate::statuses::group_of_chat(self.store.statuses(), &chat)
                 {
@@ -1467,16 +1470,20 @@ impl Whatfast {
                     )
                 };
                 let avatar = avatar.id(ElementId::named_usize("chat-avatar", index));
-                let avatar = if unseen_status && !selecting {
+                // La foto abre el estado aunque ya se haya visto: el toque
+                // corto lo muestra y el largo la amplia.
+                let avatar = if status_gesture {
                     let chat_of_the_status = chat.clone();
-                    avatar
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if crate::statuses::open_status_of(this, &chat_of_the_status, cx) {
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        }))
+                    crate::helpers::avatar_gesture(
+                        avatar,
+                        format!("chat-avatar:{}", chat.id),
+                        chat.avatar_path.clone(),
+                        chat.title.clone(),
+                        move |this, _, cx| {
+                            crate::statuses::open_status_of(this, &chat_of_the_status, cx);
+                        },
+                        cx,
+                    )
                 } else {
                     avatar
                 };
@@ -4456,6 +4463,23 @@ impl Whatfast {
         };
         let header_avatar =
             avatar_element(&chat.title, &chat.avatar_path, px(41. * self.ui_scale), cx);
+        // La foto de la cabecera abre el estado de la persona, o su ficha
+        // cuando no subio ninguno; mantenerla apretada la amplia.
+        let header_avatar = {
+            let chat_of_the_status = chat.clone();
+            crate::helpers::avatar_gesture(
+                header_avatar,
+                format!("chat-header-avatar:{}", chat.id),
+                chat.avatar_path.clone(),
+                chat.title.clone(),
+                move |this, _, cx| {
+                    if !crate::statuses::open_status_of(this, &chat_of_the_status, cx) {
+                        this.open_chat_info(chat_of_the_status.id.clone());
+                    }
+                },
+                cx,
+            )
+        };
         // Las capas que flotan sobre la lista, pegadas al borde de arriba del
         // campo: el panel de los emojis y el de los stickers, el de las
         // menciones, la linea de quien escribe y la barra de la respuesta.
@@ -7668,6 +7692,22 @@ impl Whatfast {
                 .unwrap_or_default()
         };
         let identity_avatar = avatar_element(&title, &avatar_path, px(140. * scale), cx);
+        // La foto grande de la ficha tambien abre el estado de la persona.
+        let identity_avatar = {
+            let chat_of_the_status = chat.clone();
+            crate::helpers::avatar_gesture(
+                identity_avatar,
+                format!("chat-info-avatar:{chat_id}"),
+                avatar_path.clone(),
+                title.clone(),
+                move |this, _, cx| {
+                    if let Some(chat) = chat_of_the_status.as_ref() {
+                        crate::statuses::open_status_of(this, chat, cx);
+                    }
+                },
+                cx,
+            )
+        };
 
         let mut body = v_flex()
             .id("chat-info-body")
@@ -8477,6 +8517,56 @@ impl Whatfast {
                 -18.0,
                 crate::motion::DIALOG_MS,
             ))
+    }
+
+    /// La foto de perfil de una persona, abierta en grande sobre la ventana.
+    ///
+    /// Se cierra con un clic en cualquier parte o con escape: es una mirada
+    /// rapida a la foto, no un visor con acciones.
+    fn render_avatar_viewer(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let Some(viewer) = self.avatar_viewer.as_ref() else {
+            return div().id("avatar-viewer-empty");
+        };
+        let viewport = window.viewport_size();
+        let side = f32::from(viewport.width).min(f32::from(viewport.height)) * 0.72;
+        let name = viewer.name.trim().to_string();
+        div()
+            .id("avatar-viewer")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x000000f2))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.avatar_viewer = None;
+                cx.notify();
+            }))
+            .child(
+                img(PathBuf::from(viewer.path.clone()))
+                    .max_w(px(side))
+                    .max_h(px(side))
+                    .rounded_lg()
+                    .object_fit(ObjectFit::Contain)
+                    .shadow_lg(),
+            )
+            .when(!name.is_empty(), |column| {
+                column.child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgba(0xffffffff))
+                        .child(name),
+                )
+            })
     }
 
     /// La foto a pantalla completa, como la abre WhatsApp: el encabezado con
@@ -13241,6 +13331,14 @@ impl Render for Whatfast {
             })
             .when(self.create_group.is_some(), |root| {
                 root.child(self.render_create_group(window, cx))
+            })
+            .when(self.avatar_viewer.is_some(), |root| {
+                root.child(crate::motion::enter(
+                    "avatar-viewer-in",
+                    self.render_avatar_viewer(window, cx),
+                    0.0,
+                    crate::motion::DIALOG_MS,
+                ))
             })
             .when(self.status_strip.viewer().is_some(), |root| {
                 if let Some(viewer) =

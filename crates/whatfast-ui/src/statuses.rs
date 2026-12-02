@@ -1590,7 +1590,7 @@ impl StatusStrip {
         // The photo sits inside the ring: the border and the gap take their
         // part of the circle, the way the reference draws it.
         let inner = (RING_SIZE - 2. * RING_BORDER - 2. * PHOTO_GAP) * scale;
-        div()
+        let ring = div()
             .id(ElementId::named_usize("status-ring", index))
             .flex_shrink_0()
             .relative()
@@ -1612,10 +1612,20 @@ impl StatusStrip {
                 .absolute()
                 .inset(px(-RING_CLIP_PADDING)),
             )
-            .child(avatar_element(&label, avatar_path, px(inner), cx))
-            .on_click(cx.listener(move |app, _, _, cx| {
+            .child(avatar_element(&label, avatar_path, px(inner), cx));
+        // El toque abre el estado del autor; mantenerlo apretado amplia su
+        // foto, como en la lista de chats.
+        let ring_key = format!("status-ring:{sender}");
+        crate::helpers::avatar_gesture(
+            ring,
+            ring_key,
+            avatar_path.to_string(),
+            label,
+            move |app, _, cx| {
                 open_viewer(app, &state, index, &sender, None, cx);
-            }))
+            },
+            cx,
+        )
     }
 
     /// The form that publishes a text status.

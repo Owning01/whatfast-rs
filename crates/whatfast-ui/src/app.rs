@@ -157,6 +157,10 @@ pub(crate) const EMOJI_COLUMNS: usize = 9;
 /// marker that stops the asking is released by this timer instead.
 pub(crate) const AVATAR_REFRESH: Duration = Duration::from_secs(15 * 60);
 
+/// Cuanto tiene que durar la pulsacion sobre una foto de perfil para que se
+/// amplie en vez de abrir el estado.
+pub(crate) const AVATAR_HOLD: Duration = Duration::from_millis(450);
+
 /// How long a read confirmation waits after a failure before trying again.
 /// The receipt is what marks the chat read on the phone: losing it because
 /// the link was still coming up left the messages unread there until the
@@ -387,6 +391,14 @@ impl ImageViewer {
     pub(crate) fn has_next(&self) -> bool {
         self.index + 1 < self.gallery.len()
     }
+}
+
+/// La foto de perfil que el usuario amplio: el archivo y el nombre de quien
+/// la subio.
+#[derive(Clone, Debug)]
+pub(crate) struct AvatarViewer {
+    pub(crate) path: String,
+    pub(crate) name: String,
 }
 
 /// Una foto que se pidio guardar antes de que su archivo estuviera en disco.
@@ -1132,6 +1144,11 @@ pub(crate) struct Whatfast {
     /// La posicion de la lista de publicaciones del canal abierto.
     pub(crate) newsletter_posts_scroll: ScrollHandle,
     pub(crate) image_viewer: Option<ImageViewer>,
+    /// La foto de perfil ampliada, cuando el usuario la mantuvo apretada.
+    pub(crate) avatar_viewer: Option<AvatarViewer>,
+    /// La foto que se esta apretando y desde cuando: el toque abre el estado
+    /// y mantenerla apretada la amplia.
+    pub(crate) avatar_press: Option<(String, Instant)>,
     pub(crate) image_context_menu: Option<ImageContextMenu>,
     /// Whether the row of quick reactions of the viewer is open.
     pub(crate) viewer_reactions_open: bool,
@@ -1832,6 +1849,8 @@ impl Whatfast {
             emoji_target: None,
             reaction_details: None,
             image_viewer: None,
+            avatar_viewer: None,
+            avatar_press: None,
             image_context_menu: None,
             viewer_reactions_open: false,
             viewer_info_open: false,
@@ -5739,6 +5758,27 @@ impl Whatfast {
         self.reaction_details = None;
     }
 
+    /// Marca el comienzo de una pulsacion sobre una foto de perfil.
+    pub(crate) fn start_avatar_press(&mut self, key: String) {
+        self.avatar_press = Some((key, Instant::now()));
+    }
+
+    /// Cierra la pulsacion y dice si duro lo suficiente para ampliar la foto.
+    pub(crate) fn take_avatar_hold(&mut self, key: &str) -> bool {
+        match self.avatar_press.take() {
+            Some((pressed, at)) => pressed == key && at.elapsed() >= AVATAR_HOLD,
+            None => false,
+        }
+    }
+
+    /// Muestra la foto de perfil en grande, sobre la ventana entera.
+    pub(crate) fn open_avatar_viewer(&mut self, path: String, name: String) {
+        if path.is_empty() {
+            return;
+        }
+        self.avatar_viewer = Some(AvatarViewer { path, name });
+    }
+
     /// Reacts to the picture on screen with one of the quick reactions of the
     /// viewer, the way the smile of WhatsApp does.
     pub(crate) fn react_to_viewed_image(&mut self, emoji: &str) {
@@ -8785,6 +8825,11 @@ impl Whatfast {
     }
 
     pub(crate) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.avatar_viewer.is_some() {
+            self.avatar_viewer = None;
+            cx.notify();
+            return;
+        }
         if self.show_shortcuts_help {
             self.show_shortcuts_help = false;
             cx.notify();
