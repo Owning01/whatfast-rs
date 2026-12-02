@@ -3,10 +3,10 @@
 //! Un enlace de la web (`https://wa.me/<numero>`) termina en una direccion
 //! `whatsapp://` que el sistema entrega al programa que registra el enlace.
 //! En Windows el dueño del enlace se guarda por usuario, en
-//! `HKCU\Software\Classes`, pero una aplicacion empaquetada (MSIX) que
-//! declare el mismo protocolo gana sobre esa clave: por eso lo que decide es
-//! la asociacion del usuario, y la aplicacion se registra como una aplicacion
-//! de "Programas predeterminados" y se pone primera ella misma.
+//! `HKCU\Software\Classes`. Una aplicacion empaquetada (MSIX) que declare el
+//! mismo protocolo gana sobre esa clave, y Windows no permite cambiarla por
+//! codigo: Whatfast se registra como aplicacion de "Programas
+//! predeterminados" y el usuario la elige una vez en Configuracion.
 //!
 //! El enlace llega como argumento del proceso. Cuando ya hay una instancia
 //! abierta, la segunda deja el enlace en un archivo del perfil y se va: la que
@@ -25,9 +25,6 @@ const PROG_ID: &str = "whatfast";
 const PROTOCOL: &str = "whatsapp";
 /// El nombre del archivo donde la segunda instancia deja su enlace.
 const PENDING_FILE: &str = "pending-url.txt";
-/// El archivo que recuerda que la asociacion del enlace ya es de Whatfast.
-#[cfg(windows)]
-const ASSOCIATION_FILE: &str = "whatsapp-link.taken";
 
 /// El enlace de WhatsApp de una direccion: el numero y el texto del borrador.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -422,79 +419,11 @@ pub(crate) fn register_scheme() {
         Some(PROG_ID),
         "",
     );
-    // La asociacion se toma una sola vez: si el usuario despues elige otra
-    // aplicacion, la eleccion es suya y no se le pisa en cada arranque.
-    if link_is_ours() {
-        return;
-    }
-    let marker = whatfast_model::paths::data_dir().join(ASSOCIATION_FILE);
-    if marker.exists() {
-        return;
-    }
-    take_association();
-    if link_is_ours() {
-        let _ = std::fs::write(&marker, APP_NAME);
-    }
-}
-
-/// Si el sistema entrega el enlace `whatsapp://` a esta aplicacion.
-///
-/// La eleccion vive en `UrlAssociations\whatsapp\UserChoice`, y solo existe
-/// cuando el usuario la eligio (o cuando no hay otra aplicacion que lo pida):
-/// una aplicacion empaquetada que declare el protocolo gana sobre la clave
-/// clasica, asi que esa clave sola no dice nada.
-#[cfg(windows)]
-fn link_is_ours() -> bool {
-    registry_read(
-        "Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\whatsapp\\UserChoice",
-        Some("ProgId"),
-    )
-    .eq_ignore_ascii_case(PROG_ID)
-}
-
-/// Pone a Whatfast primera en la asociacion del enlace, cuando todavia no lo
-/// es.
-///
-/// La clave del registro no alcanza mientras otra aplicacion empaquetada
-/// declare el mismo protocolo: lo que manda es la asociacion del usuario, y
-/// es la que escribe la interfaz de "Programas predeterminados".
-#[cfg(windows)]
-fn take_association() {
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    };
-    use windows::Win32::UI::Shell::{
-        AL_EFFECTIVE, AT_URLPROTOCOL, ApplicationAssociationRegistration,
-        IApplicationAssociationRegistration,
-    };
-    use windows::core::HSTRING;
-
-    let app = HSTRING::from(APP_NAME);
-    let protocol = HSTRING::from(PROTOCOL);
-    // SAFETY: la instancia vive mientras dure la funcion y los textos son
-    // cadenas propias; el apartamento es el de la ventana.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let Ok(registration) = CoCreateInstance::<_, IApplicationAssociationRegistration>(
-            &ApplicationAssociationRegistration,
-            None,
-            CLSCTX_INPROC_SERVER,
-        ) else {
-            return;
-        };
-        let is_default = registration
-            .QueryAppIsDefault(&protocol, AT_URLPROTOCOL, AL_EFFECTIVE, &app)
-            .is_ok_and(|value| value.as_bool());
-        if is_default {
-            return;
-        }
-        // Una aplicacion empaquetada que declare el protocolo gana sobre esta
-        // llamada: Windows se queda con ella y el usuario la cambia en
-        // Configuracion. La llamada queda para las maquinas sin ella.
-        if let Err(error) = registration.SetAppAsDefault(&app, &protocol, AT_URLPROTOCOL) {
-            eprintln!("whatsapp link: the association could not be taken: {error}");
-        }
-    }
+    // La asociacion no se toca desde aca: `SetAppAsDefault` contesta E_FAIL en
+    // Windows 10 y 11 (en este equipo, 0x80004005, y `UserChoice` no aparece),
+    // y una aplicacion empaquetada que declare el protocolo solo se desplaza
+    // cuando el usuario la elige en Configuracion. La clave clasica queda como
+    // candidata para las maquinas donde no hay otra aplicacion.
 }
 
 /// Registers Whatfast as the application of the `whatsapp://` addresses in
