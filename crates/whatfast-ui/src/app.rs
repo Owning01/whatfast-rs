@@ -11072,8 +11072,13 @@ impl Whatfast {
         self.save_file_to_downloads(PathBuf::from(path), Some(stem), window, cx);
     }
 
-    /// Copies one file into the folder of the downloads, asking for it when
-    /// the settings do not name one.
+    /// Copies one file into the folder of the downloads.
+    ///
+    /// "Download" never asks: the file goes to the folder of the settings, or
+    /// to the folder of downloads of the system, the way WhatsApp does it. A
+    /// dialog here left the copy waiting for an answer that the user did not
+    /// expect, and the arrow looked like it saved nothing. Asking where is
+    /// the "Save as…", which goes through its own dialog.
     fn save_file_to_downloads(
         &mut self,
         source: PathBuf,
@@ -11081,37 +11086,8 @@ impl Whatfast {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let configured = self.settings.download_dir.trim().to_string();
-        if !configured.is_empty() {
-            self.copy_attachment_to(&source, Path::new(&configured), suggested_name, window, cx);
-            return;
-        }
-        let selected = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(i18n::t("Choose the folder for the downloads").into()),
-        });
-        let view = cx.entity();
-        cx.spawn_in(window, async move |_, window| {
-            let paths = selected.await.ok()?.ok()??;
-            let directory = paths.into_iter().next()?;
-            window
-                .update(|window, cx| {
-                    view.update(cx, |this, cx| {
-                        this.copy_attachment_to(
-                            &source,
-                            &directory,
-                            suggested_name.clone(),
-                            window,
-                            cx,
-                        );
-                        cx.notify();
-                    })
-                })
-                .ok()
-        })
-        .detach();
+        let directory = self.download_directory();
+        self.copy_attachment_to(&source, &directory, suggested_name, window, cx);
     }
 
     /// Copies the file, with a number when the name is taken.
@@ -11189,13 +11165,23 @@ impl Whatfast {
                 .update(|_window, cx| {
                     view.update(cx, |this, cx| {
                         match result {
-                            Ok(destination) => {
+                            // El aviso de exito sólo sale con el archivo en
+                            // su lugar: una copia que no dejó nada no puede
+                            // decir que guardó.
+                            Ok(destination) if destination.is_file() => {
                                 this.store.toast_error = None;
                                 this.store.toast_info = Some(i18n::t_args(
                                     "Saved to {path}",
                                     &[("path", &destination.display().to_string())],
                                 ));
                                 this.clear_toast_info_later(cx);
+                            }
+                            Ok(destination) => {
+                                this.store.toast_error = Some(format!(
+                                    "{}: {}",
+                                    i18n::t("The file could not be saved"),
+                                    destination.display()
+                                ));
                             }
                             Err(error) => {
                                 this.store.toast_error = Some(format!(
