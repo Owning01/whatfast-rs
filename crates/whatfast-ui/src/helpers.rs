@@ -382,6 +382,21 @@ where
         .child(inner)
 }
 
+/// La fecha y la hora de un instante como sufijo de un archivo:
+/// 20261203-184739. Un audio del cache se guarda con esto y no con el hash
+/// del nombre, que no le dice nada a nadie.
+pub(crate) fn file_stamp(timestamp_ms: i64) -> String {
+    let local = timestamp_ms + i64::from(local_offset_minutes(timestamp_ms)) * 60_000;
+    let (day, month, year) = civil_date(timestamp_ms);
+    let seconds = local.rem_euclid(86_400_000) / 1000;
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        seconds / 3600,
+        (seconds / 60) % 60,
+        seconds % 60
+    )
+}
+
 /// Civil-date conversion (Howard Hinnant's algorithm). Renders a date like
 /// "12 Apr 2024" for the group "created" caption without a date dependency.
 ///

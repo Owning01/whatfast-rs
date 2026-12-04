@@ -4085,16 +4085,9 @@ impl Whatfast {
                     // opening it.
                     if self.attachment_save_requested.as_ref() == Some(&key) {
                         self.attachment_save_requested = None;
-                        let name =
-                            self.store.message(&message_id).and_then(|message| {
-                                match message.content.as_ref() {
-                                    Some(whatfast_protocol::message::Content::Attachment(
-                                        attachment,
-                                    )) => (!attachment.file_name.trim().is_empty())
-                                        .then(|| attachment.file_name.clone()),
-                                    _ => None,
-                                }
-                            });
+                        let name = self.message_attachment(&message_id).and_then(|attachment| {
+                            self.attachment_download_name(&message_id, &attachment)
+                        });
                         self.save_file_to_downloads(
                             PathBuf::from(&response.local_path),
                             name,
@@ -11025,8 +11018,7 @@ impl Whatfast {
             return;
         };
         if !attachment.local_path.is_empty() && Path::new(&attachment.local_path).is_file() {
-            let name =
-                (!attachment.file_name.trim().is_empty()).then(|| attachment.file_name.clone());
+            let name = self.attachment_download_name(&message_id, &attachment);
             self.save_file_to_downloads(PathBuf::from(&attachment.local_path), name, window, cx);
             return;
         }
@@ -11070,6 +11062,43 @@ impl Whatfast {
             }
         };
         self.save_file_to_downloads(PathBuf::from(path), Some(stem), window, cx);
+    }
+
+    /// El nombre con el que se guarda un adjunto: el que trae el archivo, o
+    /// el tipo y la fecha del mensaje cuando el backend no lo nombra (casi
+    /// todos los audios), en vez del hash del cache.
+    fn attachment_download_name(
+        &self,
+        message_id: &str,
+        attachment: &whatfast_protocol::AttachmentContent,
+    ) -> Option<String> {
+        if !attachment.file_name.trim().is_empty() {
+            return Some(attachment.file_name.clone());
+        }
+        let timestamp_ms = self
+            .store
+            .message(message_id)
+            .map(|message| message.timestamp_ms)
+            .filter(|timestamp| *timestamp > 0)?;
+        let extension = Path::new(&attachment.local_path)
+            .extension()
+            .map(|extension| extension.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let kind = if attachment.voice_note {
+            "nota-de-voz"
+        } else {
+            match attachment.kind.trim() {
+                "audio" => "audio",
+                "video" => "video",
+                _ => "documento",
+            }
+        };
+        let stamp = crate::helpers::file_stamp(timestamp_ms);
+        Some(if extension.is_empty() {
+            format!("{kind}-{stamp}")
+        } else {
+            format!("{kind}-{stamp}.{extension}")
+        })
     }
 
     /// Copies one file into the folder of the downloads.
@@ -11155,6 +11184,14 @@ impl Whatfast {
                 // The destination was created by this copy: removing it
                 // keeps the folder free of empty files after a failure.
                 let _ = std::fs::remove_file(&destination);
+            }
+            if result.is_ok() {
+                // copy trae la fecha del origen: el archivo que el usuario
+                // acaba de guardar aparecia enterrado entre los viejos de la
+                // carpeta, y parecia que no se habia guardado.
+                if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&destination) {
+                    let _ = file.set_modified(std::time::SystemTime::now());
+                }
             }
             result.map(|_| destination)
         });
