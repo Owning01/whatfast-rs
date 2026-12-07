@@ -858,6 +858,23 @@
     "Stickers you have sent or received appear here, along with anything you have favourited.": "你发送或收到的贴纸会显示在这里，以及你收藏的内容。",
     "Backend event gap ({last} → {received}); refreshing local state": "后端事件出现缺口（{last} → {received}），正在刷新本地状态",
     "The export failed: {error}": "导出失败：{error}",
-    "Could not save the favorites: {error}": "无法保存收藏：{error}"
+    "Could not save the favorites: {error}": "无法保存收藏：{error}",
+    "Chat background": "聊天背景",
+    "Choose the wallpaper behind your messages.": "选择消息背后的壁纸。",
+    "Pattern": "图案",
+    "Choose image...": "选择图片…",
+    "Remove": "移除",
+    "Intensity": "强度",
+    "A softer picture leaves the bubbles easier to read.": "较柔和的图片让气泡更易阅读。",
+    "Starry night": "星空",
+    "Desert dunes": "沙漠沙丘",
+    "Deep forest": "深邃森林",
+    "Soft watercolor": "柔和水彩",
+    "Neon rain": "霓虹雨夜",
+    "Calm ocean": "平静海洋",
+    "Cherry blossoms": "樱花",
+    "Tile pattern": "瓷砖图案",
+    "Misty mountains": "雾中群山",
+    "Coffee lights": "咖啡灯光"
   }
 }

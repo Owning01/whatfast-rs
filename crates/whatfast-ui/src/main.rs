@@ -107,6 +107,7 @@ mod tray;
 mod ubicaciones;
 mod update;
 mod video;
+mod wallpapers;
 
 use app::Whatfast;
 

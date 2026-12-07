@@ -38,7 +38,7 @@ use gpui_component::{
 use qrcode::QrCode;
 use whatfast_core::theme::{Theme as AppTheme, ThemeAppearance, ThemeToken};
 use whatfast_i18n as i18n;
-use whatfast_model::settings::Density;
+use whatfast_model::settings::{ChatBackground, Density};
 // The origin's `crate::proto` is now the protocol crate: the same types, with
 // the same names, at the root of the crate.
 use whatfast_protocol as proto;
@@ -4316,8 +4316,7 @@ impl Whatfast {
         let wallpaper_height = window.viewport_size().height;
         // The wallpaper is a grid of glyphs: the battery saver does not paint
         // it, which is the biggest saving of the conversation.
-        let wallpaper = (!self.battery_saver)
-            .then(|| self.conversation_wallpaper(wallpaper_width, wallpaper_height, cx));
+        let wallpaper = self.conversation_wallpaper(wallpaper_width, wallpaper_height, cx);
         self.measure_message_heights(wrap_width, cx.theme().font_size, window);
         self.rebuild_display_rows(bubble_width, wrap_width, cx.theme().font_size, window);
         let sizes = self.display_sizes.clone();
@@ -6830,6 +6829,110 @@ impl Whatfast {
                 cx,
             ));
 
+        // La galeria de fondos: las imagenes que vienen con la aplicacion,
+        // una imagen propia y el patron por defecto. La eleccion se guarda en
+        // el perfil y se aplica sin reiniciar.
+        crate::wallpapers::ensure_installed();
+        let wallpaper_is_set = !self.settings.chat_wallpaper.is_empty();
+        let mut gallery = h_flex().flex_wrap().gap_2();
+        for wallpaper in crate::wallpapers::WALLPAPERS {
+            let id = wallpaper.id;
+            let active = self.settings.chat_wallpaper == crate::wallpapers::relative_path(id);
+            let tile = px(132. * scale);
+            gallery = gallery.child(
+                div()
+                    .id(format!("gallery-wallpaper-{id}"))
+                    .w(tile)
+                    .cursor_pointer()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if active { accent } else { border })
+                    .overflow_hidden()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_gallery_wallpaper(id, cx);
+                    }))
+                    .child(
+                        img(crate::wallpapers::installed_path(id))
+                            .w_full()
+                            .h(px(74. * scale))
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .child(
+                        div()
+                            .px_1()
+                            .py_1()
+                            .text_center()
+                            .text_xs()
+                            .text_color(if active { accent } else { muted })
+                            .child(i18n::t(wallpaper.name)),
+                    ),
+            );
+        }
+        let opacity_pill = |id: &'static str, value: f32| {
+            let active = (self.settings.chat_wallpaper_opacity - value).abs() < 0.01;
+            Button::new(id)
+                .small()
+                .label(format!("{}%", (value * 100.) as u32))
+                .when(active, |button| button.outline())
+                .disabled(!wallpaper_is_set)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_chat_wallpaper_opacity(value, cx);
+                }))
+        };
+        let chat_background_control = v_flex()
+            .mt_1()
+            .gap_2()
+            .child(gallery)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("wallpaper-pattern")
+                            .small()
+                            .label(i18n::t("Pattern"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_chat_wallpaper(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("wallpaper-choose")
+                            .small()
+                            .label(i18n::t("Choose image..."))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_chat_wallpaper(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("wallpaper-remove")
+                            .small()
+                            .label(i18n::t("Remove"))
+                            .disabled(!wallpaper_is_set)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_chat_background(ChatBackground::None, cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(i18n::t("Intensity")),
+                    )
+                    .child(opacity_pill("wallpaper-opacity-35", 0.35))
+                    .child(opacity_pill("wallpaper-opacity-60", 0.6))
+                    .child(opacity_pill("wallpaper-opacity-80", 0.8))
+                    .child(opacity_pill("wallpaper-opacity-100", 1.0)),
+            )
+            .child(div().text_xs().text_color(muted).child(i18n::t(
+                "A softer picture leaves the bubbles easier to read.",
+            )));
+
         // The folder of "Save to folder".
         let download_text: SharedString = if self.settings.download_dir.is_empty() {
             i18n::t("Ask every time").into()
@@ -7585,6 +7688,12 @@ impl Whatfast {
                                     "Check the local database and repair unread counters if needed.",
                                 ),
                                 storage_health_control,
+                            ))
+                            .child(section(
+                                WhatfastIcon::Image,
+                                i18n::t("Chat background"),
+                                i18n::t("Choose the wallpaper behind your messages."),
+                                chat_background_control,
                             ))
                             .child(section(
                                 WhatfastIcon::Palette,
@@ -12407,7 +12516,39 @@ impl Whatfast {
         width: Pixels,
         height: Pixels,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> Option<gpui::Div> {
+        if self.battery_saver {
+            return None;
+        }
+        match self.settings.chat_background {
+            ChatBackground::None => return None,
+            ChatBackground::Image => {
+                if self.settings.chat_wallpaper.is_empty() {
+                    return None;
+                }
+                let path = whatfast_model::paths::config_dir().join(&self.settings.chat_wallpaper);
+                if !path.is_file() {
+                    return None;
+                }
+                return Some(
+                    div().absolute().inset_0().overflow_hidden().child(
+                        img(path)
+                            .w_full()
+                            .h_full()
+                            .object_fit(ObjectFit::Cover)
+                            .opacity(self.settings.chat_wallpaper_opacity),
+                    ),
+                );
+            }
+            ChatBackground::Color => {
+                let fallback = cx.theme().background;
+                let color = crate::tokens::parse_color(&self.settings.chat_background_color)
+                    .map(gpui::Hsla::from)
+                    .unwrap_or(fallback);
+                return Some(div().absolute().inset_0().bg(color));
+            }
+            ChatBackground::Pattern => {}
+        }
         let color = cx.theme().muted_foreground.opacity(WALLPAPER_OPACITY);
         let glyphs = wallpaper_glyphs();
         let columns = (f32::from(width) / f32::from(WALLPAPER_STEP_X)).ceil() as usize + 1;
@@ -12430,28 +12571,33 @@ impl Whatfast {
                 ));
             }
         }
-        div().absolute().inset_0().overflow_hidden().child(
-            canvas(
-                move |_, _, _| (cells, glyphs),
-                move |bounds, (cells, glyphs), window, cx| {
-                    for (left, top, glyph_size, glyph) in cells {
-                        let glyph_bounds = gpui::Bounds {
-                            origin: point(bounds.origin.x + px(left), bounds.origin.y + px(top)),
-                            size: size(px(glyph_size), px(glyph_size)),
-                        };
-                        let _ = window.paint_svg(
-                            glyph_bounds,
-                            glyphs[glyph].clone(),
-                            None,
-                            gpui::TransformationMatrix::unit(),
-                            color,
-                            cx,
-                        );
-                    }
-                },
-            )
-            .absolute()
-            .inset_0(),
+        Some(
+            div().absolute().inset_0().overflow_hidden().child(
+                canvas(
+                    move |_, _, _| (cells, glyphs),
+                    move |bounds, (cells, glyphs), window, cx| {
+                        for (left, top, glyph_size, glyph) in cells {
+                            let glyph_bounds = gpui::Bounds {
+                                origin: point(
+                                    bounds.origin.x + px(left),
+                                    bounds.origin.y + px(top),
+                                ),
+                                size: size(px(glyph_size), px(glyph_size)),
+                            };
+                            let _ = window.paint_svg(
+                                glyph_bounds,
+                                glyphs[glyph].clone(),
+                                None,
+                                gpui::TransformationMatrix::unit(),
+                                color,
+                                cx,
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            ),
         )
     }
 

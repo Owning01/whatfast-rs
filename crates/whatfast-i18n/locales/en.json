@@ -855,6 +855,23 @@
     "Stickers you have sent or received appear here, along with anything you have favourited.": "Stickers you have sent or received appear here, along with anything you have favourited.",
     "Backend event gap ({last} → {received}); refreshing local state": "Backend event gap ({last} → {received}); refreshing local state",
     "The export failed: {error}": "The export failed: {error}",
-    "Could not save the favorites: {error}": "Could not save the favorites: {error}"
+    "Could not save the favorites: {error}": "Could not save the favorites: {error}",
+    "Chat background": "Chat background",
+    "Choose the wallpaper behind your messages.": "Choose the wallpaper behind your messages.",
+    "Pattern": "Pattern",
+    "Choose image...": "Choose image...",
+    "Remove": "Remove",
+    "Intensity": "Intensity",
+    "A softer picture leaves the bubbles easier to read.": "A softer picture leaves the bubbles easier to read.",
+    "Starry night": "Starry night",
+    "Desert dunes": "Desert dunes",
+    "Deep forest": "Deep forest",
+    "Soft watercolor": "Soft watercolor",
+    "Neon rain": "Neon rain",
+    "Calm ocean": "Calm ocean",
+    "Cherry blossoms": "Cherry blossoms",
+    "Tile pattern": "Tile pattern",
+    "Misty mountains": "Misty mountains",
+    "Coffee lights": "Coffee lights"
   }
 }

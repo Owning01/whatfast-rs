@@ -7312,10 +7312,15 @@ impl Whatfast {
         background: ChatBackground,
         cx: &mut Context<Self>,
     ) {
-        if self.settings.chat_background == background {
+        if self.settings.chat_background == background && background == ChatBackground::Image {
             return;
         }
         self.settings.chat_background = background;
+        // Elegir el patron o el fondo del tema saca la imagen: si quedara el
+        // nombre, volver a la galeria mostraria una imagen que no se pinta.
+        if background != ChatBackground::Image {
+            self.settings.chat_wallpaper.clear();
+        }
         self.save_settings();
         cx.notify();
     }
@@ -7327,6 +7332,25 @@ impl Whatfast {
         self.settings.normalize();
         self.save_settings();
         cx.notify();
+    }
+
+    /// Puts a picture behind the messages. The path is relative to the
+    /// profile, the same way a picture picked by the user is saved.
+    pub(crate) fn set_chat_wallpaper(&mut self, relative: String, cx: &mut Context<Self>) {
+        self.settings.chat_wallpaper = relative;
+        self.settings.chat_background = ChatBackground::Image;
+        self.settings.normalize();
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Picks one of the pictures that ship with the app.
+    pub(crate) fn select_gallery_wallpaper(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        if crate::wallpapers::by_id(id).is_none() {
+            return;
+        }
+        crate::wallpapers::ensure_installed();
+        self.set_chat_wallpaper(crate::wallpapers::relative_path(id), cx);
     }
 
     /// Asks the user for the image of the background.
@@ -7385,9 +7409,7 @@ impl Whatfast {
                 Some(format!("{}: {error}", i18n::t("Could not copy the image")));
             return;
         }
-        self.settings.chat_wallpaper = format!("wallpapers/{name}");
-        self.save_settings();
-        cx.notify();
+        self.set_chat_wallpaper(format!("wallpapers/{name}"), cx);
     }
 
     /// How solid the image of the background is.
@@ -7400,9 +7422,7 @@ impl Whatfast {
 
     /// Takes the image of the background out, back to the pattern.
     pub(crate) fn clear_chat_wallpaper(&mut self, cx: &mut Context<Self>) {
-        self.settings.chat_wallpaper.clear();
-        self.save_settings();
-        cx.notify();
+        self.set_chat_background(ChatBackground::Pattern, cx);
     }
 
     /// Copies a theme under a new name, so the user paints a copy instead of

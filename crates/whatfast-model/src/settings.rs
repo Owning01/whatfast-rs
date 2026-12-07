@@ -54,6 +54,8 @@ pub enum ChatBackground {
     Color,
     /// Nothing: the background of the theme shows through.
     None,
+    /// One of the pictures of the gallery, or one the user picked.
+    Image,
 }
 
 impl<'de> Deserialize<'de> for ChatBackground {
@@ -64,6 +66,7 @@ impl<'de> Deserialize<'de> for ChatBackground {
         Ok(match value.as_str() {
             Some("color") => Self::Color,
             Some("none") => Self::None,
+            Some("image") => Self::Image,
             _ => Self::Pattern,
         })
     }

@@ -118,6 +118,7 @@ Inventario detallado de las funcionalidades implementadas en el sistema, organiz
   - **Zoom instantáneo de interfaz**: `Ctrl++` / `Ctrl+=`, `Ctrl+-` y `Ctrl+0` (`ui_scale` de `1.0` a `1.5`), además de escala independiente de fuente de mensajes (`message_font_scale`).
 - **Temas, apariencia e idiomas**:
   - Temas claro/oscuro de WhatsApp + temas personalizados con editor de tokens (`editing_token`), densidad (`Comfortable`/`Compact`), radio y ancho de burbujas, colores y fondos de chat.
+  - Galería de diez fondos de chat 16:9 incluidos ([wallpapers.rs](file:///G:/Proyectos/17-whatfast-rs/crates/whatfast-ui/src/wallpapers.rs)) con selección, imagen propia, patrón e intensidad; las imágenes se copian al perfil y el ajuste guarda una ruta relativa.
   - Fuente de emojis Noto Color Emoji embebida (o fuente Apple/personalizada) con parche `GsubLigatures` en [direct_write.rs](file:///G:/Proyectos/17-whatfast-rs/vendor/gpui_windows/src/direct_write.rs) para renderizar correctamente variantes de tono de piel y secuencias ZWJ.
   - Interfaz traducida al **100%** en **Inglés (`en`)**, **Español (`es`)** y **Chino (`zh`)** ([whatfast-i18n](file:///G:/Proyectos/17-whatfast-rs/crates/whatfast-i18n)).
 

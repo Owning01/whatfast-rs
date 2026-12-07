@@ -887,6 +887,22 @@
     "Stickers you have sent or received appear here, along with anything you have favourited.": "Los stickers que enviaste o recibiste aparecen acá, junto con los que marcaste como favoritos.",
     "Backend event gap ({last} → {received}); refreshing local state": "Salto de eventos del backend ({last} → {received}); se refresca el estado local",
     "The export failed: {error}": "La exportación falló: {error}",
-    "Could not save the favorites: {error}": "No se pudieron guardar los favoritos: {error}"
+    "Could not save the favorites: {error}": "No se pudieron guardar los favoritos: {error}",
+    "Chat background": "Fondo de chat",
+    "Choose the wallpaper behind your messages.": "Elegí la imagen detrás de tus mensajes.",
+    "Choose image...": "Elegir imagen...",
+    "Remove": "Quitar",
+    "Intensity": "Intensidad",
+    "A softer picture leaves the bubbles easier to read.": "Una imagen más tenue deja las burbujas más fáciles de leer.",
+    "Starry night": "Noche estrellada",
+    "Desert dunes": "Dunas del desierto",
+    "Deep forest": "Bosque profundo",
+    "Soft watercolor": "Acuarela suave",
+    "Neon rain": "Lluvia de neón",
+    "Calm ocean": "Mar calmado",
+    "Cherry blossoms": "Cerezos en flor",
+    "Tile pattern": "Patrón de azulejos",
+    "Misty mountains": "Montañas entre niebla",
+    "Coffee lights": "Luces de café"
   }
 }
