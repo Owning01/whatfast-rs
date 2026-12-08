@@ -30,18 +30,63 @@ fn current_platform() -> Platform {
     }
 }
 
-fn resolve_app_dir(
+/// The environment variable that names the account of this run.
+///
+/// Un perfil es una cuenta aparte: tiene su configuracion, su base y su
+/// sesion vinculada en `<raiz>/profiles/<nombre>`, asi que dos cuentas
+/// conviven sin verse.
+pub const PROFILE_VARIABLE: &str = "WHATFAST_PROFILE";
+
+/// The root of a directory kind, before the profile: `%APPDATA%\whatfast`
+/// on Windows, the folder of `WHATFAST_CONFIG_DIR` when it is set.
+///
+/// The profile is not applied here: the list of the accounts of the disk
+/// needs the folder that holds all of them.
+pub fn config_root() -> PathBuf {
+    resolve_app_root(
+        DirectoryKind::Config,
+        current_platform(),
+        |name| env::var_os(name),
+        env::temp_dir(),
+    )
+    .0
+}
+
+/// The root of the local data, before the profile.
+pub fn data_root() -> PathBuf {
+    resolve_app_root(
+        DirectoryKind::Data,
+        current_platform(),
+        |name| env::var_os(name),
+        env::temp_dir(),
+    )
+    .0
+}
+
+/// The folder of the profiles of a root.
+///
+/// It is the same name that `resolve_app_dir` appends, so the list and the
+/// launch agree on where an account lives.
+pub fn profiles_folder(root: &std::path::Path) -> PathBuf {
+    root.join("profiles")
+}
+
+/// Returns the root of a directory kind and whether a variable fixed it.
+///
+/// A folder fixed by `WHATFAST_CONFIG_DIR` or `WHATFAST_DATA_DIR` is not
+/// split by profile: the variable names the folder the user wants.
+fn resolve_app_root(
     kind: DirectoryKind,
     platform: Platform,
     mut variable: impl FnMut(&str) -> Option<OsString>,
     fallback: PathBuf,
-) -> PathBuf {
+) -> (PathBuf, bool) {
     let override_name = match kind {
         DirectoryKind::Config => "WHATFAST_CONFIG_DIR",
         DirectoryKind::Data => "WHATFAST_DATA_DIR",
     };
     if let Some(path) = variable(override_name) {
-        return path.into();
+        return (path.into(), true);
     }
 
     let base = match platform {
@@ -67,13 +112,23 @@ fn resolve_app_dir(
             })
         }),
     };
-    let root = base.unwrap_or(fallback).join("whatfast");
-    if let Some(profile) = variable("WHATFAST_PROFILE")
-        && !profile.is_empty()
-    {
-        return root.join("profiles").join(profile);
+    (base.unwrap_or(fallback).join("whatfast"), false)
+}
+
+fn resolve_app_dir(
+    kind: DirectoryKind,
+    platform: Platform,
+    variable: impl FnMut(&str) -> Option<OsString>,
+    fallback: PathBuf,
+) -> PathBuf {
+    let (root, fixed) = resolve_app_root(kind, platform, variable, fallback);
+    if fixed {
+        return root;
     }
-    root
+    match env::var(PROFILE_VARIABLE) {
+        Ok(profile) if !profile.trim().is_empty() => profiles_folder(&root).join(profile.trim()),
+        _ => root,
+    }
 }
 
 /// The directory of the configuration profile.

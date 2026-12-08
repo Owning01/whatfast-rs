@@ -903,6 +903,16 @@
     "Cherry blossoms": "Cerezos en flor",
     "Tile pattern": "Patrón de azulejos",
     "Misty mountains": "Montañas entre niebla",
-    "Coffee lights": "Luces de café"
+    "Coffee lights": "Luces de café",
+    "Accounts": "Cuentas",
+    "Each account keeps its own chats and its own linked phone.": "Cada cuenta guarda sus chats y su teléfono vinculado por separado.",
+    "Add account": "Agregar cuenta",
+    "Open": "Abrir",
+    "Use here": "Usar acá",
+    "This window": "Esta ventana",
+    "Open in another window": "Abierta en otra ventana",
+    "Linked": "Vinculada",
+    "Not linked yet": "Sin vincular",
+    "Default": "Principal"
   }
 }

@@ -88,6 +88,7 @@ mod motion;
 mod navrail;
 mod newsletters;
 mod notifications;
+mod profiles;
 mod quick_ask;
 mod recording;
 mod render;
@@ -112,6 +113,9 @@ mod wallpapers;
 use app::Whatfast;
 
 fn main() {
+    // La cuenta (`--profile`) se lee antes que todo: la carpeta de los
+    // ajustes, la base y el lock del perfil dependen de ella.
+    profiles::apply_arguments();
     dev_stats::record_boot_start();
     // The same executable is the MCP server of the agents: `whatfast mcp
     // --agent <id>` runs before any window exists and before the instance
@@ -239,7 +243,7 @@ fn main() {
                 let opened = cx.open_window(options, |window, cx| {
                     // The title is what the taskbar and Alt-Tab show: without
                     // it the window of the app has no name in the system.
-                    window.set_window_title("Whatfast");
+                    window.set_window_title(&profiles::window_title());
                     let app = cx.new(|cx| Whatfast::new(window, cx));
                     dev_stats::record_window_ready();
                     // Fallback for when focus is lost or points at an unmounted

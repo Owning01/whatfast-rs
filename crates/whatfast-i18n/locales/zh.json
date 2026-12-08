@@ -875,6 +875,16 @@
     "Cherry blossoms": "樱花",
     "Tile pattern": "瓷砖图案",
     "Misty mountains": "雾中群山",
-    "Coffee lights": "咖啡灯光"
+    "Coffee lights": "咖啡灯光",
+    "Accounts": "账户",
+    "Each account keeps its own chats and its own linked phone.": "每个账户都有独立的聊天和已关联的手机。",
+    "Add account": "添加账户",
+    "Open": "打开",
+    "Use here": "在此使用",
+    "This window": "此窗口",
+    "Open in another window": "已在另一窗口打开",
+    "Linked": "已关联",
+    "Not linked yet": "尚未关联",
+    "Default": "默认"
   }
 }

@@ -1480,6 +1480,12 @@ pub(crate) struct Whatfast {
     /// La suscripción del editor abierto. Se reemplaza al abrir otro editor y
     /// no se acumula en `_subscriptions`, que vive lo que vive la ventana.
     pub(crate) media_editor_subscription: Option<Subscription>,
+    /// La configuracion abierta del panel: una sola, como un acordeon.
+    pub(crate) settings_open: Option<&'static str>,
+    /// Las cuentas del disco, como estaban cuando se abrio el panel.
+    pub(crate) profiles: Vec<crate::profiles::Profile>,
+    /// El error de la ultima vez que se abrio o creo una cuenta.
+    pub(crate) profile_error: Option<String>,
 }
 
 /// What the client observed about the sequence number of an event.
@@ -1548,6 +1554,9 @@ impl Whatfast {
         let theme_id = settings.theme_id.clone();
         let fake = std::env::args().any(|arg| arg == "--fake-backend")
             || std::env::var_os("WHATFAST_FAKE").is_some();
+        // `--settings` abre la ventana en los ajustes: sirve para un acceso
+        // directo y para mirar el panel sin recorrer la lista de chats.
+        let start_in_settings = std::env::args().any(|arg| arg == "--settings");
         let (rpc, startup_error) = match RpcClient::start(fake) {
             Ok(rpc) => (rpc, None),
             Err(error) => (RpcClient::disconnected(), Some(error.to_string())),
@@ -1875,7 +1884,14 @@ impl Whatfast {
             typing_indicators: HashMap::new(),
             typing_signal: None,
             focus_handle,
-            sidebar_view: SidebarView::Chats,
+            sidebar_view: if start_in_settings {
+                SidebarView::Settings
+            } else {
+                SidebarView::Chats
+            },
+            settings_open: Some("Accounts"),
+            profiles: crate::profiles::list(),
+            profile_error: None,
             dev_stats_open: false,
             dev_stats_snapshot: None,
             command_palette: crate::command_palette::CommandPaletteState::default(),
@@ -7325,6 +7341,56 @@ impl Whatfast {
         cx.notify();
     }
 
+    /// Refresca la lista de cuentas y limpia el error anterior.
+    pub(crate) fn refresh_profiles(&mut self, cx: &mut Context<Self>) {
+        self.profiles = crate::profiles::list();
+        self.profile_error = None;
+        cx.notify();
+    }
+
+    /// Abre una cuenta en su propia ventana, con su propio sidecar.
+    pub(crate) fn open_profile_window(&mut self, target: Option<String>, cx: &mut Context<Self>) {
+        match crate::profiles::open(target.as_deref()) {
+            Ok(()) => self.profile_error = None,
+            Err(error) => self.profile_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// Cambia esta ventana a otra cuenta: el proceso se relanza con el perfil
+    /// nuevo y esta instancia suelta su lock antes de irse.
+    ///
+    /// Solo se ofrece para una cuenta que no este abierta en otra ventana: dos
+    /// sidecars de la misma sesion se pelearian por la base.
+    pub(crate) fn switch_profile(&mut self, target: Option<String>, cx: &mut Context<Self>) {
+        match crate::profiles::open(target.as_deref()) {
+            Ok(()) => {
+                crate::instance::release();
+                cx.quit();
+            }
+            Err(error) => {
+                self.profile_error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Crea una cuenta con el nombre libre siguiente y la abre para vincular
+    /// el telefono desde ese perfil.
+    pub(crate) fn add_profile(&mut self, cx: &mut Context<Self>) {
+        let name = crate::profiles::next_name(&self.profiles);
+        match crate::profiles::create(&name) {
+            Ok(()) => {
+                self.refresh_profiles(cx);
+                self.open_profile_window(Some(name), cx);
+            }
+            Err(error) => {
+                self.profile_error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
     /// Paints the plain background of the conversation; an empty value asks
     /// the theme.
     pub(crate) fn set_chat_background_color(&mut self, color: String, cx: &mut Context<Self>) {
@@ -12247,6 +12313,13 @@ impl Whatfast {
                 // folder of this computer when it opens, not on the boot,
                 // because a profile may never open it.
                 self.load_storage_usage();
+                // Las cuentas se leen del disco al abrir el panel: un perfil
+                // creado en otra ventana aparece sin reiniciar la app.
+                if self.settings_open.is_none() {
+                    self.settings_open = Some("Accounts");
+                }
+                self.profiles = crate::profiles::list();
+                self.profile_error = None;
             }
         }
         self.sync_shell(cx);

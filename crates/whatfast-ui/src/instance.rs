@@ -119,26 +119,58 @@ pub(crate) fn start_wake_listener(_window: &gpui::Window, _cx: &gpui::App) {}
 /// that already exists and goes away.
 #[cfg(windows)]
 pub(crate) fn show_running_instance() {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowThreadProcessId, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, ShowWindow,
     };
+    use windows_sys::core::BOOL;
+
+    /// La ventana que se busca: el proceso del lock y la que se encuentre.
+    struct Search {
+        pid: u32,
+        window: Option<HWND>,
+    }
+
+    unsafe extern "system" fn visit(window: HWND, parameter: LPARAM) -> BOOL {
+        // SAFETY: el puntero viene del `Search` de la pila que vive hasta que
+        // `EnumWindows` termina.
+        let search = unsafe { &mut *(parameter as *mut Search) };
+        let mut pid = 0u32;
+        // SAFETY: el handle lo entrega el sistema y solo se lee.
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        if pid != search.pid {
+            return 1;
+        }
+        // La ventana principal de la app tiene titulo; las auxiliares del
+        // mismo proceso no, y no son la que hay que traer adelante.
+        let mut title = [0u16; 4];
+        // SAFETY: el buffer y la longitud son los que recibe la llamada.
+        let length = unsafe { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) };
+        if length > 0 {
+            search.window = Some(window);
+            return 0;
+        }
+        1
+    }
+
     let path = whatfast_model::paths::data_dir().join(LOCK_FILE);
     let Some(owner) = read_owner(&path) else {
         return;
     };
-    let title: Vec<u16> = "Whatfast".encode_utf16().chain(Some(0)).collect();
-    // SAFETY: the title ends in a zero, and the handle is only used while
-    // the window exists.
+    let mut search = Search {
+        pid: owner.pid,
+        window: None,
+    };
+    // SAFETY: el callback solo toca el `Search` y las funciones del sistema.
     unsafe {
-        let window = FindWindowW(std::ptr::null(), title.as_ptr());
-        if window.is_null() {
-            return;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(window, &mut pid);
-        if pid != owner.pid {
-            return;
-        }
+        EnumWindows(Some(visit), &mut search as *mut Search as LPARAM);
+    }
+    let Some(window) = search.window else {
+        return;
+    };
+    // SAFETY: el handle existe mientras la ventana exista.
+    unsafe {
         let _ = ShowWindow(window, SW_SHOW);
         let _ = ShowWindow(window, SW_RESTORE);
         let _ = SetForegroundWindow(window);
@@ -158,6 +190,16 @@ pub(crate) fn show_running_instance() {
             let _ = stream.write_all(b"SHOW\n");
         }
     }
+}
+
+/// Si otra ventana abierta tiene tomada esta carpeta de perfil.
+///
+/// El panel de las cuentas lo usa para no ofrecer "cambiar aca" a una cuenta
+/// que ya esta abierta en otra ventana: dos sidecars de la misma sesion se
+/// pelearian por la base.
+pub(crate) fn is_running(folder: &Path) -> bool {
+    read_owner(&folder.join(LOCK_FILE))
+        .is_some_and(|owner| owner.pid != std::process::id() && is_alive(&owner))
 }
 
 /// Releases the lock of this process before the app restarts itself with an

@@ -2465,6 +2465,13 @@ impl Whatfast {
                                                     } else {
                                                         SidebarView::Settings
                                                     };
+                                                if this.sidebar_view == SidebarView::Settings {
+                                                    if this.settings_open.is_none() {
+                                                        this.settings_open = Some("Accounts");
+                                                    }
+                                                    this.profiles = crate::profiles::list();
+                                                    this.profile_error = None;
+                                                }
                                                 this.reaction_details = None;
                                                 this.image_viewer = None;
                                                 cx.notify();
@@ -6518,31 +6525,75 @@ impl Whatfast {
         let accent_foreground = cx.theme().accent_foreground;
         let view = cx.entity();
 
-        // A section of the panel: the drawing on the left, the title in bold
-        // and the description in the muted color, as the reference draws them.
-        let section = |icon: WhatfastIcon,
-                       heading: &'static str,
-                       description: &'static str,
-                       control: gpui::Div| {
-            h_flex()
-                .items_start()
-                .gap_3()
+        // Cada configuracion es una fila plegable: cerrada muestra el icono
+        // y el titulo, y al apretarla se abre con lo que tiene dentro. Una
+        // sola abierta a la vez para que el panel no se vuelva una lista
+        // infinita, y todas pegadas como una sola pieza.
+        let fold = |id: &'static str,
+                    icon: WhatfastIcon,
+                    heading: &'static str,
+                    description: &'static str,
+                    control: gpui::Div| {
+            let is_open = self.settings_open == Some(id);
+            let view = view.clone();
+            let chevron = if is_open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            };
+            v_flex()
+                .w_full()
+                .border_b_1()
+                .border_color(border)
                 .child(
-                    div()
-                        .flex_none()
-                        .w(px(26. * scale))
-                        .pt_1()
-                        .child(Icon::new(icon).with_size(px(22. * scale)).text_color(muted)),
+                    h_flex()
+                        .id(id)
+                        .w_full()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6. * scale))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .child(Icon::new(icon).with_size(px(18. * scale)).text_color(muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(heading),
+                        )
+                        .child(
+                            Icon::new(chevron)
+                                .with_size(px(16. * scale))
+                                .text_color(muted),
+                        )
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.settings_open = if this.settings_open == Some(id) {
+                                    None
+                                } else {
+                                    Some(id)
+                                };
+                                cx.notify();
+                            });
+                        }),
                 )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(heading))
-                        .child(div().text_sm().text_color(muted).child(description))
-                        .child(control),
-                )
+                .when(is_open, |row| {
+                    row.child(
+                        v_flex()
+                            .gap_3()
+                            .px_3()
+                            .pt_1()
+                            .pb_3()
+                            .when(!description.is_empty(), |column| {
+                                column.child(div().text_xs().text_color(muted).child(description))
+                            })
+                            .child(control),
+                    )
+                })
         };
 
         // A row of a switch: the label at the left and the switch at the
@@ -7263,6 +7314,79 @@ impl Whatfast {
             .child(accent_editor);
 
         // The account.
+        // Las cuentas de WhatsApp de este equipo. Cada una es un perfil con
+        // su propia base y su propia sesion: la ventana abierta es una sola.
+        let mut profiles_control = v_flex().gap_1();
+        // El boton va arriba de la lista: es lo que se busca al abrir la
+        // seccion, y abajo de una lista larga no se encuentra.
+        profiles_control = profiles_control.child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    Button::new("profile-add")
+                        .small()
+                        .label(i18n::t("Add account"))
+                        .on_click(cx.listener(|this, _, _, cx| this.add_profile(cx))),
+                )
+                .when_some(self.profile_error.clone(), |row, error| {
+                    row.child(div().text_xs().text_color(cx.theme().danger).child(error))
+                }),
+        );
+        for (index, profile) in self.profiles.iter().enumerate() {
+            let target_open = profile.target().map(str::to_string);
+            let target_switch = profile.target().map(str::to_string);
+            let name = match profile.name.as_deref() {
+                Some(name) => name.to_string(),
+                None => i18n::t("Default").to_string(),
+            };
+            let state = if profile.active {
+                i18n::t("This window")
+            } else if profile.running {
+                i18n::t("Open in another window")
+            } else if profile.linked {
+                i18n::t("Linked")
+            } else {
+                i18n::t("Not linked yet")
+            };
+            let mut actions = h_flex().gap_2();
+            if !profile.active {
+                actions = actions.child(
+                    Button::new(format!("profile-open-{index}"))
+                        .small()
+                        .label(i18n::t("Open"))
+                        .disabled(profile.running)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_profile_window(target_open.clone(), cx);
+                        })),
+                );
+                if !profile.running {
+                    actions = actions.child(
+                        Button::new(format!("profile-switch-{index}"))
+                            .small()
+                            .label(i18n::t("Use here"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.switch_profile(target_switch.clone(), cx);
+                            })),
+                    );
+                }
+            }
+            profiles_control = profiles_control.child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .py_1()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().child(name))
+                            .child(div().text_xs().text_color(muted).child(state)),
+                    )
+                    .child(actions),
+            );
+        }
         let account_control = h_flex().mt_1().child(
             Button::new("logout")
                 .small()
@@ -7497,8 +7621,18 @@ impl Whatfast {
                             .px_5()
                             .pt_3()
                             .pb_6()
-                            .gap_6()
-                            .child(section(
+                            .gap_0()
+                            .child(fold(
+                                "Accounts",
+                                WhatfastIcon::Messages,
+                                i18n::t("Accounts"),
+                                i18n::t(
+                                    "Each account keeps its own chats and its own linked phone."
+                                ),
+                                profiles_control,
+                            ))
+                            .child(fold(
+                                "Desktop & Export",
                                 WhatfastIcon::Settings,
                                 i18n::t("Desktop & Export"),
                                 "",
@@ -7577,7 +7711,8 @@ impl Whatfast {
                                             ),
                                     ),
                             ))
-                            .child(section(
+                            .child(fold(
+                                "Accessibility",
                                 WhatfastIcon::Settings,
                                 i18n::t("Accessibility"),
                                 "",
@@ -7631,49 +7766,57 @@ impl Whatfast {
                                             })),
                                     ),
                             ))
-                            .child(section(
+                            .child(fold(
+                                "Language",
                                 WhatfastIcon::Globe,
                                 i18n::t("Language"),
                                 i18n::t("The language of the interface."),
                                 language_rows,
                             ))
-                            .child(section(
+                            .child(fold(
+                                "Interface",
                                 WhatfastIcon::Settings,
                                 i18n::t("Interface"),
                                 i18n::t("Scale, spacing and the layout of the window."),
                                 interface_control,
                             ))
-                            .child(section(
+                            .child(fold(
+                                "Chats",
                                 WhatfastIcon::Messages,
                                 i18n::t("Chats"),
                                 i18n::t("How the composer sends a message."),
                                 chats_control,
                             ))
-                            .child(section(
+                            .child(fold(
+                                "Statuses",
                                 WhatfastIcon::Status,
                                 i18n::t("Statuses"),
                                 i18n::t("How the statuses of the contacts are shown."),
                                 statuses_control,
                             ))
-                            .child(section(
+                            .child(fold(
+                                "Notifications",
                                 WhatfastIcon::Bell,
                                 i18n::t("Notifications"),
                                 i18n::t("Toasts when a message arrives in the background."),
                                 notifications_control,
                             ))
-                            .child(section(
+                            .child(fold(
+                                "Sounds",
                                 WhatfastIcon::Volume,
                                 i18n::t("Sounds"),
                                 i18n::t("The sounds of the messages that arrive and leave."),
                                 sounds_control,
                             ))
-                            .child(section(
+                            .child(fold(
+                                "Downloads",
                                 WhatfastIcon::Download,
                                 i18n::t("Downloads"),
                                 i18n::t("The folder of \"Save to folder\"."),
                                 storage_control,
                             ))
-                            .child(section(
+                            .child(fold(
+                                "Media cache",
                                 WhatfastIcon::Storage,
                                 i18n::t("Media cache"),
                                 i18n::t(
@@ -7681,7 +7824,8 @@ impl Whatfast {
                                 ),
                                 storage_media_control,
                             ))
-                            .child(section(
+                            .child(fold(
+                                "Storage health",
                                 WhatfastIcon::CheckDouble,
                                 i18n::t("Storage health"),
                                 i18n::t(
@@ -7689,31 +7833,36 @@ impl Whatfast {
                                 ),
                                 storage_health_control,
                             ))
-                            .child(section(
+                            .child(fold(
+                                "Chat background",
                                 WhatfastIcon::Image,
                                 i18n::t("Chat background"),
                                 i18n::t("Choose the wallpaper behind your messages."),
                                 chat_background_control,
                             ))
-                            .child(section(
+                            .child(fold(
+                                "Themes",
                                 WhatfastIcon::Palette,
                                 i18n::t("Themes"),
                                 i18n::t("The palette of the app and the themes you made."),
                                 themes_control,
                             ))
-                            .child(section(
+                            .child(fold(
+                                "Account",
                                 WhatfastIcon::Warning,
-                                i18n::t("Account"),
+                                i18n::t("Log out"),
                                 i18n::t("Sign out of this device and clear the local data."),
                                 account_control,
                             ))
-                            .child(section(
+                            .child(fold(
+                                "Updates",
                                 WhatfastIcon::Download,
                                 i18n::t("Updates"),
                                 i18n::t("The version of Whatfast and its updates."),
                                 update_control,
                             ))
-                            .child(section(
+                            .child(fold(
+                                "About",
                                 WhatfastIcon::Shield,
                                 i18n::t("About"),
                                 i18n::t("Whatfast keeps the messages on this device."),
