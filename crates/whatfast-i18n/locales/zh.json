@@ -885,6 +885,8 @@
     "Open in another window": "已在另一窗口打开",
     "Linked": "已关联",
     "Not linked yet": "尚未关联",
-    "Default": "默认"
+    "Default": "默认",
+    "Group invites cannot be opened yet": "群组邀请暂时还无法打开",
+    "This WhatsApp link cannot be opened yet": "此 WhatsApp 链接暂时还无法打开"
   }
 }

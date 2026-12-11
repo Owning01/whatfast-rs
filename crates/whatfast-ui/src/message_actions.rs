@@ -845,6 +845,9 @@ pub(crate) struct ForwardPicker {
     /// The messages that are forwarded: one from the menu of a bubble, many
     /// from the multiple selection.
     message_ids: Vec<String>,
+    /// El texto que se comparte desde afuera, cuando en vez de reenviar
+    /// mensajes el dialogo reparte un texto que no vive en ningun chat.
+    share_text: Option<String>,
     /// The conversations the user can choose.
     chats: Vec<Chat>,
     /// The needle of the search.
@@ -907,6 +910,7 @@ impl ForwardPicker {
         Self {
             source_chat_id: source_chat_id.into(),
             message_ids,
+            share_text: None,
             chats: Vec::new(),
             query: String::new(),
             selected: Vec::new(),
@@ -916,6 +920,14 @@ impl ForwardPicker {
             _search_subscription: subscription,
             list_scroll: ScrollHandle::new(),
         }
+    }
+
+    /// El dialogo de compartir: reparte un texto que llego de afuera en
+    /// los chats que el usuario elija, sin reenviar mensaje alguno.
+    pub(crate) fn new_share(text: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut picker = Self::new_many(String::new(), Vec::new(), window, cx);
+        picker.share_text = Some(text);
+        picker
     }
 
     /// The handler the picker reports to.
@@ -941,6 +953,12 @@ impl ForwardPicker {
     /// The messages that are forwarded.
     pub(crate) fn message_ids(&self) -> &[String] {
         &self.message_ids
+    }
+
+    /// El texto compartido desde afuera, cuando el dialogo reparte en vez
+    /// de reenviar.
+    pub(crate) fn share_text(&self) -> Option<&str> {
+        self.share_text.as_deref()
     }
 
     /// The conversations the user can choose.
@@ -1096,7 +1114,9 @@ impl ForwardPicker {
         } else {
             "Forward".to_string()
         };
-        let title = if self.message_ids.len() > 1 {
+        let title = if self.share_text.is_some() {
+            i18n::t("Share").to_string()
+        } else if self.message_ids.len() > 1 {
             let count = self.message_ids.len().to_string();
             i18n::t_args("Forward {count} messages", &[("count", &count)])
         } else {
@@ -1123,6 +1143,9 @@ impl ForwardPicker {
                     .shadow_lg()
                     .gap_2()
                     .child(div().font_weight(FontWeight::BOLD).child(title))
+                    .when_some(self.share_text.clone(), |column, text| {
+                        column.child(div().text_sm().text_color(muted).child(text))
+                    })
                     .child(
                         div()
                             .mt(px(FORWARD_SEARCH_MARGIN_TOP))

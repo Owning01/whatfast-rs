@@ -882,6 +882,8 @@
     "Open in another window": "Open in another window",
     "Linked": "Linked",
     "Not linked yet": "Not linked yet",
-    "Default": "Default"
+    "Default": "Default",
+    "Group invites cannot be opened yet": "Group invites cannot be opened yet",
+    "This WhatsApp link cannot be opened yet": "This WhatsApp link cannot be opened yet"
   }
 }

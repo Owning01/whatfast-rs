@@ -2243,24 +2243,51 @@ impl Whatfast {
         if self.locked || self.store.connection != ConnectionState::Connected {
             return;
         }
-        if let Some(chat_id) = self.chat_of_phone(&link.phone) {
-            self.pending_link = None;
-            self.pending_link_at = None;
-            self.apply_link_draft(&chat_id, &link.text);
-            self.open_chat(chat_id, window, cx);
-            return;
-        }
-        if self
-            .pending_link_at
-            .is_none_or(|at| at.elapsed() >= LINK_OPEN_RETRY)
-        {
-            self.pending_link_at = Some(Instant::now());
-            self.request(
-                rpc_request::Request::OpenContact(whatfast_protocol::OpenContactRequest {
-                    contact_jid: format!("{}@s.whatsapp.net", link.phone),
-                }),
-                PendingRequest::OpenContact,
-            );
+        match link.kind {
+            // Abrir la conversacion del numero, con su texto en el borrador.
+            crate::deeplink::LinkKind::Chat => {
+                if let Some(chat_id) = self.chat_of_phone(&link.phone) {
+                    self.pending_link = None;
+                    self.pending_link_at = None;
+                    self.apply_link_draft(&chat_id, &link.text);
+                    self.open_chat(chat_id, window, cx);
+                    return;
+                }
+                if self
+                    .pending_link_at
+                    .is_none_or(|at| at.elapsed() >= LINK_OPEN_RETRY)
+                {
+                    self.pending_link_at = Some(Instant::now());
+                    self.request(
+                        rpc_request::Request::OpenContact(whatfast_protocol::OpenContactRequest {
+                            contact_jid: format!("{}@s.whatsapp.net", link.phone),
+                        }),
+                        PendingRequest::OpenContact,
+                    );
+                }
+            }
+            // Repartir el texto: el usuario elige el chat en el selector.
+            crate::deeplink::LinkKind::Share => {
+                if self.forward_picker.is_some() {
+                    return;
+                }
+                self.pending_link = None;
+                self.pending_link_at = None;
+                self.open_share_picker(link.text, window, cx);
+            }
+            // El backend todavia no se une a grupos ni resuelve canales:
+            // se avisa en vez de abrir cualquier otra cosa.
+            crate::deeplink::LinkKind::GroupInvite => {
+                self.pending_link = None;
+                self.pending_link_at = None;
+                self.store.toast_error = Some(i18n::t("Group invites cannot be opened yet").into());
+            }
+            crate::deeplink::LinkKind::Resolve => {
+                self.pending_link = None;
+                self.pending_link_at = None;
+                self.store.toast_error =
+                    Some(i18n::t("This WhatsApp link cannot be opened yet").into());
+            }
         }
     }
 
@@ -3595,11 +3622,10 @@ impl Whatfast {
                     self.store.upsert_chat(chat);
                     // La conversacion que pidio el enlace de afuera abre con el
                     // texto que trajo la web en el compositor.
-                    if self
-                        .pending_link
-                        .as_ref()
-                        .is_some_and(|link| phone_of_chat(&chat_id) == Some(link.phone.as_str()))
-                        && let Some(link) = self.pending_link.take()
+                    if self.pending_link.as_ref().is_some_and(|link| {
+                        link.kind == crate::deeplink::LinkKind::Chat
+                            && phone_of_chat(&chat_id) == Some(link.phone.as_str())
+                    }) && let Some(link) = self.pending_link.take()
                     {
                         self.pending_link_at = None;
                         self.apply_link_draft(&chat_id, &link.text);
@@ -13025,6 +13051,35 @@ impl Whatfast {
         self.forward_picker = Some(picker);
     }
 
+    /// Opens the dialog that shares a text from outside in the chats the
+    /// user chooses.
+    pub(crate) fn open_share_picker(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity();
+        let picker = cx.new(|cx| {
+            ForwardPicker::new_share(text, window, cx).on_action(move |action, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.on_forward_action(action, window, cx);
+                    cx.notify();
+                });
+            })
+        });
+        let chats: Vec<Chat> = self
+            .store
+            .chat_ids(ChatFilter::All)
+            .iter()
+            .filter_map(|chat_id| self.store.chat(chat_id).cloned())
+            .collect();
+        picker.update(cx, |picker, _| {
+            picker.set_chats(chats);
+        });
+        self.forward_picker = Some(picker);
+    }
+
     /// Answers the dialog of the forward.
     fn on_forward_action(
         &mut self,
@@ -13040,13 +13095,17 @@ impl Whatfast {
         self.forward_picker = None;
         match action {
             ForwardAction::Forward(targets) => {
-                for target in targets {
-                    for message_id in &message_ids {
-                        self.forward_message(
-                            source_chat_id.clone(),
-                            message_id.clone(),
-                            target.clone(),
-                        );
+                if let Some(text) = picker.read(cx).share_text().map(str::to_owned) {
+                    self.share_text_to_chats(&text, targets);
+                } else {
+                    for target in targets {
+                        for message_id in &message_ids {
+                            self.forward_message(
+                                source_chat_id.clone(),
+                                message_id.clone(),
+                                target.clone(),
+                            );
+                        }
                     }
                 }
                 self.message_selection = None;
@@ -13054,6 +13113,34 @@ impl Whatfast {
             ForwardAction::Cancel => {}
         }
         let _ = window;
+    }
+
+    /// Sends a text that arrived from outside to the chosen conversations.
+    fn share_text_to_chats(&mut self, text: &str, targets: Vec<String>) {
+        if self.store.connection != ConnectionState::Connected {
+            self.store.toast_error = Some(i18n::t("Reconnect to WhatsApp before sending").into());
+            return;
+        }
+        self.store.toast_error = None;
+        for target in targets {
+            self.request(
+                rpc_request::Request::SendText(whatfast_protocol::SendTextRequest {
+                    client_message_id: Uuid::new_v4().to_string(),
+                    chat_id: target.clone(),
+                    text: text.to_owned(),
+                    reply_to_message_id: String::new(),
+                    mentioned_jids: Vec::new(),
+                    reply_to_chat_id: String::new(),
+                }),
+                PendingRequest::SendText {
+                    chat_id: target,
+                    draft_text: text.to_owned(),
+                    reply_to_message_id: None,
+                    mentions: Vec::new(),
+                    draft_id: None,
+                },
+            );
+        }
     }
 
     /// Opens the form of a poll.

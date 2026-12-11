@@ -26,13 +26,39 @@ const PROTOCOL: &str = "whatsapp";
 /// El nombre del archivo donde la segunda instancia deja su enlace.
 const PENDING_FILE: &str = "pending-url.txt";
 
-/// El enlace de WhatsApp de una direccion: el numero y el texto del borrador.
+/// Para que sirve un enlace de WhatsApp que llego de afuera.
+///
+/// La web manda las mismas direcciones con finalidades distintas: abrir
+/// una conversacion con el texto ya escrito, repartir un texto en el chat
+/// que el usuario elija, unirse a un grupo o seguir un canal. Cada forma
+/// se trata como lo que es, y ninguna cae en el camino de otra.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkKind {
+    /// `wa.me/<numero>` o `whatsapp://send?phone=`: abre la conversacion
+    /// directa y deja el texto en el compositor.
+    Chat,
+    /// `wa.me/?text=` o `whatsapp://send?text=` sin numero: el texto se
+    /// comparte y el usuario elige el chat de destino.
+    Share,
+    /// `chat.whatsapp.com/<codigo>` o `whatsapp://chat?code=`: la
+    /// invitacion a un grupo.
+    GroupInvite,
+    /// Un canal, el mensaje de un negocio o el QR de un contacto: el
+    /// codigo lo resuelve el servidor.
+    Resolve,
+}
+
+/// El enlace de WhatsApp de una direccion, ya clasificado.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Link {
-    /// Los digitos del numero internacional, sin `+`.
+    /// Que se pidio con el enlace.
+    pub kind: LinkKind,
+    /// Los digitos del numero internacional, sin `+`; vacio fuera de un chat.
     pub phone: String,
-    /// El texto que la web queria dejar en el compositor.
+    /// El texto para el compositor (chat) o para repartir (compartir).
     pub text: String,
+    /// El codigo del grupo, el canal, el negocio o el QR, cuando lo hay.
+    pub code: String,
 }
 
 /// El enlace que abrio esta instancia, cuando el sistema la lanzo con el.
@@ -122,64 +148,184 @@ fn parse_web(rest: &str) -> Option<Link> {
         None => (rest, ""),
     };
     let host = host.to_ascii_lowercase();
-    let supported = matches!(
-        host.as_str(),
-        "wa.me" | "api.whatsapp.com" | "web.whatsapp.com" | "www.whatsapp.com"
-    );
-    if !supported {
-        return None;
-    }
     let (path, query) = match path_and_query.split_once('?') {
         Some((path, query)) => (path, query),
         None => (path_and_query, ""),
     };
-    // El primer tramo de la ruta es el numero (`wa.me/54911...`) o el verbo
-    // de la pagina (`/send`), y en ese caso el numero viene en la consulta.
-    let mut phone = path
+    let pairs = pairs(query);
+    let get = |key: &str| {
+        pairs
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default()
+    };
+    let segments: Vec<&str> = path
         .trim_start_matches('/')
         .split('/')
-        .next()
-        .unwrap_or_default()
-        .to_owned();
-    let mut text = String::new();
-    for (key, value) in pairs(query) {
-        match key {
-            "phone" => phone = value,
-            "text" => text = value,
-            _ => {}
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match host.as_str() {
+        // La invitacion a un grupo: el primer tramo es el codigo.
+        "chat.whatsapp.com" => {
+            let code = segments.first().copied().unwrap_or_default();
+            if code.len() < 10 {
+                return None;
+            }
+            Some(Link {
+                kind: LinkKind::GroupInvite,
+                phone: String::new(),
+                text: String::new(),
+                code: code.to_owned(),
+            })
         }
+        "wa.me" | "www.wa.me" => {
+            // `wa.me/message/<codigo>`, `wa.me/qr/<codigo>` y el canal:
+            // los resuelve el servidor, no la direccion.
+            if matches!(
+                segments.first(),
+                Some(&"message") | Some(&"qr") | Some(&"channel")
+            ) {
+                let code = segments.get(1).copied().unwrap_or_default();
+                if code.is_empty() {
+                    return None;
+                }
+                return Some(resolve_link(code));
+            }
+            let phone = if get("phone").is_empty() {
+                segments.first().copied().unwrap_or_default().to_owned()
+            } else {
+                get("phone")
+            };
+            classify(phone, get("text"))
+        }
+        // La pagina de envio clasico: el numero y el texto van en la consulta.
+        "api.whatsapp.com" => classify(get("phone"), get("text")),
+        "whatsapp.com" | "www.whatsapp.com" => {
+            if segments.first() == Some(&"channel") {
+                let code = segments.get(1).copied().unwrap_or_default();
+                if code.is_empty() {
+                    return None;
+                }
+                return Some(resolve_link(code));
+            }
+            if segments.first() == Some(&"send") {
+                return classify(get("phone"), get("text"));
+            }
+            None
+        }
+        "web.whatsapp.com" => {
+            if segments.first() == Some(&"send") {
+                classify(get("phone"), get("text"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// El enlace de un canal, un negocio o un QR: el codigo lo resuelve el
+/// servidor.
+fn resolve_link(code: &str) -> Link {
+    Link {
+        kind: LinkKind::Resolve,
+        phone: String::new(),
+        text: String::new(),
+        code: code.to_owned(),
+    }
+}
+
+/// Un chat cuando hay numero, un compartir cuando solo hay texto.
+///
+/// Compartir es lo que mandan los botones de las paginas y el menu de
+/// compartir del navegador (`whatsapp://send?text=<url>`): no hay
+/// conversacion hasta que el usuario elige una.
+fn classify(phone: String, text: String) -> Option<Link> {
+    if let Some(phone) = digits(&phone) {
+        return Some(Link {
+            kind: LinkKind::Chat,
+            phone,
+            text,
+            code: String::new(),
+        });
+    }
+    if text.trim().is_empty() {
+        return None;
     }
     Some(Link {
-        phone: digits(&phone)?,
+        kind: LinkKind::Share,
+        phone: String::new(),
         text,
+        code: String::new(),
     })
 }
 
 /// The link of a `whatsapp://` address: the number travels in the query.
 fn parse_scheme(rest: &str) -> Option<Link> {
-    let rest = rest.trim_end_matches('/');
-    let query = match rest.split_once('?') {
-        Some((_, query)) => query,
-        // `whatsapp://5491122334455`: el numero solo.
-        None => rest,
+    let rest = rest.trim().trim_end_matches('/');
+    let (head, query) = match rest.split_once('?') {
+        Some((head, query)) => (head, query),
+        None => (rest, ""),
     };
-    let mut phone = String::new();
-    let mut text = String::new();
-    for (key, value) in pairs(query) {
-        match key {
-            "phone" | "abid" => phone = value,
-            "text" => text = value,
-            _ => {}
+    let mut segments = head.split('/').filter(|segment| !segment.is_empty());
+    let host = segments.next().unwrap_or_default().to_ascii_lowercase();
+    let pairs = pairs(query);
+    let get = |key: &str| {
+        pairs
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default()
+    };
+    match host.as_str() {
+        // `whatsapp://send?phone=<numero>&text=<texto>`: un chat; sin
+        // numero es el compartir de una pagina o del navegador.
+        "send" => {
+            let phone = if get("abid").is_empty() {
+                get("phone")
+            } else {
+                get("abid")
+            };
+            classify(phone, get("text"))
         }
+        // `whatsapp://chat?code=<codigo>`: la invitacion a un grupo.
+        "chat" => {
+            let code = get("code");
+            if code.len() < 10 {
+                return None;
+            }
+            Some(Link {
+                kind: LinkKind::GroupInvite,
+                phone: String::new(),
+                text: String::new(),
+                code,
+            })
+        }
+        // `whatsapp://channel/...`, `whatsapp://message/...` y el QR.
+        "channel" | "message" | "qr" => {
+            let mut code = segments.next().unwrap_or_default().to_owned();
+            if code.is_empty() {
+                code = get("code");
+            }
+            if code.is_empty() {
+                None
+            } else {
+                Some(resolve_link(&code))
+            }
+        }
+        // `whatsapp://5491122334455`: el numero solo, con su texto opcional.
+        _ if host
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '+')
+            && !host.is_empty() =>
+        {
+            classify(host, get("text"))
+        }
+        // `whatsapp://?phone=<numero>&text=<texto>`.
+        "" => classify(get("phone"), get("text")),
+        _ => None,
     }
-    // Sin claves, la consulta es el numero.
-    if phone.is_empty() && !query.contains('=') {
-        phone = percent_decode(query);
-    }
-    Some(Link {
-        phone: digits(&phone)?,
-        text,
-    })
 }
 
 /// The decoded key and value of every pair of a query, in order.
