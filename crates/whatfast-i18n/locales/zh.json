@@ -957,6 +957,10 @@
     "We are open Monday to Friday, from 9:00 to 18:00.": "我们周一至周五 9:00 至 18:00 营业。",
     "The prices are on our website. Tell us which product you are interested in and we will send you the list.": "价格在我们的网站上。告诉我们你感兴趣的产品，我们会把清单发给你。",
     "We are at 123 Main Street. You can also find us on the map of our profile.": "我们在主街 123 号。你也可以在我们的个人资料地图上找到我们。",
-    "Thanks for writing. I am away right now and will answer as soon as I am back.": "谢谢你的留言。我暂时不在，回来后马上回复。"
+    "Thanks for writing. I am away right now and will answer as soon as I am back.": "谢谢你的留言。我暂时不在，回来后马上回复。",
+    "Kill all & restart": "强制结束并重新启动",
+    "Restarting backend…": "正在重启后端…",
+    "Taking too long? Reset the local backend to reconnect.": "等待时间过长？重置本地后端以重新连接。",
+    "Could not restart the local backend: {error}": "无法重启本地后端：{error}"
   }
 }

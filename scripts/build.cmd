@@ -31,6 +31,7 @@ if "%CARGO_TARGET_DIR%"=="" call :resolve_shared_paths
 
 echo [1/3] compilando la interfaz y el sidecar en modo %PROFILE% ...
 REM sccache falla con gpui-component en Windows: el wrapper se apaga siempre.
+set "RUSTC_WRAPPER="
 cargo build --profile %PROFILE% -p whatfast-ui -p whatfast-wa --config "build.rustc-wrapper=''"
 if errorlevel 1 (echo FALLO el build & exit /b 1)
 

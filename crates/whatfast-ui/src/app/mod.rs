@@ -1507,6 +1507,11 @@ pub(crate) struct Whatfast {
     pub(crate) profiles: Vec<crate::profiles::Profile>,
     /// El error de la ultima vez que se abrio o creo una cuenta.
     pub(crate) profile_error: Option<String>,
+    /// True while a user-initiated hard restart is killing stray backends.
+    pub(crate) backend_restarting: bool,
+    /// Pending open-chat message catch-up timestamp when `ChatUpserted`
+    /// advances past the messages currently loaded in `Store`.
+    pub(crate) pending_chat_sync_ts: Option<(String, i64)>,
 }
 
 /// What the client observed about the sequence number of an event.

@@ -143,13 +143,16 @@ impl Whatfast {
         if let Some(generation) = self.scroll_to_bottom_generation.take() {
             self.stop_smooth_scroll(ScrollSurface::Messages);
             let item_count = sizes.len();
+            if item_count > 0 {
+                self.message_scroll
+                    .scroll_to_item(item_count.saturating_sub(1), ScrollStrategy::Bottom);
+            }
             cx.on_next_frame(window, move |this, _, cx| {
-                if item_count > 0
-                    && this.message_generation == generation
-                    && this.display_rows.len() == item_count
-                {
-                    this.message_scroll
-                        .scroll_to_item(item_count.saturating_sub(1), ScrollStrategy::Bottom);
+                if !this.display_rows.is_empty() && this.message_generation == generation {
+                    this.message_scroll.scroll_to_item(
+                        this.display_rows.len().saturating_sub(1),
+                        ScrollStrategy::Bottom,
+                    );
                     cx.notify();
                 }
             });

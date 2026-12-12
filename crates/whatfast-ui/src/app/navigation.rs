@@ -1201,6 +1201,8 @@ impl Whatfast {
         self.mention_picker = None;
         self.message_selection = None;
         self.scroll_to_bottom_generation = None;
+        self.messages_scrolled_up = false;
+        self.pending_chat_sync_ts = None;
         self.search_target_message_id = None;
         self.pending_search_scroll_id = None;
         self.pending_top_scroll_id = None;
@@ -1313,7 +1315,11 @@ impl Whatfast {
         if self.store.has_newer_messages || self.store.newer_activity {
             self.refresh_latest();
         } else {
-            let count = self.store.messages.len();
+            let count = if !self.display_rows.is_empty() {
+                self.display_rows.len()
+            } else {
+                self.store.messages.len()
+            };
             if count > 0 {
                 self.message_scroll
                     .scroll_to_item(count - 1, ScrollStrategy::Bottom);

@@ -1147,19 +1147,29 @@ impl RpcClient {
         }
     }
 
-    /// Starts the sidecar again after a failed update stopped it. The event
-    /// stream is the same one the window already reads.
+    /// Forcefully stops the sidecar process immediately and clears pending
+    /// requests so a fresh backend can be started without waiting.
+    pub(crate) fn force_stop_backend(&mut self) {
+        if let Backend::Real(client) = &mut self.backend {
+            client.kill_now();
+        }
+        self.tracker.clear();
+        self.pending.clear();
+    }
+
+    /// Starts the sidecar again after a failed update or manual recovery. The
+    /// event stream is the same one the window already reads.
     pub(crate) fn restart_backend(&mut self) -> Result<()> {
-        let (mut command, executable) = backend_command()?;
-        let child = command
-            .spawn()
-            .with_context(|| format!("start backend {}", executable.display()))?;
-        #[cfg(windows)]
-        let _ = backend_job::adopt(&child);
-        match &mut self.backend {
-            Backend::Real(client) => client.restart_with(child)?,
-            #[cfg(feature = "fake")]
-            Backend::Fake(_) => anyhow::bail!("a harness backend cannot be restarted"),
+        if matches!(self.backend, Backend::Real(_)) {
+            let (mut command, executable) = backend_command()?;
+            let child = command
+                .spawn()
+                .with_context(|| format!("start backend {}", executable.display()))?;
+            #[cfg(windows)]
+            let _ = backend_job::adopt(&child);
+            if let Backend::Real(client) = &mut self.backend {
+                client.restart_with(child)?;
+            }
         }
         // The old requests died with the old process: none of them can be
         // answered now, so their entries must not wait for a deadline.

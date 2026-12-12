@@ -71,6 +71,92 @@ impl Whatfast {
             .child(div().text_sm().child(detail.into()))
     }
 
+    pub(crate) fn render_center_with_recovery(
+        &self,
+        title: impl Into<SharedString>,
+        detail: impl Into<SharedString>,
+        fatal: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let icon = if fatal {
+            WhatfastIcon::Warning
+        } else {
+            WhatfastIcon::Chat
+        };
+        let label = if self.backend_restarting {
+            i18n::t("Restarting backend\u{2026}")
+        } else {
+            i18n::t("Kill all & restart")
+        };
+        let button = Button::new("hard-restart-backend")
+            .label(label)
+            .disabled(self.backend_restarting)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.hard_restart_backend(window, cx);
+            }));
+        let button = if fatal {
+            button.primary()
+        } else {
+            button.outline()
+        };
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .px_6()
+            .child(
+                div()
+                    .size(px(56. * self.ui_scale))
+                    .rounded_full()
+                    .bg(if fatal {
+                        cx.theme().danger.opacity(0.14)
+                    } else {
+                        cx.theme().accent.opacity(0.14)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(icon)
+                            .with_size(px(26. * self.ui_scale))
+                            .text_color(if fatal {
+                                cx.theme().danger
+                            } else {
+                                cx.theme().accent
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_center()
+                    .child(title.into()),
+            )
+            .child(
+                div()
+                    .max_w(px(420. * self.ui_scale))
+                    .text_sm()
+                    .text_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(detail.into()),
+            )
+            .when(!fatal, |box_div| {
+                box_div.child(
+                    div()
+                        .pt_2()
+                        .text_xs()
+                        .text_center()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(i18n::t(
+                            "Taking too long? Reset the local backend to reconnect.",
+                        )),
+                )
+            })
+            .child(div().pt_1().child(button))
+    }
+
     /// La confirmacion de "Cerrar sesion", cuando sale del menu de la columna
     /// de los chats: la sesion del dispositivo se desvincula y los mensajes
     /// que ya estan en disco no se tocan.

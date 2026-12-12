@@ -589,9 +589,11 @@ impl Render for Whatfast {
             crate::emoji_recent::release();
         }
         let content = match self.store.screen {
-            Screen::Starting => self.render_center(
+            Screen::Starting => self.render_center_with_recovery(
                 i18n::t("Starting Whatfast"),
                 i18n::t("Connecting to the local WhatsApp backend"),
+                false,
+                cx,
             ),
             Screen::Pairing => self.render_pairing(cx),
             Screen::Syncing => self.render_center(
@@ -605,12 +607,14 @@ impl Render for Whatfast {
                 ),
             ),
             Screen::Chats => self.render_chats(window, cx),
-            Screen::Fatal => self.render_center(
+            Screen::Fatal => self.render_center_with_recovery(
                 i18n::t("Whatfast needs attention"),
                 self.store
                     .fatal_error
                     .clone()
                     .unwrap_or_else(|| i18n::t("Unknown backend error").into()),
+                true,
+                cx,
             ),
         };
         v_flex()

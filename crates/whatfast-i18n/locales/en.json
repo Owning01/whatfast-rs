@@ -954,6 +954,10 @@
     "We are open Monday to Friday, from 9:00 to 18:00.": "We are open Monday to Friday, from 9:00 to 18:00.",
     "The prices are on our website. Tell us which product you are interested in and we will send you the list.": "The prices are on our website. Tell us which product you are interested in and we will send you the list.",
     "We are at 123 Main Street. You can also find us on the map of our profile.": "We are at 123 Main Street. You can also find us on the map of our profile.",
-    "Thanks for writing. I am away right now and will answer as soon as I am back.": "Thanks for writing. I am away right now and will answer as soon as I am back."
+    "Thanks for writing. I am away right now and will answer as soon as I am back.": "Thanks for writing. I am away right now and will answer as soon as I am back.",
+    "Kill all & restart": "Kill all & restart",
+    "Restarting backend…": "Restarting backend…",
+    "Taking too long? Reset the local backend to reconnect.": "Taking too long? Reset the local backend to reconnect.",
+    "Could not restart the local backend: {error}": "Could not restart the local backend: {error}"
   }
 }

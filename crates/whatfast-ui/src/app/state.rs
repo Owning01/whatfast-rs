@@ -293,6 +293,7 @@ impl Whatfast {
                             for message in batch {
                                 this.handle_bridge(message, window, cx);
                             }
+                            this.flush_pending_chat_sync();
                             cx.notify();
                         })
                     })
@@ -400,6 +401,8 @@ impl Whatfast {
             settings_open: Some("Accounts"),
             profiles: crate::profiles::list(),
             profile_error: None,
+            backend_restarting: false,
+            pending_chat_sync_ts: None,
             dev_stats_open: false,
             dev_stats_snapshot: None,
             command_palette: crate::command_palette::CommandPaletteState::default(),

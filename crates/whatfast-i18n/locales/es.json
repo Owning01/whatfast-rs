@@ -985,6 +985,10 @@
     "We are open Monday to Friday, from 9:00 to 18:00.": "Abrimos de lunes a viernes, de 9:00 a 18:00.",
     "The prices are on our website. Tell us which product you are interested in and we will send you the list.": "Los precios están en nuestra web. Contanos qué producto te interesa y te mandamos la lista.",
     "We are at 123 Main Street. You can also find us on the map of our profile.": "Estamos en la calle Mayor 123. También nos encontrás en el mapa de nuestro perfil.",
-    "Thanks for writing. I am away right now and will answer as soon as I am back.": "Gracias por escribir. Ahora no estoy, te respondo apenas vuelva."
+    "Thanks for writing. I am away right now and will answer as soon as I am back.": "Gracias por escribir. Ahora no estoy, te respondo apenas vuelva.",
+    "Kill all & restart": "Matar todo y reactivar",
+    "Restarting backend…": "Reiniciando el backend…",
+    "Taking too long? Reset the local backend to reconnect.": "¿Tarda demasiado? Reiniciá el backend local para volver a conectar.",
+    "Could not restart the local backend: {error}": "No se pudo reiniciar el backend local: {error}"
   }
 }

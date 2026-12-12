@@ -14,6 +14,7 @@
 //! - `update`: la descarga y la instalacion de la version nueva.
 
 pub mod app_lock;
+pub mod backend_kill;
 pub mod clipboard_image;
 pub mod deeplink;
 pub mod instance;

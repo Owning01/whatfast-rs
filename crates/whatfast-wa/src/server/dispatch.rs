@@ -24,6 +24,182 @@ impl Server {
         }
     }
 
+    /// Spawns slow media/link-preview fetches in background tasks so they
+    /// never head-of-line block `OpenMessageWindow`, `SendText`, or live
+    /// incoming `events_rx` delivery in the sidecar event loop.
+    pub fn try_spawn_concurrent(
+        &self,
+        incoming: &Envelope,
+        outgoing: &async_channel::Sender<Envelope>,
+    ) -> bool {
+        if !self.handshaken || incoming.protocol_version != PROTOCOL_VERSION {
+            return false;
+        }
+        let Some(envelope::Body::Request(request)) = incoming.body.as_ref() else {
+            return false;
+        };
+        let request_id = incoming.request_id;
+        let respond = move |result: Result<rpc_response::Result, Failure>| {
+            let rpc = match result {
+                Ok(ok) => RpcResponse { result: Some(ok) },
+                Err(failure) => error(&failure.code, &failure.message, failure.retryable),
+            };
+            Envelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id,
+                body: Some(envelope::Body::Response(rpc)),
+            }
+        };
+        match request.request.as_ref() {
+            Some(rpc_request::Request::GetMessageImage(req))
+                if !req.chat_id.is_empty() && !req.message_id.is_empty() =>
+            {
+                let Some(session) = self.session.clone() else {
+                    return false;
+                };
+                let store = Arc::clone(&self.store);
+                let media_dir = self.media_dir.clone();
+                let outgoing = outgoing.clone();
+                let chat_id = store
+                    .resolve_chat_id(&req.chat_id)
+                    .ok()
+                    .unwrap_or_else(|| req.chat_id.clone());
+                let message_id = req.message_id.clone();
+                tokio::spawn(async move {
+                    let res = crate::media::fetch_message_media(
+                        &session,
+                        &store,
+                        &media_dir,
+                        &chat_id,
+                        &message_id,
+                    )
+                    .await
+                    .map(|path| {
+                        rpc_response::Result::GetMessageImage(
+                            whatfast_protocol::GetMessageImageResponse {
+                                chat_id,
+                                message_id,
+                                image_path: path,
+                                thumbnail_path: String::new(),
+                            },
+                        )
+                    })
+                    .map_err(|(code, message, retryable)| Failure {
+                        code,
+                        message,
+                        retryable,
+                    });
+                    let _ = outgoing.send(respond(res)).await;
+                });
+                true
+            }
+            Some(rpc_request::Request::GetMessageAttachment(req))
+                if !req.chat_id.is_empty() && !req.message_id.is_empty() =>
+            {
+                let Some(session) = self.session.clone() else {
+                    return false;
+                };
+                let store = Arc::clone(&self.store);
+                let media_dir = self.media_dir.clone();
+                let outgoing = outgoing.clone();
+                let chat_id = store
+                    .resolve_chat_id(&req.chat_id)
+                    .ok()
+                    .unwrap_or_else(|| req.chat_id.clone());
+                let message_id = req.message_id.clone();
+                tokio::spawn(async move {
+                    let res = crate::media::fetch_message_media(
+                        &session,
+                        &store,
+                        &media_dir,
+                        &chat_id,
+                        &message_id,
+                    )
+                    .await
+                    .map(|path| {
+                        rpc_response::Result::GetMessageAttachment(
+                            whatfast_protocol::GetMessageAttachmentResponse {
+                                chat_id,
+                                message_id,
+                                local_path: path,
+                            },
+                        )
+                    })
+                    .map_err(|(code, message, retryable)| Failure {
+                        code,
+                        message,
+                        retryable,
+                    });
+                    let _ = outgoing.send(respond(res)).await;
+                });
+                true
+            }
+            Some(rpc_request::Request::GetMessageSound(req))
+                if !req.chat_id.is_empty() && !req.message_id.is_empty() =>
+            {
+                let Some(session) = self.session.clone() else {
+                    return false;
+                };
+                let store = Arc::clone(&self.store);
+                let media_dir = self.media_dir.clone();
+                let outgoing = outgoing.clone();
+                let chat_id = store
+                    .resolve_chat_id(&req.chat_id)
+                    .ok()
+                    .unwrap_or_else(|| req.chat_id.clone());
+                let message_id = req.message_id.clone();
+                tokio::spawn(async move {
+                    let res = crate::media::fetch_message_sound(
+                        &session,
+                        &store,
+                        &media_dir,
+                        &chat_id,
+                        &message_id,
+                    )
+                    .await
+                    .map(|path| {
+                        rpc_response::Result::GetMessageSound(
+                            whatfast_protocol::GetMessageSoundResponse {
+                                chat_id,
+                                message_id,
+                                local_path: path,
+                            },
+                        )
+                    })
+                    .map_err(|(code, message, retryable)| Failure {
+                        code,
+                        message,
+                        retryable,
+                    });
+                    let _ = outgoing.send(respond(res)).await;
+                });
+                true
+            }
+            Some(rpc_request::Request::GetLinkPreview(req)) if !req.url.trim().is_empty() => {
+                let outgoing = outgoing.clone();
+                let url = req.url.trim().to_string();
+                tokio::spawn(async move {
+                    let preview = crate::link_preview::for_text(&url).await;
+                    let res = Ok(rpc_response::Result::GetLinkPreview(
+                        whatfast_protocol::GetLinkPreviewResponse {
+                            preview: preview.as_ref().map(|found| whatfast_protocol::LinkPreview {
+                                url: found.matched_text.clone(),
+                                title: found.title.clone(),
+                                description: found.description.clone(),
+                                jpeg_thumbnail: found.thumbnail.clone(),
+                                thumbnail_width: found.width,
+                                thumbnail_height: found.height,
+                            }),
+                        },
+                    ));
+                    let _ = outgoing.send(respond(res)).await;
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Handles one request envelope end to end and produces the exact
     /// envelope to write back.
     pub async fn handle(&mut self, incoming: Envelope) -> Outcome {

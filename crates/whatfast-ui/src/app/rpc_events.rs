@@ -15,10 +15,17 @@ impl Whatfast {
             }
             RpcIncoming::Event(event) => self.handle_event(event, window, cx),
             RpcIncoming::Exited(_) => {
+                if self.backend_restarting {
+                    return;
+                }
                 self.store.connection = ConnectionState::Failed;
                 let message = i18n::t("Backend stopped. Restart Whatfast to reconnect.");
                 self.store.connection_detail = message.into();
                 self.store.toast_error = Some(message.into());
+                if self.store.screen == Screen::Starting {
+                    self.store.screen = Screen::Fatal;
+                    self.store.fatal_error = Some(message.into());
+                }
             }
             RpcIncoming::Invalid => {
                 self.store.toast_error = Some(i18n::t("Ignored an invalid backend envelope").into())
@@ -749,8 +756,12 @@ impl Whatfast {
             ) if self.store.selected_chat_id.as_deref() == Some(chat_id.as_str())
                 && generation == self.message_generation =>
             {
+                let added = !page.messages.is_empty();
                 self.store
                     .append_newer_messages(page.messages, page.has_more);
+                if added && !self.messages_scrolled_up {
+                    self.scroll_to_bottom_generation = Some(generation);
+                }
             }
             (PendingRequest::Avatar { chat_id }, rpc_response::Result::GetChatAvatar(avatar))
                 if avatar.chat_id == chat_id =>
@@ -1715,6 +1726,22 @@ impl Whatfast {
                     // aparece en la lista con el titulo "status" y suma un
                     // no leido que nadie lee.
                     if !self.is_status_chat(&chat) {
+                        if self.store.selected_chat_id.as_deref() == Some(chat.id.as_str())
+                            && chat.last_message_timestamp_ms > 0
+                        {
+                            let latest_loaded = self
+                                .store
+                                .messages
+                                .last()
+                                .map(|message| message.timestamp_ms)
+                                .unwrap_or(0);
+                            if self.store.messages.is_empty()
+                                || chat.last_message_timestamp_ms > latest_loaded
+                            {
+                                self.pending_chat_sync_ts =
+                                    Some((chat.id.clone(), chat.last_message_timestamp_ms));
+                            }
+                        }
                         self.store.upsert_chat(chat);
                     }
                 }
@@ -1779,10 +1806,17 @@ impl Whatfast {
                             self.typing_indicators.remove(&message.chat_id);
                         }
                     }
-                    if self.store.has_newer_messages
-                        && !message.revoked
-                        && self.store.selected_chat_id.as_deref() == Some(message.chat_id.as_str())
+                    let is_open_chat =
+                        self.store.selected_chat_id.as_deref() == Some(message.chat_id.as_str());
+                    let from_me = message.from_me;
+                    if self
+                        .pending_chat_sync_ts
+                        .as_ref()
+                        .is_some_and(|(cid, ts)| cid == &message.chat_id && message.timestamp_ms >= *ts)
                     {
+                        self.pending_chat_sync_ts = None;
+                    }
+                    if self.store.has_newer_messages && !message.revoked && is_open_chat {
                         self.store.newer_activity = true;
                     } else {
                         let mut message = message;
@@ -1791,6 +1825,12 @@ impl Whatfast {
                         self.preserve_pending_poll_intent(&mut message);
                         self.store.upsert_message(message);
                         self.refresh_reaction_details();
+                        if is_open_chat && is_new && !self.messages_scrolled_up {
+                            self.scroll_to_bottom_generation = Some(self.message_generation);
+                            if !from_me && window.is_window_active() {
+                                self.mark_read();
+                            }
+                        }
                     }
                 }
             }
@@ -2342,5 +2382,102 @@ impl Whatfast {
             0,
         );
         self.viewer_reactions_open = false;
+    }
+
+    /// Kills any hung/stray `whatfast-backend` processes, clears stale profile
+    /// locks, and spawns a fresh sidecar + `Hello` handshake.
+    pub(crate) fn hard_restart_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.backend_restarting {
+            return;
+        }
+        self.backend_restarting = true;
+        self.store.fatal_error = None;
+        self.store.screen = Screen::Starting;
+        self.store.connection = ConnectionState::Connecting;
+        self.store.connection_detail.clear();
+        self.last_event_sequence = 0;
+        self.pending_chat_sync_ts = None;
+        self.rpc.force_stop_backend();
+        self.avatar_attempted.clear();
+        self.participant_avatar_attempted.clear();
+        self.image_failures.clear();
+        cx.notify();
+
+        let data_dir = whatfast_model::paths::data_dir();
+        let view = cx.entity();
+        cx.spawn_in(window, async move |_, window| {
+            window
+                .background_executor()
+                .spawn(async move {
+                    whatfast_platform::backend_kill::kill_stray_backends(&data_dir);
+                })
+                .await;
+            let _ = window.update(|_window, cx| {
+                view.update(cx, |this, cx| {
+                    let rx = this.rpc.incoming();
+                    while rx.try_recv().is_ok() {}
+                    this.backend_restarting = false;
+                    this.store
+                        .set_favorite_chat_ids(favorites::load_favorites());
+                    this.store.set_starred_messages(starred::load_starred());
+                    match this.rpc.restart_backend() {
+                        Ok(()) => {
+                            this.request(
+                                rpc_request::Request::Hello(whatfast_protocol::HelloRequest {
+                                    desktop_version: env!("CARGO_PKG_VERSION").into(),
+                                    minimum_protocol_version: PROTOCOL_VERSION,
+                                    maximum_protocol_version: PROTOCOL_VERSION,
+                                    ..Default::default()
+                                }),
+                                PendingRequest::Hello,
+                            );
+                        }
+                        Err(error) => {
+                            this.store.screen = Screen::Fatal;
+                            this.store.fatal_error = Some(i18n::t_args(
+                                "Could not restart the local backend: {error}",
+                                &[("error", &error.to_string())],
+                            ));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Catches up the open chat if a `ChatUpserted` event advanced past the
+    /// messages currently loaded in memory without a matching `MessageUpserted`.
+    pub(crate) fn flush_pending_chat_sync(&mut self) {
+        let Some((chat_id, _)) = self.pending_chat_sync_ts.take() else {
+            return;
+        };
+        if self.store.selected_chat_id.as_deref() != Some(chat_id.as_str()) {
+            return;
+        }
+        let already_loading = self.rpc.pending_requests().any(|pending| {
+            matches!(
+                pending,
+                PendingRequest::OpenMessageWindow { chat_id: pending_chat, .. }
+                    | PendingRequest::Messages { chat_id: pending_chat, .. }
+                    | PendingRequest::MessagesAfter { chat_id: pending_chat, .. }
+                if pending_chat == &chat_id
+            )
+        });
+        if already_loading {
+            return;
+        }
+        if self.store.messages.is_empty() {
+            self.load_selected_chat(chat_id);
+        } else if self.store.has_newer_messages {
+            self.store.newer_activity = true;
+            if !self.messages_scrolled_up {
+                self.load_newer_messages();
+            }
+        } else {
+            self.store.newer_activity = true;
+            self.load_newer_messages();
+        }
     }
 }

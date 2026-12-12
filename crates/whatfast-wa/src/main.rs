@@ -584,6 +584,9 @@ async fn route(
         let shown = format!("{request:?}");
         tracing::debug!("request {}", shown.split('(').next().unwrap_or("?"));
     }
+    if matches!(origin, Origin::Stdio) && srv.try_spawn_concurrent(&envelope, outgoing) {
+        return None;
+    }
     let outcome = srv.handle(envelope).await;
     // A request that holds the loop for seconds freezes every other answer,
     // and the desktop only sees its own deadlines expire. The name of the

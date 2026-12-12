@@ -347,13 +347,25 @@ impl BackendClient {
     /// A client with no sidecar behind it: every send fails.
     pub fn disconnected() -> Self {
         let (outgoing, _) = async_channel::bounded(1);
-        let (incoming_tx, incoming) = async_channel::bounded(1);
+        let (incoming_tx, incoming) = async_channel::bounded(INCOMING_CHANNEL_CAPACITY);
         outgoing.close();
         Self {
             outgoing,
             incoming,
             incoming_tx,
             child: None,
+        }
+    }
+
+    /// Forcefully terminates the current sidecar process right away so a fresh
+    /// one can take over the profile lock without waiting for graceful exit.
+    pub fn kill_now(&mut self) {
+        self.outgoing.close();
+        if let Some(child) = self.child.take()
+            && let Ok(mut guard) = child.lock()
+        {
+            let _ = guard.kill();
+            let _ = guard.wait();
         }
     }
 
