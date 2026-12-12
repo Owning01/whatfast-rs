@@ -1430,6 +1430,7 @@ pub(crate) fn hydrate_from_payload(row: &mut MessageRow) -> bool {
 /// start.
 pub fn recover_legacy_messages(store: &Store) -> rusqlite::Result<usize> {
     let rows = store.opaque_messages()?;
+    let mut rewritten = Vec::with_capacity(rows.len());
     let mut recovered = 0;
     for mut row in rows {
         let classified = whatsapp_rust::waproto::codec::message_decode(&row.payload)
@@ -1439,15 +1440,17 @@ pub fn recover_legacy_messages(store: &Store) -> rusqlite::Result<usize> {
             // The row stays hidden, but under a name the next pass skips.
             row.kind = "signal".into();
             row.text.clear();
-            store.insert_message(&row)?;
+            rewritten.push(row);
             continue;
         };
         row.kind = classified.kind.clone();
         row.text = classified.text.clone();
         apply_content(&mut row, &classified);
-        store.insert_message(&row)?;
+        rewritten.push(row);
         recovered += 1;
     }
+    // One transaction for the whole pass: it used to commit once per row.
+    store.insert_messages(&rewritten)?;
     Ok(recovered)
 }
 
@@ -1622,14 +1625,19 @@ pub struct HistoryConversation {
 /// that map only reaches [`store_conversation`]: those fields stay pending
 /// there.
 pub fn learn_history_contacts(store: &Store, parsed: &wa::HistorySync) {
+    let mut names = Vec::with_capacity(parsed.pushnames.len());
     for pushname in &parsed.pushnames {
         let jid = pushname.id.clone().unwrap_or_default();
         let name = pushname.pushname.clone().unwrap_or_default();
         if jid.is_empty() || name.is_empty() || name == "-" || name == "username" {
             continue;
         }
-        store.learn_contact(&jid, "", &name, "").ok();
+        names.push((jid, name));
     }
+    // The names of a whole chunk land together: one commit, not one per
+    // contact.
+    store.learn_contacts(&names).ok();
+    let mut reactions: Vec<ReactionRow> = Vec::new();
     for conversation in &parsed.conversations {
         let chat_jid = conversation.id.clone();
         if !chat_jid.ends_with("@g.us") && !chat_jid.ends_with("@newsletter") {
@@ -1673,19 +1681,19 @@ pub fn learn_history_contacts(store: &Store, parsed: &wa::HistorySync) {
                     at if at > 0 => at,
                     _ => web_message.message_timestamp.unwrap_or(0) as i64 * 1000,
                 };
-                store
-                    .set_reaction(&ReactionRow {
-                        chat_jid: chat_jid.clone(),
-                        message_id: message_id.clone(),
-                        sender_jid: reactor,
-                        emoji: s(&raw.text),
-                        timestamp: reaction_at,
-                        from_me: reacted_by_me,
-                    })
-                    .ok();
+                reactions.push(ReactionRow {
+                    chat_jid: chat_jid.clone(),
+                    message_id: message_id.clone(),
+                    sender_jid: reactor,
+                    emoji: s(&raw.text),
+                    timestamp: reaction_at,
+                    from_me: reacted_by_me,
+                });
             }
         }
     }
+    // The reactions of the chunk land together, as the names do.
+    store.set_reactions(&reactions).ok();
 }
 
 /// Walks a parsed history sync and returns every conversation with rows.
@@ -1763,19 +1771,23 @@ pub fn store_conversation(
     // messages arrive by phone number: both fold into the one chat.
     let (canonical, _folds) = crate::reconcile::canonical_chat(store, identity, &conversation.jid);
     store.ensure_chat(&canonical, &conversation.jid)?;
-    for message in &conversation.messages {
-        let mut row = message.clone();
-        row.chat_jid = canonical.clone();
-        row.reply_to_chat_id = reply_chat_id(store, identity, &canonical, &row);
-        // The history sync carries both halves of an HD upload: the child
-        // folds into the parent and never becomes a second bubble.
-        match store.adopt_hd_child(&row) {
-            Ok(HdChild::Orphan) => {}
-            Ok(_) => continue,
-            Err(_) => {}
-        }
-        store.insert_message(&row)?;
-        persist_poll_definition(store, &row);
+    let rows: Vec<MessageRow> = conversation
+        .messages
+        .iter()
+        .map(|message| {
+            let mut row = message.clone();
+            row.chat_jid = canonical.clone();
+            row.reply_to_chat_id = reply_chat_id(store, identity, &canonical, &row);
+            row
+        })
+        .collect();
+    // The whole conversation lands in one transaction; the sync used to
+    // commit once per message. The HD child still folds into the parent
+    // before the parent's row is announced, and the poll definition is
+    // written after the row it belongs to, as it was.
+    let inserted = store.insert_history_messages(&rows)?;
+    for index in inserted {
+        persist_poll_definition(store, &rows[index]);
     }
     let chat = store.chat(&canonical)?.unwrap_or_default();
     // The oracle ignores the conversation's `unreadCount`: the history rows

@@ -238,7 +238,7 @@ impl Store {
 
     pub fn selected_chat(&self) -> Option<&whatfast_protocol::Chat> {
         let id = self.selected_chat_id.as_deref()?;
-        self.chats.iter().find(|chat| chat.id == id)
+        self.chat(id)
     }
 
     pub fn chat(&self, id: &str) -> Option<&whatfast_protocol::Chat> {
@@ -284,9 +284,7 @@ impl Store {
                     Some(whatfast_protocol::message::Content::Text(t)) if t.text.contains('@')
                 )
         }) || self
-            .chats
-            .iter()
-            .find(|c| c.id == chat_id)
+            .chat(chat_id)
             .is_some_and(|c| c.last_message_preview.contains('@'))
     }
 
@@ -359,6 +357,18 @@ impl Store {
         self.message_index
             .get(id)
             .and_then(|index| self.messages.get(*index))
+    }
+
+    /// The conversation, to change it in place.
+    pub fn chat_mut(&mut self, id: &str) -> Option<&mut whatfast_protocol::Chat> {
+        let index = *self.chat_index.get(id)?;
+        self.chats.get_mut(index)
+    }
+
+    /// The message of the thread, to change it in place.
+    pub fn message_mut(&mut self, id: &str) -> Option<&mut whatfast_protocol::Message> {
+        let index = *self.message_index.get(id)?;
+        self.messages.get_mut(index)
     }
 
     pub fn reply_count(&self, message_id: &str) -> usize {
@@ -588,22 +598,22 @@ impl Store {
     }
 
     pub fn update_receipt(&mut self, receipt: whatfast_protocol::ReceiptUpdated) {
-        if let Some(message) = self
-            .messages
-            .iter_mut()
-            .find(|message| message.id == receipt.message_id && message.chat_id == receipt.chat_id)
-        {
-            // The receipts of the phone arrive out of order: a late
-            // `Delivered` must not take a message back from `Read`.
-            if receipt_advances(message.status(), receipt.status()) {
-                message.status = receipt.status;
-            }
+        let Some(message) = self.message_mut(&receipt.message_id) else {
+            return;
+        };
+        if message.chat_id != receipt.chat_id {
+            return;
+        }
+        // The receipts of the phone arrive out of order: a late
+        // `Delivered` must not take a message back from `Read`.
+        if receipt_advances(message.status(), receipt.status()) {
+            message.status = receipt.status;
         }
     }
 
     pub fn mark_selected_chat_read_locally(&mut self) -> Option<u32> {
-        let id = self.selected_chat_id.as_deref()?;
-        if let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == id) {
+        let id = self.selected_chat_id.clone()?;
+        if let Some(chat) = self.chat_mut(&id) {
             let previous = chat.unread_count;
             chat.unread_count = 0;
             return Some(previous);
@@ -612,7 +622,7 @@ impl Store {
     }
 
     pub fn restore_unread(&mut self, chat_id: &str, unread: u32) {
-        if let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == chat_id) {
+        if let Some(chat) = self.chat_mut(chat_id) {
             chat.unread_count = unread;
         }
     }
@@ -622,7 +632,7 @@ impl Store {
     /// port: `markChatUnread` of the origin (`tauri/src/state/app.ts`): the
     /// count goes up by one and never goes below one.
     pub fn mark_chat_unread(&mut self, chat_id: &str) {
-        if let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == chat_id) {
+        if let Some(chat) = self.chat_mut(chat_id) {
             chat.unread_count = chat.unread_count.saturating_add(1).max(1);
         }
     }
@@ -632,7 +642,7 @@ impl Store {
     /// port: `markChatRead` of the origin: the count goes to zero while the
     /// backend confirms it.
     pub fn mark_chat_read_locally(&mut self, chat_id: &str) -> Option<u32> {
-        let chat = self.chats.iter_mut().find(|chat| chat.id == chat_id)?;
+        let chat = self.chat_mut(chat_id)?;
         let previous = chat.unread_count;
         chat.unread_count = 0;
         Some(previous)
