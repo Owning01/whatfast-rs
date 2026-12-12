@@ -80,6 +80,16 @@ impl Whatfast {
                 .placeholder(i18n::t("#rrggbb"))
                 .clean_on_escape()
         });
+        let settings_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::t("Search settings..."))
+                .clean_on_escape()
+        });
+        // La pantalla de las respuestas automaticas se crea antes de la
+        // ventana para que su probador pueda avisar cada tecla: el resultado
+        // se evalua mientras se escribe.
+        let autoreply_panel = AutoreplyPanel::new(window, cx);
+        let autoreply_tester = autoreply_panel.tester_input();
         let focus_handle = cx.focus_handle();
         // GPUI only routes key events along the focused path. Anchor focus to
         // the app root from the start so shortcuts work before (and after) any
@@ -220,6 +230,20 @@ impl Whatfast {
                         let query = search_input.read(cx).value().to_string();
                         this.set_search_query(query, cx);
                     }
+                }
+            }),
+            // La busqueda de los ajustes filtra las secciones mientras se
+            // escribe: cada cambio del campo vuelve a dibujar el panel.
+            cx.subscribe_in(&settings_search, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            // El probador de las respuestas automaticas evalua el mensaje en
+            // cada cambio, igual que el motor del backend.
+            cx.subscribe_in(&autoreply_tester, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
                 }
             }),
             // The value of a token of the editor of the themes.
@@ -420,6 +444,7 @@ impl Whatfast {
             chat_info_smooth_scroll: SmoothScrollState::default(),
             settings_scroll: ScrollHandle::new(),
             settings_smooth_scroll: SmoothScrollState::default(),
+            settings_search,
             emoji_scroll: UniformListScrollHandle::new(),
             reaction_details_scroll: UniformListScrollHandle::new(),
             command_palette_scroll: ScrollHandle::new(),
@@ -524,6 +549,7 @@ impl Whatfast {
             agent_drafts: Vec::new(),
             agent_drafts_read: Instant::now(),
             automations_panel: AutomationsPanel::new(window, cx),
+            autoreply_panel,
             member_panel: MemberPanel::default(),
             sticker_tray: StickerTray::default(),
             sticker_tray_open: false,

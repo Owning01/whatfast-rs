@@ -66,6 +66,7 @@ mod app;
 mod attachments;
 mod audio;
 mod automations_panel;
+mod autoreply_panel;
 mod call_view;
 mod calllog;
 mod chat_drafts;

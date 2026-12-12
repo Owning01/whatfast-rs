@@ -56,6 +56,7 @@ pub(crate) use whatfast_protocol::{
 pub(crate) use crate::agents_panel::AgentsPanel;
 pub(crate) use crate::audio::{VoiceAudio, VoiceState};
 pub(crate) use crate::automations_panel::AutomationsPanel;
+pub(crate) use crate::autoreply_panel::AutoreplyPanel;
 pub(crate) use crate::composer_attachments::{
     DROP_FLASH_DURATION, DropFlash, PendingFiles, PendingImages,
 };
@@ -1272,6 +1273,9 @@ pub(crate) struct Whatfast {
     pub(crate) chat_info_smooth_scroll: SmoothScrollState,
     pub(crate) settings_scroll: ScrollHandle,
     pub(crate) settings_smooth_scroll: SmoothScrollState,
+    /// El campo de busqueda de la pantalla de ajustes: filtra las secciones por
+    /// su titulo y su descripcion.
+    pub(crate) settings_search: Entity<InputState>,
     pub(crate) scroll_to_bottom_generation: Option<u64>,
     pub(crate) messages_scrolled_up: bool,
     pub(crate) sticky_date_label: Option<String>,
@@ -1467,6 +1471,9 @@ pub(crate) struct Whatfast {
     pub(crate) agent_drafts_read: Instant,
     /// The automations of the profile: the tasks of the timer.
     pub(crate) automations_panel: AutomationsPanel,
+    /// Las respuestas automaticas del perfil: la configuracion y las reglas
+    /// de preguntas frecuentes que el sidecar mira antes de contestar.
+    pub(crate) autoreply_panel: AutoreplyPanel,
     /// The panel of the members of a group.
     pub(crate) member_panel: MemberPanel,
     /// The tray of the stickers.

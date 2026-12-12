@@ -21,6 +21,7 @@ use whatfast_protocol::{
     AgentAskRequest, AgentAskResponse, Envelope, RpcError, RpcResponse, envelope, rpc_response,
 };
 use whatfast_wa::{
+    autoreply,
     bridge::{FrameError, read_frame, write_frame},
     db, drafts,
     guard::{self, Guard, Who},
@@ -356,6 +357,22 @@ async fn serve(
             }
             event = events_rx.recv(), if handshaken || !stdio => match event {
                 Ok(mut event) => {
+                    // The automatic replies of the profile answer the messages
+                    // that just arrived, before the event goes on its way: the
+                    // decision reads the rules of `agents.db` and the answer
+                    // leaves on its own task, with its natural pause.
+                    if let Some(whatfast_protocol::backend_event::Event::MessageUpserted(upserted)) =
+                        event.event.as_ref()
+                    {
+                        autoreply::maybe_spawn(
+                            guard.as_ref(),
+                            &chats_db,
+                            srv.session(),
+                            &srv.events(),
+                            upserted,
+                            now_ms() as i64,
+                        );
+                    }
                     // A local-only backend has no window to render them: the
                     // store already has the data, so they are read and
                     // dropped instead of stalling the session's pump.

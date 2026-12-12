@@ -183,11 +183,14 @@ impl Whatfast {
             .when(!sticker, |bubble| {
                 bubble.px(px(12. * self.ui_scale)).py(vertical_padding)
             })
+            // La primera burbuja de un bloque agudiza solo la esquina de
+            // afuera: el resto sigue redondeado, como el WhatsApp clasico.
             .when(starts_cluster, |bubble| {
+                let corner = px(2. * self.ui_scale);
                 if message.from_me {
-                    bubble.rounded_l_lg().rounded_b_lg().rounded_tr_sm()
+                    bubble.rounded_lg().rounded_tr(corner)
                 } else {
-                    bubble.rounded_r_lg().rounded_b_lg().rounded_tl_sm()
+                    bubble.rounded_lg().rounded_tl(corner)
                 }
             })
             .when(!starts_cluster, |bubble| bubble.rounded_lg())
@@ -396,9 +399,16 @@ impl Whatfast {
                         .items_center()
                         .justify_between()
                         .rounded_md()
-                        .border_l_2()
+                        .border_l_4()
                         .border_color(cx.theme().accent)
-                        .bg(cx.theme().secondary)
+                        // El tinte translucido de la cita deja ver el color de
+                        // la burbuja: no es una tarjeta aparte, es la misma
+                        // conversacion.
+                        .bg(if cx.theme().is_dark() {
+                            rgba(0x00000038)
+                        } else {
+                            rgba(0x0000000c)
+                        })
                         .cursor_pointer()
                         .child(
                             v_flex()

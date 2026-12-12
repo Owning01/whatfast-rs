@@ -27,7 +27,7 @@ impl Whatfast {
                         .items_center()
                         .justify_center()
                         .child(
-                            Icon::new(IconName::Info)
+                            Icon::new(WhatfastIcon::Chat)
                                 .with_size(px(30. * self.ui_scale))
                                 .text_color(cx.theme().accent),
                         ),
@@ -83,6 +83,22 @@ impl Whatfast {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!("Ctrl+/ · {}", i18n::t("Shortcuts"))),
                         ),
+                )
+                // El pie discreto de WhatsApp: la ventana explica que la
+                // conversacion no pasa por un servidor que la pueda leer.
+                .child(
+                    h_flex()
+                        .mt_2()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            Icon::new(WhatfastIcon::Shield)
+                                .with_size(px(13. * self.ui_scale))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(i18n::t("Your personal messages are end-to-end encrypted")),
                 );
         };
         if chat.avatar_path.is_empty()

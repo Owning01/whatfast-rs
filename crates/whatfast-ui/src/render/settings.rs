@@ -25,17 +25,31 @@ impl Whatfast {
         let accent = cx.theme().accent;
         let accent_foreground = cx.theme().accent_foreground;
         let view = cx.entity();
+        // La busqueda filtra las secciones por su titulo y su descripcion, y
+        // mientras hay algo escrito todas quedan abiertas: buscar es querer ver
+        // lo que hay adentro.
+        let query = self.settings_search.read(cx).value().trim().to_lowercase();
+        let searching = !query.is_empty();
 
         // Cada configuracion es una fila plegable: cerrada muestra el icono
         // y el titulo, y al apretarla se abre con lo que tiene dentro. Una
         // sola abierta a la vez para que el panel no se vuelva una lista
         // infinita, y todas pegadas como una sola pieza.
-        let fold = |id: &'static str,
-                    icon: WhatfastIcon,
-                    heading: &'static str,
-                    description: &'static str,
-                    control: gpui::Div| {
-            let is_open = self.settings_open == Some(id);
+        let fold_row = |id: &'static str,
+                        icon: WhatfastIcon,
+                        heading: &'static str,
+                        description: &'static str,
+                        status: &str,
+                        control: gpui::Div| {
+            // Una seccion que no coincide con la busqueda no se dibuja: un div
+            // vacio no ocupa lugar en la columna.
+            if searching
+                && !heading.to_lowercase().contains(&query)
+                && !description.to_lowercase().contains(&query)
+            {
+                return div();
+            }
+            let is_open = self.settings_open == Some(id) || searching;
             let view = view.clone();
             let chevron = if is_open {
                 IconName::ChevronDown
@@ -66,6 +80,9 @@ impl Whatfast {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(heading),
                         )
+                        .when(!status.is_empty(), |row| {
+                            row.child(div().text_xs().text_color(muted).child(status.to_string()))
+                        })
                         .child(
                             Icon::new(chevron)
                                 .with_size(px(16. * scale))
@@ -97,6 +114,15 @@ impl Whatfast {
                 })
         };
 
+        // Las secciones que no llevan estado en el encabezado usan el atajo.
+        let fold = |id: &'static str,
+                    icon: WhatfastIcon,
+                    heading: &'static str,
+                    description: &'static str,
+                    control: gpui::Div| {
+            fold_row(id, icon, heading, description, "", control)
+        };
+
         // A row of a switch: the label at the left and the switch at the
         // right. The switch hands its value to one method of the app.
         let toggle =
@@ -124,6 +150,15 @@ impl Whatfast {
                             }),
                     )
             };
+
+        // El estado que el encabezado plegado muestra a la derecha: el idioma
+        // en uso y el nombre del tema activo.
+        let language_status = i18n::languages()
+            .into_iter()
+            .find(|language| language.code == i18n::current_language())
+            .map(|language| language.name)
+            .unwrap_or_else(|| i18n::t("English"));
+        let theme_status = tokens::theme_by_id(&self.theme_id, &self.custom_themes).name;
 
         // The scale of the interface.
         let scale_control = v_flex()
@@ -1105,6 +1140,12 @@ impl Whatfast {
                             .flex_1()
                             .min_h_0()
                             .child(
+                                div()
+                                    .px_5()
+                                    .pt_3()
+                                    .child(Input::new(&self.settings_search).small()),
+                            )
+                            .child(
                         v_flex()
                             .id("settings-sections")
                             .flex_1()
@@ -1131,6 +1172,16 @@ impl Whatfast {
                                     "Each account keeps its own chats and its own linked phone."
                                 ),
                                 profiles_control,
+                            ))
+                            .child(fold_row(
+                                "Automatic replies",
+                                WhatfastIcon::Reply,
+                                i18n::t("Automatic replies"),
+                                i18n::t(
+                                    "Answers your chats while you are away, with the rules you write."
+                                ),
+                                &self.autoreply_panel.status(),
+                                self.autoreply_panel.render(self, cx),
                             ))
                             .child(fold(
                                 "Desktop & Export",
@@ -1267,11 +1318,12 @@ impl Whatfast {
                                             })),
                                     ),
                             ))
-                            .child(fold(
+                            .child(fold_row(
                                 "Language",
                                 WhatfastIcon::Globe,
                                 i18n::t("Language"),
                                 i18n::t("The language of the interface."),
+                                language_status,
                                 language_rows,
                             ))
                             .child(fold(
@@ -1341,11 +1393,12 @@ impl Whatfast {
                                 i18n::t("Choose the wallpaper behind your messages."),
                                 chat_background_control,
                             ))
-                            .child(fold(
+                            .child(fold_row(
                                 "Themes",
                                 WhatfastIcon::Palette,
                                 i18n::t("Themes"),
                                 i18n::t("The palette of the app and the themes you made."),
+                                &theme_status,
                                 themes_control,
                             ))
                             .child(fold(

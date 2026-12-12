@@ -2,6 +2,7 @@
 //! store, and the event ingestion. The binary in `main.rs` is a thin shell
 //! over this; the integration tests exercise the library directly.
 
+pub mod autoreply;
 pub mod bridge;
 pub mod calls;
 pub mod db;

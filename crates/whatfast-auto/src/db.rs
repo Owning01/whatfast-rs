@@ -1,10 +1,11 @@
 //! `agents.db`: the shared database of the profile.
 //!
-//! Four tables, the ones the plan drew: `agents` (one row per connected
-//! harness, with its grant and the hash of its token), `drafts` (what the agent
-//! proposes and the user approves), `schedules` (the automations) and
+//! The tables the profile carries: `agents` (one row per connected harness,
+//! with its grant and the hash of its token), `drafts` (what the agent
+//! proposes and the user approves), `schedules` (the automations),
 //! `agent_calls` (one row per tool call, so the user can read what the agent
-//! did).
+//! did) and the three of the automatic replies: `autoreply_config`,
+//! `autoreply_rules` and `autoreply_log`.
 //!
 //! The token never reaches the table: `agents` keeps its SHA-256 and the
 //! comparison is constant time. The file lives next to `chats.db` in the
@@ -22,7 +23,10 @@ use std::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use sha2::{Digest, Sha256};
 
-use crate::grant::{ChatFilter, Grant, Scope, Window};
+use crate::{
+    autoreply::{AutoReplyConfig, AutoReplyRule, AutoReplyScope, AwaySchedule, MatchMode},
+    grant::{ChatFilter, Grant, Scope, Window},
+};
 
 /// The schema. Every statement is `IF NOT EXISTS`: the file is created the
 /// first time the sidecar opens it and it is never migrated by hand.
@@ -76,6 +80,38 @@ CREATE TABLE IF NOT EXISTS agent_calls (
     detail TEXT
 );
 CREATE INDEX IF NOT EXISTS agent_calls_at ON agent_calls (agent_id, at_ms DESC);
+CREATE TABLE IF NOT EXISTS autoreply_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    scope TEXT NOT NULL DEFAULT 'direct',
+    chosen_chats TEXT NOT NULL DEFAULT '[]',
+    skip_archived INTEGER NOT NULL DEFAULT 1,
+    skip_muted INTEGER NOT NULL DEFAULT 1,
+    away_enabled INTEGER NOT NULL DEFAULT 0,
+    away_message TEXT NOT NULL DEFAULT '',
+    away_schedule TEXT NOT NULL DEFAULT 'always',
+    away_window TEXT NOT NULL DEFAULT '09:00-18:00',
+    away_cooldown_secs INTEGER NOT NULL DEFAULT 21600,
+    delay_secs INTEGER NOT NULL DEFAULT 2,
+    quote_reply INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS autoreply_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 0,
+    name TEXT NOT NULL DEFAULT '',
+    triggers TEXT NOT NULL,
+    match_mode TEXT NOT NULL DEFAULT 'contains',
+    reply_text TEXT NOT NULL,
+    cooldown_secs INTEGER NOT NULL DEFAULT 300,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS autoreply_log (
+    chat_id TEXT NOT NULL,
+    rule_key TEXT NOT NULL,
+    last_sent_ms INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, rule_key)
+);
 "#;
 
 /// The number of calls kept: the log is for the user to read, not an archive.
@@ -909,4 +945,253 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         difference |= a ^ b;
     }
     difference == 0
+}
+
+impl Db {
+    /// La configuracion del servicio de respuestas automaticas.
+    ///
+    /// La fila es una sola, la de `id = 1`; un perfil que todavia no la tiene
+    /// responde los valores de fabrica, que dejan el servicio apagado.
+    pub fn autoreply_config(&self) -> rusqlite::Result<AutoReplyConfig> {
+        let config = self.read(|conn| {
+            conn.query_row(
+                "SELECT enabled,scope,chosen_chats,skip_archived,skip_muted,away_enabled,
+                        away_message,away_schedule,away_window,away_cooldown_secs,delay_secs,
+                        quote_reply
+                 FROM autoreply_config WHERE id=1",
+                [],
+                |row| {
+                    let scope: String = row.get(1)?;
+                    let chosen: String = row.get(2)?;
+                    let schedule: String = row.get(7)?;
+                    let delay: i64 = row.get(10)?;
+                    Ok(AutoReplyConfig {
+                        enabled: row.get(0)?,
+                        scope: AutoReplyScope::parse(&scope).unwrap_or(AutoReplyScope::Direct),
+                        chosen_chats: serde_json::from_str(&chosen).unwrap_or_default(),
+                        skip_archived: row.get(3)?,
+                        skip_muted: row.get(4)?,
+                        away_enabled: row.get(5)?,
+                        away_message: row.get(6)?,
+                        away_schedule: AwaySchedule::parse(&schedule)
+                            .unwrap_or(AwaySchedule::Always),
+                        away_window: row.get(8)?,
+                        away_cooldown_secs: row.get(9)?,
+                        delay_secs: u8::try_from(delay.clamp(1, 10)).unwrap_or(2),
+                        quote_reply: row.get(11)?,
+                    })
+                },
+            )
+            .optional()
+        })?;
+        Ok(config.unwrap_or_default())
+    }
+
+    /// Guarda la configuracion del servicio.
+    pub fn save_autoreply_config(&self, cfg: &AutoReplyConfig) -> rusqlite::Result<()> {
+        let chosen = serde_json::to_string(&cfg.chosen_chats).unwrap_or_else(|_| "[]".to_owned());
+        self.write(|conn| {
+            conn.execute(
+                "INSERT INTO autoreply_config(
+                    id,enabled,scope,chosen_chats,skip_archived,skip_muted,away_enabled,
+                    away_message,away_schedule,away_window,away_cooldown_secs,delay_secs,
+                    quote_reply)
+                 VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                    enabled=excluded.enabled,
+                    scope=excluded.scope,
+                    chosen_chats=excluded.chosen_chats,
+                    skip_archived=excluded.skip_archived,
+                    skip_muted=excluded.skip_muted,
+                    away_enabled=excluded.away_enabled,
+                    away_message=excluded.away_message,
+                    away_schedule=excluded.away_schedule,
+                    away_window=excluded.away_window,
+                    away_cooldown_secs=excluded.away_cooldown_secs,
+                    delay_secs=excluded.delay_secs,
+                    quote_reply=excluded.quote_reply",
+                params![
+                    cfg.enabled,
+                    cfg.scope.as_str(),
+                    chosen,
+                    cfg.skip_archived,
+                    cfg.skip_muted,
+                    cfg.away_enabled,
+                    cfg.away_message,
+                    cfg.away_schedule.as_str(),
+                    cfg.away_window,
+                    cfg.away_cooldown_secs,
+                    i64::from(cfg.delay_secs),
+                    cfg.quote_reply
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Las reglas de preguntas frecuentes, en el orden en que se evaluan.
+    pub fn list_autoreply_rules(&self) -> rusqlite::Result<Vec<AutoReplyRule>> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id,enabled,priority,name,triggers,match_mode,reply_text,cooldown_secs,
+                        created_ms
+                 FROM autoreply_rules ORDER BY priority ASC, id ASC",
+            )?;
+            let rows = statement.query_map([], autoreply_rule_row)?;
+            rows.collect()
+        })
+    }
+
+    /// Inserta una regla nueva o reescribe la que ya tiene fila, y devuelve su
+    /// `id`.
+    pub fn upsert_autoreply_rule(
+        &self,
+        rule: &AutoReplyRule,
+        now_ms: i64,
+    ) -> rusqlite::Result<i64> {
+        self.write(|conn| {
+            if rule.id > 0 {
+                conn.execute(
+                    "UPDATE autoreply_rules
+                     SET enabled=?2,priority=?3,name=?4,triggers=?5,match_mode=?6,reply_text=?7,
+                         cooldown_secs=?8
+                     WHERE id=?1",
+                    params![
+                        rule.id,
+                        rule.enabled,
+                        rule.priority,
+                        rule.name,
+                        rule.triggers,
+                        rule.match_mode.as_str(),
+                        rule.reply_text,
+                        rule.cooldown_secs
+                    ],
+                )?;
+                return Ok(rule.id);
+            }
+            conn.execute(
+                "INSERT INTO autoreply_rules(
+                    enabled,priority,name,triggers,match_mode,reply_text,cooldown_secs,created_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    rule.enabled,
+                    rule.priority,
+                    rule.name,
+                    rule.triggers,
+                    rule.match_mode.as_str(),
+                    rule.reply_text,
+                    rule.cooldown_secs,
+                    now_ms
+                ],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+    }
+
+    /// Enciende o apaga una regla sin tocar su texto.
+    pub fn set_autoreply_rule_enabled(&self, id: i64, enabled: bool) -> rusqlite::Result<()> {
+        self.write(|conn| {
+            conn.execute(
+                "UPDATE autoreply_rules SET enabled=?2 WHERE id=?1",
+                params![id, enabled],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Borra una regla y su enfriamiento.
+    pub fn delete_autoreply_rule(&self, id: i64) -> rusqlite::Result<()> {
+        self.write(|conn| {
+            conn.execute("DELETE FROM autoreply_rules WHERE id=?1", params![id])?;
+            conn.execute(
+                "DELETE FROM autoreply_log WHERE rule_key=?1",
+                params![format!("rule:{id}")],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Intercambia la prioridad de dos reglas.
+    ///
+    /// Dos reglas que comparten prioridad no se pueden intercambiar sin mover
+    /// una: la primera baja un lugar para que el orden visible cambie.
+    pub fn swap_autoreply_rule_priority(&self, id_a: i64, id_b: i64) -> rusqlite::Result<()> {
+        if id_a == id_b {
+            return Ok(());
+        }
+        self.write(|conn| {
+            let read = |id: i64| -> rusqlite::Result<Option<i64>> {
+                conn.query_row(
+                    "SELECT priority FROM autoreply_rules WHERE id=?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()
+            };
+            let (Some(a), Some(b)) = (read(id_a)?, read(id_b)?) else {
+                return Ok(());
+            };
+            let (next_a, next_b) = if a == b { (b + 1, a) } else { (b, a) };
+            conn.execute(
+                "UPDATE autoreply_rules SET priority=?2 WHERE id=?1",
+                params![id_a, next_a],
+            )?;
+            conn.execute(
+                "UPDATE autoreply_rules SET priority=?2 WHERE id=?1",
+                params![id_b, next_b],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Reclama el turno de una respuesta: `false` cuando la ultima todavia
+    /// esta en su enfriamiento.
+    ///
+    /// La verificacion y la escritura van en la misma transaccion: dos
+    /// backends que miran el mismo mensaje no pueden contestarlo los dos.
+    pub fn try_claim_autoreply(
+        &self,
+        chat_id: &str,
+        rule_key: &str,
+        cooldown_secs: i64,
+        now_ms: i64,
+    ) -> rusqlite::Result<bool> {
+        self.write(|conn| {
+            let last: Option<i64> = conn
+                .query_row(
+                    "SELECT last_sent_ms FROM autoreply_log WHERE chat_id=?1 AND rule_key=?2",
+                    params![chat_id, rule_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(last) = last {
+                let cooldown_ms = cooldown_secs.max(0).saturating_mul(1_000);
+                if last.saturating_add(cooldown_ms) > now_ms {
+                    return Ok(false);
+                }
+            }
+            conn.execute(
+                "INSERT INTO autoreply_log(chat_id,rule_key,last_sent_ms) VALUES(?1,?2,?3)
+                 ON CONFLICT(chat_id,rule_key) DO UPDATE SET last_sent_ms=excluded.last_sent_ms",
+                params![chat_id, rule_key, now_ms],
+            )?;
+            Ok(true)
+        })
+    }
+}
+
+/// Una fila de `autoreply_rules`.
+fn autoreply_rule_row(row: &Row<'_>) -> rusqlite::Result<AutoReplyRule> {
+    let mode: String = row.get(5)?;
+    Ok(AutoReplyRule {
+        id: row.get(0)?,
+        enabled: row.get(1)?,
+        priority: row.get(2)?,
+        name: row.get(3)?,
+        triggers: row.get(4)?,
+        match_mode: MatchMode::parse(&mode).unwrap_or(MatchMode::Contains),
+        reply_text: row.get(6)?,
+        cooldown_secs: row.get(7)?,
+        created_ms: row.get(8)?,
+    })
 }
