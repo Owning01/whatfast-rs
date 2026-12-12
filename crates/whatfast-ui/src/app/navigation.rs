@@ -650,6 +650,8 @@ impl Whatfast {
                 let blocked = self.store.chat(&chat_id).is_some_and(|chat| !chat.blocked);
                 self.set_chat_blocked(chat_id, blocked);
             }
+            ChatMenuAction::Clear => self.prompt_clear_chat(chat_id, cx),
+            ChatMenuAction::Delete => self.prompt_delete_chat(chat_id, cx),
         }
         cx.notify();
     }
@@ -797,6 +799,52 @@ impl Whatfast {
                 let blocked = self.store.chat(&chat_id).is_some_and(|chat| !chat.blocked);
                 self.set_chat_blocked(chat_id, blocked);
             }
+            ChatContextAction::Clear => self.prompt_clear_chat(chat_id, cx),
+            ChatContextAction::Delete => self.prompt_delete_chat(chat_id, cx),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn prompt_clear_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        let title = self
+            .store
+            .chat(&chat_id)
+            .map(|chat| chat.title.clone())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| i18n::t("Conversation").to_string());
+        self.confirm_chat_action = Some(ConfirmChatAction {
+            chat_id,
+            title,
+            delete: false,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn prompt_delete_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        let title = self
+            .store
+            .chat(&chat_id)
+            .map(|chat| chat.title.clone())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| i18n::t("Conversation").to_string());
+        self.confirm_chat_action = Some(ConfirmChatAction {
+            chat_id,
+            title,
+            delete: true,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_chat_action_execute(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.confirm_chat_action.take() else {
+            return;
+        };
+        if target.delete {
+            let sent = self.rpc.request_delete_chat(target.chat_id, false);
+            report_failed_request(&mut self.store, sent);
+        } else {
+            let sent = self.rpc.request_clear_chat(target.chat_id, false, false);
+            report_failed_request(&mut self.store, sent);
         }
         cx.notify();
     }
@@ -1390,6 +1438,11 @@ impl Whatfast {
         }
         if self.confirm_delete_message.is_some() {
             self.confirm_delete_message = None;
+            cx.notify();
+            return;
+        }
+        if self.confirm_chat_action.is_some() {
+            self.confirm_chat_action = None;
             cx.notify();
             return;
         }

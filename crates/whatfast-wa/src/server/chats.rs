@@ -32,6 +32,44 @@ impl Server {
         });
     }
 
+    pub(crate) fn sync_chat_clear(
+        &self,
+        session: &Session,
+        transport: &str,
+        delete_starred: bool,
+        delete_media: bool,
+    ) {
+        let Ok(chat) = transport.parse::<whatsapp_rust::Jid>() else {
+            return;
+        };
+        let client = session.client.clone();
+        tokio::spawn(async move {
+            if let Err(error) = client
+                .chat_actions()
+                .clear_chat(&chat, delete_starred, delete_media, None)
+                .await
+            {
+                tracing::warn!("WhatsApp clear_chat failed: {error}");
+            }
+        });
+    }
+
+    pub(crate) fn sync_chat_delete(&self, session: &Session, transport: &str, delete_media: bool) {
+        let Ok(chat) = transport.parse::<whatsapp_rust::Jid>() else {
+            return;
+        };
+        let client = session.client.clone();
+        tokio::spawn(async move {
+            if let Err(error) = client
+                .chat_actions()
+                .delete_chat(&chat, delete_media, None)
+                .await
+            {
+                tracing::warn!("WhatsApp delete_chat failed: {error}");
+            }
+        });
+    }
+
     pub(crate) async fn mark_read_rows(
         &self,
         session: &Session,

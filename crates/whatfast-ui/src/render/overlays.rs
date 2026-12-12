@@ -301,6 +301,98 @@ impl Whatfast {
         .into_any_element()
     }
 
+    pub(crate) fn render_confirm_chat_action(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some(target) = self.confirm_chat_action.clone() else {
+            return div().into_any_element();
+        };
+        let scale = self.ui_scale;
+        let panel = cx.theme().popover;
+        let muted = cx.theme().muted_foreground;
+        let (title, description, confirm_label) = if target.delete {
+            (
+                i18n::t("Delete this chat?"),
+                i18n::t_args(
+                    "This will permanently remove {chat} and its messages from your chat list.",
+                    &[("chat", &target.title)],
+                ),
+                i18n::t("Delete chat"),
+            )
+        } else {
+            (
+                i18n::t("Clear this chat?"),
+                i18n::t_args(
+                    "All messages in {chat} will be removed. The chat will stay in your list.",
+                    &[("chat", &target.title)],
+                ),
+                i18n::t("Clear chat"),
+            )
+        };
+        crate::motion::enter(
+            "chat-action-confirm-in",
+            div()
+                .id("chat-action-confirm-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x000000a6))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.confirm_chat_action = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(
+                    v_flex()
+                        .id("chat-action-confirm-card")
+                        .w(px(380. * scale))
+                        .max_w(relative(0.92))
+                        .rounded_lg()
+                        .bg(panel)
+                        .p(px(22. * scale))
+                        .gap_3()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(div().text_sm().text_color(muted).child(description))
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    Button::new("chat-action-cancel")
+                                        .label(i18n::t("Cancel"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_chat_action = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("chat-action-confirm-button")
+                                        .danger()
+                                        .label(confirm_label)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_chat_action_execute(cx);
+                                        })),
+                                ),
+                        ),
+                ),
+            0.0,
+            crate::motion::DIALOG_MS,
+        )
+        .into_any_element()
+    }
+
     pub(crate) fn render_logout_confirm(
         &self,
         _window: &mut Window,

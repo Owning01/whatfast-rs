@@ -844,4 +844,66 @@ impl Store {
             Ok((rows, media_count, doc_count, link_count))
         })
     }
+
+    /// Vacía todos los mensajes de una conversación y reinicia su vista previa
+    /// sin quitar el chat de la lista.
+    pub fn clear_chat(&self, chat_jid: &str) -> rusqlite::Result<Option<ChatRow>> {
+        self.write(|tx| {
+            for sql in [
+                "DELETE FROM poll_votes WHERE chat_jid=?1",
+                "DELETE FROM polls WHERE chat_jid=?1",
+                "DELETE FROM reactions WHERE chat_jid=?1",
+                "DELETE FROM pinned_messages WHERE chat_jid=?1",
+                "DELETE FROM reaction_repair_jobs WHERE chat_jid=?1",
+                "DELETE FROM legacy_reaction_replays WHERE chat_jid=?1",
+                "DELETE FROM messages WHERE chat_jid=?1",
+            ] {
+                tx.execute(sql, params![chat_jid])?;
+            }
+            tx.execute(
+                "UPDATE chats
+                 SET last_message_id='', last_message_text='', last_message_at=0, unread_count=0
+                 WHERE jid=?1",
+                params![chat_jid],
+            )?;
+            tx.query_row(
+                "SELECT jid,preferred_jid,name,last_message_id,last_message_text,last_message_at,
+                        unread_count,muted_until,archived,pinned,blocked
+                 FROM chats WHERE jid=?1",
+                params![chat_jid],
+                chat_from_row,
+            )
+            .optional()
+        })
+    }
+
+    /// Elimina por completo un chat y todos sus mensajes/registros asociados.
+    pub fn delete_chat(&self, chat_jid: &str) -> rusqlite::Result<()> {
+        self.write(|tx| {
+            for sql in [
+                "DELETE FROM poll_votes WHERE chat_jid=?1",
+                "DELETE FROM polls WHERE chat_jid=?1",
+                "DELETE FROM reactions WHERE chat_jid=?1",
+                "DELETE FROM pinned_messages WHERE chat_jid=?1",
+                "DELETE FROM reaction_repair_jobs WHERE chat_jid=?1",
+                "DELETE FROM legacy_reaction_replays WHERE chat_jid=?1",
+                "DELETE FROM inbound_messages WHERE chat_jid=?1",
+                "DELETE FROM inbound_events WHERE chat_jid=?1",
+                "DELETE FROM outgoing_requests WHERE chat_jid=?1",
+                "DELETE FROM outgoing_reactions WHERE chat_jid=?1",
+                "DELETE FROM outbox WHERE chat_jid=?1",
+                "DELETE FROM history_coverage WHERE chat_jid=?1",
+                "DELETE FROM messages WHERE chat_jid=?1",
+                "DELETE FROM chat_addresses WHERE chat_jid=?1",
+            ] {
+                tx.execute(sql, params![chat_jid])?;
+            }
+            tx.execute(
+                "DELETE FROM chat_redirects WHERE old_chat_jid=?1 OR new_chat_jid=?1",
+                params![chat_jid],
+            )?;
+            tx.execute("DELETE FROM chats WHERE jid=?1", params![chat_jid])?;
+            Ok(())
+        })
+    }
 }

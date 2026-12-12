@@ -1203,6 +1203,71 @@ impl Server {
                     exit_after: false,
                 })
             }
+            Some(rpc_request::Request::ClearChat(request)) => {
+                if request.chat_id.is_empty() {
+                    return Err(Failure::fatal("invalid_argument", "chat_id is required"));
+                }
+                let transport = self
+                    .store
+                    .chat(&request.chat_id)?
+                    .map(|row| row.preferred_jid)
+                    .filter(|jid| !jid.is_empty())
+                    .unwrap_or_else(|| request.chat_id.clone());
+                let chat = self
+                    .store
+                    .clear_chat(&request.chat_id)?
+                    .unwrap_or_else(|| crate::db::ChatRow {
+                        jid: request.chat_id.clone(),
+                        preferred_jid: transport.clone(),
+                        ..Default::default()
+                    });
+                if let Some(session) = self.session.as_ref() {
+                    self.sync_chat_clear(
+                        session,
+                        &transport,
+                        request.delete_starred,
+                        request.delete_media,
+                    );
+                }
+                self.push_event(crate::ingest::chat_upserted(chat.clone()));
+                Ok(Handled {
+                    result: rpc_response::Result::ClearChat(whatfast_protocol::ClearChatResponse {
+                        chat: Some(crate::wire::wire_chat(&chat)),
+                    }),
+                    exit_after: false,
+                })
+            }
+            Some(rpc_request::Request::DeleteChat(request)) => {
+                if request.chat_id.is_empty() {
+                    return Err(Failure::fatal("invalid_argument", "chat_id is required"));
+                }
+                let transport = self
+                    .store
+                    .chat(&request.chat_id)?
+                    .map(|row| row.preferred_jid)
+                    .filter(|jid| !jid.is_empty())
+                    .unwrap_or_else(|| request.chat_id.clone());
+                self.store.delete_chat(&request.chat_id)?;
+                if let Some(session) = self.session.as_ref() {
+                    self.sync_chat_delete(session, &transport, request.delete_media);
+                }
+                self.push_event(BackendEvent {
+                    sequence: 0,
+                    event: Some(whatfast_protocol::backend_event::Event::ChatDeleted(
+                        whatfast_protocol::ChatDeleted {
+                            chat_id: request.chat_id.clone(),
+                        },
+                    )),
+                });
+                Ok(Handled {
+                    result: rpc_response::Result::DeleteChat(
+                        whatfast_protocol::DeleteChatResponse {
+                            chat_id: request.chat_id,
+                        },
+                    ),
+                    exit_after: false,
+                })
+            }
             Some(rpc_request::Request::CreateGroup(request)) => {
                 let subject = request.subject.trim();
                 if subject.is_empty() || subject.len() > 100 {

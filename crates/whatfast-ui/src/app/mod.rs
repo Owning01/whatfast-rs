@@ -459,6 +459,14 @@ impl MessageSelection {
     }
 }
 
+/// The confirmation dialog to clear or delete a conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConfirmChatAction {
+    pub(crate) chat_id: String,
+    pub(crate) title: String,
+    pub(crate) delete: bool,
+}
+
 /// The confirmation dialog to delete one message or a selection of them.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ConfirmDeleteMessage {
@@ -701,6 +709,10 @@ pub(crate) enum ChatContextAction {
     MarkUnread,
     /// Blocks or unblocks the contact.
     Block,
+    /// Clears all messages in the conversation while keeping it in the list.
+    Clear,
+    /// Deletes the conversation and its messages.
+    Delete,
 }
 
 /// The menu of the options of a conversation.
@@ -742,6 +754,10 @@ pub(crate) enum ChatMenuAction {
     Favorite,
     /// Blocks or unblocks the contact.
     Block,
+    /// Clears all messages in the conversation while keeping it in the list.
+    Clear,
+    /// Deletes the conversation and its messages.
+    Delete,
 }
 
 /// The tab of the panel of the composer.
@@ -1373,6 +1389,8 @@ pub(crate) struct Whatfast {
     pub(crate) confirm_logout_open: bool,
     /// Confirmation dialog before deleting a message.
     pub(crate) confirm_delete_message: Option<ConfirmDeleteMessage>,
+    /// Confirmation dialog before clearing or deleting a conversation.
+    pub(crate) confirm_chat_action: Option<ConfirmChatAction>,
     /// Whether the card that explains the view-once messages is open.
     pub(crate) view_once_info_open: bool,
     /// The dialog that creates a group, when it is open.

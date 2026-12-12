@@ -710,6 +710,33 @@ impl Whatfast {
             if !info.address.is_empty() {
                 body = body.child(section(i18n::t("WhatsApp address"), info.address.clone()));
             }
+            let clear_id = chat_id.clone();
+            let delete_id = chat_id.clone();
+            body = body.child(
+                v_flex()
+                    .pt_2()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(
+                        Button::new("chat-info-clear")
+                            .outline()
+                            .label(i18n::t("Clear chat"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.chat_info = None;
+                                this.prompt_clear_chat(clear_id.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("chat-info-delete")
+                            .danger()
+                            .label(i18n::t("Delete chat"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.chat_info = None;
+                                this.prompt_delete_chat(delete_id.clone(), cx);
+                            })),
+                    ),
+            );
         }
 
         div()

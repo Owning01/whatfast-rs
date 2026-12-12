@@ -293,6 +293,14 @@ pub(crate) enum PendingRequest {
         /// The flag before the change, kept to roll it back on a failure.
         previous_blocked: bool,
     },
+    /// Clears every message from one conversation while keeping the chat.
+    ClearChat {
+        chat_id: String,
+    },
+    /// Deletes one conversation and its local messages.
+    DeleteChat {
+        chat_id: String,
+    },
     /// Asks the sidecar to stop.
     Shutdown,
     /// The fast mode of the chat: one question about the conversation, put to
@@ -390,6 +398,8 @@ impl PendingRequest {
             | Self::SetChatArchive { .. }
             | Self::SetChatMute { .. }
             | Self::SetChatBlock { .. }
+            | Self::ClearChat { .. }
+            | Self::DeleteChat { .. }
             | Self::CreateGroup
             | Self::SendContact { .. }
             | Self::JoinGroup { .. }
@@ -1125,6 +1135,38 @@ impl RpcClient {
                 chat_id,
                 previous_blocked,
             },
+        )
+    }
+
+    /// Clears all messages from `chat_id` while keeping the conversation.
+    pub(crate) fn request_clear_chat(
+        &mut self,
+        chat_id: String,
+        delete_starred: bool,
+        delete_media: bool,
+    ) -> Result<u64> {
+        self.send(
+            rpc_request::Request::ClearChat(whatfast_protocol::ClearChatRequest {
+                chat_id: chat_id.clone(),
+                delete_starred,
+                delete_media,
+            }),
+            PendingRequest::ClearChat { chat_id },
+        )
+    }
+
+    /// Deletes `chat_id` and all of its messages.
+    pub(crate) fn request_delete_chat(
+        &mut self,
+        chat_id: String,
+        delete_media: bool,
+    ) -> Result<u64> {
+        self.send(
+            rpc_request::Request::DeleteChat(whatfast_protocol::DeleteChatRequest {
+                chat_id: chat_id.clone(),
+                delete_media,
+            }),
+            PendingRequest::DeleteChat { chat_id },
         )
     }
 

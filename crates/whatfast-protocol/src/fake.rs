@@ -1522,6 +1522,44 @@ pub fn fake_loop(
                     chat: Some(fixture_chat(&request.chat_id, Some(chat))),
                 })
             }
+            Some(rpc_request::Request::ClearChat(request)) => {
+                pins.remove(&request.chat_id);
+                let chat = chat_settings
+                    .entry(request.chat_id.clone())
+                    .or_insert_with(|| fixture_chat(&request.chat_id, None));
+                chat.last_message_preview.clear();
+                chat.last_message_timestamp_ms = 0;
+                chat.unread_count = 0;
+                let wired = fixture_chat(&request.chat_id, Some(chat));
+                let _ = incoming.try_send(BridgeMessage::Envelope(Box::new(Envelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: 0,
+                    body: Some(envelope::Body::Event(BackendEvent {
+                        sequence: 0,
+                        event: Some(backend_event::Event::ChatUpserted(ChatUpserted {
+                            chat: Some(wired.clone()),
+                        })),
+                    })),
+                })));
+                rpc_response::Result::ClearChat(crate::ClearChatResponse { chat: Some(wired) })
+            }
+            Some(rpc_request::Request::DeleteChat(request)) => {
+                pins.remove(&request.chat_id);
+                chat_settings.remove(&request.chat_id);
+                let _ = incoming.try_send(BridgeMessage::Envelope(Box::new(Envelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: 0,
+                    body: Some(envelope::Body::Event(BackendEvent {
+                        sequence: 0,
+                        event: Some(backend_event::Event::ChatDeleted(crate::ChatDeleted {
+                            chat_id: request.chat_id.clone(),
+                        })),
+                    })),
+                })));
+                rpc_response::Result::DeleteChat(crate::DeleteChatResponse {
+                    chat_id: request.chat_id,
+                })
+            }
             Some(rpc_request::Request::CreateGroup(request)) => {
                 let jid = format!("whatfast-fake-group-{}@g.us", chat_settings.len() + 1);
                 let mut chat = fixture_chat(&jid, None);

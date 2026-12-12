@@ -120,6 +120,9 @@ message RpcRequest {
     // v26: compartir un contacto y entrar a un grupo por su enlace.
     SendContactRequest send_contact = 86;
     JoinGroupRequest join_group = 87;
+    // v27: vaciar o eliminar una conversacion.
+    ClearChatRequest clear_chat = 88;
+    DeleteChatRequest delete_chat = 89;
   }
 }
 
@@ -205,6 +208,8 @@ message RpcResponse {
     SendInteractiveReplyResponse send_interactive_reply = 85;
     SendContactResponse send_contact = 86;
     JoinGroupResponse join_group = 87;
+    ClearChatResponse clear_chat = 88;
+    DeleteChatResponse delete_chat = 89;
   }
 }
 
@@ -429,6 +434,7 @@ message BackendEvent {
     CallEnded call_ended = 27;
     CallAudio call_audio_out = 28;
     CallVideo call_video_out = 29;
+    ChatDeleted chat_deleted = 30;
   }
 }
 
@@ -1553,4 +1559,27 @@ message ListChatMediaResponse {
   uint32 media_count = 2;
   uint32 doc_count = 3;
   uint32 link_count = 4;
+}
+
+message ClearChatRequest {
+  string chat_id = 1;
+  bool delete_starred = 2;
+  bool delete_media = 3;
+}
+
+message ClearChatResponse {
+  Chat chat = 1;
+}
+
+message DeleteChatRequest {
+  string chat_id = 1;
+  bool delete_media = 2;
+}
+
+message DeleteChatResponse {
+  string chat_id = 1;
+}
+
+message ChatDeleted {
+  string chat_id = 1;
 }

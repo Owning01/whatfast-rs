@@ -1344,6 +1344,9 @@ impl Render for Whatfast {
             .when(self.confirm_delete_message.is_some(), |root| {
                 root.child(self.render_confirm_delete_message(window, cx))
             })
+            .when(self.confirm_chat_action.is_some(), |root| {
+                root.child(self.render_confirm_chat_action(window, cx))
+            })
             .when(self.view_once_info_open, |root| {
                 root.child(self.render_view_once_info(cx))
             })

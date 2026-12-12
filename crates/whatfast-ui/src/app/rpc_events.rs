@@ -418,6 +418,16 @@ impl Whatfast {
                     Some(i18n::t("The chat could not be blocked. Try again.").into());
                 return;
             }
+            if matches!(&pending, PendingRequest::ClearChat { .. }) {
+                self.store.toast_error =
+                    Some(i18n::t("The chat could not be cleared. Try again.").into());
+                return;
+            }
+            if matches!(&pending, PendingRequest::DeleteChat { .. }) {
+                self.store.toast_error =
+                    Some(i18n::t("The chat could not be deleted. Try again.").into());
+                return;
+            }
             if let PendingRequest::DeleteMessage {
                 chat_id,
                 message_id,
@@ -1461,6 +1471,23 @@ impl Whatfast {
                     self.store.upsert_chat(chat);
                 }
             }
+            (
+                PendingRequest::ClearChat { chat_id },
+                rpc_response::Result::ClearChat(response),
+            ) => {
+                self.apply_chat_cleared(&chat_id, response.chat);
+            }
+            (
+                PendingRequest::DeleteChat { chat_id },
+                rpc_response::Result::DeleteChat(response),
+            ) => {
+                let target = if response.chat_id.is_empty() {
+                    chat_id
+                } else {
+                    response.chat_id
+                };
+                self.apply_chat_deleted(&target, window, cx);
+            }
             (PendingRequest::Shutdown, rpc_response::Result::Shutdown(_)) => {
                 self.store.toast_error =
                     Some(i18n::t("The local backend was asked to stop").into());
@@ -1745,6 +1772,9 @@ impl Whatfast {
                         self.store.upsert_chat(chat);
                     }
                 }
+            }
+            Some(backend_event::Event::ChatDeleted(deleted)) => {
+                self.apply_chat_deleted(&deleted.chat_id, window, cx);
             }
             Some(backend_event::Event::ChatMerged(merge)) => {
                 let old_was_selected =
@@ -2382,6 +2412,63 @@ impl Whatfast {
             0,
         );
         self.viewer_reactions_open = false;
+    }
+
+    fn apply_chat_cleared(&mut self, chat_id: &str, chat: Option<whatfast_protocol::Chat>) {
+        self.store.clear_chat_messages(chat_id);
+        self.store.pinned_messages.remove(chat_id);
+        if self.store.selected_chat_id.as_deref() == Some(chat_id) {
+            self.display_rows.clear();
+            self.display_sizes = Rc::new(Vec::new());
+            self.message_selection = None;
+            self.replying_to_message_id = None;
+            self.image_viewer = None;
+        }
+        if let Some(chat) = chat {
+            self.store.upsert_chat(chat);
+        }
+    }
+
+    fn apply_chat_deleted(
+        &mut self,
+        chat_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_selected = self.store.remove_chat(chat_id);
+        if was_selected {
+            self.display_rows.clear();
+            self.display_sizes = Rc::new(Vec::new());
+            self.message_selection = None;
+            self.replying_to_message_id = None;
+            self.image_viewer = None;
+        }
+        if self
+            .chat_info
+            .as_ref()
+            .is_some_and(|info| info.chat_id == chat_id)
+        {
+            self.chat_info = None;
+        }
+        self.recent_chat_ids.retain(|id| id != chat_id);
+        self.chat_drafts.remove(chat_id);
+        self.drafts_dirty = true;
+        let _ = favorites::save_favorites(self.store.favorite_chat_ids());
+        let _ = starred::save_starred(self.store.starred_messages());
+        let target = chat_id.to_owned();
+        let next_tab = self
+            .tab_strip
+            .update(cx, |strip, _| strip.close(&target).and_then(|c| c.next_chat_id));
+        if was_selected {
+            if let Some(next_id) = next_tab {
+                self.open_chat(next_id, window, cx);
+            } else {
+                self.composer.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                });
+            }
+        }
+        self.sync_shell(cx);
     }
 
     /// Kills any hung/stray `whatfast-backend` processes, clears stale profile

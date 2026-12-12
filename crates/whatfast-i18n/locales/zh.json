@@ -961,6 +961,14 @@
     "Kill all & restart": "强制结束并重新启动",
     "Restarting backend…": "正在重启后端…",
     "Taking too long? Reset the local backend to reconnect.": "等待时间过长？重置本地后端以重新连接。",
-    "Could not restart the local backend: {error}": "无法重启本地后端：{error}"
+    "Could not restart the local backend: {error}": "无法重启本地后端：{error}",
+    "Clear chat": "清空聊天",
+    "Delete chat": "删除聊天",
+    "Clear this chat?": "确定清空此聊天吗？",
+    "Delete this chat?": "确定删除此聊天吗？",
+    "All messages in {chat} will be removed. The chat will stay in your list.": "{chat} 中的所有消息将被移除，但该聊天仍会保留在列表中。",
+    "This will permanently remove {chat} and its messages from your chat list.": "这将从你的聊天列表中永久移除 {chat} 及其消息。",
+    "The chat could not be cleared. Try again.": "无法清空该聊天，请重试。",
+    "The chat could not be deleted. Try again.": "无法删除该聊天，请重试。"
   }
 }

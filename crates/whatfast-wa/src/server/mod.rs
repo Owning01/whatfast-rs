@@ -376,6 +376,8 @@ fn normalize_chat_id(request: &mut rpc_request::Request, store: &Store) {
         rpc_request::Request::SetChatArchive(r) => &mut r.chat_id,
         rpc_request::Request::SetChatMute(r) => &mut r.chat_id,
         rpc_request::Request::SetChatBlock(r) => &mut r.chat_id,
+        rpc_request::Request::ClearChat(r) => &mut r.chat_id,
+        rpc_request::Request::DeleteChat(r) => &mut r.chat_id,
         rpc_request::Request::SetMessagePin(r) => &mut r.chat_id,
         rpc_request::Request::ListPinnedMessages(r) => &mut r.chat_id,
         rpc_request::Request::VotePoll(r) => &mut r.chat_id,

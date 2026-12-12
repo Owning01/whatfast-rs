@@ -509,6 +509,7 @@ impl Whatfast {
             chat_list_menu: false,
             confirm_logout_open: false,
             confirm_delete_message: None,
+            confirm_chat_action: None,
             view_once_info_open: false,
             create_group: None,
             selection: None,

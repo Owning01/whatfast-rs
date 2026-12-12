@@ -1218,6 +1218,16 @@ impl Whatfast {
                 Icon::new(WhatfastIcon::Shield),
             ))));
         }
+        entries.push(ChatMenuEntry::Item(Box::new((
+            Some(ChatMenuAction::Clear),
+            i18n::t("Clear chat").into(),
+            Icon::new(WhatfastIcon::Close),
+        ))));
+        entries.push(ChatMenuEntry::Item(Box::new((
+            Some(ChatMenuAction::Delete),
+            i18n::t("Delete chat").into(),
+            Icon::new(WhatfastIcon::Trash),
+        ))));
 
         let hover = cx.theme().muted;
         let foreground = cx.theme().foreground;
@@ -1250,10 +1260,13 @@ impl Whatfast {
         for (index, entry) in entries.into_iter().enumerate() {
             let ChatMenuEntry::Item(item) = entry;
             let (action, label, icon) = *item;
-            let is_block = action == Some(ChatMenuAction::Block);
+            let is_destructive = matches!(
+                action,
+                Some(ChatMenuAction::Block | ChatMenuAction::Delete)
+            );
             let color = if action.is_none() {
                 muted
-            } else if is_block {
+            } else if is_destructive {
                 danger
             } else {
                 foreground
@@ -1579,6 +1592,17 @@ impl Whatfast {
                 Icon::new(WhatfastIcon::Shield),
             ))));
         }
+        entries.push(ChatContextEntry::Separator);
+        entries.push(ChatContextEntry::Item(Box::new((
+            ChatContextAction::Clear,
+            i18n::t("Clear chat").into(),
+            Icon::new(WhatfastIcon::Close),
+        ))));
+        entries.push(ChatContextEntry::Item(Box::new((
+            ChatContextAction::Delete,
+            i18n::t("Delete chat").into(),
+            Icon::new(WhatfastIcon::Trash),
+        ))));
 
         let hover = cx.theme().muted;
         let foreground = cx.theme().foreground;
@@ -1618,8 +1642,11 @@ impl Whatfast {
                 }
                 ChatContextEntry::Item(item) => *item,
             };
-            let is_block = action == ChatContextAction::Block;
-            let color = if is_block { danger } else { foreground };
+            let is_destructive = matches!(
+                action,
+                ChatContextAction::Block | ChatContextAction::Delete
+            );
+            let color = if is_destructive { danger } else { foreground };
             panel = panel.child(
                 div()
                     .id(("chat-context-item", index))

@@ -396,6 +396,37 @@ impl Store {
         self.last_mark_read_id = None;
     }
 
+    /// Clears all loaded messages for `chat_id` when it is currently open.
+    pub fn clear_chat_messages(&mut self, chat_id: &str) {
+        if self.selected_chat_id.as_deref() == Some(chat_id) {
+            self.messages.clear();
+            self.has_older_messages = false;
+            self.has_newer_messages = false;
+            self.newer_activity = false;
+            self.message_index.clear();
+            self.reply_metadata.clear();
+            self.message_sizes = Rc::new(Vec::new());
+            self.message_height_cache.clear();
+            self.measured_width_bucket = None;
+            self.last_mark_read_id = None;
+        }
+    }
+
+    /// Removes `chat_id` from the chat list and clears its messages if open.
+    /// Returns `true` when the removed chat was the selected one.
+    pub fn remove_chat(&mut self, chat_id: &str) -> bool {
+        self.chats.retain(|chat| chat.id != chat_id);
+        self.reindex_chats();
+        self.favorite_chat_ids.remove(chat_id);
+        self.starred_messages.remove(chat_id);
+        if self.selected_chat_id.as_deref() == Some(chat_id) {
+            self.clear_chat_messages(chat_id);
+            self.selected_chat_id = None;
+            return true;
+        }
+        false
+    }
+
     pub fn merge_chat_id(&mut self, old_id: &str, new_id: &str) -> bool {
         self.chats.retain(|chat| chat.id != old_id);
         self.reindex_chats();
