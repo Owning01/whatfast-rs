@@ -1471,10 +1471,7 @@ impl Whatfast {
                     self.store.upsert_chat(chat);
                 }
             }
-            (
-                PendingRequest::ClearChat { chat_id },
-                rpc_response::Result::ClearChat(response),
-            ) => {
+            (PendingRequest::ClearChat { chat_id }, rpc_response::Result::ClearChat(response)) => {
                 self.apply_chat_cleared(&chat_id, response.chat);
             }
             (
@@ -1839,11 +1836,9 @@ impl Whatfast {
                     let is_open_chat =
                         self.store.selected_chat_id.as_deref() == Some(message.chat_id.as_str());
                     let from_me = message.from_me;
-                    if self
-                        .pending_chat_sync_ts
-                        .as_ref()
-                        .is_some_and(|(cid, ts)| cid == &message.chat_id && message.timestamp_ms >= *ts)
-                    {
+                    if self.pending_chat_sync_ts.as_ref().is_some_and(|(cid, ts)| {
+                        cid == &message.chat_id && message.timestamp_ms >= *ts
+                    }) {
                         self.pending_chat_sync_ts = None;
                     }
                     if self.store.has_newer_messages && !message.revoked && is_open_chat {
@@ -2429,12 +2424,7 @@ impl Whatfast {
         }
     }
 
-    fn apply_chat_deleted(
-        &mut self,
-        chat_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_chat_deleted(&mut self, chat_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let was_selected = self.store.remove_chat(chat_id);
         if was_selected {
             self.display_rows.clear();
@@ -2456,9 +2446,9 @@ impl Whatfast {
         let _ = favorites::save_favorites(self.store.favorite_chat_ids());
         let _ = starred::save_starred(self.store.starred_messages());
         let target = chat_id.to_owned();
-        let next_tab = self
-            .tab_strip
-            .update(cx, |strip, _| strip.close(&target).and_then(|c| c.next_chat_id));
+        let next_tab = self.tab_strip.update(cx, |strip, _| {
+            strip.close(&target).and_then(|c| c.next_chat_id)
+        });
         if was_selected {
             if let Some(next_id) = next_tab {
                 self.open_chat(next_id, window, cx);

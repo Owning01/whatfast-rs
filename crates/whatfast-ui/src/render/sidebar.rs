@@ -1260,10 +1260,8 @@ impl Whatfast {
         for (index, entry) in entries.into_iter().enumerate() {
             let ChatMenuEntry::Item(item) = entry;
             let (action, label, icon) = *item;
-            let is_destructive = matches!(
-                action,
-                Some(ChatMenuAction::Block | ChatMenuAction::Delete)
-            );
+            let is_destructive =
+                matches!(action, Some(ChatMenuAction::Block | ChatMenuAction::Delete));
             let color = if action.is_none() {
                 muted
             } else if is_destructive {
@@ -1642,10 +1640,8 @@ impl Whatfast {
                 }
                 ChatContextEntry::Item(item) => *item,
             };
-            let is_destructive = matches!(
-                action,
-                ChatContextAction::Block | ChatContextAction::Delete
-            );
+            let is_destructive =
+                matches!(action, ChatContextAction::Block | ChatContextAction::Delete);
             let color = if is_destructive { danger } else { foreground };
             panel = panel.child(
                 div()

@@ -14,7 +14,9 @@ Unicode true
 !define APP_EXE "whatfast.exe"
 !define BACKEND_EXE "whatfast-backend.exe"
 !define APP_PUBLISHER "Owning01"
-!define APP_VERSION "0.1.0"
+!ifndef APP_VERSION
+!define APP_VERSION "0.2.32"
+!endif
 
 Name "${APP_NAME}"
 OutFile "whatfast-setup.exe"

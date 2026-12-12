@@ -182,14 +182,16 @@ impl Server {
                     let preview = crate::link_preview::for_text(&url).await;
                     let res = Ok(rpc_response::Result::GetLinkPreview(
                         whatfast_protocol::GetLinkPreviewResponse {
-                            preview: preview.as_ref().map(|found| whatfast_protocol::LinkPreview {
-                                url: found.matched_text.clone(),
-                                title: found.title.clone(),
-                                description: found.description.clone(),
-                                jpeg_thumbnail: found.thumbnail.clone(),
-                                thumbnail_width: found.width,
-                                thumbnail_height: found.height,
-                            }),
+                            preview: preview
+                                .as_ref()
+                                .map(|found| whatfast_protocol::LinkPreview {
+                                    url: found.matched_text.clone(),
+                                    title: found.title.clone(),
+                                    description: found.description.clone(),
+                                    jpeg_thumbnail: found.thumbnail.clone(),
+                                    thumbnail_width: found.width,
+                                    thumbnail_height: found.height,
+                                }),
                         },
                     ));
                     let _ = outgoing.send(respond(res)).await;
@@ -1213,14 +1215,13 @@ impl Server {
                     .map(|row| row.preferred_jid)
                     .filter(|jid| !jid.is_empty())
                     .unwrap_or_else(|| request.chat_id.clone());
-                let chat = self
-                    .store
-                    .clear_chat(&request.chat_id)?
-                    .unwrap_or_else(|| crate::db::ChatRow {
+                let chat = self.store.clear_chat(&request.chat_id)?.unwrap_or_else(|| {
+                    crate::db::ChatRow {
                         jid: request.chat_id.clone(),
                         preferred_jid: transport.clone(),
                         ..Default::default()
-                    });
+                    }
+                });
                 if let Some(session) = self.session.as_ref() {
                     self.sync_chat_clear(
                         session,

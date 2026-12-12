@@ -9608,7 +9608,7 @@ dependencies = [
 
 [[package]]
 name = "whatfast-agents"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "getrandom 0.4.3",
  "serde_json",
@@ -9616,14 +9616,14 @@ dependencies = [
 
 [[package]]
 name = "whatfast-assets"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "whatfast-model",
 ]
 
 [[package]]
 name = "whatfast-auto"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "libc",
  "rusqlite",
@@ -9636,7 +9636,7 @@ dependencies = [
 
 [[package]]
 name = "whatfast-core"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "serde",
  "serde_json",
@@ -9644,7 +9644,7 @@ dependencies = [
 
 [[package]]
 name = "whatfast-i18n"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "phf 0.11.3",
  "phf_codegen",
@@ -9653,7 +9653,7 @@ dependencies = [
 
 [[package]]
 name = "whatfast-mcp"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "async-channel",
  "getrandom 0.4.3",
@@ -9667,7 +9667,7 @@ dependencies = [
 
 [[package]]
 name = "whatfast-media"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -9681,7 +9681,7 @@ dependencies = [
 
 [[package]]
 name = "whatfast-model"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "emojis",
  "image",
@@ -9694,7 +9694,7 @@ dependencies = [
 
 [[package]]
 name = "whatfast-platform"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "image",
  "libc",
@@ -9713,7 +9713,7 @@ dependencies = [
 
 [[package]]
 name = "whatfast-protocol"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "async-channel",
  "prost",
@@ -9724,7 +9724,7 @@ dependencies = [
 
 [[package]]
 name = "whatfast-ui"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -9768,7 +9768,7 @@ dependencies = [
 
 [[package]]
 name = "whatfast-wa"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "anyhow",
  "async-channel",

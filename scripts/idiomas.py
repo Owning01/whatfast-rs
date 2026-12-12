@@ -125,6 +125,8 @@ NO_ES_TEXTO = {
     "From your chats",
     # El registro del arranque, que no se ve en la ventana.
     "Whatfast could not open its window.",
+    # Aviso CLI por stderr cuando se compila sin el feature `mcp`, no texto de la ventana.
+    "This build of Whatfast has no MCP server: compile it with the `mcp` feature.",
     # La descripcion del esquema en el registro de Windows: la muestra el
     # sistema en sus propios dialogos, no la ventana de la aplicacion.
     "URL:WhatsApp protocol",

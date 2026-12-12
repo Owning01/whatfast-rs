@@ -46,7 +46,8 @@ jobs:
         shell: pwsh
         run: |
           choco install nsis -y --no-progress
-          & "C:\Program Files (x86)\NSIS\makensis.exe" installer.nsi
+          $version = "${{ github.event.inputs.tag || github.ref_name }}".TrimStart("v")
+          & "C:\Program Files (x86)\NSIS\makensis.exe" "/DAPP_VERSION=$version" installer.nsi
           if(-not (Test-Path whatfast-setup.exe)) { throw "el instalador no salio" }
           Get-Item whatfast-setup.exe | ForEach-Object { "whatfast-setup.exe {0:N0} bytes" -f $_.Length }
       - name: las sumas de verificacion
@@ -93,7 +94,16 @@ jobs:
             whatfast-windows-x86_64-backend.exe
             whatfast-windows-x86_64.json
           body: |
-            Whatfast, cliente de escritorio de WhatsApp.
+            Whatfast, cliente de escritorio de WhatsApp 100% nativo en Rust.
+
+            ## Novedades
+
+            - Respuestas automáticas y FAQ configurables sin programar (palabras clave, bienvenida y fuera de horario).
+            - Cuadrículas de fotos (3+) con descarga individual o del álbum completo.
+            - Barra de progreso interactiva (seek) en el reproductor de video.
+            - Vaciar chat y eliminar chat sincronizados con WhatsApp y confirmación segura.
+            - Botón "Matar todo y reactivar" en pantalla de arranque o error para recuperar el sidecar en 1 clic.
+            - Entrega de mensajes sin bloqueos de cola y auto-scroll en chats activos.
 
             ## Windows
 
@@ -127,7 +137,8 @@ jobs:
 
             ## macOS
 
-            Esta version no trae paquete de macOS.
+            `whatfast-macos-arm64.zip` (Apple Silicon) y `whatfast-macos-x64.zip` (Intel).
+            Usa firma ad hoc: si macOS bloquea la apertura, ejecutá `xattr -cr /Applications/Whatfast.app`.
   linux:
     name: linux
     runs-on: ubuntu-latest
@@ -211,7 +222,16 @@ jobs:
             whatfast-linux-x86_64-backend
             whatfast-linux-x86_64.json
           body: |
-            Whatfast, cliente de escritorio de WhatsApp.
+            Whatfast, cliente de escritorio de WhatsApp 100% nativo en Rust.
+
+            ## Novedades
+
+            - Respuestas automáticas y FAQ configurables sin programar (palabras clave, bienvenida y fuera de horario).
+            - Cuadrículas de fotos (3+) con descarga individual o del álbum completo.
+            - Barra de progreso interactiva (seek) en el reproductor de video.
+            - Vaciar chat y eliminar chat sincronizados con WhatsApp y confirmación segura.
+            - Botón "Matar todo y reactivar" en pantalla de arranque o error para recuperar el sidecar en 1 clic.
+            - Entrega de mensajes sin bloqueos de cola y auto-scroll en chats activos.
 
             ## Windows
 
@@ -245,7 +265,8 @@ jobs:
 
             ## macOS
 
-            Esta version no trae paquete de macOS.
+            `whatfast-macos-arm64.zip` (Apple Silicon) y `whatfast-macos-x64.zip` (Intel).
+            Usa firma ad hoc: si macOS bloquea la apertura, ejecutá `xattr -cr /Applications/Whatfast.app`.
   macos:
     name: macos (${{ matrix.arch }})
     runs-on: macos-latest
@@ -329,7 +350,16 @@ jobs:
             whatfast-macos-${{ matrix.arch }}.zip
             whatfast-macos-${{ matrix.arch }}.zip.sha256
           body: |
-            Whatfast, cliente de escritorio de WhatsApp.
+            Whatfast, cliente de escritorio de WhatsApp 100% nativo en Rust.
+
+            ## Novedades
+
+            - Respuestas automáticas y FAQ configurables sin programar (palabras clave, bienvenida y fuera de horario).
+            - Cuadrículas de fotos (3+) con descarga individual o del álbum completo.
+            - Barra de progreso interactiva (seek) en el reproductor de video.
+            - Vaciar chat y eliminar chat sincronizados con WhatsApp y confirmación segura.
+            - Botón "Matar todo y reactivar" en pantalla de arranque o error para recuperar el sidecar en 1 clic.
+            - Entrega de mensajes sin bloqueos de cola y auto-scroll en chats activos.
 
             ## Windows
 
@@ -363,4 +393,5 @@ jobs:
 
             ## macOS
 
-            Esta version no trae paquete de macOS.
+            `whatfast-macos-arm64.zip` (Apple Silicon) y `whatfast-macos-x64.zip` (Intel).
+            Usa firma ad hoc: si macOS bloquea la apertura, ejecutá `xattr -cr /Applications/Whatfast.app`.
