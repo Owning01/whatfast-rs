@@ -18,13 +18,14 @@ use gpui::{
     App, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement as _,
     ParentElement as _, Rgba, StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 
+use whatfast_core::phone;
 use whatfast_core::theme::ThemeAppearance;
 use whatfast_i18n as i18n;
 use whatfast_protocol::{ContactContent, ContactsContent, LocationContent, message::Content};
 
-use crate::helpers::one_line;
+use crate::app::Whatfast;
 use crate::icons::WhatfastIcon;
 use crate::text::is_safe_web_url;
 use crate::tokens::{self, ThemeColors};
@@ -117,28 +118,109 @@ pub(crate) fn location_target(location: &LocationContent) -> String {
     )
 }
 
-/// The title of the card of a contact: its name, or "Contact".
+/// Lo que la tarjeta de un contacto muestra: el nombre y el telefono.
 ///
-/// port: `contact.displayName || "Contact"` of the origin.
-pub(crate) fn contact_title(contact: &ContactContent) -> String {
-    if contact.display_name.is_empty() {
-        "Contact".to_string()
+/// La vCard que viaja en el mensaje trae las dos cosas: `FN` con el nombre
+/// que el contacto eligio, y `TEL` con el numero, que en WhatsApp lleva el
+/// identificador (`waid=54911...`) para abrir la conversacion sin adivinar
+/// el formato.
+struct ContactInfo {
+    /// El nombre visible.
+    name: String,
+    /// Los digitos internacionales del telefono, cuando la vCard los trae.
+    phone: Option<String>,
+}
+
+/// El nombre y el telefono de la vCard de un contacto.
+fn contact_info(contact: &ContactContent) -> ContactInfo {
+    let mut name = String::new();
+    let mut phone: Option<String> = None;
+    for line in vcard_lines(&contact.vcard) {
+        let upper = line.to_ascii_uppercase();
+        if upper.starts_with("FN:") {
+            name = line[3..].trim().to_owned();
+        } else if upper.starts_with("TEL") {
+            // El numero va despues de los dos puntos; el `waid` de los
+            // parametros es el que WhatsApp usa para identificar el chat.
+            if let Some((params, value)) = line.split_once(':') {
+                if let Some(waid) = params
+                    .split(';')
+                    .find_map(|parameter| parameter.trim().strip_prefix("waid="))
+                    && !waid.trim().is_empty()
+                {
+                    phone = Some(waid.trim().to_owned());
+                }
+                if phone.is_none()
+                    && let Some(digits) = Some(
+                        value
+                            .chars()
+                            .filter(|character| character.is_ascii_digit())
+                            .collect::<String>(),
+                    )
+                    .filter(|digits: &String| digits.len() >= 5)
+                {
+                    phone = Some(digits);
+                }
+            }
+        }
+    }
+    let name = if !name.is_empty() {
+        name
     } else {
         contact.display_name.clone()
+    };
+    ContactInfo { name, phone }
+}
+
+/// Las lineas de una vCard, con las que se continuan en la linea siguiente
+/// (empiezan con un espacio) pegadas a la anterior.
+fn vcard_lines(vcard: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for raw in vcard.replace("\r\n", "\n").split('\n') {
+        if let Some(continuation) = raw.strip_prefix(' ') {
+            if let Some(last) = lines.last_mut() {
+                last.push_str(continuation);
+            }
+            continue;
+        }
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            lines.push(trimmed.to_owned());
+        }
+    }
+    lines
+}
+
+/// The title of the card of a contact: its name, or "Contact".
+pub(crate) fn contact_title(contact: &ContactContent) -> String {
+    let info = contact_info(contact);
+    if info.name.trim().is_empty() {
+        i18n::t("Contact").to_string()
+    } else {
+        info.name
     }
 }
 
-/// The subtitle of the card of a contact: the vcard of the contact.
-///
-/// The origin writes "Shared contact" here; this port writes the vcard, which
-/// is the data that the message carries.
+/// El subtitulo de la tarjeta: el telefono, como lo muestra WhatsApp Web.
 pub(crate) fn contact_subtitle(contact: &ContactContent) -> String {
-    let vcard = one_line(&contact.vcard);
-    if vcard.is_empty() {
-        i18n::t("Shared contact").to_string()
-    } else {
-        vcard
+    match contact_info(contact).phone {
+        Some(phone) => phone::format(&phone),
+        None => i18n::t("Shared contact").to_string(),
     }
+}
+
+/// Las iniciales del nombre, para el circulo de la tarjeta.
+fn contact_initials(name: &str) -> String {
+    let mut initials = String::new();
+    for word in name.split_whitespace().take(2) {
+        if let Some(letter) = word.chars().next() {
+            initials.extend(letter.to_uppercase());
+        }
+    }
+    if initials.is_empty() {
+        initials.push('?');
+    }
+    initials
 }
 
 /// A coordinate with five decimals, the way the oracle prints it.
@@ -256,6 +338,13 @@ pub(crate) fn render_location_card(
 /// the contact at the left, its name in bold and the vcard below it.
 ///
 /// The `index` is the number of the message in the conversation and the
+/// La tarjeta de un contacto, como la dibuja WhatsApp Web: el circulo con
+/// las iniciales a la izquierda, el nombre en negrita y el telefono debajo.
+///
+/// Apretarla abre la conversacion de ese numero: la vCard trae el `waid`,
+/// asi que la tarjeta lleva a un chat real y no solo copia el texto.
+///
+/// The `index` is the number of the message in the conversation and the
 /// `position` is the number of the contact inside the message: the two name
 /// the card.
 pub(crate) fn render_contact_card(
@@ -263,19 +352,23 @@ pub(crate) fn render_contact_card(
     index: usize,
     position: usize,
     scale: f32,
+    view: &gpui::Entity<Whatfast>,
     cx: &mut App,
 ) -> gpui::Stateful<gpui::Div> {
     let colors = theme_colors(cx);
+    let info = contact_info(contact);
     let title = contact_title(contact);
     let subtitle = contact_subtitle(contact);
+    let initials = contact_initials(&title);
     let radius = cx.theme().radius;
     let hover: Hsla = colors.bg_hover.into();
     let pressed: Hsla = colors.bg_active.into();
     let accent: Hsla = colors.accent.into();
     let accent_soft: Hsla = colors.accent_soft.into();
-    // The card of a contact does not have a place to open: pressing it puts
-    // the vcard in the clipboard, which is what the contact carries.
+    let subtle: Hsla = colors.fg_subtle.into();
     let vcard = contact.vcard.clone();
+    let phone = info.phone.clone();
+    let target = view.clone();
 
     h_flex()
         .id(ElementId::from((
@@ -295,18 +388,62 @@ pub(crate) fn render_contact_card(
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .active(move |style| style.bg(pressed))
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(vcard.clone()));
+        .on_click(move |_, window, cx| match phone.clone() {
+            // El numero del contacto abre su conversacion, como en WhatsApp
+            // Web; sin numero la tarjeta no tiene a donde llevar y copia la
+            // vCard, que es lo unico que trae.
+            Some(phone) => {
+                let phone = phone.clone();
+                target.update(cx, |this, cx| {
+                    this.open_phone_chat(phone, window, cx);
+                });
+            }
+            None => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(vcard.clone()));
+            }
         })
-        .child(icon_badge(
-            Icon::new(IconName::User),
-            scale,
-            accent,
-            accent_soft,
-        ))
-        .child(card_meta(title, subtitle, colors.fg_subtle))
+        .child(
+            div()
+                .size(px(BADGE_SIZE * scale))
+                .flex_none()
+                .rounded_full()
+                .bg(accent_soft)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(accent)
+                        .child(initials),
+                ),
+        )
+        .child(
+            v_flex()
+                .min_w_0()
+                .flex_1()
+                .gap(px(META_GAP))
+                .child(
+                    div()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(subtle)
+                        .child(subtitle),
+                ),
+        )
 }
 
+/// The cards of the contacts of a message, one card per contact.
+///
+/// port: the origin draws one `contact-card` per contact of the message, in
 /// The cards of the contacts of a message, one card per contact.
 ///
 /// port: the origin draws one `contact-card` per contact of the message, in
@@ -315,6 +452,7 @@ pub(crate) fn render_contacts_cards(
     contacts: &ContactsContent,
     index: usize,
     scale: f32,
+    view: &gpui::Entity<Whatfast>,
     cx: &mut App,
 ) -> gpui::Div {
     v_flex().w_full().gap(px(CARD_MARGIN * scale)).children(
@@ -323,7 +461,7 @@ pub(crate) fn render_contacts_cards(
             .iter()
             .enumerate()
             .map(|(position, contact)| {
-                render_contact_card(contact, index, position, scale, cx).into_any_element()
+                render_contact_card(contact, index, position, scale, view, cx).into_any_element()
             }),
     )
 }
@@ -336,6 +474,7 @@ pub(crate) fn render_content_card(
     content: &Content,
     index: usize,
     scale: f32,
+    view: &gpui::Entity<Whatfast>,
     cx: &mut App,
 ) -> Option<gpui::AnyElement> {
     match content {
@@ -343,7 +482,7 @@ pub(crate) fn render_content_card(
             Some(render_location_card(location, index, scale, cx).into_any_element())
         }
         Content::Contacts(contacts) => {
-            Some(render_contacts_cards(contacts, index, scale, cx).into_any_element())
+            Some(render_contacts_cards(contacts, index, scale, view, cx).into_any_element())
         }
         _ => None,
     }

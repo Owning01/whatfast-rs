@@ -10241,10 +10241,15 @@ impl Whatfast {
         // Un mensaje eliminado deja su lugar en el hilo con el aviso, como en
         // WhatsApp: el contenido ya no existe y la burbuja lo dice.
         let revoked = message.revoked;
+        // El aviso de una llamada no es un texto cualquiera: la fila lleva
+        // el auricular y la perdida va en rojo, como en WhatsApp Web.
+        let call_log = crate::calllog::CallLog::of(message);
         let text = if revoked {
             i18n::t("This message was deleted").to_string()
         } else if sticker || view_once || poll_content.is_some() {
             String::new()
+        } else if let Some(log) = call_log.as_ref() {
+            log.label()
         } else {
             // port: el texto de la burbuja no repite el nombre del archivo ni
             // el del lugar: las tarjetas ya los dicen.
@@ -10858,7 +10863,8 @@ impl Whatfast {
             })
             .when_some(
                 card_content.as_ref().and_then(|content| {
-                    ubicaciones::render_content_card(content, index, self.ui_scale, cx)
+                    let view = cx.entity();
+                    ubicaciones::render_content_card(content, index, self.ui_scale, &view, cx)
                 }),
                 |bubble, card| bubble.child(card),
             )
@@ -10956,6 +10962,33 @@ impl Whatfast {
                                     .italic()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(text.clone())
+                                    .into_any_element()
+                            } else if let Some(log) = call_log.as_ref() {
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6. * self.ui_scale))
+                                    .child(
+                                        Icon::new(if log.video {
+                                            WhatfastIcon::Video
+                                        } else {
+                                            WhatfastIcon::Phone
+                                        })
+                                        .with_size(px(15. * self.ui_scale))
+                                        .text_color(
+                                            if log.missed {
+                                                cx.theme().danger
+                                            } else {
+                                                cx.theme().accent
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .when(log.missed, |label| {
+                                                label.text_color(cx.theme().danger)
+                                            })
+                                            .child(text.clone()),
+                                    )
                                     .into_any_element()
                             } else {
                                 self.render_linkified_text(&body_message_id, &text, text_width)
@@ -12365,6 +12398,8 @@ impl Whatfast {
                     // el texto de la fila es solo el adelanto de la lista.
                     let text = if is_view_once_message(message) {
                         String::new()
+                    } else if let Some(label) = crate::calllog::bubble_label(message) {
+                        label
                     } else {
                         attachments::bubble_text(message).to_string()
                     };

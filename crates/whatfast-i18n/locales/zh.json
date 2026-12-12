@@ -887,6 +887,10 @@
     "Not linked yet": "尚未关联",
     "Default": "默认",
     "Group invites cannot be opened yet": "群组邀请暂时还无法打开",
-    "This WhatsApp link cannot be opened yet": "此 WhatsApp 链接暂时还无法打开"
+    "This WhatsApp link cannot be opened yet": "此 WhatsApp 链接暂时还无法打开",
+    "Call": "通话",
+    "Missed call": "未接来电",
+    "Missed video call": "未接视频通话",
+    "Declined": "已拒接"
   }
 }

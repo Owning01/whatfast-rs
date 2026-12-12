@@ -915,6 +915,10 @@
     "Not linked yet": "Sin vincular",
     "Default": "Principal",
     "Group invites cannot be opened yet": "Las invitaciones a grupos todavía no se pueden abrir",
-    "This WhatsApp link cannot be opened yet": "Este enlace de WhatsApp todavía no se puede abrir"
+    "This WhatsApp link cannot be opened yet": "Este enlace de WhatsApp todavía no se puede abrir",
+    "Call": "Llamada",
+    "Missed call": "Llamada perdida",
+    "Missed video call": "Videollamada perdida",
+    "Declined": "rechazada"
   }
 }

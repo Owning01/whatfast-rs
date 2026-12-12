@@ -61,6 +61,7 @@ mod audio;
 mod automations_panel;
 mod call_audio;
 mod call_video;
+mod calllog;
 mod chat_drafts;
 mod clipboard_image;
 mod command_palette;

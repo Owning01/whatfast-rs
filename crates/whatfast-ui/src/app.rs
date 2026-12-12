@@ -2291,6 +2291,25 @@ impl Whatfast {
         }
     }
 
+    /// Abre la conversacion directa de un numero: la tarjeta de un
+    /// contacto que llega en un mensaje lleva a su chat, como en WhatsApp
+    /// Web.
+    pub(crate) fn open_phone_chat(
+        &mut self,
+        phone: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_link = Some(crate::deeplink::Link {
+            kind: crate::deeplink::LinkKind::Chat,
+            phone,
+            text: String::new(),
+            code: String::new(),
+        });
+        self.pending_link_at = None;
+        self.poll_pending_link(window, cx);
+    }
+
     /// La conversacion directa de un numero, cuando la lista ya la conoce.
     fn chat_of_phone(&self, phone: &str) -> Option<String> {
         self.store

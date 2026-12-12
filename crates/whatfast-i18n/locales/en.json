@@ -884,6 +884,10 @@
     "Not linked yet": "Not linked yet",
     "Default": "Default",
     "Group invites cannot be opened yet": "Group invites cannot be opened yet",
-    "This WhatsApp link cannot be opened yet": "This WhatsApp link cannot be opened yet"
+    "This WhatsApp link cannot be opened yet": "This WhatsApp link cannot be opened yet",
+    "Call": "Call",
+    "Missed call": "Missed call",
+    "Missed video call": "Missed video call",
+    "Declined": "Declined"
   }
 }

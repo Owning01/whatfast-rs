@@ -43,20 +43,20 @@ use crate::transport::{BridgeMessage, PROTOCOL_VERSION};
 use crate::{
     AttachmentContent, AttachmentKind, AuthStateResponse, BackendEvent, CallAcceptResponse,
     CallAudioResponse, CallHangupResponse, CallMuteResponse, CallPlaceResponse, CallRejectResponse,
-    CallVideoResponse, Chat, ChatKind, ChatParticipant, ChatUpserted, ConnectionState, Envelope,
-    GetChatHistoryCoverageResponse, GetChatInfoResponse, GetHistoryOverviewResponse,
-    GetIntegrityStatusResponse, GetMessageAttachmentResponse, GetMessageImageResponse,
-    HelloResponse, HistoryCoverage, HistoryCoverageChanged, HistoryCoverageState, HistoryOverview,
-    ImageContent, IntegrityStatus, LinkPreview, ListChatsResponse, ListMessagesAfterResponse,
-    ListMessagesAroundResponse, ListMessagesResponse, ListNewsletterMessagesResponse,
-    ListNewslettersResponse, ListPinnedMessagesResponse, ListStatusesResponse,
-    ListStickersResponse, Message, MessageSearchResult, MessageStatus, MessageUpserted, Newsletter,
-    OpenContactResponse, OpenMessageWindowResponse, PinnedMessage, PinnedMessagesChanged,
-    PollContent, PollOption, PollVoter, Reaction, RpcError, RpcRequest, RpcResponse,
-    SearchLocalResponse, SendAttachmentResponse, SendImageResponse, SendReactionResponse,
-    SendStickerFromLibraryResponse, SendStickerResponse, SendTextResponse, Sticker, StickerPack,
-    SubscribeNewsletterResponse, SyncPhase, SyncStatus, TextContent, backend_event, envelope,
-    message as proto_message, rpc_request, rpc_response,
+    CallVideoResponse, Chat, ChatKind, ChatParticipant, ChatUpserted, ConnectionState,
+    ContactContent, ContactsContent, Envelope, GetChatHistoryCoverageResponse, GetChatInfoResponse,
+    GetHistoryOverviewResponse, GetIntegrityStatusResponse, GetMessageAttachmentResponse,
+    GetMessageImageResponse, HelloResponse, HistoryCoverage, HistoryCoverageChanged,
+    HistoryCoverageState, HistoryOverview, ImageContent, IntegrityStatus, LinkPreview,
+    ListChatsResponse, ListMessagesAfterResponse, ListMessagesAroundResponse, ListMessagesResponse,
+    ListNewsletterMessagesResponse, ListNewslettersResponse, ListPinnedMessagesResponse,
+    ListStatusesResponse, ListStickersResponse, Message, MessageSearchResult, MessageStatus,
+    MessageUpserted, Newsletter, OpenContactResponse, OpenMessageWindowResponse, PinnedMessage,
+    PinnedMessagesChanged, PollContent, PollOption, PollVoter, Reaction, RpcError, RpcRequest,
+    RpcResponse, SearchLocalResponse, SendAttachmentResponse, SendImageResponse,
+    SendReactionResponse, SendStickerFromLibraryResponse, SendStickerResponse, SendTextResponse,
+    Sticker, StickerPack, SubscribeNewsletterResponse, SyncPhase, SyncStatus, TextContent,
+    backend_event, envelope, message as proto_message, rpc_request, rpc_response,
 };
 
 /// How many chats the fake has.
@@ -3506,7 +3506,28 @@ pub fn fake_message(chat_id: &str, id: usize, profile_dir: &Path) -> Message {
         from_me,
         timestamp_ms: fake_timestamp_ms(id),
         status: MessageStatus::Read as i32,
-        content: Some(if id.is_multiple_of(37) && id > 0 {
+        content: Some(if id % 23 == 8 {
+            // La tarjeta de un contacto compartido, con la vCard que manda
+            // WhatsApp: el nombre en `FN` y el numero en `TEL` con su `waid`.
+            proto_message::Content::Contacts(ContactsContent {
+                contacts: vec![ContactContent {
+                    display_name: "Juan Pérez".into(),
+                    vcard: "BEGIN:VCARD\nVERSION:3.0\nFN:Juan Pérez\nN:Pérez;Juan;;;\nTEL;type=CELL;type=VOICE;waid=5491122334455:+54 9 11 2233-4455\nEND:VCARD".into(),
+                }],
+            })
+        } else if id % 29 == 13 {
+            // El aviso de una llamada atendida y el de una perdida, que
+            // WhatsApp Web pinta en rojo.
+            proto_message::Content::Text(TextContent {
+                text: if id.is_multiple_of(2) {
+                    "📞 Call (1m5s)"
+                } else {
+                    "Missed video call"
+                }
+                .into(),
+                link_preview: None,
+            })
+        } else if id.is_multiple_of(37) && id > 0 {
             // A real picture on disk, so the media path (thumbnail, full
             // viewer, gallery) is exercised by the fake backend instead of
             // showing an endless loading placeholder. The caption names the
