@@ -25,8 +25,10 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
+#[cfg(feature = "fake")]
+use whatfast_protocol::fake;
 use whatfast_protocol::{
-    BackendEvent, RpcResponse, envelope, fake, rpc_request,
+    BackendEvent, RpcResponse, envelope, rpc_request,
     transport::{self, RequestClass, RequestTracker},
 };
 
@@ -473,6 +475,9 @@ pub(crate) enum RpcIncoming {
 /// types, so the choice is a variant.
 enum Backend {
     Real(transport::BackendClient),
+    /// The demonstration backend of `--fake-backend`: only in a build with
+    /// the `fake` feature.
+    #[cfg(feature = "fake")]
     Fake(fake::FakeBackend),
 }
 
@@ -481,6 +486,7 @@ impl Backend {
     fn incoming(&self) -> async_channel::Receiver<BridgeMessage> {
         match self {
             Self::Real(client) => client.incoming.clone(),
+            #[cfg(feature = "fake")]
             Self::Fake(client) => client.incoming.clone(),
         }
     }
@@ -495,6 +501,7 @@ impl Backend {
             Self::Real(client) => client
                 .send(request_id, request)
                 .map_err(anyhow::Error::from),
+            #[cfg(feature = "fake")]
             Self::Fake(client) => client
                 .send(request_id, request)
                 .map_err(anyhow::Error::from),
@@ -539,9 +546,17 @@ impl RpcClient {
     /// Here the transport takes an already spawned process over, so the
     /// spawning lives in this module.
     pub(crate) fn start(fake: bool) -> Result<Self> {
+        #[cfg(feature = "fake")]
         let backend = if fake {
             Backend::Fake(fake::FakeBackend::start(whatfast_model::paths::data_dir()))
         } else {
+            Backend::Real(spawn_backend()?)
+        };
+        #[cfg(not(feature = "fake"))]
+        let backend = {
+            if fake {
+                anyhow::bail!("this build has no fake backend: compile it with the `fake` feature");
+            }
             Backend::Real(spawn_backend()?)
         };
         Ok(Self::new(backend))
@@ -1143,6 +1158,7 @@ impl RpcClient {
         let _ = backend_job::adopt(&child);
         match &mut self.backend {
             Backend::Real(client) => client.restart_with(child)?,
+            #[cfg(feature = "fake")]
             Backend::Fake(_) => anyhow::bail!("a harness backend cannot be restarted"),
         }
         // The old requests died with the old process: none of them can be

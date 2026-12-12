@@ -10,24 +10,34 @@ REM  El sidecar se compila del paquete whatfast-wa y se copia con el nombre
 REM  whatfast-backend.exe porque asi lo busca la interfaz cuando no esta
 REM  definida la variable WHATFAST_BACKEND.
 REM
+REM  Sin argumentos compila el perfil release (el de la distribucion).
+REM  Con --fast (o local) usa el perfil local: opt-level 2, LTO thin y 16
+REM  unidades de codegen, que linkea mucho mas rapido para probar en la mano.
+REM
 REM  Despues de este script, scripts\instalar.ps1 lleva dist\ a la carpeta de
 REM  programas del usuario.
 REM ============================================================================
 setlocal
 cd /d "%~dp0.."
 
+REM El perfil se elige antes de compilar: la copia lee la misma carpeta.
+set "PROFILE=release"
+if /i "%~1"=="--fast" set "PROFILE=local"
+if /i "%~1"=="local" set "PROFILE=local"
+
 set ROOT=G:\_build
 if "%CARGO_TARGET_DIR%"=="" if defined WHATFAST_TARGET_DIR set CARGO_TARGET_DIR=%WHATFAST_TARGET_DIR%
 if "%CARGO_TARGET_DIR%"=="" call :resolve_shared_paths
 
-echo [1/3] compilando la interfaz y el sidecar en modo release ...
-cargo build --release -p whatfast-ui -p whatfast-wa --config "build.rustc-wrapper=''"
+echo [1/3] compilando la interfaz y el sidecar en modo %PROFILE% ...
+REM sccache falla con gpui-component en Windows: el wrapper se apaga siempre.
+cargo build --profile %PROFILE% -p whatfast-ui -p whatfast-wa --config "build.rustc-wrapper=''"
 if errorlevel 1 (echo FALLO el build & exit /b 1)
 
 echo [2/3] armando dist\ ...
 if not exist dist mkdir dist
-copy /y "%CARGO_TARGET_DIR%\release\whatfast-ui.exe" dist\whatfast.exe >nul
-copy /y "%CARGO_TARGET_DIR%\release\whatfast-wa.exe" dist\whatfast-backend.exe >nul
+copy /y "%CARGO_TARGET_DIR%\%PROFILE%\whatfast-ui.exe" dist\whatfast.exe >nul
+copy /y "%CARGO_TARGET_DIR%\%PROFILE%\whatfast-wa.exe" dist\whatfast-backend.exe >nul
 
 echo [3/3] copiando los iconos ...
 if not exist dist\icons mkdir dist\icons

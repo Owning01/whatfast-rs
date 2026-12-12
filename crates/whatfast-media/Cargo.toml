@@ -1,0 +1,33 @@
+[package]
+name = "whatfast-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Capture, audio and video of Whatfast without GPUI: the voice notes, the audio of a call and the frames of the camera and the screen."
+
+[dependencies]
+anyhow.workspace = true
+# La captura de la nota de voz corre en un hilo y avisa por un canal FIFO.
+async-channel.workspace = true
+# La nota de voz se graba: `cpal` lee el microfono del sistema y `opus-pure`
+# arma el Ogg Opus que pide el backend, sin librerias nativas ni cmake.
+cpal = "0.18"
+opus-pure = "0.2.2"
+# La salida del sistema para el audio de una llamada, la misma version y las
+# mismas features que la ventana.
+rodio = { version = "0.23.0", default-features = false, features = [
+    "playback",
+    "flac",
+    "mp3",
+    "mp4",
+    "vorbis",
+    "wav",
+] }
+# El nombre del archivo temporal de la nota de voz.
+uuid = { version = "1.18", features = ["v4"] }
+# La ruta del perfil, donde quedan las notas de voz y los frames temporales.
+whatfast-model = { path = "../whatfast-model" }
+# El texto del error cuando el microfono no esta o falla.
+whatfast-i18n = { path = "../whatfast-i18n" }

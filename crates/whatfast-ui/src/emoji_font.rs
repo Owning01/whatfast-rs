@@ -34,8 +34,8 @@ const NOTO_FAMILY: &str = "Noto Color Emoji";
 const NOTO_FILE: &str = "NotoColorEmoji.ttf";
 
 /// The font of the Google set, inside the executable: the bitmap build that
-/// Android uses.
-const FONT: &[u8] = include_bytes!("../assets/fonts/NotoColorEmoji.ttf");
+/// Android uses. The bytes travel in `whatfast-assets`, with the wallpapers.
+const FONT: &[u8] = whatfast_assets::NOTO_COLOR_EMOJI_BYTES;
 
 /// The family of the font that is in use.
 static FAMILY: OnceLock<String> = OnceLock::new();

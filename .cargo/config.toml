@@ -2,3 +2,12 @@
 # The G: volume of this machine does not have sccache installed. Uncomment
 # only where sccache exists.
 # rustc-wrapper = "sccache"
+
+# Rust 1.100 ships LLD next to the compiler, and `rust-lld` is resolved inside
+# the sysroot: no path of this machine ends up in the file. The link step is
+# the slowest part of a build of `whatfast-ui` (GPUI is a large tree) and lld
+# keeps it in a few seconds. `-C linker-features=+lld` is still unstable on
+# stable (`-Z unstable-options`), so the linker is named directly: rustc gives
+# it the flavor of the target.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"

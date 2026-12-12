@@ -1087,7 +1087,7 @@ pub(crate) struct Whatfast {
     call_video_generation: u64,
     /// What the overlay paints: the pictures of both ends and the reason the
     /// video is not there, when it is not.
-    pub(crate) call_video: crate::call_video::CallVideo,
+    pub(crate) call_video: crate::call_view::CallVideo,
     pub(crate) composer: Entity<InputState>,
     /// El cache de las imagenes decodificadas. GPUI guarda todas para
     /// siempre: un sticker animado son cientos de cuadros de 512×512.
@@ -1829,7 +1829,7 @@ impl Whatfast {
             local_decoder: None,
             call_video_id: None,
             call_video_generation: 0,
-            call_video: crate::call_video::CallVideo::default(),
+            call_video: crate::call_view::CallVideo::default(),
             composer,
             pending_images: PendingImages::default(),
             pending_files: PendingFiles::default(),
@@ -7494,11 +7494,11 @@ impl Whatfast {
 
     /// Picks one of the pictures that ship with the app.
     pub(crate) fn select_gallery_wallpaper(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        if crate::wallpapers::by_id(id).is_none() {
+        if whatfast_assets::by_id(id).is_none() {
             return;
         }
-        crate::wallpapers::ensure_installed();
-        self.set_chat_wallpaper(crate::wallpapers::relative_path(id), cx);
+        whatfast_assets::ensure_installed();
+        self.set_chat_wallpaper(whatfast_assets::relative_path(id), cx);
     }
 
     /// Asks the user for the image of the background.

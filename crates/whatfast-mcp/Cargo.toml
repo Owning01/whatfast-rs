@@ -25,7 +25,7 @@ serde_json = "1.0"
 # Encoding and decoding the envelopes of the bridge.
 prost.workspace = true
 # A UUID for the sends, generated the way the desktop generates it.
-getrandom = "0.2"
+getrandom = "0.4"
 
 [dev-dependencies]
 # The end-to-end tests build a profile of their own: the chats database it

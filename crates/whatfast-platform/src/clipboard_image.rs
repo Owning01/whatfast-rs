@@ -9,13 +9,13 @@
 use std::path::Path;
 
 /// Copies the picture of `path` to the clipboard as a DIB.
-pub(crate) fn copy_image_file(path: &Path) -> Result<(), String> {
+pub fn copy_image_file(path: &Path) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     copy_image_bytes(&bytes)
 }
 
 /// Copies a picture that is already in memory to the clipboard.
-pub(crate) fn copy_image_bytes(bytes: &[u8]) -> Result<(), String> {
+pub fn copy_image_bytes(bytes: &[u8]) -> Result<(), String> {
     let picture = image::load_from_memory(bytes)
         .map_err(|error| error.to_string())?
         .to_rgba8();
@@ -33,7 +33,7 @@ pub(crate) fn copy_image_bytes(bytes: &[u8]) -> Result<(), String> {
 
 /// Encodes an RGBA image into PNG bytes for X11/Wayland clipboards.
 #[cfg_attr(windows, allow(dead_code))]
-pub(crate) fn png_from_rgba(picture: &image::RgbaImage) -> Result<Vec<u8>, String> {
+pub fn png_from_rgba(picture: &image::RgbaImage) -> Result<Vec<u8>, String> {
     use image::ImageEncoder as _;
 
     let (width, height) = picture.dimensions();
@@ -57,7 +57,7 @@ pub(crate) fn png_from_rgba(picture: &image::RgbaImage) -> Result<Vec<u8>, Strin
 ///
 /// Only the clipboard of Windows talks DIB: the other systems copy a PNG.
 #[cfg(windows)]
-pub(crate) fn dib_from_rgba(picture: &image::RgbaImage) -> Result<Vec<u8>, String> {
+pub fn dib_from_rgba(picture: &image::RgbaImage) -> Result<Vec<u8>, String> {
     let (width, height) = picture.dimensions();
     if width == 0 || height == 0 {
         return Err("the picture has no pixels".to_string());
@@ -96,7 +96,7 @@ pub(crate) fn dib_from_rgba(picture: &image::RgbaImage) -> Result<Vec<u8>, Strin
 
 /// Copies the picture of an image message: the full file when the device has
 /// it, or the thumbnail it already downloaded.
-pub(crate) fn copy_image_content(image: &whatfast_protocol::ImageContent) -> Result<(), String> {
+pub fn copy_image_content(image: &whatfast_protocol::ImageContent) -> Result<(), String> {
     if !image.local_path.is_empty() {
         copy_image_file(Path::new(&image.local_path))
     } else if !image.thumbnail_path.is_empty() {

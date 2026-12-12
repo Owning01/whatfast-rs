@@ -1,0 +1,13 @@
+[package]
+name = "whatfast-assets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The fonts and the wallpapers that travel inside the executable of Whatfast."
+
+[dependencies]
+# La galeria copia los fondos al perfil la primera vez que se abre, y la ruta
+# del perfil la resuelve el modelo, igual que el resto de los datos.
+whatfast-model = { path = "../whatfast-model" }

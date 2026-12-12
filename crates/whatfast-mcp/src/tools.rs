@@ -1548,7 +1548,7 @@ fn flag(arguments: &Value, key: &str, default: bool) -> bool {
 /// A version 4 UUID, the id the desktop reuses across the retries of a send.
 fn uuid4() -> String {
     let mut bytes = [0u8; 16];
-    if getrandom::getrandom(&mut bytes).is_err() {
+    if getrandom::fill(&mut bytes).is_err() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos() as u64)

@@ -11,8 +11,13 @@
 #  whatfast-backend porque asi lo busca la interfaz cuando no esta definida
 #  la variable WHATFAST_BACKEND.
 #
+#  Sin argumentos compila el perfil release (el de la distribucion).
+#  Con --fast (o local) usa el perfil local: opt-level 2, LTO thin y 16
+#  unidades de codegen, que linkea mucho mas rapido para probar en la mano.
+#
 #  Se puede correr desde cualquier carpeta:
 #    scripts/build.sh
+#    scripts/build.sh --fast
 #    /ruta/al/repo/scripts/build.sh
 #
 #  Variables que respeta:
@@ -25,6 +30,12 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+
+# El perfil se elige antes de compilar: la copia lee la misma carpeta.
+PROFILE="release"
+case "${1:-}" in
+    --fast|local) PROFILE="local" ;;
+esac
 
 if [ -z "${CARGO_TARGET_DIR:-}" ] && [ -n "${WHATFAST_TARGET_DIR:-}" ]; then
     export CARGO_TARGET_DIR="$WHATFAST_TARGET_DIR"
@@ -46,13 +57,13 @@ if ! command -v cargo >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "[1/3] compilando la interfaz y el sidecar en modo release ..."
-cargo build --release -p whatfast-ui -p whatfast-wa --config "build.rustc-wrapper=''"
+echo "[1/3] compilando la interfaz y el sidecar en modo $PROFILE ..."
+cargo build --profile "$PROFILE" -p whatfast-ui -p whatfast-wa --config "build.rustc-wrapper=''"
 
 echo "[2/3] armando dist/ ..."
 mkdir -p dist
-cp -f "$TARGET_DIR/release/whatfast-ui" dist/whatfast
-cp -f "$TARGET_DIR/release/whatfast-wa" dist/whatfast-backend
+cp -f "$TARGET_DIR/$PROFILE/whatfast-ui" dist/whatfast
+cp -f "$TARGET_DIR/$PROFILE/whatfast-wa" dist/whatfast-backend
 chmod +x dist/whatfast dist/whatfast-backend
 
 echo "[3/3] copiando los iconos ..."

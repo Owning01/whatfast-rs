@@ -8,8 +8,6 @@ repository.workspace = true
 description = "The agents database, their grants, the human pace and the schedule of the automations."
 
 [dependencies]
-anyhow.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 # The agents database shares the SQLite the sidecar already carries, bundled so
 # the binary keeps no external dependency.

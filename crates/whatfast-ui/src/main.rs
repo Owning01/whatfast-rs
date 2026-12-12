@@ -14,7 +14,6 @@
 //!
 //! The modules:
 //! - `app`: the state of the application and the actions that change it
-//! - `clipboard_image`: the picture of the viewer copied as a DIB of Windows
 //! - `rpc`: the lifecycle of the requests towards the sidecar
 //! - `render`: the drawing of every panel
 //! - `attachments`: the card of a file that comes with a message
@@ -22,8 +21,8 @@
 //! - `emoji_recent`: the emojis that the user used lately
 //! - `helpers`: the free functions used by the drawing
 //! - `icons`: the icon set of the web client
-//! - `instance`: the lock that keeps a single instance of the app
-//! - `local_time`: the offset of the local time zone, asked to the system
+//! - `instance`: the wake request of a second launch, over the lock of
+//!   `whatfast-platform`
 //! - `media_editor`: the crop and the rotation of a picture
 //! - `members`: the panel of the members of a group
 //! - `message_actions`: the menu of a message, the forward, the poll and
@@ -32,13 +31,17 @@
 //! - `newsletters`: the panel of the channels
 //! - `quick_ask`: the fast mode of the chat, a question to an agent
 //! - `automations_panel`: the tasks of the timer, under the drafts
-//! - `recording`: the capture of the voice notes of the composer
 //! - `statuses`: the strip of the states of the contacts
 //! - `stickers`: the tray of the stickers
 //! - `tabs`: the strip of open chats
 //! - `text`: the pure helpers of the text of a message
 //! - `tokens`: the theme tokens and the scale of the interface
 //! - `ubicaciones`: the card of a place and the card of a contact
+//!
+//! The modules of the system (`app_lock`, `clipboard_image`, `deeplink`,
+//! `local_time`, `notifications`, `update`), the capture (`call_audio`,
+//! `call_video`, `recording`) and the assets (`wallpapers`) live in their own
+//! crates, without GPUI.
 
 // Whatfast is a window, not a console program: with the `windows` subsystem
 // the executable does not open a black terminal behind the interface when it
@@ -52,23 +55,24 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use gpui::{AppContext as _, KeyBinding, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
+// The system pieces, the capture and the assets live in their own crates. The
+// modules keep their name at the root, so the call sites of the window did not
+// have to change.
+use whatfast_media::{call_audio, call_video, recording};
+use whatfast_platform::{app_lock, clipboard_image, deeplink, local_time, notifications, update};
 
 mod agents_panel;
 mod app;
-mod app_lock;
 mod attachments;
 mod audio;
 mod automations_panel;
-mod call_audio;
-mod call_video;
+mod call_view;
 mod calllog;
 mod chat_drafts;
-mod clipboard_image;
 mod command_palette;
 mod composer_attachments;
 mod composer_drafts;
 mod contacts;
-mod deeplink;
 mod dev_stats;
 mod document;
 mod emoji_font;
@@ -80,7 +84,6 @@ mod helpers;
 mod icons;
 mod image_cache;
 mod instance;
-mod local_time;
 mod media_editor;
 mod media_overlays;
 mod members;
@@ -89,10 +92,8 @@ mod mini_player;
 mod motion;
 mod navrail;
 mod newsletters;
-mod notifications;
 mod profiles;
 mod quick_ask;
-mod recording;
 mod render;
 mod rpc;
 mod scrollbar;
@@ -108,9 +109,7 @@ mod tokens;
 mod translate;
 mod tray;
 mod ubicaciones;
-mod update;
 mod video;
-mod wallpapers;
 
 use app::Whatfast;
 
@@ -124,7 +123,15 @@ fn main() {
     // lock, because an agent works while the application is open.
     let mut arguments = std::env::args().skip(1);
     if arguments.next().as_deref() == Some("mcp") {
+        #[cfg(feature = "mcp")]
         std::process::exit(whatfast_mcp::run(arguments.collect::<Vec<_>>()));
+        #[cfg(not(feature = "mcp"))]
+        {
+            eprintln!(
+                "This build of Whatfast has no MCP server: compile it with the `mcp` feature."
+            );
+            std::process::exit(1);
+        }
     }
     // An update of a previous run left the old executables beside the new
     // ones, and the copy that was waiting for the restart is not needed: the

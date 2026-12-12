@@ -36,7 +36,7 @@ const MAX_BUCKETS: usize = 4096;
 ///
 /// `-180` is Buenos Aires, `0` is London in the winter, `120` is Berlin in
 /// the summer.
-pub(crate) fn local_offset_minutes(epoch_ms: i64) -> i32 {
+pub fn local_offset_minutes(epoch_ms: i64) -> i32 {
     let bucket = epoch_ms.div_euclid(HOUR_MS);
     let mut cache = offsets()
         .lock()

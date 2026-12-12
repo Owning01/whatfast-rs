@@ -18,6 +18,15 @@ RAIZ = Path(__file__).resolve().parent.parent
 PROTO = RAIZ / "proto" / "bridge.proto"
 UI = RAIZ / "crates" / "whatfast-ui" / "src"
 WEB = Path(r"G:\Proyectos\16-whatsapp2\tauri\src\components")
+# Los RPC ya no se piden solo desde la ventana: los modulos de la plataforma y
+# de la captura tambien piden al sidecar. Se recorren los mismos crates que
+# escanea idiomas.py, en profundidad.
+FUENTES = [
+    UI,
+    RAIZ / "crates" / "whatfast-media" / "src",
+    RAIZ / "crates" / "whatfast-platform" / "src",
+    RAIZ / "crates" / "whatfast-assets" / "src",
+]
 
 # El cliente web y su equivalente en la app nativa. La clave es el nombre del
 # componente del cliente web; el valor, el archivo (o el texto) que lo
@@ -54,9 +63,17 @@ def rpcs_del_proto() -> list[str]:
     return re.findall(r"^\s*(\w+)Request \w+ = \d+;", cuerpo, re.M)
 
 
+def archivos_fuente() -> list[Path]:
+    """Todos los .rs de los crates que pueden pedir un RPC."""
+    archivos: list[Path] = []
+    for carpeta in FUENTES:
+        archivos.extend(sorted(carpeta.rglob("*.rs")))
+    return archivos
+
+
 def rpcs_que_pide_la_ui() -> set[str]:
     pedidos: set[str] = set()
-    for archivo in UI.rglob("*.rs"):
+    for archivo in archivos_fuente():
         texto = archivo.read_text(encoding="utf-8", errors="ignore")
         pedidos.update(re.findall(r"Request::(\w+)\s*\{", texto))
         pedidos.update(re.findall(r"Request::(\w+)\b(?!\s*\{)", texto))
@@ -90,7 +107,7 @@ def main() -> int:
         print("  (el cliente web no esta en esta maquina: la cuenta se omite)")
     else:
         con_counterpart = 0
-        archivos_ui = {p.name for p in UI.glob("*.rs")}
+        archivos_ui = {p.name for p in UI.rglob("*.rs")}
         for nombre in componentes:
             contraparte = EQUIVALENCIAS.get(nombre)
             if contraparte is None:

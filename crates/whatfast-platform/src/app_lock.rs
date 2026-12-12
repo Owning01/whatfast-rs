@@ -16,26 +16,26 @@ use sha2::Sha256;
 const ITERATIONS: u32 = 120_000;
 
 /// The shortest PIN and the longest one that the keypad accepts.
-pub(crate) const MIN_PIN_LENGTH: usize = 4;
-pub(crate) const MAX_PIN_LENGTH: usize = 8;
+pub const MIN_PIN_LENGTH: usize = 4;
+pub const MAX_PIN_LENGTH: usize = 8;
 
 /// The size of the key of the hash, in bytes.
 const KEY_BYTES: usize = 32;
 
 /// Whether the text is a PIN: digits only, between four and eight.
-pub(crate) fn is_valid_pin(pin: &str) -> bool {
+pub fn is_valid_pin(pin: &str) -> bool {
     let length = pin.chars().count();
     (MIN_PIN_LENGTH..=MAX_PIN_LENGTH).contains(&length)
         && pin.chars().all(|character| character.is_ascii_digit())
 }
 
 /// A salt for a new PIN, as the hex of the 128 bits of a UUID.
-pub(crate) fn new_salt() -> String {
+pub fn new_salt() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
 /// The PBKDF2-SHA256 of the PIN with the salt, as lowercase hex.
-pub(crate) fn hash_pin(pin: &str, salt: &str) -> String {
+pub fn hash_pin(pin: &str, salt: &str) -> String {
     let mut key = [0u8; KEY_BYTES];
     pbkdf2::pbkdf2_hmac::<Sha256>(pin.as_bytes(), salt.as_bytes(), ITERATIONS, &mut key);
     let mut hash = String::with_capacity(KEY_BYTES * 2);
@@ -47,7 +47,7 @@ pub(crate) fn hash_pin(pin: &str, salt: &str) -> String {
 }
 
 /// Whether the PIN opens the lock that the salt and the hash belong to.
-pub(crate) fn verify(pin: &str, salt: &str, hash: &str) -> bool {
+pub fn verify(pin: &str, salt: &str, hash: &str) -> bool {
     if salt.is_empty() || hash.is_empty() || !is_valid_pin(pin) {
         return false;
     }
@@ -63,7 +63,7 @@ pub(crate) fn verify(pin: &str, salt: &str, hash: &str) -> bool {
 }
 
 /// Returns true if `auto_lock_minutes > 0` and idle time exceeded the threshold.
-pub(crate) fn should_auto_lock(last_activity: std::time::Instant, auto_lock_minutes: u32) -> bool {
+pub fn should_auto_lock(last_activity: std::time::Instant, auto_lock_minutes: u32) -> bool {
     auto_lock_minutes > 0
         && last_activity.elapsed()
             >= std::time::Duration::from_secs(u64::from(auto_lock_minutes) * 60)
@@ -71,7 +71,7 @@ pub(crate) fn should_auto_lock(last_activity: std::time::Instant, auto_lock_minu
 
 /// Attempts optional OS biometric / polkit verification (`fprintd-verify` on Linux).
 #[allow(dead_code)]
-pub(crate) fn try_system_biometric_unlock() -> bool {
+pub fn try_system_biometric_unlock() -> bool {
     #[cfg(target_os = "linux")]
     {
         if let Ok(status) = std::process::Command::new("fprintd-verify")

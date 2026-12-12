@@ -18,17 +18,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// The width of every call frame.
-pub(crate) const WIDTH: u32 = 640;
+pub const WIDTH: u32 = 640;
 
 /// The height of every call frame.
-pub(crate) const HEIGHT: u32 = 360;
+pub const HEIGHT: u32 = 360;
 
 /// The bytes of one decoded frame, BGRA.
-pub(crate) const FRAME_BYTES: usize = (WIDTH as usize) * (HEIGHT as usize) * 4;
+pub const FRAME_BYTES: usize = (WIDTH as usize) * (HEIGHT as usize) * 4;
 
 /// The frames per second of both directions: the engine stamps the RTP clock
 /// with the same cadence.
-pub(crate) const FPS: u32 = 15;
+pub const FPS: u32 = 15;
 
 /// The camera: still starting, streaming, or unavailable.
 const STARTING: u8 = 0;
@@ -42,7 +42,7 @@ const ENDED: u8 = 3;
 /// The settings come first (`WHATFAST_FFMPEG`), then the copy that ships next
 /// to the executable, then the one on the `PATH`. `None` means video calls
 /// cannot run, and the screen says so instead of failing mid-call.
-pub(crate) fn ffmpeg() -> Option<PathBuf> {
+pub fn ffmpeg() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("WHATFAST_FFMPEG").map(PathBuf::from)
         && path.is_file()
     {
@@ -72,7 +72,7 @@ pub(crate) fn ffmpeg() -> Option<PathBuf> {
 
 /// The video devices of the machine, in the order DirectShow lists them.
 #[cfg(windows)]
-pub(crate) fn devices(ffmpeg: &Path) -> Vec<String> {
+pub fn devices(ffmpeg: &Path) -> Vec<String> {
     let mut command = Command::new(ffmpeg);
     command
         .args([
@@ -106,12 +106,12 @@ pub(crate) fn devices(ffmpeg: &Path) -> Vec<String> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn devices(_ffmpeg: &Path) -> Vec<String> {
+pub fn devices(_ffmpeg: &Path) -> Vec<String> {
     v4l2_devices_in(Path::new("/sys/class/video4linux"), Path::new("/dev"))
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub(crate) fn devices(_ffmpeg: &Path) -> Vec<String> {
+pub fn devices(_ffmpeg: &Path) -> Vec<String> {
     Vec::new()
 }
 
@@ -177,7 +177,7 @@ fn push_latest<T>(tx: &async_channel::Sender<T>, drop: &async_channel::Receiver<
 }
 
 /// The camera pipe: the encoder's H.264 byte stream, chunk by chunk.
-pub(crate) struct Camera {
+pub struct Camera {
     process: Arc<Mutex<Option<Child>>>,
     frames: async_channel::Receiver<Vec<u8>>,
     state: Arc<AtomicU8>,
@@ -194,7 +194,7 @@ impl Camera {
     /// that another program holds makes ffmpeg exit, and the next one gets
     /// the turn. The desktop keeps sending the stream as it arrives, so a
     /// camera that takes a second to warm up does not delay the call.
-    pub(crate) fn open() -> anyhow::Result<Self> {
+    pub fn open() -> anyhow::Result<Self> {
         let ffmpeg = ffmpeg().ok_or_else(|| {
             anyhow::anyhow!("ffmpeg is not installed, so the camera cannot start")
         })?;
@@ -255,24 +255,24 @@ impl Camera {
     }
 
     /// The next chunk of the encoder's stream, or none when nothing arrived.
-    pub(crate) fn try_take(&self) -> Option<Vec<u8>> {
+    pub fn try_take(&self) -> Option<Vec<u8>> {
         self.frames.try_recv().ok()
     }
 
     /// True when no device could be opened.
-    pub(crate) fn failed(&self) -> bool {
+    pub fn failed(&self) -> bool {
         self.state.load(Ordering::SeqCst) == FAILED
     }
 
     /// True when the camera was streaming and stopped.
-    pub(crate) fn ended(&self) -> bool {
+    pub fn ended(&self) -> bool {
         self.state.load(Ordering::SeqCst) == ENDED
     }
 
     /// Starts capturing the desktop screen as a call video stream (`gdigrab` on Windows,
     /// `x11grab` / Wayland PipeWire on Linux).
     #[allow(dead_code)]
-    pub(crate) fn open_screen_share() -> anyhow::Result<Self> {
+    pub fn open_screen_share() -> anyhow::Result<Self> {
         let ffmpeg =
             ffmpeg().ok_or_else(|| anyhow::anyhow!("ffmpeg is required for screen share"))?;
         let (frames_tx, frames_rx) = async_channel::bounded(8);
@@ -447,12 +447,12 @@ fn pump<R: Read>(
 }
 
 /// One decoded picture of the peer.
-pub(crate) struct Decoded {
-    pub(crate) bgra: Vec<u8>,
+pub struct Decoded {
+    pub bgra: Vec<u8>,
 }
 
 /// The decoder pipe: access units in, BGRA frames out.
-pub(crate) struct Decoder {
+pub struct Decoder {
     process: Arc<Mutex<Option<Child>>>,
     input: async_channel::Sender<Vec<u8>>,
     /// The consumer's clone, used to drop the oldest access unit when the
@@ -467,7 +467,7 @@ impl Decoder {
     /// The first access unit must be a keyframe with its parameter sets: the
     /// caller starts the decoder there, and restarts it the same way if the
     /// process dies.
-    pub(crate) fn open() -> anyhow::Result<Self> {
+    pub fn open() -> anyhow::Result<Self> {
         let ffmpeg = ffmpeg().ok_or_else(|| {
             anyhow::anyhow!("ffmpeg is not installed, so the video cannot be decoded")
         })?;
@@ -538,17 +538,17 @@ impl Decoder {
 
     /// Hands one access unit to the decoder. A full queue drops the oldest
     /// unit: the decoder always works on the present stream.
-    pub(crate) fn push(&self, au: Vec<u8>) {
+    pub fn push(&self, au: Vec<u8>) {
         push_latest(&self.input, &self.input_drop, au);
     }
 
     /// The next decoded picture, or none when nothing is ready.
-    pub(crate) fn try_take(&self) -> Option<Decoded> {
+    pub fn try_take(&self) -> Option<Decoded> {
         self.frames.try_recv().ok()
     }
 
     /// True while the decoder process is alive.
-    pub(crate) fn alive(&mut self) -> bool {
+    pub fn alive(&mut self) -> bool {
         let mut slot = self.process.lock().expect("decoder lock");
         match slot.as_mut() {
             Some(child) => matches!(child.try_wait(), Ok(None)),
@@ -563,26 +563,5 @@ impl Drop for Decoder {
             let _ = child.kill();
             let _ = child.wait();
         }
-    }
-}
-
-/// The visible state of the video of a call.
-#[derive(Default)]
-pub(crate) struct CallVideo {
-    /// True when this call carries video: the overlay shows the panel.
-    pub(crate) on: bool,
-    /// True while the camera is sending: the bar offers to turn it off.
-    pub(crate) camera_on: bool,
-    /// The last picture of the peer.
-    pub(crate) remote: Option<Arc<gpui::RenderImage>>,
-    /// The last picture of the camera, shown small over the remote one.
-    pub(crate) local: Option<Arc<gpui::RenderImage>>,
-    /// Why the video is not there, when it is not.
-    pub(crate) error: Option<gpui::SharedString>,
-}
-
-impl CallVideo {
-    pub(crate) fn reset(&mut self) {
-        *self = Self::default();
     }
 }

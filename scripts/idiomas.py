@@ -24,6 +24,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 UI = ROOT / "crates" / "whatfast-ui" / "src"
+# Los textos ya no viven solo en la ventana: los crates de la plataforma, la
+# captura y los assets tambien llaman al traductor. Se recorren enteros
+# (rglob), porque cada uno puede tener submodulos.
+FUENTES = [
+    UI,
+    ROOT / "crates" / "whatfast-media" / "src",
+    ROOT / "crates" / "whatfast-platform" / "src",
+    ROOT / "crates" / "whatfast-assets" / "src",
+]
 LOCALES = ROOT / "crates" / "whatfast-i18n" / "locales"
 
 PATTERN = re.compile(r'i18n::t(?:_args)?\(\s*"((?:[^"\\]|\\.)*)"')
@@ -54,9 +63,17 @@ def unescape(text: str) -> str:
     return "".join(out)
 
 
+def source_files() -> list[Path]:
+    """Todos los .rs de los crates que hablan con el traductor."""
+    files: list[Path] = []
+    for folder in FUENTES:
+        files.extend(sorted(folder.rglob("*.rs")))
+    return files
+
+
 def used_keys() -> set[str]:
     keys: set[str] = set()
-    for path in sorted(UI.glob("*.rs")):
+    for path in source_files():
         text = path.read_text(encoding="utf-8", errors="surrogateescape")
         for match in PATTERN.finditer(text):
             keys.add(unescape(match.group(1)))
@@ -221,7 +238,7 @@ def audit() -> list[str]:
         data = json.loads(path.read_text(encoding="utf-8"))
         keys.update((data.get("strings") or {}).keys())
     report: list[str] = []
-    for path in sorted(UI.glob("*.rs")):
+    for path in source_files():
         text = path.read_text(encoding="utf-8", errors="surrogateescape")
         mask = _masked(text)
         index = 0

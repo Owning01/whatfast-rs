@@ -1,0 +1,78 @@
+[package]
+name = "whatfast-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The pieces of Whatfast that talk to the operating system: the single instance, the deeplinks, the notifications, the clipboard, the update and the lock of the app."
+
+[dependencies]
+# La ruta del perfil y los datos que cada pieza guarda en el.
+whatfast-model = { path = "../whatfast-model" }
+# La imagen que el visor copia al portapapeles llega como `ImageContent`.
+whatfast-protocol = { path = "../whatfast-protocol" }
+# El PNG que se arma para el portapapeles de Linux y el DIB de Windows: la
+# foto que se copia se decodifica con los mismos formatos que pinta la
+# ventana, porque puede venir de un archivo o de un mensaje.
+image = { version = "0.25.10", default-features = false, features = [
+    "bmp",
+    "gif",
+    "jpeg",
+    "png",
+    "webp",
+] }
+# El manifiesto del update y el `ready.json` de la descarga.
+serde_json = "1.0"
+# El SHA-256 del update y el PBKDF2 del PIN.
+sha2 = "0.10"
+pbkdf2 = "0.12"
+# La sal del PIN del bloqueo: un UUID v4, como en el resto de la app.
+uuid = { version = "1.18", features = ["v4"] }
+# The self-update reads the manifest of the release and downloads the two
+# executables over TLS: the same client the sidecar uses.
+ureq = { version = "3.3", default-features = false, features = ["rustls"] }
+
+# The dialog of the system for the messages that happen before there is a
+# window, and the check of the process that holds the lock of the instance:
+# the app is a `windows_subsystem`, so it has no console.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# El toast nativo de las notificaciones y el id de la app en el acceso
+# directo usan este crate.
+windows = { version = "0.61", features = [
+    "Data_Xml_Dom",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# The lock of the single instance asks the system whether the process that
+# wrote it is still there. `/proc` only exists on Linux, and macOS has no such
+# directory, so the question goes through `kill(pid, 0)`.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# El texto del error del portapapeles cuando no hay programa con el que
+# copiar en el escritorio.
+[target.'cfg(not(windows))'.dependencies]
+whatfast-i18n = { path = "../whatfast-i18n" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The toasts of the system when a message arrives in the background: the
+# daemon of the desktop draws them through D-Bus.
+notify-rust = "4.18"

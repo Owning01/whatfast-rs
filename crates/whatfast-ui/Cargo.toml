@@ -11,8 +11,16 @@ description = "Native GPUI user interface of Whatfast."
 # The engine of documents (markdown blocks and diagrams) is not connected to
 # the conversation yet, but it is part of the default build: its tests run
 # with the rest. The flag turns it off for a build that does not want it.
-default = ["documents"]
+# `mcp` is the server an agent harness starts from this same executable, and
+# `fake` is the demonstration backend of `--fake-backend`: the two are in the
+# default build because the scripts of the repository and the app menu use
+# them.
+default = ["documents", "mcp", "fake"]
 documents = []
+mcp = ["dep:whatfast-mcp"]
+# The fake backend comes from the contract crate, behind its own flag: a
+# build without it does not carry the demonstration data.
+fake = ["whatfast-protocol/fake"]
 
 # The build script of the crate: it puts the icon of Whatfast inside the
 # executable of Windows (the Explorer, the task bar and the alt-tab show it).
@@ -32,10 +40,18 @@ whatfast-i18n = { path = "../whatfast-i18n" }
 whatfast-agents = { path = "../whatfast-agents" }
 # The permissions and the drafts of the agents, in the shared `agents.db`.
 whatfast-auto = { path = "../whatfast-auto" }
+# The fonts and the wallpapers that travel inside the executable.
+whatfast-assets = { path = "../whatfast-assets" }
+# La captura, el audio y el video de las llamadas y de la nota de voz, sin
+# GPUI: los modulos que dibujan se quedan aca.
+whatfast-media = { path = "../whatfast-media" }
 # The MCP server an agent harness starts from this same executable
 # (`whatfast mcp --agent <id>`): the tools, the local bridge client.
-whatfast-mcp = { path = "../whatfast-mcp" }
+whatfast-mcp = { path = "../whatfast-mcp", optional = true }
 whatfast-model = { path = "../whatfast-model" }
+# The pieces of the system: the lock of the instance, the deeplinks, the
+# notifications, the clipboard, the update and the lock of the app.
+whatfast-platform = { path = "../whatfast-platform" }
 whatfast-protocol = { path = "../whatfast-protocol" }
 # The GPUI stack comes from the Zed repository. Do NOT add `rev = ...` here:
 # the crates inside that repository depend on each other by plain git URL, so
@@ -46,7 +62,7 @@ whatfast-protocol = { path = "../whatfast-protocol" }
 gpui = { git = "https://github.com/zed-industries/zed" }
 gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "031555662e99a1b5a549990b47f246d475b8288a" }
 gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", rev = "031555662e99a1b5a549990b47f246d475b8288a" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit"] }
 emojis = "0.9.0"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 # El export del editor dibuja los textos y las formas sobre la foto final: la
@@ -58,10 +74,6 @@ ttf-parser = "0.25"
 # puro Rust (sin libopus ni cmake) y rodio pone la salida del sistema.
 ogg = "0.9.2"
 opus-decoder = "0.1.1"
-# La nota de voz se graba: `cpal` lee el microfono del sistema y `opus-pure`
-# arma el Ogg Opus que pide el backend, sin librerias nativas ni cmake.
-cpal = "0.18"
-opus-pure = "0.2.2"
 rodio = { version = "0.23.0", default-features = false, features = [
     "playback",
     "flac",
@@ -71,10 +83,6 @@ rodio = { version = "0.23.0", default-features = false, features = [
     "wav",
 ] }
 qrcode = { version = "0.14", default-features = false }
-# El PIN del bloqueo de la aplicacion no se guarda: se guarda su PBKDF2 con
-# una sal aleatoria, y la comprobacion es la que desbloquea la ventana.
-pbkdf2 = "0.12"
-sha2 = "0.10"
 smol = "2"
 uuid = { version = "1.18", features = ["v4"] }
 # The custom themes of the profile are JSON inside the settings file.
@@ -104,10 +112,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 # El video de los mensajes se decodifica con Media Foundation, que viene con
-# Windows: no hay decodificador externo ni librerias que instalar. El toast
-# nativo de las notificaciones y el id de la app en el acceso directo usan el
-# mismo crate.
-windows = { version = "0.62", features = [
+# Windows: no hay decodificador externo ni librerias que instalar. El id de la
+# app en el acceso directo usa el mismo crate. La version es la que gpui
+# 0.2.2 ya linkea, para no compilar dos copias.
+windows = { version = "0.61", features = [
     "Data_Xml_Dom",
     "UI_Notifications",
     "Win32_Foundation",
@@ -126,14 +134,16 @@ windows = { version = "0.62", features = [
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Bandeja del sistema en Linux via D-Bus StatusNotifierItem (misma version
-# de zbus que ya resuelve notify-rust en Cargo.lock).
+# Bandeja del sistema en Linux via D-Bus StatusNotifierItem.
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5.18", default-features = false, features = ["blocking-api"] }
-# The toasts of the system when a message arrives in the background: the
-# daemon of the desktop draws them through D-Bus. Windows has its own toast,
-# with the id of the app and without sound.
-notify-rust = "4.18"
+# Wayland y X11 solo existen en Linux: el crate de la plataforma no compila
+# esos backends en Windows ni en macOS, asi que sus dependencias no viajan.
+gpui_platform = { git = "https://github.com/zed-industries/zed", features = [
+    "font-kit",
+    "wayland",
+    "x11",
+] }
 
 [dev-dependencies]
 tempfile = "3.23"

@@ -19,19 +19,19 @@ use std::time::Duration;
 
 /// One toast: the title of the conversation and the line of the message.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Note {
-    pub(crate) title: String,
-    pub(crate) body: String,
+pub struct Note {
+    pub title: String,
+    pub body: String,
 }
 
 /// The queue of the toasts.
-pub(crate) struct Notifier {
+pub struct Notifier {
     sender: Option<Sender<Note>>,
 }
 
 impl Notifier {
     /// Starts the thread that shows the toasts.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let (sender, receiver) = mpsc::channel::<Note>();
         let started = std::thread::Builder::new()
             .name("whatfast-notifications".to_string())
@@ -62,7 +62,7 @@ impl Notifier {
     }
 
     /// Queues a toast.
-    pub(crate) fn show(&self, note: Note) {
+    pub fn show(&self, note: Note) {
         if let Some(sender) = &self.sender {
             let _ = sender.send(note);
         }

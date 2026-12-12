@@ -9,4 +9,4 @@ description = "The catalog of agent harnesses: how each one is detected, registe
 
 [dependencies]
 serde_json = "1.0"
-getrandom = "0.2"
+getrandom = "0.4"

@@ -10,13 +10,13 @@ use std::path::PathBuf;
 use whatfast_model::paths::config_dir;
 
 /// Un fondo de la galeria. `name` es la clave del traductor.
-pub(crate) struct Wallpaper {
-    pub(crate) id: &'static str,
-    pub(crate) name: &'static str,
+pub struct Wallpaper {
+    pub id: &'static str,
+    pub name: &'static str,
     bytes: &'static [u8],
 }
 
-pub(crate) static WALLPAPERS: &[Wallpaper] = &[
+pub static WALLPAPERS: &[Wallpaper] = &[
     Wallpaper {
         id: "night-paper",
         name: "Starry night",
@@ -72,12 +72,12 @@ pub(crate) static WALLPAPERS: &[Wallpaper] = &[
 static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 /// El nombre relativo al perfil con el que se guarda un fondo de la galeria.
-pub(crate) fn relative_path(id: &str) -> String {
+pub fn relative_path(id: &str) -> String {
     format!("wallpapers/gallery-{id}.jpg")
 }
 
 /// El archivo del fondo dentro del perfil.
-pub(crate) fn installed_path(id: &str) -> PathBuf {
+pub fn installed_path(id: &str) -> PathBuf {
     config_dir().join(relative_path(id))
 }
 
@@ -85,7 +85,7 @@ pub(crate) fn installed_path(id: &str) -> PathBuf {
 ///
 /// La galeria y el render piden la misma ruta. Si el archivo ya esta, no se
 /// toca: un fondo elegido por el usuario nunca se sobrescribe.
-pub(crate) fn ensure_installed() {
+pub fn ensure_installed() {
     INSTALLED.get_or_init(|| {
         let directory = config_dir().join("wallpapers");
         if std::fs::create_dir_all(&directory).is_err() {
@@ -101,6 +101,6 @@ pub(crate) fn ensure_installed() {
 }
 
 /// Busca un fondo de la galeria por su identificador.
-pub(crate) fn by_id(id: &str) -> Option<&'static Wallpaper> {
+pub fn by_id(id: &str) -> Option<&'static Wallpaper> {
     WALLPAPERS.iter().find(|wallpaper| wallpaper.id == id)
 }

@@ -19,7 +19,7 @@ impl Token {
     /// 32 random bytes, from the system generator.
     pub fn generate() -> io::Result<Self> {
         let mut bytes = [0u8; 32];
-        getrandom::getrandom(&mut bytes)
+        getrandom::fill(&mut bytes)
             .map_err(|error| io::Error::other(format!("no random source: {error}")))?;
         let mut text = String::with_capacity(64);
         const HEX: &[u8; 16] = b"0123456789abcdef";

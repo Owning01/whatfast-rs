@@ -2,11 +2,14 @@
 resolver = "3"
 members = [
     "crates/whatfast-agents",
+    "crates/whatfast-assets",
     "crates/whatfast-auto",
     "crates/whatfast-core",
     "crates/whatfast-i18n",
     "crates/whatfast-mcp",
+    "crates/whatfast-media",
     "crates/whatfast-model",
+    "crates/whatfast-platform",
     "crates/whatfast-protocol",
     "crates/whatfast-ui",
     "crates/whatfast-wa",
@@ -57,14 +60,25 @@ strip = "symbols"
 # the line numbers, so the backtraces still point at a line.
 [profile.dev]
 debug = "line-tables-only"
-# Incremental artifacts were 25 GB here, and they disable sccache: cargo never
-# asks the wrapper on an incremental build, so the cache had 0 hits. Off, an
-# edit recompiles only the crate that changed, and the shared cache covers a
-# full rebuild after a clean.
-incremental = false
+# sccache is out of the picture on Windows: it dies with exit code 0xfffffffe
+# on the command line that `gpui-component` builds (too long for its parser),
+# so the shared cache cannot cover a full rebuild anyway. Incremental is then
+# the only thing that keeps the edit-compile loop of `whatfast-ui` short: an
+# edit recompiles the crate that changed and links, instead of the whole tree.
+# The artifacts grow on disk; the wait between two edits shrinks a lot more.
+incremental = true
 
 # The dependencies do not need debug info: nobody steps through a crate of
 # crates.io. This is the biggest single saving on disk, because deps are the
 # bulk of target/debug. Backtraces keep the line numbers of our own code.
 [profile.dev.package."*"]
 debug = false
+
+# The build of the day to day: the optimizations of release without paying the
+# whole LTO and with 16 codegen units, so the link of GPUI stays short. It is
+# the profile that `scripts/build.cmd --fast` copies to `dist\`.
+[profile.local]
+inherits = "release"
+opt-level = 2
+lto = "thin"
+codegen-units = 16

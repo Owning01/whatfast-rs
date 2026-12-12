@@ -61,7 +61,7 @@ pub(crate) fn own_sender_jid(session: &Session) -> String {
 /// it: an automation fires with nobody in front of the desk to generate one.
 pub fn uuid4() -> String {
     let mut bytes = [0u8; 16];
-    if getrandom::getrandom(&mut bytes).is_err() {
+    if getrandom::fill(&mut bytes).is_err() {
         // A machine without entropy still needs an id: the clock keeps two
         // sends of the same task apart.
         let now = std::time::SystemTime::now()

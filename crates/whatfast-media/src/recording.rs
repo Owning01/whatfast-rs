@@ -27,7 +27,7 @@ use opus_pure::{Application, MAX_PACKET_BYTES, OggOpusWriter, OpusEncoder, OpusH
 use whatfast_i18n as i18n;
 
 /// The rate of every Opus stream, in hertz.
-pub(crate) const OPUS_RATE: u32 = 48_000;
+pub const OPUS_RATE: u32 = 48_000;
 
 /// One frame of the encoder: twenty milliseconds at 48 kHz.
 const FRAME: usize = 960;
@@ -42,11 +42,11 @@ const BITRATE: i32 = 32_000;
 ///
 /// A click of the microphone must not send half a second of silence: the
 /// reference reacts the same way to a recording that never started.
-pub(crate) const MIN_DURATION_SECONDS: f32 = 0.4;
+pub const MIN_DURATION_SECONDS: f32 = 0.4;
 
 /// How long one note may be. The reference stops at fifteen minutes; the
 /// client keeps five, because the samples wait in memory until the send.
-pub(crate) const MAX_DURATION_SECONDS: f32 = 300.0;
+pub const MAX_DURATION_SECONDS: f32 = 300.0;
 
 /// One command for the thread of the microphone.
 enum Command {
@@ -64,7 +64,7 @@ enum Command {
 }
 
 /// What the thread of the microphone says back to the window.
-pub(crate) enum RecorderEvent {
+pub enum RecorderEvent {
     /// The device is open and the samples are coming.
     Started { generation: u64 },
     /// The note is coded and ready to go to the backend.
@@ -81,7 +81,7 @@ pub(crate) enum RecorderEvent {
 
 impl RecorderEvent {
     /// The note this event belongs to.
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         match self {
             Self::Started { generation }
             | Self::Finished { generation, .. }
@@ -92,7 +92,7 @@ impl RecorderEvent {
 }
 
 /// The handle of the thread of the microphone.
-pub(crate) struct VoiceRecorder {
+pub struct VoiceRecorder {
     commands: Sender<Command>,
     events: Receiver<RecorderEvent>,
     /// What the microphone keeps for the window: the samples of the note and
@@ -120,7 +120,7 @@ const LEVELS_BUFFER: usize = 240;
 impl VoiceRecorder {
     /// Starts the thread of the microphone. The device opens with the first
     /// note, so the app starts without a permission prompt.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let (commands, command_receiver) = async_channel::unbounded();
         let (event_sender, events) = async_channel::unbounded();
         let captured = Arc::new(Mutex::new(Captured {
@@ -142,38 +142,38 @@ impl VoiceRecorder {
     }
 
     /// Opens the microphone and starts keeping the samples.
-    pub(crate) fn start(&self) {
+    pub fn start(&self) {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.commands.send_blocking(Command::Start(generation));
     }
 
     /// The generation of the note the window is waiting for.
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
 
     /// Stops the capture without closing the device.
-    pub(crate) fn pause(&self) {
+    pub fn pause(&self) {
         let _ = self.commands.send_blocking(Command::Pause);
     }
 
     /// Goes on with the capture after a pause.
-    pub(crate) fn resume(&self) {
+    pub fn resume(&self) {
         let _ = self.commands.send_blocking(Command::Resume);
     }
 
     /// Closes the microphone and codes the note.
-    pub(crate) fn stop(&self) {
+    pub fn stop(&self) {
         let _ = self.commands.send_blocking(Command::Stop);
     }
 
     /// Closes the microphone and throws the samples away.
-    pub(crate) fn cancel(&self) {
+    pub fn cancel(&self) {
         let _ = self.commands.send_blocking(Command::Cancel);
     }
 
     /// Takes the levels that the microphone kept since the last call.
-    pub(crate) fn take_levels(&self) -> Vec<f32> {
+    pub fn take_levels(&self) -> Vec<f32> {
         self.captured
             .lock()
             .map(|mut captured| captured.levels.drain(..).collect())
@@ -181,8 +181,14 @@ impl VoiceRecorder {
     }
 
     /// Takes the next message of the thread, if there is one.
-    pub(crate) fn try_recv(&self) -> Option<RecorderEvent> {
+    pub fn try_recv(&self) -> Option<RecorderEvent> {
         self.events.try_recv().ok()
+    }
+}
+
+impl Default for VoiceRecorder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -449,7 +455,7 @@ fn note_path() -> PathBuf {
 ///
 /// The length is measured on the audio that went in, not on the packets:
 /// the encoder pads the last frame with silence.
-pub(crate) fn encode_voice_note(
+pub fn encode_voice_note(
     samples: &[f32],
     sample_rate: u32,
     channels: usize,

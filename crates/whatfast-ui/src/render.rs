@@ -6883,12 +6883,12 @@ impl Whatfast {
         // La galeria de fondos: las imagenes que vienen con la aplicacion,
         // una imagen propia y el patron por defecto. La eleccion se guarda en
         // el perfil y se aplica sin reiniciar.
-        crate::wallpapers::ensure_installed();
+        whatfast_assets::ensure_installed();
         let wallpaper_is_set = !self.settings.chat_wallpaper.is_empty();
         let mut gallery = h_flex().flex_wrap().gap_2();
-        for wallpaper in crate::wallpapers::WALLPAPERS {
+        for wallpaper in whatfast_assets::WALLPAPERS {
             let id = wallpaper.id;
-            let active = self.settings.chat_wallpaper == crate::wallpapers::relative_path(id);
+            let active = self.settings.chat_wallpaper == whatfast_assets::relative_path(id);
             let tile = px(132. * scale);
             gallery = gallery.child(
                 div()
@@ -6903,7 +6903,7 @@ impl Whatfast {
                         this.select_gallery_wallpaper(id, cx);
                     }))
                     .child(
-                        img(crate::wallpapers::installed_path(id))
+                        img(whatfast_assets::installed_path(id))
                             .w_full()
                             .h(px(74. * scale))
                             .object_fit(ObjectFit::Cover),

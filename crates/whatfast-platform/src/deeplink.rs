@@ -33,7 +33,7 @@ const PENDING_FILE: &str = "pending-url.txt";
 /// que el usuario elija, unirse a un grupo o seguir un canal. Cada forma
 /// se trata como lo que es, y ninguna cae en el camino de otra.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LinkKind {
+pub enum LinkKind {
     /// `wa.me/<numero>` o `whatsapp://send?phone=`: abre la conversacion
     /// directa y deja el texto en el compositor.
     Chat,
@@ -53,7 +53,7 @@ pub(crate) enum LinkKind {
 
 /// El enlace de WhatsApp de una direccion, ya clasificado.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Link {
+pub struct Link {
     /// Que se pidio con el enlace.
     pub kind: LinkKind,
     /// Los digitos del numero internacional, sin `+`; vacio fuera de un chat.
@@ -69,7 +69,7 @@ static STARTUP_LINK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(No
 
 /// Guarda el enlace con el que arranco el proceso para abrirlo cuando la
 /// cuenta este conectada y las conversaciones cargadas.
-pub(crate) fn remember_startup(raw: &str) {
+pub fn remember_startup(raw: &str) {
     if let Ok(mut slot) = STARTUP_LINK.lock() {
         *slot = Some(raw.to_owned());
     }
@@ -77,7 +77,7 @@ pub(crate) fn remember_startup(raw: &str) {
 
 /// Toma el enlace que espera, una sola vez: primero el del arranque y despues
 /// el que dejo una segunda instancia.
-pub(crate) fn take_pending() -> Option<String> {
+pub fn take_pending() -> Option<String> {
     if let Some(raw) = STARTUP_LINK.lock().ok().and_then(|mut slot| slot.take()) {
         return Some(raw);
     }
@@ -93,7 +93,7 @@ pub(crate) fn take_pending() -> Option<String> {
 /// El archivo se escribe aparte y se renombra, asi la instancia que lo lee
 /// nunca ve medio enlace. Dos enlaces seguidos dejan el ultimo: abrir dos
 /// conversaciones de un golpe no es lo que pidio el usuario.
-pub(crate) fn queue(raw: &str) {
+pub fn queue(raw: &str) {
     if raw.trim().is_empty() {
         return;
     }
@@ -115,7 +115,7 @@ fn pending_path() -> PathBuf {
 ///
 /// El sistema pasa la direccion como un argumento mas; tambien se acepta la
 /// forma `--url <direccion>` para probar a mano.
-pub(crate) fn url_from_args() -> Option<String> {
+pub fn url_from_args() -> Option<String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if let Some(index) = arguments.iter().position(|argument| argument == "--url") {
         return arguments
@@ -134,7 +134,7 @@ pub(crate) fn url_from_args() -> Option<String> {
 /// Acepta las formas que la web usa: `whatsapp://send` y `whatsapp://chat`
 /// con `phone` y `text`, y `wa.me`, `api.whatsapp.com` o
 /// `web.whatsapp.com` con el numero en la ruta o en `phone`.
-pub(crate) fn parse(raw: &str) -> Option<Link> {
+pub fn parse(raw: &str) -> Option<Link> {
     let raw = raw.trim();
     let (scheme, rest) = raw.split_once("://")?;
     match scheme.to_ascii_lowercase().as_str() {
@@ -546,7 +546,7 @@ fn registry_read(key: &str, name: Option<&str>) -> String {
 /// and the entry of the app in the default programs list, which is what lets
 /// the system hand it the link.
 #[cfg(windows)]
-pub(crate) fn register_scheme() {
+pub fn register_scheme() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -602,7 +602,7 @@ pub(crate) fn register_scheme() {
 /// Registers Whatfast as the application of the `whatsapp://` addresses in
 /// the desktop entry of the current user.
 #[cfg(target_os = "linux")]
-pub(crate) fn register_scheme() {
+pub fn register_scheme() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -624,4 +624,4 @@ pub(crate) fn register_scheme() {
 
 /// macOS registers the schemes in the `Info.plist` of the signed bundle.
 #[cfg(not(any(windows, target_os = "linux")))]
-pub(crate) fn register_scheme() {}
+pub fn register_scheme() {}

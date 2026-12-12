@@ -7,6 +7,12 @@ license.workspace = true
 repository.workspace = true
 description = "Protobuf contract of the Whatfast bridge, generated from proto/bridge.proto."
 
+[features]
+# The demonstration backend: the data and the answers of the app when there is
+# no phone behind it. Only the binary that offers `--fake-backend` turns it on,
+# so a sidecar or a tool does not carry it.
+fake = []
+
 [dependencies]
 prost.workspace = true
 thiserror.workspace = true

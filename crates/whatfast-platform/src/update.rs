@@ -25,7 +25,7 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 /// The version of this build, the one the manifest is compared with.
-pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Where the latest release of the project lives.
 ///
@@ -56,7 +56,7 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// One file of the release.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Asset {
+pub struct Asset {
     /// The name of the asset in the release, never a path.
     pub name: String,
     /// The SHA-256 of the bytes, in lower case hex.
@@ -65,7 +65,7 @@ pub(crate) struct Asset {
 
 /// The update of one platform: the version and the two executables.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Manifest {
+pub struct Manifest {
     pub version: String,
     pub app: Asset,
     pub backend: Asset,
@@ -73,7 +73,7 @@ pub(crate) struct Manifest {
 
 /// What the thread of the update tells the interface.
 #[derive(Clone, Debug)]
-pub(crate) enum Event {
+pub enum Event {
     /// A newer version is published.
     Found(Manifest),
     /// The published version is this one, or an older one.
@@ -87,7 +87,7 @@ pub(crate) enum Event {
 }
 
 /// The address of the releases, overridable for a local test server.
-pub(crate) fn base_url() -> String {
+pub fn base_url() -> String {
     std::env::var("WHATFAST_UPDATE_URL")
         .ok()
         .map(|value| value.trim().trim_end_matches('/').to_string())
@@ -99,7 +99,7 @@ pub(crate) fn base_url() -> String {
 ///
 /// macOS packs an `.app` and the other architectures have no build: those
 /// copies update by hand.
-pub(crate) fn platform_manifest() -> Option<&'static str> {
+pub fn platform_manifest() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Some(WINDOWS_MANIFEST),
         ("linux", "x86_64") => Some(LINUX_MANIFEST),
@@ -111,7 +111,7 @@ pub(crate) fn platform_manifest() -> Option<&'static str> {
 ///
 /// The escape hatch is for a build run from a folder that is not an
 /// installation, and for a machine where the update has to be done by hand.
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     std::env::var("WHATFAST_NO_UPDATE")
         .map(|value| !matches!(value.trim(), "1" | "true" | "yes"))
         .unwrap_or(true)
@@ -121,7 +121,7 @@ pub(crate) fn enabled() -> bool {
 ///
 /// A platform without a published manifest answers "nothing new": the app
 /// works, it just has no package to update itself with.
-pub(crate) fn check(base: &str, manifest_name: &str) -> Result<Option<Manifest>, String> {
+pub fn check(base: &str, manifest_name: &str) -> Result<Option<Manifest>, String> {
     let url = format!("{}/{manifest_name}", base.trim_end_matches('/'));
     let text = get_text(&url, MANIFEST_LIMIT, CHECK_TIMEOUT)?;
     let manifest = parse_manifest(&text)?;
@@ -137,7 +137,7 @@ pub(crate) fn check(base: &str, manifest_name: &str) -> Result<Option<Manifest>,
 ///
 /// The files land under the name of the asset, so a repeated download
 /// replaces the same paths.
-pub(crate) fn download(
+pub fn download(
     manifest: &Manifest,
     base: &str,
     staging_root: &Path,
@@ -167,7 +167,7 @@ pub(crate) fn download(
 }
 
 /// The folder where a download waits for the restart.
-pub(crate) fn staging_root() -> PathBuf {
+pub fn staging_root() -> PathBuf {
     whatfast_model::paths::data_dir().join("update")
 }
 
@@ -175,7 +175,7 @@ pub(crate) fn staging_root() -> PathBuf {
 ///
 /// The interface offers it again after closing and opening the app: the
 /// files are already on disk and the check is not repeated.
-pub(crate) fn ready() -> Option<(Manifest, PathBuf)> {
+pub fn ready() -> Option<(Manifest, PathBuf)> {
     ready_in(&staging_root())
 }
 
@@ -214,7 +214,7 @@ fn ready_in(root: &Path) -> Option<(Manifest, PathBuf)> {
 ///
 /// The files are copied first, so a folder without write permission fails
 /// before anything moves. The old names stay beside the new ones.
-pub(crate) fn install(manifest: &Manifest, staging: &Path, exe: &Path) -> Result<PathBuf, String> {
+pub fn install(manifest: &Manifest, staging: &Path, exe: &Path) -> Result<PathBuf, String> {
     let folder = exe
         .parent()
         .ok_or_else(|| "the executable has no folder".to_string())?;
@@ -270,7 +270,7 @@ pub(crate) fn install(manifest: &Manifest, staging: &Path, exe: &Path) -> Result
 ///
 /// A file still held by another process (an agent server, for instance) is
 /// skipped: the next start tries again.
-pub(crate) fn cleanup() {
+pub fn cleanup() {
     if let Ok(exe) = std::env::current_exe()
         && let Some(folder) = exe.parent()
         && let Ok(entries) = fs::read_dir(folder)
@@ -306,7 +306,7 @@ fn prune_staging() {
 }
 
 /// Whether the published version is newer than the one of this build.
-pub(crate) fn is_newer(published: &str, current: &str) -> bool {
+pub fn is_newer(published: &str, current: &str) -> bool {
     let Some(published) = version_parts(published) else {
         return false;
     };
@@ -336,7 +336,7 @@ fn version_parts(text: &str) -> Option<Vec<u64>> {
 }
 
 /// Reads one manifest and checks the fields the download needs.
-pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
+pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|error| format!("the manifest is not JSON: {error}"))?;
     let version = value

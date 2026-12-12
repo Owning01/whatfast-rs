@@ -1,0 +1,291 @@
+//! The lock that keeps a single instance of the app.
+//!
+//! Two instances would mean two sidecars with the same device session: the
+//! server would see two connections for the same phone and the session could
+//! be invalidated. The web client prevents it with a plugin; here it is a
+//! lock file with the process that holds it.
+//!
+//! The lock is taken before the sidecar starts, and it is released when the
+//! app goes away. A lock left by a crash does not block the next start: the
+//! process that wrote it is looked for, and if it is not alive the lock is
+//! stale and gets replaced. The lock also writes the name of the program,
+//! because Windows gives the numbers of the processes back to other
+//! programs: without the name, a lock left behind by a killed app could
+//! block the app forever.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+/// The name of the lock file inside the profile of the user.
+const LOCK_FILE: &str = "whatfast.lock";
+/// The Unix domain socket used to wake a running instance on Linux/macOS.
+#[cfg(unix)]
+pub const WAKE_SOCKET: &str = "instance.sock";
+
+/// The lock of the single instance.
+///
+/// The lock is released when the value goes out of scope.
+#[derive(Debug)]
+pub struct InstanceLock {
+    path: PathBuf,
+}
+
+impl InstanceLock {
+    /// Takes the lock of the app.
+    ///
+    /// Returns `None` when another instance is already running.
+    pub fn acquire(profile: &Path) -> Option<Self> {
+        let path = profile.join(LOCK_FILE);
+        if let Some(owner) = read_owner(&path)
+            && owner.pid != std::process::id()
+            && is_alive(&owner)
+        {
+            return None;
+        }
+        // A lock left by a process that is not running is stale: it is
+        // replaced.
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        // The lock is taken with a file that has to be new: the creation is
+        // atomic, so two instances can not take it at the same time.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()?;
+        let _ = writeln!(file, "{} {}", std::process::id(), program_name());
+        let _ = file.sync_all();
+        Some(Self { path })
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::remove_file(parent.join(WAKE_SOCKET));
+        }
+    }
+}
+
+/// Brings the window of the instance that holds the lock to the front.
+///
+/// A second launch of the program is how the user asks for a window that is
+/// hidden in the tray: the new process cannot open one, so it shows the one
+/// that already exists and goes away.
+#[cfg(windows)]
+pub fn show_running_instance() {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, ShowWindow,
+    };
+    use windows_sys::core::BOOL;
+
+    /// La ventana que se busca: el proceso del lock y la que se encuentre.
+    struct Search {
+        pid: u32,
+        window: Option<HWND>,
+    }
+
+    unsafe extern "system" fn visit(window: HWND, parameter: LPARAM) -> BOOL {
+        // SAFETY: el puntero viene del `Search` de la pila que vive hasta que
+        // `EnumWindows` termina.
+        let search = unsafe { &mut *(parameter as *mut Search) };
+        let mut pid = 0u32;
+        // SAFETY: el handle lo entrega el sistema y solo se lee.
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        if pid != search.pid {
+            return 1;
+        }
+        // La ventana principal de la app tiene titulo; las auxiliares del
+        // mismo proceso no, y no son la que hay que traer adelante.
+        let mut title = [0u16; 4];
+        // SAFETY: el buffer y la longitud son los que recibe la llamada.
+        let length = unsafe { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) };
+        if length > 0 {
+            search.window = Some(window);
+            return 0;
+        }
+        1
+    }
+
+    let path = whatfast_model::paths::data_dir().join(LOCK_FILE);
+    let Some(owner) = read_owner(&path) else {
+        return;
+    };
+    let mut search = Search {
+        pid: owner.pid,
+        window: None,
+    };
+    // SAFETY: el callback solo toca el `Search` y las funciones del sistema.
+    unsafe {
+        EnumWindows(Some(visit), &mut search as *mut Search as LPARAM);
+    }
+    let Some(window) = search.window else {
+        return;
+    };
+    // SAFETY: el handle existe mientras la ventana exista.
+    unsafe {
+        let _ = ShowWindow(window, SW_SHOW);
+        let _ = ShowWindow(window, SW_RESTORE);
+        let _ = SetForegroundWindow(window);
+    }
+}
+
+/// Wakes the running instance over the profile's Unix socket.
+#[cfg(not(windows))]
+pub fn show_running_instance() {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream;
+
+        let socket_path = whatfast_model::paths::data_dir().join(WAKE_SOCKET);
+        if let Ok(mut stream) = UnixStream::connect(socket_path) {
+            let _ = stream.write_all(b"SHOW\n");
+        }
+    }
+}
+
+/// Si otra ventana abierta tiene tomada esta carpeta de perfil.
+///
+/// El panel de las cuentas lo usa para no ofrecer "cambiar aca" a una cuenta
+/// que ya esta abierta en otra ventana: dos sidecars de la misma sesion se
+/// pelearian por la base.
+pub fn is_running(folder: &Path) -> bool {
+    read_owner(&folder.join(LOCK_FILE))
+        .is_some_and(|owner| owner.pid != std::process::id() && is_alive(&owner))
+}
+
+/// Releases the lock of this process before the app restarts itself with an
+/// update.
+///
+/// The new process starts before this one leaves, so the lock has to be free
+/// when it asks. The file is only removed when it names this process: a lock
+/// of another instance is never touched.
+pub fn release() {
+    let path = whatfast_model::paths::data_dir().join(LOCK_FILE);
+    if read_owner(&path).is_some_and(|owner| owner.pid == std::process::id()) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// The process that wrote the lock, if it is written.
+struct Owner {
+    /// The number of the process.
+    pid: u32,
+    /// The name of its program: an empty name is a lock of an older version,
+    /// and then the number of the process is all there is.
+    ///
+    /// Only the Windows branch reads it: there the number of a process goes
+    /// back to the system and another program can get it, so the name says
+    /// whether the lock is really of Whatfast. On unix the question goes to
+    /// `kill(pid, 0)`, which does not return the name.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    program: String,
+}
+
+/// The process that wrote the lock, if it is written.
+fn read_owner(path: &Path) -> Option<Owner> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut parts = text.split_whitespace();
+    let pid = parts.next()?.parse().ok()?;
+    let program = parts.next().unwrap_or_default().to_string();
+    Some(Owner { pid, program })
+}
+
+/// The name of the program of this process.
+fn program_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// Whether the process of the lock is still running.
+///
+/// The number of a process can be given to another program when the first
+/// one goes away, so the name of the program is checked too.
+#[cfg(windows)]
+fn is_alive(owner: &Owner) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: the handle is checked and closed, and the exit code is read while it is open.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, owner.pid);
+        if handle.is_null() {
+            // A process that is there but that can not be opened is still
+            // running: the system protects it, or it belongs to another
+            // user. It only counts as gone when it does not exist.
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut codigo = 0u32;
+        let leido = GetExitCodeProcess(handle, &mut codigo) != 0;
+        let nombre = program_of(handle);
+        CloseHandle(handle);
+        if !leido || codigo != STILL_ACTIVE as u32 {
+            return false;
+        }
+        // A lock that does not name the program is taken as it is: a lock of
+        // an older version of the app only has the number of the process.
+        match (nombre, owner.program.is_empty()) {
+            (Some(nombre), false) => nombre.eq_ignore_ascii_case(&owner.program),
+            _ => true,
+        }
+    }
+}
+
+/// The name of the program of a process.
+///
+/// Returns `None` when the path of the process can not be read.
+#[cfg(windows)]
+fn program_of(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+    let mut buffer = [0u16; 260];
+    let mut length = buffer.len() as u32;
+    // SAFETY: the call writes at most the units that the buffer holds, and the
+    // length is only read when the call says it wrote something.
+    let leido =
+        unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length) != 0 };
+    if !leido {
+        return None;
+    }
+    let ruta = String::from_utf16_lossy(&buffer[..length as usize]);
+    let nombre = ruta
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    Some(nombre)
+}
+
+/// Whether the process of the lock is still running.
+///
+/// `/proc` exists on Linux and not on macOS, so the question goes to the
+/// system: `kill(pid, 0)` does not send a signal, it only says whether the
+/// process exists. A process that exists but that belongs to another user
+/// answers `EPERM`, and that still counts as running.
+#[cfg(unix)]
+fn is_alive(owner: &Owner) -> bool {
+    let pid = i32::try_from(owner.pid).unwrap_or(i32::MAX);
+    // SAFETY: the signal 0 does not send anything to the process.
+    let sent = unsafe { libc::kill(pid, 0) };
+    if sent == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
