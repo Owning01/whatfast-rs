@@ -117,6 +117,9 @@ message RpcRequest {
     // The answer to an interactive message of a business bot: the button or
     // the row of the list the user pressed.
     SendInteractiveReplyRequest send_interactive_reply = 85;
+    // v26: compartir un contacto y entrar a un grupo por su enlace.
+    SendContactRequest send_contact = 86;
+    JoinGroupRequest join_group = 87;
   }
 }
 
@@ -200,6 +203,8 @@ message RpcResponse {
     ListChatMediaResponse list_chat_media = 83;
     GetMessageSoundResponse get_message_sound = 84;
     SendInteractiveReplyResponse send_interactive_reply = 85;
+    SendContactResponse send_contact = 86;
+    JoinGroupResponse join_group = 87;
   }
 }
 
@@ -723,6 +728,28 @@ message CreateGroupRequest {
   repeated string participant_jids = 2;
 }
 message CreateGroupResponse { Chat chat = 1; }
+
+// Un contacto que se comparte: el nombre y la vCard viajan en el mensaje de
+// WhatsApp, que el receptor dibuja como una tarjeta.
+message SendContactRequest {
+  // Stable UUID with the same idempotency contract as SendTextRequest.
+  string client_message_id = 1;
+  string chat_id = 2;
+  string display_name = 3;
+  // The full vCard of the contact, BEGIN:VCARD ... END:VCARD.
+  string vcard = 4;
+  string reply_to_message_id = 5;
+  string reply_to_chat_id = 6;
+}
+message SendContactResponse { Message message = 1; }
+
+// La entrada a un grupo por el codigo de su enlace de invitacion.
+message JoinGroupRequest { string invite_code = 1; }
+message JoinGroupResponse {
+  Chat chat = 1;
+  // El grupo todavia espera que un administrador apruebe la entrada.
+  bool pending_approval = 2;
+}
 
 message SendImageRequest {
   // Stable UUID with the same idempotency contract as SendTextRequest.

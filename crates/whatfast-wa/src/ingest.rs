@@ -1564,6 +1564,23 @@ fn apply_content(message: &mut MessageRow, classified: &Content) {
 
 /// Minimal JSON string escaping for the contacts array; vCards carry quotes
 /// and backslashes routinely.
+/// El JSON de la lista de contactos que la fila guarda, con el mismo formato
+/// que lee `wire.rs`.
+pub fn contacts_json(contacts: &[(String, String)]) -> String {
+    let items = contacts
+        .iter()
+        .map(|(display_name, vcard)| {
+            format!(
+                "{{\"display_name\":{},\"vcard\":{}}}",
+                json_string(display_name),
+                json_string(vcard)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{items}]")
+}
+
 fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');

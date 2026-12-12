@@ -2280,7 +2280,17 @@ impl Whatfast {
             crate::deeplink::LinkKind::GroupInvite => {
                 self.pending_link = None;
                 self.pending_link_at = None;
-                self.store.toast_error = Some(i18n::t("Group invites cannot be opened yet").into());
+                report_failed_request(
+                    &mut self.store,
+                    self.rpc.request_join_group(link.code.clone()),
+                );
+            }
+            // El enlace de un canal suscribe la cuenta y abre el canal en
+            // el panel de novedades, como el boton de seguir de WhatsApp.
+            crate::deeplink::LinkKind::Channel => {
+                self.pending_link = None;
+                self.pending_link_at = None;
+                self.subscribe_newsletter(link.code.clone());
             }
             crate::deeplink::LinkKind::Resolve => {
                 self.pending_link = None;
@@ -4233,6 +4243,33 @@ impl Whatfast {
                         self.scroll_to_bottom_generation = Some(self.message_generation);
                     }
                     self.play_sent_sound();
+                }
+            }
+            (
+                PendingRequest::SendContact { chat_id, .. },
+                rpc_response::Result::SendContact(sent),
+            ) => {
+                if let Some(message) = sent.message {
+                    let sent_to_selected =
+                        self.store.selected_chat_id.as_deref() == Some(chat_id.as_str());
+                    self.store.upsert_message(message);
+                    if sent_to_selected {
+                        self.scroll_to_bottom_generation = Some(self.message_generation);
+                    }
+                    self.play_sent_sound();
+                }
+            }
+            (PendingRequest::JoinGroup { .. }, rpc_response::Result::JoinGroup(joined)) => {
+                if let Some(chat) = joined.chat {
+                    let chat_id = chat.id.clone();
+                    self.store.upsert_chat(chat);
+                    if joined.pending_approval {
+                        self.store.toast_error = Some(
+                            i18n::t("The group is waiting for an admin to approve the entry")
+                                .into(),
+                        );
+                    }
+                    self.open_chat(chat_id, window, cx);
                 }
             }
             (
@@ -13070,6 +13107,74 @@ impl Whatfast {
         self.forward_picker = Some(picker);
     }
 
+    /// Abre el selector del contacto que se va a compartir en la
+    /// conversacion abierta.
+    pub(crate) fn open_share_contact_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity();
+        let picker = cx.new(|cx| {
+            ForwardPicker::new_share_contact(window, cx).on_action(move |action, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.on_forward_action(action, window, cx);
+                    cx.notify();
+                });
+            })
+        });
+        // Solo las conversaciones directas: un grupo no es un contacto.
+        let chats: Vec<Chat> = self
+            .store
+            .chat_ids(ChatFilter::All)
+            .iter()
+            .filter_map(|chat_id| self.store.chat(chat_id).cloned())
+            .filter(|chat| chat.kind() == whatfast_protocol::ChatKind::Direct)
+            .collect();
+        picker.update(cx, |picker, _| {
+            picker.set_chats(chats);
+        });
+        self.forward_picker = Some(picker);
+    }
+
+    /// Manda la tarjeta de un contacto a la conversacion abierta.
+    ///
+    /// La vCard lleva el `waid` del numero, que es lo que el receptor usa
+    /// para abrir el chat y para agregar el contacto a su agenda.
+    fn share_contact_to_chat(&mut self, contact_chat_id: &str) {
+        let Some(target) = self.store.selected_chat_id.clone() else {
+            return;
+        };
+        if self.store.connection != ConnectionState::Connected {
+            self.store.toast_error = Some(i18n::t("Reconnect to WhatsApp before sending").into());
+            return;
+        }
+        let Some(contact) = self.store.chat(contact_chat_id).cloned() else {
+            return;
+        };
+        let digits: String = contact
+            .phone_number
+            .chars()
+            .filter(|character| character.is_ascii_digit())
+            .collect();
+        if digits.is_empty() {
+            self.store.toast_error = Some(i18n::t("That chat has no phone number to share").into());
+            return;
+        }
+        let name = if contact.title.trim().is_empty() {
+            whatfast_core::phone::format(&digits)
+        } else {
+            contact.title.clone()
+        };
+        let vcard = crate::contacts::vcard(&name, &digits);
+        self.store.toast_error = None;
+        report_failed_request(
+            &mut self.store,
+            self.rpc
+                .request_send_contact(Uuid::new_v4().to_string(), target, name, vcard),
+        );
+    }
+
     /// Opens the dialog that shares a text from outside in the chats the
     /// user chooses.
     pub(crate) fn open_share_picker(
@@ -13114,7 +13219,11 @@ impl Whatfast {
         self.forward_picker = None;
         match action {
             ForwardAction::Forward(targets) => {
-                if let Some(text) = picker.read(cx).share_text().map(str::to_owned) {
+                if picker.read(cx).share_contact() {
+                    for contact_chat_id in targets {
+                        self.share_contact_to_chat(&contact_chat_id);
+                    }
+                } else if let Some(text) = picker.read(cx).share_text().map(str::to_owned) {
                     self.share_text_to_chats(&text, targets);
                 } else {
                     for target in targets {
@@ -13232,6 +13341,9 @@ impl Whatfast {
             }
             AttachmentAction::MakeSticker => {
                 self.choose_sticker(window, cx);
+            }
+            AttachmentAction::Contact => {
+                self.open_share_contact_picker(window, cx);
             }
         }
         let _ = window;

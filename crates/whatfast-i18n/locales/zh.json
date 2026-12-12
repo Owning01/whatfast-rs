@@ -891,6 +891,9 @@
     "Call": "通话",
     "Missed call": "未接来电",
     "Missed video call": "未接视频通话",
-    "Declined": "已拒接"
+    "Declined": "已拒接",
+    "Share contact": "分享联系人",
+    "The group is waiting for an admin to approve the entry": "该群组正在等待管理员批准加入",
+    "That chat has no phone number to share": "该聊天没有可分享的电话号码"
   }
 }

@@ -919,6 +919,9 @@
     "Call": "Llamada",
     "Missed call": "Llamada perdida",
     "Missed video call": "Videollamada perdida",
-    "Declined": "rechazada"
+    "Declined": "rechazada",
+    "Share contact": "Compartir contacto",
+    "The group is waiting for an admin to approve the entry": "El grupo está esperando que un administrador apruebe la entrada",
+    "That chat has no phone number to share": "Ese chat no tiene un número de teléfono para compartir"
   }
 }

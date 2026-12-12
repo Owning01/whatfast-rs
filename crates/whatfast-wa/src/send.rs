@@ -352,6 +352,111 @@ fn text_message(
     message
 }
 
+/// Sends a contact card. Answers the wire message (with its WhatsApp id) or
+/// a retryable failure.
+///
+/// La fila guarda la vCard en `contacts_json`, asi la burbuja dibuja la
+/// tarjeta sin depender de que el servidor devuelva el mensaje.
+pub async fn send_contact(
+    session: &Session,
+    store: &Store,
+    request: &whatfast_protocol::SendContactRequest,
+) -> Result<MessageRow, (String, String, bool)> {
+    let jid = chat_jid(&request.chat_id)
+        .map_err(|message| ("invalid_argument".into(), message, false))?;
+    let display_name = request.display_name.trim().to_owned();
+    if display_name.is_empty() || !request.vcard.contains("BEGIN:VCARD") {
+        return Err((
+            "invalid_argument".into(),
+            "a contact needs a name and a vCard".into(),
+            false,
+        ));
+    }
+    let reply_chat = if request.reply_to_chat_id.is_empty() {
+        request.chat_id.clone()
+    } else {
+        request.reply_to_chat_id.clone()
+    };
+    let context = reply_context(
+        store,
+        &request.chat_id,
+        &reply_chat,
+        &request.reply_to_message_id,
+    )?;
+    store
+        .ensure_chat(&request.chat_id, &request.chat_id)
+        .map_err(internal)?;
+    let staged = MessageRow {
+        chat_jid: request.chat_id.clone(),
+        transport_jid: request.chat_id.clone(),
+        sender_jid: own_sender_jid(session),
+        text: display_name.clone(),
+        timestamp: db::now_ms(),
+        from_me: true,
+        kind: "contact".into(),
+        contacts_json: crate::ingest::contacts_json(&[(
+            display_name.clone(),
+            request.vcard.clone(),
+        )]),
+        reply_to_id: request.reply_to_message_id.clone(),
+        reply_to_chat_id: if request.reply_to_message_id.is_empty() {
+            String::new()
+        } else {
+            reply_chat
+        },
+        ..MessageRow::default()
+    };
+    let fingerprint = format!(
+        "{}\0{}\0{}",
+        request.vcard, request.reply_to_message_id, request.reply_to_chat_id
+    );
+    let (row, already_reserved) = reserve_outgoing(
+        session,
+        store,
+        &request.client_message_id,
+        &request.chat_id,
+        &fingerprint,
+        staged,
+    )?;
+    if already_reserved {
+        return Ok(row);
+    }
+    let mut contact = wa::message::ContactMessage::default();
+    contact.display_name = Some(display_name);
+    contact.vcard = Some(request.vcard.clone());
+    if let Some(context) = context {
+        contact.context_info = whatsapp_rust::waproto::buffa::MessageField::some(context);
+    }
+    let mut message = wa::Message::default();
+    message.contact_message = whatsapp_rust::waproto::buffa::MessageField::some(contact);
+    session
+        .client
+        .send(SendRequest::new(&jid, message).with_options(
+            SendOptions::default().with_message_id(
+                MessageId::new(row.id.as_str()).map_err(|error| {
+                    ("internal".into(), format!("bad message id: {error}"), false)
+                })?,
+            ),
+        ))
+        .await
+        .map_err(|error| {
+            let _ =
+                store.set_message_status(&request.chat_id, &row.id, MessageStatus::Failed as i64);
+            ("send_failed".into(), format!("{error}"), true)
+        })?;
+    let mut row = row;
+    row.status = MessageStatus::Sent as i64;
+    if let Err(error) =
+        store.set_message_status(&request.chat_id, &row.id, MessageStatus::Sent as i64)
+    {
+        tracing::error!(chat = %request.chat_id, id = %row.id, %error, "the sent status could not be stored");
+    }
+    if let Err(error) = store.refresh_chat_pointer(&request.chat_id) {
+        tracing::error!(chat = %request.chat_id, %error, "the chat pointer could not be refreshed");
+    }
+    Ok(row)
+}
+
 /// Sends text. Answers the wire message (with its WhatsApp id) or a
 /// retryable failure.
 pub async fn send_text(

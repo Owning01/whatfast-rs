@@ -616,6 +616,114 @@ impl Server {
                     exit_after: false,
                 })
             }
+            Some(rpc_request::Request::SendContact(request)) => {
+                if request.client_message_id.is_empty()
+                    || request.chat_id.is_empty()
+                    || request.display_name.trim().is_empty()
+                    || request.vcard.is_empty()
+                {
+                    return Err(Failure::fatal(
+                        "invalid_argument",
+                        "client_message_id, chat_id, display_name and vcard are required",
+                    ));
+                }
+                if !is_uuid(&request.client_message_id) {
+                    return Err(Failure::fatal(
+                        "invalid_argument",
+                        "client_message_id must be a UUID",
+                    ));
+                }
+                if request.vcard.len() > MAX_TEXT_BYTES {
+                    return Err(Failure::fatal(
+                        "invalid_argument",
+                        "the vcard must be up to 65536 bytes",
+                    ));
+                }
+                self.validate_reply_target(
+                    &request.chat_id,
+                    &request.reply_to_chat_id,
+                    &request.reply_to_message_id,
+                )?;
+                if !self.connected() {
+                    return Err(Failure::retryable(
+                        "not_connected",
+                        "WhatsApp is not connected",
+                    ));
+                }
+                let session = self.session.clone().ok_or_else(|| {
+                    Failure::retryable("not_connected", "WhatsApp is not connected")
+                })?;
+                let row = crate::send::send_contact(&session, &self.store, &request)
+                    .await
+                    .map_err(|(code, message, retryable)| Failure {
+                        code,
+                        message,
+                        retryable,
+                    })?;
+                let chat = crate::send::refresh_chat_pointer(&self.store, &row.chat_jid)
+                    .map_err(Failure::from)?;
+                self.push_event(crate::ingest::message_upserted(&row));
+                self.push_event(crate::ingest::chat_upserted(chat));
+                Ok(Handled {
+                    result: rpc_response::Result::SendContact(
+                        whatfast_protocol::SendContactResponse {
+                            message: Some(crate::wire::wire_message(&row)),
+                        },
+                    ),
+                    exit_after: false,
+                })
+            }
+            Some(rpc_request::Request::JoinGroup(request)) => {
+                let code = request.invite_code.trim();
+                if code.is_empty() {
+                    return Err(Failure::fatal(
+                        "invalid_argument",
+                        "invite_code is required",
+                    ));
+                }
+                if !self.connected() {
+                    return Err(Failure::retryable(
+                        "not_connected",
+                        "WhatsApp is not connected",
+                    ));
+                }
+                let session = self.session.clone().ok_or_else(|| {
+                    Failure::retryable("not_connected", "WhatsApp is not connected")
+                })?;
+                let joined = session
+                    .client
+                    .groups()
+                    .join_with_invite_code(code)
+                    .await
+                    .map_err(|error| Failure::fatal("join_failed", format!("{error}")))?;
+                let pending = matches!(joined, whatsapp_rust::JoinGroupResult::PendingApproval(_));
+                let jid = crate::ingest::jid_text(joined.group_jid());
+                self.store.ensure_chat(&jid, &jid)?;
+                // El nombre del grupo llega con la metadata; si el servidor
+                // todavia no la da, la conversacion queda con su jid y el
+                // barrido de nombres la completa.
+                if let Ok(metadata) = session
+                    .client
+                    .groups()
+                    .fetch_metadata(joined.group_jid())
+                    .await
+                    && let Some(subject) = metadata.subject.as_deref()
+                {
+                    self.store.set_chat_name(&jid, subject)?;
+                }
+                let chat = self
+                    .store
+                    .chat(&jid)?
+                    .ok_or_else(|| Failure::retryable("internal", "the group was not stored"))?;
+                self.push_event(crate::ingest::chat_upserted(chat.clone()));
+                Ok(Handled {
+                    result: rpc_response::Result::JoinGroup(whatfast_protocol::JoinGroupResponse {
+                        chat: Some(crate::wire::wire_chat(&chat)),
+                        pending_approval: pending,
+                    }),
+                    exit_after: false,
+                })
+            }
             Some(rpc_request::Request::SendReaction(request)) => {
                 if request.client_reaction_id.is_empty()
                     || request.chat_id.is_empty()

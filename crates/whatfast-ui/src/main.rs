@@ -67,6 +67,7 @@ mod clipboard_image;
 mod command_palette;
 mod composer_attachments;
 mod composer_drafts;
+mod contacts;
 mod deeplink;
 mod dev_stats;
 mod document;

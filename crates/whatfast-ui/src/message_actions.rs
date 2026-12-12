@@ -848,6 +848,9 @@ pub(crate) struct ForwardPicker {
     /// El texto que se comparte desde afuera, cuando en vez de reenviar
     /// mensajes el dialogo reparte un texto que no vive en ningun chat.
     share_text: Option<String>,
+    /// Compartir un contacto: se elige una sola conversacion, la del
+    /// contacto que se manda, y no se reenvia ningun mensaje.
+    share_contact: bool,
     /// The conversations the user can choose.
     chats: Vec<Chat>,
     /// The needle of the search.
@@ -911,6 +914,7 @@ impl ForwardPicker {
             source_chat_id: source_chat_id.into(),
             message_ids,
             share_text: None,
+            share_contact: false,
             chats: Vec::new(),
             query: String::new(),
             selected: Vec::new(),
@@ -953,6 +957,19 @@ impl ForwardPicker {
     /// The messages that are forwarded.
     pub(crate) fn message_ids(&self) -> &[String] {
         &self.message_ids
+    }
+
+    /// El dialogo de compartir un contacto: se elige el contacto que se
+    /// manda a la conversacion abierta.
+    pub(crate) fn new_share_contact(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut picker = Self::new_many(String::new(), Vec::new(), window, cx);
+        picker.share_contact = true;
+        picker
+    }
+
+    /// Si el dialogo comparte un contacto.
+    pub(crate) fn share_contact(&self) -> bool {
+        self.share_contact
     }
 
     /// El texto compartido desde afuera, cuando el dialogo reparte en vez
@@ -1067,7 +1084,14 @@ impl ForwardPicker {
                     // port: the oracle toggles the conversation of the row
                     // when the row is pressed.
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle(&chat_id);
+                        if this.share_contact {
+                            // Un contacto por vez: el nuevo reemplaza al
+                            // anterior en vez de sumarse.
+                            this.selected.clear();
+                            this.selected.push(chat_id.clone());
+                        } else {
+                            this.toggle(&chat_id);
+                        }
                         cx.notify();
                     }))
                     .child(
@@ -1109,12 +1133,16 @@ impl ForwardPicker {
             );
         }
 
-        let confirm_label = if chosen > 0 {
+        let confirm_label = if self.share_contact {
+            i18n::t("Send").to_string()
+        } else if chosen > 0 {
             format!("Forward to {chosen}")
         } else {
             "Forward".to_string()
         };
-        let title = if self.share_text.is_some() {
+        let title = if self.share_contact {
+            i18n::t("Share contact").to_string()
+        } else if self.share_text.is_some() {
             i18n::t("Share").to_string()
         } else if self.message_ids.len() > 1 {
             let count = self.message_ids.len().to_string();
@@ -1795,6 +1823,8 @@ pub(crate) enum AttachmentAction {
     Sticker,
     /// The user asked to make a sticker of a picture.
     MakeSticker,
+    /// El usuario pidio compartir un contacto.
+    Contact,
 }
 
 /// The handler the button of the clip reports to.
@@ -2106,6 +2136,11 @@ impl AttachmentBar {
                     "Make a sticker",
                     WhatfastIcon::Edit,
                     AttachmentAction::MakeSticker,
+                ),
+                (
+                    "Share contact",
+                    WhatfastIcon::Chat,
+                    AttachmentAction::Contact,
                 ),
             ] {
                 menu = menu.child(

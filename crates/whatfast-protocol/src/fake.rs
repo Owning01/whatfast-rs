@@ -53,10 +53,10 @@ use crate::{
     ListStatusesResponse, ListStickersResponse, Message, MessageSearchResult, MessageStatus,
     MessageUpserted, Newsletter, OpenContactResponse, OpenMessageWindowResponse, PinnedMessage,
     PinnedMessagesChanged, PollContent, PollOption, PollVoter, Reaction, RpcError, RpcRequest,
-    RpcResponse, SearchLocalResponse, SendAttachmentResponse, SendImageResponse,
-    SendReactionResponse, SendStickerFromLibraryResponse, SendStickerResponse, SendTextResponse,
-    Sticker, StickerPack, SubscribeNewsletterResponse, SyncPhase, SyncStatus, TextContent,
-    backend_event, envelope, message as proto_message, rpc_request, rpc_response,
+    RpcResponse, SearchLocalResponse, SendAttachmentResponse, SendContactResponse,
+    SendImageResponse, SendReactionResponse, SendStickerFromLibraryResponse, SendStickerResponse,
+    SendTextResponse, Sticker, StickerPack, SubscribeNewsletterResponse, SyncPhase, SyncStatus,
+    TextContent, backend_event, envelope, message as proto_message, rpc_request, rpc_response,
 };
 
 /// How many chats the fake has.
@@ -1292,6 +1292,48 @@ pub fn fake_loop(
                         reply_to_chat_id: request.reply_to_chat_id,
                         ..Default::default()
                     }),
+                })
+            }
+            Some(rpc_request::Request::SendContact(request)) => {
+                rpc_response::Result::SendContact(SendContactResponse {
+                    message: Some(Message {
+                        id: request.client_message_id,
+                        chat_id: request.chat_id,
+                        sender_id: "me@s.whatsapp.net".into(),
+                        sender_name: "You".into(),
+                        from_me: true,
+                        timestamp_ms: 1_900_000_000_000,
+                        status: MessageStatus::Sent as i32,
+                        content: Some(proto_message::Content::Contacts(ContactsContent {
+                            contacts: vec![ContactContent {
+                                display_name: request.display_name,
+                                vcard: request.vcard,
+                            }],
+                        })),
+                        reply_to_message_id: request.reply_to_message_id,
+                        reply_to_chat_id: request.reply_to_chat_id,
+                        ..Default::default()
+                    }),
+                })
+            }
+            Some(rpc_request::Request::JoinGroup(request)) => {
+                // El grupo entra en la lista con su jid y el nombre que el
+                // enlace trae, como si el servidor hubiera contestado.
+                let jid = format!(
+                    "{}@g.us",
+                    1_200_000_000u64 + request.invite_code.len() as u64
+                );
+                let chat = Chat {
+                    id: jid.clone(),
+                    title: format!(
+                        "Grupo {}",
+                        &request.invite_code[..request.invite_code.len().min(6)]
+                    ),
+                    ..fake_chat(0)
+                };
+                rpc_response::Result::JoinGroup(crate::JoinGroupResponse {
+                    chat: Some(chat),
+                    pending_approval: false,
                 })
             }
             Some(rpc_request::Request::ForwardMessage(request)) => {

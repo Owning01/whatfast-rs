@@ -43,8 +43,11 @@ pub(crate) enum LinkKind {
     /// `chat.whatsapp.com/<codigo>` o `whatsapp://chat?code=`: la
     /// invitacion a un grupo.
     GroupInvite,
-    /// Un canal, el mensaje de un negocio o el QR de un contacto: el
-    /// codigo lo resuelve el servidor.
+    /// `whatsapp.com/channel/<codigo>` o `wa.me/channel/<codigo>`: el
+    /// canal al que el usuario quiere suscribirse.
+    Channel,
+    /// El mensaje de un negocio o el QR de un contacto: el codigo lo
+    /// resuelve el servidor y el puente todavia no lo expone.
     Resolve,
 }
 
@@ -182,10 +185,14 @@ fn parse_web(rest: &str) -> Option<Link> {
         "wa.me" | "www.wa.me" => {
             // `wa.me/message/<codigo>`, `wa.me/qr/<codigo>` y el canal:
             // los resuelve el servidor, no la direccion.
-            if matches!(
-                segments.first(),
-                Some(&"message") | Some(&"qr") | Some(&"channel")
-            ) {
+            if segments.first() == Some(&"channel") {
+                let code = segments.get(1).copied().unwrap_or_default();
+                if code.is_empty() {
+                    return None;
+                }
+                return Some(channel_link(code));
+            }
+            if matches!(segments.first(), Some(&"message") | Some(&"qr")) {
                 let code = segments.get(1).copied().unwrap_or_default();
                 if code.is_empty() {
                     return None;
@@ -207,7 +214,7 @@ fn parse_web(rest: &str) -> Option<Link> {
                 if code.is_empty() {
                     return None;
                 }
-                return Some(resolve_link(code));
+                return Some(channel_link(code));
             }
             if segments.first() == Some(&"send") {
                 return classify(get("phone"), get("text"));
@@ -225,8 +232,17 @@ fn parse_web(rest: &str) -> Option<Link> {
     }
 }
 
-/// El enlace de un canal, un negocio o un QR: el codigo lo resuelve el
-/// servidor.
+/// El enlace de un canal: el codigo de la invitacion.
+fn channel_link(code: &str) -> Link {
+    Link {
+        kind: LinkKind::Channel,
+        phone: String::new(),
+        text: String::new(),
+        code: code.to_owned(),
+    }
+}
+
+/// El enlace de un negocio o de un QR: el codigo lo resuelve el servidor.
 fn resolve_link(code: &str) -> Link {
     Link {
         kind: LinkKind::Resolve,
@@ -303,7 +319,18 @@ fn parse_scheme(rest: &str) -> Option<Link> {
             })
         }
         // `whatsapp://channel/...`, `whatsapp://message/...` y el QR.
-        "channel" | "message" | "qr" => {
+        "channel" => {
+            let mut code = segments.next().unwrap_or_default().to_owned();
+            if code.is_empty() {
+                code = get("code");
+            }
+            if code.is_empty() {
+                None
+            } else {
+                Some(channel_link(&code))
+            }
+        }
+        "message" | "qr" => {
             let mut code = segments.next().unwrap_or_default().to_owned();
             if code.is_empty() {
                 code = get("code");

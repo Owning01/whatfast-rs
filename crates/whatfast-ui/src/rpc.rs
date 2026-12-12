@@ -202,6 +202,16 @@ pub(crate) enum PendingRequest {
         chat_id: String,
         sticker_id: String,
     },
+    /// Comparte un contacto en la conversacion abierta.
+    SendContact {
+        chat_id: String,
+        /// El nombre del contacto, para el aviso de un envio que falla.
+        display_name: String,
+    },
+    /// Entra a un grupo por el codigo de su enlace de invitacion.
+    JoinGroup {
+        invite_code: String,
+    },
     /// Sends one message to another conversation.
     ForwardMessage {
         source_chat_id: String,
@@ -379,6 +389,8 @@ impl PendingRequest {
             | Self::SetChatMute { .. }
             | Self::SetChatBlock { .. }
             | Self::CreateGroup
+            | Self::SendContact { .. }
+            | Self::JoinGroup { .. }
             | Self::SchedulePut
             | Self::SchedulePause { .. }
             | Self::ScheduleRemove { .. } => RequestClass::Write,
@@ -762,6 +774,40 @@ impl RpcClient {
                 chat_id,
                 sticker_id,
             },
+        )
+    }
+
+    /// Comparte un contacto en la conversacion abierta.
+    pub(crate) fn request_send_contact(
+        &mut self,
+        client_message_id: String,
+        chat_id: String,
+        display_name: String,
+        vcard: String,
+    ) -> Result<u64> {
+        self.send(
+            rpc_request::Request::SendContact(whatfast_protocol::SendContactRequest {
+                client_message_id,
+                chat_id: chat_id.clone(),
+                display_name: display_name.clone(),
+                vcard,
+                reply_to_message_id: String::new(),
+                reply_to_chat_id: String::new(),
+            }),
+            PendingRequest::SendContact {
+                chat_id,
+                display_name,
+            },
+        )
+    }
+
+    /// Entra a un grupo por el codigo de su enlace de invitacion.
+    pub(crate) fn request_join_group(&mut self, invite_code: String) -> Result<u64> {
+        self.send(
+            rpc_request::Request::JoinGroup(whatfast_protocol::JoinGroupRequest {
+                invite_code: invite_code.clone(),
+            }),
+            PendingRequest::JoinGroup { invite_code },
         )
     }
 

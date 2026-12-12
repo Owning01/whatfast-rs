@@ -888,6 +888,9 @@
     "Call": "Call",
     "Missed call": "Missed call",
     "Missed video call": "Missed video call",
-    "Declined": "Declined"
+    "Declined": "Declined",
+    "Share contact": "Share contact",
+    "The group is waiting for an admin to approve the entry": "The group is waiting for an admin to approve the entry",
+    "That chat has no phone number to share": "That chat has no phone number to share"
   }
 }
