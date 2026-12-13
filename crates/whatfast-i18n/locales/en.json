@@ -959,13 +959,12 @@
     "Restarting backend…": "Restarting backend…",
     "Taking too long? Reset the local backend to reconnect.": "Taking too long? Reset the local backend to reconnect.",
     "Could not restart the local backend: {error}": "Could not restart the local backend: {error}",
-    "Clear chat": "Clear chat",
-    "Delete chat": "Delete chat",
     "Clear this chat?": "Clear this chat?",
     "Delete this chat?": "Delete this chat?",
     "All messages in {chat} will be removed. The chat will stay in your list.": "All messages in {chat} will be removed. The chat will stay in your list.",
     "This will permanently remove {chat} and its messages from your chat list.": "This will permanently remove {chat} and its messages from your chat list.",
     "The chat could not be cleared. Try again.": "The chat could not be cleared. Try again.",
-    "The chat could not be deleted. Try again.": "The chat could not be deleted. Try again."
+    "The chat could not be deleted. Try again.": "The chat could not be deleted. Try again.",
+    "Your status": "Your status"
   }
 }

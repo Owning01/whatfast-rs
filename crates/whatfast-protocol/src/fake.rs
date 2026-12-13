@@ -3595,6 +3595,13 @@ pub fn fake_message(chat_id: &str, id: usize, profile_dir: &Path) -> Message {
                     vcard: "BEGIN:VCARD\nVERSION:3.0\nFN:Juan Pérez\nN:Pérez;Juan;;;\nTEL;type=CELL;type=VOICE;waid=5491122334455:+54 9 11 2233-4455\nEND:VCARD".into(),
                 }],
             })
+        } else if id % 31 == 7 {
+            // La mencion de un estado: WhatsApp manda el aviso sin texto y
+            // el cliente lo completa con el estado citado.
+            proto_message::Content::Text(TextContent {
+                text: "@Mencionaste a Amor ❤️.".into(),
+                link_preview: None,
+            })
         } else if id % 29 == 13 {
             // El aviso de una llamada atendida y el de una perdida, que
             // WhatsApp Web pinta en rojo.

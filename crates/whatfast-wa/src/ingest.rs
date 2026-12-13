@@ -1309,6 +1309,23 @@ pub fn inbound_to_row(inbound: &InboundMessage, mine: &str) -> Option<Ingested> 
             score
         };
     }
+    // La mencion de un estado no trae contenido: el sobre envuelve un
+    // `protocolMessage` cuyo key es el estado citado (`status@broadcast` y el
+    // id del estado). La burbuja lo muestra como una respuesta a ese estado.
+    if let Some(mention) = content
+        .status_mention_message
+        .as_option()
+        .or_else(|| content.group_status_mention_message.as_option())
+        && let Some(key) = mention
+            .message
+            .as_option()
+            .and_then(|inner| inner.protocol_message.as_option())
+            .and_then(|protocol| protocol.key.as_option())
+        && let Some(target) = key.id.clone()
+    {
+        message.reply_to_id = target;
+        message.reply_to_chat_id = "status@broadcast".to_owned();
+    }
     // Pin events point at the pinned message through their own key.
     if let Some(pin) = content.pin_in_chat_message.as_option() {
         let target = pin.key.as_option().and_then(|key| key.id.clone());
@@ -2045,6 +2062,16 @@ pub fn apply_event(
                 };
                 let chat = item.chat;
                 let mut message = item.message;
+                // El aviso de una mencion no trae texto: el cuerpo de la
+                // burbuja es el estado citado, que ya esta guardado en el
+                // chat de los estados.
+                if (message.kind == "status_mention" || message.kind == "group_status_mention")
+                    && let Ok(Some(status)) =
+                        store.message("status@broadcast", &message.reply_to_id)
+                    && !status.text.is_empty()
+                {
+                    message.text = status.text.clone();
+                }
                 // One person, one chat: the hidden-identity jid of the
                 // envelope folds into the phone-number chat when the
                 // identity map knows the pair.

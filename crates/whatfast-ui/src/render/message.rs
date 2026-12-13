@@ -365,15 +365,34 @@ impl Whatfast {
             .when(!reply_target_id.is_empty(), |bubble| {
                 let target_id = reply_target_id.clone();
                 let (sender, preview) = if status_reply {
-                    // The header says the answer was to a status; the line
-                    // under it is the status itself, or that it is gone.
-                    (
-                        i18n::t("Status").to_string(),
-                        reply_target
-                            .as_ref()
-                            .map(status_preview)
-                            .unwrap_or_else(|| i18n::t("Status unavailable").to_string()),
-                    )
+                    if message.status_mention {
+                        // El aviso de una mencion muestra solo de quien es el
+                        // estado: el texto del estado ya es el cuerpo de la
+                        // burbuja, como en WhatsApp.
+                        let author = if message.from_me {
+                            i18n::t("Your status").to_string()
+                        } else {
+                            reply_target
+                                .as_ref()
+                                .map(|target| self.quoted_author_name(target))
+                                .filter(|name| !name.trim().is_empty())
+                                .or_else(|| {
+                                    self.store.selected_chat().map(|chat| chat.title.clone())
+                                })
+                                .unwrap_or_else(|| i18n::t("Status").to_string())
+                        };
+                        (author, String::new())
+                    } else {
+                        // The header says the answer was to a status; the line
+                        // under it is the status itself, or that it is gone.
+                        (
+                            i18n::t("Status").to_string(),
+                            reply_target
+                                .as_ref()
+                                .map(status_preview)
+                                .unwrap_or_else(|| i18n::t("Status unavailable").to_string()),
+                        )
+                    }
                 } else {
                     reply_target.as_ref().map_or_else(
                         || {
@@ -385,9 +404,15 @@ impl Whatfast {
                         |target| (self.quoted_author_name(target), message_preview(target)),
                     )
                 };
-                let reply_thumb = reply_target
-                    .as_ref()
-                    .and_then(|target| reply_thumbnail(&self.store, target, 38. * self.ui_scale));
+                // La mencion cita el estado con su encabezado y nada mas: la
+                // miniatura del estado no va en esa cita.
+                let reply_thumb = if message.status_mention {
+                    None
+                } else {
+                    reply_target.as_ref().and_then(|target| {
+                        reply_thumbnail(&self.store, target, 38. * self.ui_scale)
+                    })
+                };
                 bubble.child(
                     h_flex()
                         .id(("quoted-message", index))
@@ -421,13 +446,15 @@ impl Whatfast {
                                         .text_color(cx.theme().accent)
                                         .child(sender),
                                 )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(preview),
-                                ),
+                                .when(!preview.is_empty(), |column| {
+                                    column.child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(preview),
+                                    )
+                                }),
                         )
                         .when_some(reply_thumb, |quote, thumb| quote.child(thumb))
                         .on_click(cx.listener(move |this, _, _, cx| {

@@ -124,6 +124,9 @@ pub fn wire_message_polled(message: &MessageRow, poll: Option<&PollSnapshot>) ->
         forwarding_score: message.forwarding_score.max(0) as u32,
         mention_texts: Vec::new(),
         reply_to_chat_id: message.reply_to_chat_id.clone(),
+        // La mencion de un estado se dibuja con el encabezado del estado
+        // citado y su texto, como WhatsApp.
+        status_mention: message.kind == "status_mention" || message.kind == "group_status_mention",
         content: Some(content),
     }
 }

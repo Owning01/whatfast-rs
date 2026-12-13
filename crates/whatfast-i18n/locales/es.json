@@ -990,13 +990,12 @@
     "Restarting backend…": "Reiniciando el backend…",
     "Taking too long? Reset the local backend to reconnect.": "¿Tarda demasiado? Reiniciá el backend local para volver a conectar.",
     "Could not restart the local backend: {error}": "No se pudo reiniciar el backend local: {error}",
-    "Clear chat": "Vaciar chat",
-    "Delete chat": "Eliminar chat",
     "Clear this chat?": "¿Vaciar este chat?",
     "Delete this chat?": "¿Eliminar este chat?",
     "All messages in {chat} will be removed. The chat will stay in your list.": "Se borrarán todos los mensajes de {chat}. El chat seguirá en tu lista.",
     "This will permanently remove {chat} and its messages from your chat list.": "Se eliminarán {chat} y sus mensajes de tu lista de chats.",
     "The chat could not be cleared. Try again.": "No se pudo vaciar el chat. Intentá de nuevo.",
-    "The chat could not be deleted. Try again.": "No se pudo eliminar el chat. Intentá de nuevo."
+    "The chat could not be deleted. Try again.": "No se pudo eliminar el chat. Intentá de nuevo.",
+    "Your status": "Tu estado"
   }
 }

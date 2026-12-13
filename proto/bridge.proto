@@ -1033,6 +1033,10 @@ message Message {
   // The conversation containing reply_to_message_id. Empty means this chat.
   // A different value is a native private reply to a group message.
   string reply_to_chat_id = 17;
+  // El mensaje es la mencion de un estado: no trae contenido propio, cita el
+  // estado (reply_to_message_id en `status@broadcast`) y el cuerpo es el
+  // texto de ese estado.
+  bool status_mention = 18;
 
   oneof content {
     TextContent text = 20;
