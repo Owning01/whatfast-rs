@@ -374,8 +374,7 @@
     <section id="novedades" class="section section-alt">
       <div class="container">
         <div class="section-header">
-          <span class="section-kicker">Novedades v0.2.32</span>
-          <h2 class="section-title">Pensado para el uso real de todos los días</h2>
+          <h2 class="section-title">Lo nuevo en Whatfast 0.2.32</h2>
           <p class="section-desc">
             Respuestas automáticas para cualquier persona, álbumes en cuadrícula, limpieza sincronizada de chats y recuperación instantánea del backend.
           </p>
@@ -384,7 +383,7 @@
         <div class="bento-grid">
           <article class="bento-card bento-card-wide">
             <div>
-              <span class="bento-tag">Nuevo · Respuestas automáticas</span>
+              <span class="bento-label"><span class="status-chip">Nuevo</span>Respuestas automáticas</span>
               <h3 class="bento-title" style="margin-top: 10px;">Preguntas frecuentes y avisos sin programar</h3>
               <p class="bento-text" style="margin-top: 8px;">
                 Cualquier persona puede configurar reglas simples por palabras clave, un saludo de bienvenida para contactos nuevos y un mensaje fuera de horario, con tiempo mínimo entre respuestas para no molestar.
@@ -399,7 +398,7 @@
           </article>
 
           <article class="bento-card">
-            <span class="bento-tag bento-tag-info">Álbumes</span>
+            <span class="bento-label"><span class="bento-marker bento-marker-info" aria-hidden="true"></span>Álbumes</span>
             <h3 class="bento-title">Cuadrícula para 3 o más fotos</h3>
             <p class="bento-text">
               Cuando llegan 3 o más fotos seguidas se agrupan en una grilla ordenada. Podés descargar una sola foto o bajar todo el álbum en un clic.
@@ -413,7 +412,7 @@
           </article>
 
           <article class="bento-card">
-            <span class="bento-tag">Confiabilidad</span>
+            <span class="bento-label"><span class="bento-marker" aria-hidden="true"></span>Confiabilidad</span>
             <h3 class="bento-title">Mensajes al instante y recuperación en 1 clic</h3>
             <p class="bento-text">
               El despacho concurrente evita cuellos de botella al sincronizar medios y el botón <strong>Matar todo y reactivar</strong> destraba el sidecar si alguna vez queda colgado.
@@ -422,7 +421,7 @@
           </article>
 
           <article class="bento-card">
-            <span class="bento-tag bento-tag-amber">Gestión</span>
+            <span class="bento-label"><span class="bento-marker bento-marker-amber" aria-hidden="true"></span>Gestión</span>
             <h3 class="bento-title">Vaciar o eliminar chats sincronizados</h3>
             <p class="bento-text">
               Limpiá el historial de una conversación o borrá el chat completo desde el menú contextual o la ficha del contacto, sincronizado con tu teléfono.
@@ -431,8 +430,8 @@
           </article>
 
           <article class="bento-card">
-            <span class="bento-tag bento-tag-info">Multimedia</span>
-            <h3 class="bento-title">Stickers con sonido, video con seek y drag & drop</h3>
+            <span class="bento-label"><span class="bento-marker bento-marker-info" aria-hidden="true"></span>Multimedia</span>
+            <h3 class="bento-title">Stickers con sonido, video con seek y drag &amp; drop</h3>
             <p class="bento-text">
               Adelantá o retrocedé cualquier video desde su barra de progreso, escuchá stickers con audio bajo demanda y soltá varios archivos juntos en el chat.
             </p>
@@ -446,7 +445,6 @@
     <section id="caracteristicas" class="section">
       <div class="container">
         <div class="section-header">
-          <span class="section-kicker">Arquitectura</span>
           <h2 class="section-title">100% Rust nativo. Dos procesos chicos y aislados.</h2>
           <p class="section-desc">
             Desde la versión 0.2.6 toda la aplicación corre en Rust: la interfaz pinta directo en la GPU y un sidecar separado maneja la conexión con WhatsApp y tu base SQLite.
@@ -493,7 +491,6 @@
     <section id="rendimiento" class="section section-alt">
       <div class="container">
         <div class="section-header">
-          <span class="section-kicker">Mediciones reales</span>
           <h2 class="section-title">Compará el consumo contra las alternativas</h2>
           <p class="section-desc">
             Medido en Windows 11 x86-64. Elegí un cliente y mové el volumen de chats para ver cómo escala la memoria.
@@ -561,7 +558,6 @@
     <section id="agentes" class="section">
       <div class="container">
         <div class="section-header">
-          <span class="section-kicker">MCP local</span>
           <h2 class="section-title">Tus agentes de IA, con tus chats a mano</h2>
           <p class="section-desc">
             Un clic registra el servidor MCP de Whatfast en tu herramienta favorita. De entrada solo lee; vos decidís qué chats puede responder o si solo deja borradores.
@@ -609,7 +605,7 @@
 
         <div class="agents-abilities">
           <article class="ability-card">
-            <span class="ability-kicker kicker-read">Leer</span>
+            <span class="ability-kicker"><span class="bento-marker bento-marker-info" aria-hidden="true"></span>Leer</span>
             <h3 class="ability-title">Historial local sin otra conexión</h3>
             <p class="ability-text">
               El agente consulta chats, lee mensajes y busca en SQLite local, o espera mensajes entrantes sin sondear en bucle.
@@ -618,7 +614,7 @@
           </article>
 
           <article class="ability-card">
-            <span class="ability-kicker kicker-draft">Borradores</span>
+            <span class="ability-kicker"><span class="bento-marker bento-marker-amber" aria-hidden="true"></span>Borradores</span>
             <h3 class="ability-title">El agente propone; vos aprobás</h3>
             <p class="ability-text">
               En chats donde no tiene permiso de envío, deja el borrador en la bandeja de Agentes para que lo revises y apruebes.
@@ -627,7 +623,7 @@
           </article>
 
           <article class="ability-card">
-            <span class="ability-kicker kicker-send">Enviar</span>
+            <span class="ability-kicker"><span class="bento-marker" aria-hidden="true"></span>Enviar</span>
             <h3 class="ability-title">Permiso granular por chat y horario</h3>
             <p class="ability-text">
               Controlá alcance, chats permitidos, tope por hora y franja horaria por cada agente. Cada envío va a un solo chat.
@@ -646,7 +642,6 @@
     <section id="descargar" class="section section-alt">
       <div class="container">
         <div class="section-header">
-          <span class="section-kicker">Descarga oficial</span>
           <h2 class="section-title">Elegí tu sistema operativo</h2>
           <p class="section-desc">
             Todos los paquetes se publican directo en GitHub Releases con verificación SHA-256 y autoactualización integrada en Windows y Linux.
@@ -846,7 +841,6 @@ Expand-Archive $zip -DestinationPath "$env:LOCALAPPDATA\Programs\Whatfast" -Forc
     <section id="preguntas" class="section">
       <div class="container">
         <div class="section-header">
-          <span class="section-kicker">Preguntas frecuentes</span>
           <h2 class="section-title">Todo claro antes de instalar</h2>
         </div>
 

@@ -156,6 +156,11 @@ code, pre {
   font-family: var(--font-mono);
 }
 
+::selection {
+  background-color: var(--accent-subtle);
+  color: var(--text-primary);
+}
+
 :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -218,13 +223,14 @@ header {
 
 .brand-version {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 0.72rem;
   font-weight: 600;
-  padding: 2px 8px;
-  border-radius: var(--radius-full);
-  background-color: var(--accent-subtle);
-  color: var(--accent);
-  border: 1px solid var(--accent-border);
+  padding: 2px 7px;
+  border-radius: 6px;
+  background-color: transparent;
+  color: var(--text-muted);
+  border: 1px solid var(--border-subtle);
 }
 
 .nav-links {
@@ -325,12 +331,12 @@ header {
   flex-wrap: wrap;
   gap: 8px;
   max-width: 100%;
-  padding: 6px 14px;
-  border-radius: var(--radius-full);
-  background-color: var(--bg-surface);
+  padding: 6px 12px;
+  border-radius: 8px;
+  background-color: transparent;
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
-  font-size: 0.82rem;
+  font-size: 0.84rem;
   font-weight: 500;
   margin-bottom: 24px;
 }
@@ -433,6 +439,8 @@ header {
 .hero-stats {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 8px;
   max-width: 920px;
   margin: 0 auto 48px;
   background-color: var(--bg-surface);
@@ -441,7 +449,7 @@ header {
 }
 
 .hero-stat {
-  padding: 16px 14px;
+  padding: 12px 14px;
   border-right: 1px solid var(--border-subtle);
 }
 
@@ -452,6 +460,7 @@ header {
 .hero-stat-val {
   font-size: 1.35rem;
   font-weight: 800;
+  font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
   color: var(--text-primary);
 }
@@ -631,7 +640,12 @@ header {
 }
 
 .hotspot:hover,
-.hotspot:focus-visible {
+.hotspot::selection {
+  background-color: var(--accent-subtle);
+  color: var(--text-primary);
+}
+
+:focus-visible {
   background-color: rgba(37, 211, 102, 0.22) !important;
   box-shadow: inset 0 0 0 2px #25d366 !important;
   outline: none;
@@ -670,16 +684,6 @@ header {
   text-align: center;
   max-width: 740px;
   margin: 0 auto 48px;
-}
-
-.section-kicker {
-  display: inline-block;
-  font-size: 0.78rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--accent);
-  margin-bottom: 10px;
 }
 
 .section-title {
@@ -728,27 +732,42 @@ header {
   align-items: center;
 }
 
-.bento-tag {
+.bento-label {
   display: inline-flex;
+  align-items: center;
+  gap: 8px;
   align-self: flex-start;
-  font-size: 0.72rem;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  padding: 3px 9px;
-  border-radius: var(--radius-full);
-  background-color: var(--accent-subtle);
-  color: var(--accent);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-secondary);
 }
 
-.bento-tag-info {
-  background-color: var(--info-subtle);
-  color: var(--info);
+.bento-marker {
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+  background-color: var(--accent);
+  flex-shrink: 0;
 }
 
-.bento-tag-amber {
-  background-color: var(--amber-subtle);
-  color: var(--amber);
+.bento-marker-info {
+  background-color: var(--info);
+}
+
+.bento-marker-amber {
+  background-color: var(--amber);
+}
+
+.status-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-medium);
+  color: var(--text-primary);
 }
 
 .bento-title {
@@ -796,11 +815,12 @@ header {
 .mini-rule-chip {
   align-self: flex-start;
   font-family: var(--font-mono);
-  font-size: 0.74rem;
-  color: var(--accent);
-  background-color: var(--accent-subtle);
-  padding: 3px 9px;
-  border-radius: var(--radius-full);
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  padding: 5px 10px;
+  border-radius: 6px;
 }
 
 .mini-bubble-out {
@@ -971,6 +991,7 @@ header {
   padding: 4px 10px;
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 0.82rem;
   font-weight: 700;
 }
@@ -998,6 +1019,7 @@ header {
 .metric-card-hero-val {
   font-size: 1.75rem;
   font-weight: 800;
+  font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
   margin-bottom: 14px;
 }
@@ -1105,16 +1127,14 @@ header {
 }
 
 .ability-kicker {
-  font-size: 0.72rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-secondary);
   margin-bottom: 10px;
 }
-
-.kicker-read { color: var(--info); }
-.kicker-draft { color: var(--amber); }
-.kicker-send { color: var(--accent); }
 
 .ability-title {
   font-size: 1.12rem;
@@ -1365,6 +1385,7 @@ header {
   background-color: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
+  padding: 8px 12px;
   overflow-x: auto;
 }
 
