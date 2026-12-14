@@ -3,6 +3,7 @@
 //! over this; the integration tests exercise the library directly.
 
 pub mod autoreply;
+pub mod bot;
 pub mod bridge;
 pub mod calls;
 pub mod db;

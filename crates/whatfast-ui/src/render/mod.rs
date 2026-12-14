@@ -269,6 +269,16 @@ fn status_preview(message: &proto::Message) -> String {
     }
 }
 
+/// El lado de una foto de la respuesta de un bot.
+///
+/// Las fotos entran en el ancho del texto y dejan un hueco chico entre una y
+/// la siguiente: la medida y la vista usan el mismo numero.
+pub(crate) fn bot_pictures_side(count: usize, width: Pixels, scale: f32) -> Pixels {
+    let count = count.clamp(1, 3) as f32;
+    let gap = 4. * scale;
+    ((width - px(gap * (count - 1.))) / count).max(px(40. * scale))
+}
+
 /// The small picture of a quoted message: the downloaded file when it is on
 /// the disk, the JPEG that came with the message otherwise. A status that was
 /// never opened still carries that thumbnail.
@@ -2725,6 +2735,10 @@ fn conversation_bubble_width(available: gpui::Pixels, scale: f32) -> gpui::Pixel
     // globo mide 804 px fisicos, pero sigue cabiendo el mismo numero de
     // caracteres por renglon que a 100 %.
     let max_unscaled = TEXT_MAX_WIDTH + 24.;
-    let unscaled = (f32::from(available) / scale).clamp(160., max_unscaled);
-    px(unscaled * scale).min(available)
+    // El relleno de la lista a los dos lados: sin restarlo, una burbuja del
+    // ancho maximo (una foto, la rejilla de un bot) se salia de la columna y
+    // el ultimo renglon se cortaba contra el borde.
+    let column = (available - px(32. * scale)).max(px(160. * scale));
+    let unscaled = (f32::from(column) / scale).clamp(160., max_unscaled);
+    px(unscaled * scale).min(column)
 }

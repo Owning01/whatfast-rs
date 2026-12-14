@@ -1747,6 +1747,61 @@ pub(crate) async fn fetch_message_media(
 }
 
 /// Downloads the short sound of a sound sticker into the local cache.
+/// Baja la foto de la respuesta de un bot a la cache local.
+///
+/// La direccion viaja firmada en el mensaje y el cliente oficial la baja del
+/// mismo CDN: aqui solo se aceptan las direcciones que ese mensaje anuncia,
+/// para que un mensaje no pueda pedir un archivo de otro origen.
+pub(crate) async fn fetch_bot_picture(
+    store: &Arc<Store>,
+    media_dir: &Path,
+    message_id: &str,
+    url: &str,
+) -> Result<String, (String, String, bool)> {
+    let row = store
+        .message_by_id(message_id)
+        .map_err(internal)?
+        .ok_or_else(|| ("not_found".into(), "message is not stored".into(), false))?;
+    let announced = {
+        let decoded = whatsapp_rust::waproto::codec::message_decode(&row.payload)
+            .map_err(|error| ("internal".to_string(), error.to_string(), false))?;
+        let rich = crate::bot::rich_response(&decoded).ok_or_else(|| {
+            (
+                "invalid_argument".into(),
+                "message is not a bot answer".into(),
+                false,
+            )
+        })?;
+        crate::bot::parts(rich).pictures
+    };
+    if !announced.iter().any(|picture| picture.url == url) {
+        return Err((
+            "invalid_argument".into(),
+            "the message does not carry that picture".into(),
+            false,
+        ));
+    }
+    let path = crate::bot::picture_path(media_dir, url);
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 0) {
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    let parent = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| media_dir.to_path_buf());
+    let target = path.clone();
+    let address = url.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<(), (String, bool)> {
+        std::fs::create_dir_all(&parent).map_err(|error| (error.to_string(), true))?;
+        let body = crate::bot::download(&address)?;
+        std::fs::write(&target, body).map_err(|error| (error.to_string(), true))
+    })
+    .await
+    .map_err(|error| ("internal".to_string(), error.to_string(), false))?
+    .map_err(|(error, retryable)| ("unavailable".to_string(), error, retryable))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 pub(crate) async fn fetch_message_sound(
     session: &Session,
     store: &Arc<Store>,

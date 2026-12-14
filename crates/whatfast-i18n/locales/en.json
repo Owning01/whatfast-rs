@@ -776,6 +776,7 @@
     "Command Palette": "Command Palette",
     "Switch Pane": "Switch Pane",
     "Shortcuts": "Shortcuts",
+    "Bot answer": "Bot answer",
     "Bubble": "Bubble",
     "Bell": "Bell",
     "Wood": "Wood",
@@ -965,6 +966,7 @@
     "This will permanently remove {chat} and its messages from your chat list.": "This will permanently remove {chat} and its messages from your chat list.",
     "The chat could not be cleared. Try again.": "The chat could not be cleared. Try again.",
     "The chat could not be deleted. Try again.": "The chat could not be deleted. Try again.",
+    "That photo is no longer available": "That photo is no longer available",
     "Your status": "Your status"
   }
 }

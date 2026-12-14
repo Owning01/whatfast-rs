@@ -41,22 +41,23 @@ use std::{
 
 use crate::transport::{BridgeMessage, PROTOCOL_VERSION};
 use crate::{
-    AttachmentContent, AttachmentKind, AuthStateResponse, BackendEvent, CallAcceptResponse,
-    CallAudioResponse, CallHangupResponse, CallMuteResponse, CallPlaceResponse, CallRejectResponse,
-    CallVideoResponse, Chat, ChatKind, ChatParticipant, ChatUpserted, ConnectionState,
-    ContactContent, ContactsContent, Envelope, GetChatHistoryCoverageResponse, GetChatInfoResponse,
-    GetHistoryOverviewResponse, GetIntegrityStatusResponse, GetMessageAttachmentResponse,
-    GetMessageImageResponse, HelloResponse, HistoryCoverage, HistoryCoverageChanged,
-    HistoryCoverageState, HistoryOverview, ImageContent, IntegrityStatus, LinkPreview,
-    ListChatsResponse, ListMessagesAfterResponse, ListMessagesAroundResponse, ListMessagesResponse,
-    ListNewsletterMessagesResponse, ListNewslettersResponse, ListPinnedMessagesResponse,
-    ListStatusesResponse, ListStickersResponse, Message, MessageSearchResult, MessageStatus,
-    MessageUpserted, Newsletter, OpenContactResponse, OpenMessageWindowResponse, PinnedMessage,
-    PinnedMessagesChanged, PollContent, PollOption, PollVoter, Reaction, RpcError, RpcRequest,
-    RpcResponse, SearchLocalResponse, SendAttachmentResponse, SendContactResponse,
-    SendImageResponse, SendReactionResponse, SendStickerFromLibraryResponse, SendStickerResponse,
-    SendTextResponse, Sticker, StickerPack, SubscribeNewsletterResponse, SyncPhase, SyncStatus,
-    TextContent, backend_event, envelope, message as proto_message, rpc_request, rpc_response,
+    AttachmentContent, AttachmentKind, AuthStateResponse, BackendEvent, BotContent, BotPicture,
+    CallAcceptResponse, CallAudioResponse, CallHangupResponse, CallMuteResponse, CallPlaceResponse,
+    CallRejectResponse, CallVideoResponse, Chat, ChatKind, ChatParticipant, ChatUpserted,
+    ConnectionState, ContactContent, ContactsContent, Envelope, GetBotPictureResponse,
+    GetChatHistoryCoverageResponse, GetChatInfoResponse, GetHistoryOverviewResponse,
+    GetIntegrityStatusResponse, GetMessageAttachmentResponse, GetMessageImageResponse,
+    HelloResponse, HistoryCoverage, HistoryCoverageChanged, HistoryCoverageState, HistoryOverview,
+    ImageContent, IntegrityStatus, LinkPreview, ListChatsResponse, ListMessagesAfterResponse,
+    ListMessagesAroundResponse, ListMessagesResponse, ListNewsletterMessagesResponse,
+    ListNewslettersResponse, ListPinnedMessagesResponse, ListStatusesResponse,
+    ListStickersResponse, Message, MessageSearchResult, MessageStatus, MessageUpserted, Newsletter,
+    OpenContactResponse, OpenMessageWindowResponse, PinnedMessage, PinnedMessagesChanged,
+    PollContent, PollOption, PollVoter, Reaction, RpcError, RpcRequest, RpcResponse,
+    SearchLocalResponse, SendAttachmentResponse, SendContactResponse, SendImageResponse,
+    SendReactionResponse, SendStickerFromLibraryResponse, SendStickerResponse, SendTextResponse,
+    Sticker, StickerPack, SubscribeNewsletterResponse, SyncPhase, SyncStatus, TextContent,
+    backend_event, envelope, message as proto_message, rpc_request, rpc_response,
 };
 
 /// How many chats the fake has.
@@ -1615,6 +1616,19 @@ pub fn fake_loop(
                         reply_to_chat_id: request.reply_to_chat_id,
                         ..Default::default()
                     }),
+                })
+            }
+            Some(rpc_request::Request::GetBotPicture(request)) => {
+                // La foto de la respuesta de un bot: la escena que el indice
+                // de la direccion elige, del mismo catalogo que las fotos del
+                // chat.
+                let seed = request.url.bytes().fold(0usize, |total, byte| {
+                    total.wrapping_mul(31).wrapping_add(usize::from(byte))
+                }) % 40;
+                let picture = ensure_fake_image(&profile_dir, seed);
+                rpc_response::Result::GetBotPicture(GetBotPictureResponse {
+                    url: request.url,
+                    local_path: picture.to_string_lossy().into_owned(),
                 })
             }
             Some(rpc_request::Request::GetMessageImage(request)) => {
@@ -3573,6 +3587,9 @@ fn before_index(total: usize, before_id: &str, before_ts: i64) -> usize {
 pub fn fake_message(chat_id: &str, id: usize, profile_dir: &Path) -> Message {
     let sender = chat_sender(chat_id, id);
     let from_me = id.is_multiple_of(2);
+    // La mencion de un estado: el aviso no cita un mensaje del hilo sino el
+    // estado, y su cuerpo es el texto de ese estado.
+    let status_mention = id % 31 == 7 && !id.is_multiple_of(23);
     Message {
         id: format!("message-{id}"),
         chat_id: chat_id.into(),
@@ -3595,12 +3612,27 @@ pub fn fake_message(chat_id: &str, id: usize, profile_dir: &Path) -> Message {
                     vcard: "BEGIN:VCARD\nVERSION:3.0\nFN:Juan Pérez\nN:Pérez;Juan;;;\nTEL;type=CELL;type=VOICE;waid=5491122334455:+54 9 11 2233-4455\nEND:VCARD".into(),
                 }],
             })
-        } else if id % 31 == 7 {
+        } else if status_mention {
             // La mencion de un estado: WhatsApp manda el aviso sin texto y
             // el cliente lo completa con el estado citado.
             proto_message::Content::Text(TextContent {
-                text: "@Mencionaste a Amor ❤️.".into(),
+                text: "Mis quince, en fotos de aquel verano 📸".into(),
                 link_preview: None,
+            })
+        } else if id % 41 == 19 {
+            // La respuesta de un bot de IA: el texto y las fotos de su
+            // tarjeta, con las direcciones que el cliente oficial baja del
+            // CDN de WhatsApp.
+            proto_message::Content::Bot(BotContent {
+                text: "Hola. Ahora puedo hacer más que responder preguntas. ¿Qué quieres configurar primero?".into(),
+                pictures: (0..3)
+                    .map(|position| BotPicture {
+                        url: format!("https://mmg.whatsapp.net/fake-bot-{id}-{position}.png"),
+                        width: 1254,
+                        height: 1254,
+                        mime_type: "image/png".into(),
+                    })
+                    .collect(),
             })
         } else if id % 29 == 13 {
             // El aviso de una llamada atendida y el de una perdida, que
@@ -3673,11 +3705,19 @@ pub fn fake_message(chat_id: &str, id: usize, profile_dir: &Path) -> Message {
         } else {
             Vec::new()
         },
-        reply_to_message_id: if id > 0 && id.is_multiple_of(13) {
+        reply_to_message_id: if status_mention {
+            "message-1500".into()
+        } else if id > 0 && id.is_multiple_of(13) {
             format!("message-{}", id - 1)
         } else {
             String::new()
         },
+        reply_to_chat_id: if status_mention {
+            "status@broadcast".into()
+        } else {
+            String::new()
+        },
+        status_mention,
         ..Default::default()
     }
 }

@@ -140,6 +140,17 @@ impl Whatfast {
                     }
                     _ => px(0.),
                 };
+                // La fila de fotos de la respuesta de un bot.
+                let bot_pictures_height = match self.store.messages[index].content.as_ref() {
+                    Some(proto::message::Content::Bot(bot)) if !bot.pictures.is_empty() => {
+                        crate::render::bot_pictures_side(
+                            bot.pictures.len(),
+                            wrap_width,
+                            self.ui_scale,
+                        )
+                    }
+                    _ => px(0.),
+                };
                 let reaction_height = if reaction_counts(&self.store.messages[index]).is_empty() {
                     px(0.)
                 } else {
@@ -251,6 +262,9 @@ impl Whatfast {
                 if interactive_height > px(0.) {
                     blocks += 1;
                 }
+                if bot_pictures_height > px(0.) {
+                    blocks += 1;
+                }
                 if !text.is_empty() || time_fallback > px(0.) {
                     blocks += 1;
                 }
@@ -269,6 +283,7 @@ impl Whatfast {
                     + attachment_height
                     + card_height
                     + interactive_height
+                    + bot_pictures_height
                     + view_once_height
                     + bubble_vertical_padding
                     + time_fallback

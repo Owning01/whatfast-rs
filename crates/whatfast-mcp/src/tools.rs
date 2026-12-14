@@ -1161,6 +1161,20 @@ fn content_json(content: &message::Content) -> Value {
             "url": place.url,
             "live": place.live,
         }),
+        // La respuesta de un bot de IA: el texto y las fotos que la
+        // acompanan, que el modelo puede leer sin abrir la tarjeta.
+        message::Content::Bot(bot) => json!({
+            "type": "bot",
+            "text": bot.text,
+            "pictures": bot.pictures.iter().map(|picture| {
+                json!({
+                    "url": picture.url,
+                    "width": picture.width,
+                    "height": picture.height,
+                    "mime_type": picture.mime_type,
+                })
+            }).collect::<Vec<_>>(),
+        }),
         message::Content::Poll(poll) => json!({
             "type": "poll",
             "question": poll.question,
@@ -1254,6 +1268,9 @@ fn body_of(message: &Message) -> (String, &'static str) {
             "location",
         ),
         Some(message::Content::Poll(poll)) => (format!("[poll] {}", poll.question), "poll"),
+        Some(message::Content::Bot(bot)) => {
+            (format!("[bot] {}", bot.text).trim().to_owned(), "bot")
+        }
         Some(message::Content::Interactive(interactive)) => {
             (format!("[buttons] {}", interactive.text), "interactive")
         }

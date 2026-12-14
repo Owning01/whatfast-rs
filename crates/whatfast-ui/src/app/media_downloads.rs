@@ -45,6 +45,16 @@ impl Whatfast {
         {
             return;
         }
+        // La respuesta de un bot trae sus fotos: se piden apenas llega, sin
+        // esperar a que alguien abra la conversacion.
+        if matches!(
+            message.content.as_ref(),
+            Some(whatfast_protocol::message::Content::Bot(_))
+        ) {
+            self.queue_bot_pictures(&message.chat_id);
+            self.pump_image_download_queue();
+            return;
+        }
         let max_bytes = u64::from(self.settings.auto_download_max_mb).saturating_mul(1024 * 1024);
         match auto_download_target(message, max_bytes) {
             AutoDownload::Image => {
@@ -69,6 +79,38 @@ impl Whatfast {
                 }
             }
             AutoDownload::None => {}
+        }
+    }
+
+    /// Pide las fotos de las respuestas de bots del chat abierto que falten.
+    ///
+    /// El mensaje del bot trae las direcciones firmadas, pero no el archivo:
+    /// el sidecar lo baja y lo deja en la cache, igual que una foto del chat.
+    pub(crate) fn queue_bot_pictures(&mut self, chat_id: &str) {
+        let missing: Vec<(String, String)> = self
+            .store
+            .messages
+            .iter()
+            .filter(|message| message.chat_id == chat_id && !message.revoked)
+            .filter_map(|message| match message.content.as_ref() {
+                Some(whatfast_protocol::message::Content::Bot(bot)) => {
+                    Some((message.id.clone(), bot.pictures.clone()))
+                }
+                _ => None,
+            })
+            .flat_map(|(message_id, pictures)| {
+                pictures
+                    .into_iter()
+                    .map(move |picture| (message_id.clone(), picture.url))
+            })
+            .filter(|(_, url)| {
+                !self.bot_pictures.contains_key(url)
+                    && !self.bot_picture_requested.contains(url)
+                    && !self.bot_picture_failures.contains(url)
+            })
+            .collect();
+        for entry in missing {
+            self.bot_picture_queue.push_back(entry);
         }
     }
 
@@ -120,6 +162,34 @@ impl Whatfast {
                 // El pedido no entró: la clave vuelve al final y se corta el
                 // bombeo para no girar en vacío.
                 self.image_download_queue.push_back(key);
+                break;
+            }
+        }
+        // Las fotos de los bots van con el mismo tope que las del chat.
+        while self.rpc.pending_media_count() < 4 {
+            let Some((message_id, url)) = self.bot_picture_queue.pop_front() else {
+                break;
+            };
+            if self.bot_pictures.contains_key(&url)
+                || self.bot_picture_requested.contains(&url)
+                || self.bot_picture_failures.contains(&url)
+            {
+                continue;
+            }
+            let queued = self.request(
+                rpc_request::Request::GetBotPicture(whatfast_protocol::GetBotPictureRequest {
+                    message_id: message_id.clone(),
+                    url: url.clone(),
+                }),
+                PendingRequest::BotPicture {
+                    message_id: message_id.clone(),
+                    url: url.clone(),
+                },
+            );
+            if queued {
+                self.bot_picture_requested.insert(url);
+            } else {
+                self.bot_picture_queue.push_front((message_id, url));
                 break;
             }
         }

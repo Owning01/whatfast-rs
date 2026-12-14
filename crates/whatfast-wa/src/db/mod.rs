@@ -63,6 +63,9 @@ pub struct ChatRow {
     pub phone_number: String,
 }
 
+/// El bot de Meta AI, el unico chat de bot que llega sin nombre.
+const META_AI_BOT: &str = "867051314767696";
+
 impl ChatRow {
     /// The name the interface shows for the conversation: the name the user
     /// gave the contact, the business name, the subject of the group, or the
@@ -83,7 +86,18 @@ impl ChatRow {
         .into_iter()
         .find(|candidate| !candidate.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| self.phone_label())
+        .unwrap_or_else(|| {
+            // El bot de Meta AI no tiene entrada en la agenda y sus mensajes
+            // no traen remitente con nombre: el servidor nunca manda el
+            // titulo. El cliente oficial lo rotula siempre asi, y sin esto la
+            // lista mostraba el numero.
+            if self.address_jid.ends_with("@bot")
+                && crate::wire::phone_digits(&self.address_jid) == META_AI_BOT
+            {
+                return "Meta AI".to_owned();
+            }
+            self.phone_label()
+        })
     }
 
     /// The number of the conversation, with the plus and the groups of its

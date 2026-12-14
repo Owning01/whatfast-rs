@@ -1548,6 +1548,9 @@ pub fn message_text(message: &whatfast_protocol::Message) -> &str {
         Some(whatfast_protocol::message::Content::Unsupported(unsupported)) => {
             unsupported.fallback_text.as_str()
         }
+        // La respuesta de un bot de IA muestra su texto en la lista y en la
+        // busqueda, como cualquier otro mensaje.
+        Some(whatfast_protocol::message::Content::Bot(bot)) => bot.text.as_str(),
         Some(whatfast_protocol::message::Content::Poll(poll)) => poll.question.as_str(),
         Some(whatfast_protocol::message::Content::Interactive(interactive)) => {
             interactive.text.as_str()

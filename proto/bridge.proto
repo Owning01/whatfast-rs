@@ -123,6 +123,9 @@ message RpcRequest {
     // v27: vaciar o eliminar una conversacion.
     ClearChatRequest clear_chat = 88;
     DeleteChatRequest delete_chat = 89;
+    // v28: la foto de la respuesta de un bot, que el cliente oficial baja
+    // del CDN y muestra en la tarjeta.
+    GetBotPictureRequest get_bot_picture = 90;
   }
 }
 
@@ -210,6 +213,7 @@ message RpcResponse {
     JoinGroupResponse join_group = 87;
     ClearChatResponse clear_chat = 88;
     DeleteChatResponse delete_chat = 89;
+    GetBotPictureResponse get_bot_picture = 90;
   }
 }
 
@@ -1049,6 +1053,9 @@ message Message {
     // A message of a business bot with buttons or a list: the options the
     // user can press travel with the text.
     InteractiveContent interactive = 27;
+    // La respuesta de un bot de IA (Meta AI): el texto y las fotos que el
+    // cliente oficial dibuja como una tarjeta.
+    BotContent bot = 28;
   }
 }
 
@@ -1221,6 +1228,22 @@ message InteractiveContent {
   repeated InteractiveOption options = 4;
   // The label of the menu of the list, when the message is a list.
   string button_text = 5;
+}
+
+
+// La respuesta de un bot de IA (Meta AI): el texto y las fotos que la
+// acompanan. Las fotos son direcciones https del CDN de WhatsApp, sin la
+// llave de la conversacion: el sidecar las baja y las guarda.
+message BotContent {
+  string text = 1;
+  repeated BotPicture pictures = 2;
+}
+
+message BotPicture {
+  string url = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  string mime_type = 4;
 }
 
 message ConnectionChanged {
@@ -1586,4 +1609,17 @@ message DeleteChatResponse {
 
 message ChatDeleted {
   string chat_id = 1;
+}
+
+// La foto de la respuesta de un bot: la direccion tal como llego en el
+// mensaje. El mensaje es el que la anuncia, y el sidecar solo baja las
+// direcciones de ese mensaje.
+message GetBotPictureRequest {
+  string message_id = 1;
+  string url = 2;
+}
+
+message GetBotPictureResponse {
+  string url = 1;
+  string local_path = 2;
 }

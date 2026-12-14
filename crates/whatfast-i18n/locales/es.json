@@ -809,6 +809,7 @@
     "Command Palette": "Paleta de comandos",
     "Switch Pane": "Cambiar panel",
     "Shortcuts": "Atajos",
+    "Bot answer": "Respuesta del bot",
     "Bubble": "Burbuja",
     "Bell": "Campana",
     "Wood": "Madera",
@@ -996,6 +997,7 @@
     "This will permanently remove {chat} and its messages from your chat list.": "Se eliminarán {chat} y sus mensajes de tu lista de chats.",
     "The chat could not be cleared. Try again.": "No se pudo vaciar el chat. Intentá de nuevo.",
     "The chat could not be deleted. Try again.": "No se pudo eliminar el chat. Intentá de nuevo.",
+    "That photo is no longer available": "Esa foto ya no está disponible",
     "Your status": "Tu estado"
   }
 }

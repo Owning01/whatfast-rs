@@ -48,6 +48,13 @@ impl Whatfast {
             }
             _ => None,
         };
+        // La respuesta de un bot de IA: las fotos de la tarjeta.
+        let bot_content = match message.content.as_ref() {
+            Some(proto::message::Content::Bot(bot)) if !bot.pictures.is_empty() => {
+                Some(bot.clone())
+            }
+            _ => None,
+        };
         // El mensaje de visualizacion unica no trae el contenido: la burbuja
         // es el aviso de WhatsApp.
         let view_once = is_view_once_message(message);
@@ -404,15 +411,12 @@ impl Whatfast {
                         |target| (self.quoted_author_name(target), message_preview(target)),
                     )
                 };
-                // La mencion cita el estado con su encabezado y nada mas: la
-                // miniatura del estado no va en esa cita.
-                let reply_thumb = if message.status_mention {
-                    None
-                } else {
-                    reply_target.as_ref().and_then(|target| {
-                        reply_thumbnail(&self.store, target, 38. * self.ui_scale)
-                    })
-                };
+                // La cita del estado lleva su miniatura: el texto del estado
+                // ya es el cuerpo de la burbuja, asi que la linea de adelanto
+                // no va y la foto queda como lo unico que lo identifica.
+                let reply_thumb = reply_target
+                    .as_ref()
+                    .and_then(|target| reply_thumbnail(&self.store, target, 38. * self.ui_scale));
                 bubble.child(
                     h_flex()
                         .id(("quoted-message", index))
@@ -724,6 +728,11 @@ impl Whatfast {
             })
             .when_some(interactive_content.clone(), |bubble, interactive| {
                 bubble.child(self.render_interactive_options(index, message, &interactive, cx))
+            })
+            // Las fotos de la respuesta de un bot van arriba del texto, como
+            // la tarjeta del cliente oficial.
+            .when_some(bot_content, |bubble, bot| {
+                bubble.child(self.render_bot_pictures(index, &bot, text_width, cx))
             })
             .when(!text.is_empty(), |bubble| {
                 let scale = self.ui_scale;
@@ -1129,6 +1138,71 @@ impl Whatfast {
                         )
                     })
             })
+    }
+
+    /// La fila de fotos de la respuesta de un bot: la vista previa que bajo
+    /// el sidecar, o el hueco mientras llega.
+    fn render_bot_pictures(
+        &self,
+        index: usize,
+        bot: &proto::BotContent,
+        width: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let side = crate::render::bot_pictures_side(bot.pictures.len(), width, self.ui_scale);
+        let gap = px(4. * self.ui_scale);
+        let mut row = h_flex().flex_none().items_start().gap(gap);
+        for (position, picture) in bot.pictures.iter().take(3).enumerate() {
+            let cached = self
+                .bot_pictures
+                .get(&picture.url)
+                .filter(|path| !path.is_empty())
+                .cloned();
+            let tile = div()
+                .id(("bot-picture", index * 8 + position))
+                .w(side)
+                .h(side)
+                .flex_none()
+                .overflow_hidden()
+                .rounded_md()
+                .bg(cx.theme().secondary);
+            row = row.child(match cached {
+                Some(path) => tile
+                    .child(
+                        img(PathBuf::from(path))
+                            .id(("bot-picture-element", index * 8 + position))
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .into_any_element(),
+                None => {
+                    // El enlace firmado que el servidor ya no entrega deja de
+                    // parecer una descarga en curso: la foto no vuelve.
+                    let gone = self.bot_picture_failures.contains(&picture.url);
+                    tile.flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(if gone {
+                                WhatfastIcon::Image
+                            } else {
+                                WhatfastIcon::Download
+                            })
+                            .with_size(px(18. * self.ui_scale))
+                            .text_color(cx.theme().muted_foreground),
+                        )
+                        .when(gone, |tile| {
+                            tile.tooltip({
+                                let label: gpui::SharedString =
+                                    i18n::t("That photo is no longer available").into();
+                                move |window, cx| Tooltip::new(label.clone()).build(window, cx)
+                            })
+                        })
+                        .into_any_element()
+                }
+            });
+        }
+        row
     }
 
     pub(crate) fn render_linkified_text(

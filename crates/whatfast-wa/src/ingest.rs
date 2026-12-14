@@ -1198,6 +1198,16 @@ fn classify(content: &wa::Message, stanza_type: &str) -> Content {
         out.text = ephemeral_setting_text(protocol.ephemeral_expiration.unwrap_or(0));
         return out;
     }
+    // La respuesta de un bot de IA (Meta AI): el cuerpo es el texto de sus
+    // tramos, que es lo que la lista de chats y la busqueda muestran.
+    if let Some(rich) = crate::bot::rich_response(content) {
+        out.kind = "rich_response".into();
+        out.text = crate::bot::text(rich);
+        if out.text.is_empty() {
+            out.text = "Rich response".into();
+        }
+        return out;
+    }
     // Everything else: the plain body, then the derived label. The link
     // preview rides on the extended text's matched URL, like the Go.
     out.text = inline_text(content);
@@ -1272,8 +1282,15 @@ pub fn inbound_to_row(inbound: &InboundMessage, mine: &str) -> Option<Ingested> 
     // wrapper, and without this it was painted as a received bubble.
     let from_me = info.source.is_from_me || is_own_device_echo(raw_content);
     let protocol = raw_content.protocol_message.as_option();
+    // Un bot reescribe su respuesta mientras la escribe: manda
+    // `protocolMessage` de tipo MESSAGE_EDIT sin el atributo `edit` del sobre,
+    // porque el edit no es de un humano. El reemplazo es el mismo.
+    let edits_message = protocol.is_some_and(|protocol| {
+        protocol.r#type == Some(wa::message::protocol_message::Type::MessageEdit)
+    });
+    let is_message_edit = is_edit(info) || edits_message;
     let mut content: &wa::Message = raw_content;
-    if is_edit(info)
+    if is_message_edit
         && let Some(protocol_message) = protocol
         && let Some(edited) = protocol_message.edited_message.as_option()
     {
@@ -1335,16 +1352,20 @@ pub fn inbound_to_row(inbound: &InboundMessage, mine: &str) -> Option<Ingested> 
         }
     }
     // An edit carries its replacement under the original message's id.
-    if is_edit(info)
-        && let Some(protocol_message) = protocol
-    {
+    if is_message_edit && let Some(protocol_message) = protocol {
         let target = protocol_message
             .key
             .as_option()
             .and_then(|key| key.id.clone());
         if let Some(target) = target {
             message.id = target;
-            message.edited_at = protocol_message.timestamp_ms.unwrap_or(0);
+            // La respuesta de un bot no se senala como editada: el cliente
+            // oficial la muestra como una sola burbuja que se completa.
+            message.edited_at = if is_edit(info) {
+                protocol_message.timestamp_ms.unwrap_or(0)
+            } else {
+                0
+            };
         }
     }
     // A revoke marks the original message gone and stamps the event time, the
@@ -1363,6 +1384,12 @@ pub fn inbound_to_row(inbound: &InboundMessage, mine: &str) -> Option<Ingested> 
             message.revoked = true;
             message.edited_at = timestamp;
         }
+    }
+    // Un protocolo que no cambia el hilo (el latido de un bot, un aviso de
+    // feedback) no es una burbuja: WhatsApp no lo dibuja, y hasta aca se
+    // guardaba como un mensaje con el texto "Protocol".
+    if protocol.is_some() && !message.revoked && !is_message_edit {
+        return None;
     }
     if message.kind.is_empty() {
         message.kind = classified.kind.clone();

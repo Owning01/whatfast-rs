@@ -128,6 +128,11 @@ pub(crate) enum PendingRequest {
         chat_id: String,
         message_id: String,
     },
+    /// La foto de una respuesta de bot, pedida por su direccion.
+    BotPicture {
+        message_id: String,
+        url: String,
+    },
     SendReaction {
         chat_id: String,
         message_id: String,
@@ -353,6 +358,7 @@ impl PendingRequest {
             | Self::ChatMedia { .. }
             | Self::MentionDirectory { .. }
             | Self::MessageImage { .. }
+            | Self::BotPicture { .. }
             | Self::SyncStatus
             | Self::OlderHistory { .. }
             | Self::HistoryCoverage { .. }
@@ -429,6 +435,7 @@ impl PendingRequest {
             Self::Avatar { .. }
                 | Self::ParticipantAvatar { .. }
                 | Self::MessageImage { .. }
+                | Self::BotPicture { .. }
                 | Self::MessageAttachment { .. }
                 | Self::MessageSound { .. }
         )

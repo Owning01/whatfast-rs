@@ -301,6 +301,18 @@ impl Whatfast {
                 }
                 return;
             }
+            if let PendingRequest::BotPicture { url, .. } = &pending {
+                // La direccion se suelta para que abrir el chat otra vez la
+                // vuelva a pedir: mientras tanto la tarjeta muestra el hueco.
+                self.bot_picture_requested.remove(url);
+                if !error.retryable {
+                    // El enlace firmado ya no sirve y pedirlo otra vez no lo
+                    // arregla: la tarjeta lo dice en vez de quedar cargando.
+                    self.bot_picture_failures.insert(url.clone());
+                    cx.notify();
+                }
+                return;
+            }
             if let PendingRequest::MessageImage {
                 chat_id,
                 message_id,
@@ -756,6 +768,9 @@ impl Whatfast {
                 // Mark read on open unconditionally so the badge clears
                 // even if list render gate has not fired.
                 self.mark_read();
+                // Las fotos de las respuestas de bots que trae la ventana.
+                self.queue_bot_pictures(&chat_id);
+                self.pump_image_download_queue();
             }
             (
                 PendingRequest::MessagesAfter {
@@ -841,6 +856,9 @@ impl Whatfast {
                     // La conversacion que se acaba de abrir deja sus audios
                     // pedidos: el primero que el usuario toque ya esta.
                     self.queue_chat_audios(&chat_id, AUDIO_PREFETCH_PER_CHAT);
+                    // Las fotos de las respuestas de bots del chat abierto.
+                    self.queue_bot_pictures(&chat_id);
+                    self.pump_image_download_queue();
                 }
             }
             (PendingRequest::SendText { .. }, rpc_response::Result::SendText(sent)) => {
@@ -916,6 +934,17 @@ impl Whatfast {
                     }
                     self.play_sent_sound();
                 }
+            }
+            (
+                PendingRequest::BotPicture { url, .. },
+                rpc_response::Result::GetBotPicture(picture),
+            ) if picture.url == *url => {
+                if !picture.local_path.is_empty() {
+                    self.bot_pictures
+                        .insert(picture.url.clone(), picture.local_path.clone());
+                }
+                self.pump_image_download_queue();
+                cx.notify();
             }
             (
                 PendingRequest::MessageImage {

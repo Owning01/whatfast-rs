@@ -5,9 +5,10 @@
 //! lands with the contacts wave; today the store row is the whole truth.
 
 use whatfast_protocol::{
-    AttachmentContent, Chat as WireChat, ChatKind, ContactContent, ContactsContent, ImageContent,
-    InteractiveContent, InteractiveOption, LocationContent, Message as WireMessage, PollContent,
-    PollOption, PollVoter, Reaction as WireReaction, TextContent, UnsupportedContent,
+    AttachmentContent, BotContent, BotPicture, Chat as WireChat, ChatKind, ContactContent,
+    ContactsContent, ImageContent, InteractiveContent, InteractiveOption, LocationContent,
+    Message as WireMessage, PollContent, PollOption, PollVoter, Reaction as WireReaction,
+    TextContent, UnsupportedContent,
 };
 
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -147,6 +148,35 @@ fn wire_content(
             text: normalize_newlines(&message.text),
             link_preview: wire_link_preview(message),
         }),
+        // La mencion de un estado no trae texto propio: la fila guarda el
+        // texto del estado citado, que es lo que muestra la burbuja debajo de
+        // la cita, como WhatsApp.
+        "status_mention" | "group_status_mention" => C::Text(TextContent {
+            text: normalize_newlines(&message.text),
+            link_preview: None,
+        }),
+        // La respuesta de un bot de IA: la tarjeta con su texto y sus fotos.
+        // El texto y las direcciones salen del payload, que es el unico
+        // lugar donde viajan.
+        "rich_response" => match bot_parts(message) {
+            Some(parts) => C::Bot(BotContent {
+                text: normalize_newlines(&parts.text),
+                pictures: parts
+                    .pictures
+                    .into_iter()
+                    .map(|picture| BotPicture {
+                        url: picture.url,
+                        width: picture.width,
+                        height: picture.height,
+                        mime_type: picture.mime_type,
+                    })
+                    .collect(),
+            }),
+            None => C::Text(TextContent {
+                text: normalize_newlines(&message.text),
+                link_preview: None,
+            }),
+        },
         "image" | "sticker" => {
             // A sound sticker carries the short clip of its audio in the
             // media columns, next to the WebP of the image columns.
@@ -485,4 +515,11 @@ pub fn wire_reaction(reaction: &ReactionRow) -> WireReaction {
         sender_phone_number: String::new(),
         sender_avatar_path: String::new(),
     }
+}
+
+/// El texto y las fotos de la respuesta de un bot, leidos del payload.
+fn bot_parts(message: &MessageRow) -> Option<crate::bot::Parts> {
+    let decoded = whatsapp_rust::waproto::codec::message_decode(&message.payload).ok()?;
+    let parts = crate::bot::parts(crate::bot::rich_response(&decoded)?);
+    (!parts.text.is_empty() || !parts.pictures.is_empty()).then_some(parts)
 }

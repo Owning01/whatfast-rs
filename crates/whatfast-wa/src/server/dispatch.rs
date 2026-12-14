@@ -1490,6 +1490,35 @@ impl Server {
                     exit_after: false,
                 })
             }
+            Some(rpc_request::Request::GetBotPicture(request)) => {
+                if request.message_id.is_empty() || request.url.is_empty() {
+                    return Err(Failure::fatal(
+                        "invalid_argument",
+                        "message_id and url are required",
+                    ));
+                }
+                let path = crate::media::fetch_bot_picture(
+                    &self.store,
+                    &self.media_dir,
+                    &request.message_id,
+                    &request.url,
+                )
+                .await
+                .map_err(|(code, message, retryable)| Failure {
+                    code,
+                    message,
+                    retryable,
+                })?;
+                Ok(Handled {
+                    result: rpc_response::Result::GetBotPicture(
+                        whatfast_protocol::GetBotPictureResponse {
+                            url: request.url,
+                            local_path: path,
+                        },
+                    ),
+                    exit_after: false,
+                })
+            }
             Some(rpc_request::Request::GetMessageSound(request)) => {
                 if request.chat_id.is_empty() || request.message_id.is_empty() {
                     return Err(Failure::fatal(

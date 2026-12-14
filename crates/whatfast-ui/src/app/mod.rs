@@ -1315,6 +1315,15 @@ pub(crate) struct Whatfast {
     pub(crate) image_download_attempted: HashSet<(String, String)>,
     pub(crate) image_download_queue: VecDeque<(String, String)>,
     pub(crate) image_failures: HashMap<(String, String), String>,
+    /// Las fotos de las respuestas de los bots ya bajadas, por direccion.
+    pub(crate) bot_pictures: HashMap<String, String>,
+    /// Las direcciones de las fotos de los bots que ya se pidieron.
+    pub(crate) bot_picture_requested: HashSet<String>,
+    /// Las direcciones de las fotos de los bots que el servidor ya no
+    /// entrega: el enlace firmado vencio y reabrirlas no sirve.
+    pub(crate) bot_picture_failures: HashSet<String>,
+    /// Las fotos de los bots que esperan su turno de descarga.
+    pub(crate) bot_picture_queue: VecDeque<(String, String)>,
     pub(crate) sticker_preparing: bool,
     pub(crate) reaction_repair_attempted: HashSet<String>,
     pub(crate) latest_reaction_intents: HashMap<(String, String), String>,
@@ -1746,6 +1755,13 @@ fn notification_body(message: &Message, show_preview: bool) -> String {
                         "{count} contacts",
                         &[("count", &contacts.contacts.len().to_string())],
                     )
+                }
+            }
+            Content::Bot(bot) => {
+                if bot.text.trim().is_empty() {
+                    i18n::t("Bot answer").to_string()
+                } else {
+                    bot.text.clone()
                 }
             }
             Content::Location(location) => {
