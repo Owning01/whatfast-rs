@@ -71,6 +71,11 @@ impl Whatfast {
             String::new()
         } else if let Some(log) = call_log.as_ref() {
             log.label()
+        } else if card_content.is_some() {
+            // La tarjeta de la ubicacion o del contacto ya dice el nombre: el
+            // texto del mensaje es ese mismo nombre y repetirlo lo dibujaba
+            // dos veces, debajo de la tarjeta.
+            String::new()
         } else {
             // port: el texto de la burbuja no repite el nombre del archivo ni
             // el del lugar: las tarjetas ya los dicen.

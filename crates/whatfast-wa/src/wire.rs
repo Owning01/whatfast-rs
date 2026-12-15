@@ -285,16 +285,29 @@ fn wire_content(
                 downloadable: !message.revoked,
             })
         }
-        "contacts" => C::Contacts(ContactsContent {
-            contacts: serde_json::from_str::<Vec<StoredContact>>(&message.contacts_json)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|contact| ContactContent {
-                    display_name: contact.display_name,
-                    vcard: contact.vcard,
+        // Un contacto suelto se guarda con el tipo `contact` y una lista con
+        // el tipo `contacts`: los dos son la misma tarjeta.
+        "contact" | "contacts" => {
+            let contacts: Vec<ContactContent> =
+                serde_json::from_str::<Vec<StoredContact>>(&message.contacts_json)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|contact| ContactContent {
+                        display_name: contact.display_name,
+                        vcard: contact.vcard,
+                    })
+                    .collect();
+            if contacts.is_empty() {
+                // Sin la lista no hay tarjeta que dibujar: queda el nombre,
+                // que es lo unico que la fila guarda como texto.
+                C::Text(TextContent {
+                    text: normalize_newlines(&message.text),
+                    link_preview: None,
                 })
-                .collect(),
-        }),
+            } else {
+                C::Contacts(ContactsContent { contacts })
+            }
+        }
         "location" => C::Location(LocationContent {
             latitude: message.location_lat,
             longitude: message.location_lng,

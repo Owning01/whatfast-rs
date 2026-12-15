@@ -30,6 +30,14 @@ impl Whatfast {
                         String::new()
                     } else if let Some(label) = crate::calllog::bubble_label(message) {
                         label
+                    } else if message
+                        .content
+                        .as_ref()
+                        .is_some_and(ubicaciones::is_card_content)
+                    {
+                        // La tarjeta ya dice el nombre; la vista tampoco lo
+                        // repite debajo.
+                        String::new()
                     } else {
                         attachments::bubble_text(message).to_string()
                     };
