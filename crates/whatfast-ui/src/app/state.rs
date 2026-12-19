@@ -58,6 +58,8 @@ impl Whatfast {
                 // setter for this and the setting changes at runtime.
                 .submit_on_enter(false)
         });
+        let zap_caption_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(i18n::t("Add a caption (optional)")));
         let images = crate::image_cache::BoundedImageCache::new(cx);
         images.update(cx, |cache, _| cache.set_battery_saver(battery_saver));
         let emoji_search =
@@ -367,6 +369,11 @@ impl Whatfast {
             emoji_target: None,
             reaction_details: None,
             image_viewer: None,
+            zap_viewer: None,
+            zap_composer: None,
+            zap_caption_input,
+            zap_flash_serial: 0,
+            zap_viewer_generation: 0,
             avatar_viewer: None,
             avatar_press: None,
             image_context_menu: None,
@@ -918,6 +925,12 @@ impl Whatfast {
                     }
                     if let Some((path, kind)) = tray_file {
                         self.return_failed_file(&path, kind);
+                    }
+                }
+                PendingRequest::SendZap { .. } => {
+                    if let Some(state) = self.zap_composer.as_mut() {
+                        state.pending = false;
+                        state.error = Some(i18n::t("Sending timed out. Try again.").into());
                     }
                 }
                 PendingRequest::SendReaction {

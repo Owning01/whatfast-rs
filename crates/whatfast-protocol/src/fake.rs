@@ -1581,6 +1581,12 @@ pub fn fake_loop(
                         from_me: true,
                         timestamp_ms: 1_900_000_000_000,
                         status: MessageStatus::Sent as i32,
+                        is_zap: request.is_zap,
+                        expires_at_ms: if request.is_zap {
+                            1_900_000_000_000 + 86_400_000
+                        } else {
+                            0
+                        },
                         content: Some(proto_message::Content::Image(ImageContent {
                             caption: request.caption,
                             mime_type: String::new(),
@@ -2061,6 +2067,9 @@ pub fn fake_send_attachment(request: crate::SendAttachmentRequest) -> rpc_respon
     if kind == AttachmentKind::Audio && !request.caption.is_empty() {
         return fake_invalid_argument("audio messages do not support captions");
     }
+    if request.is_zap && kind != AttachmentKind::Video {
+        return fake_invalid_argument("Zap attachments must be video attachments");
+    }
     let (kind_name, default_mime) = match kind {
         AttachmentKind::Document => ("document", "application/octet-stream"),
         AttachmentKind::Video => ("video", "video/mp4"),
@@ -2094,6 +2103,12 @@ pub fn fake_send_attachment(request: crate::SendAttachmentRequest) -> rpc_respon
             from_me: true,
             timestamp_ms: 1_900_000_000_000,
             status: MessageStatus::Sent as i32,
+            is_zap: request.is_zap,
+            expires_at_ms: if request.is_zap {
+                1_900_000_000_000 + 86_400_000
+            } else {
+                0
+            },
             content: Some(proto_message::Content::Attachment(AttachmentContent {
                 kind: kind_name.into(),
                 caption: request.caption,
@@ -3585,11 +3600,24 @@ fn before_index(total: usize, before_id: &str, before_ts: i64) -> usize {
 /// people of the roster: in a group the members take turns, in a direct
 /// conversation the person of the chat signs the half that is not yours.
 pub fn fake_message(chat_id: &str, id: usize, profile_dir: &Path) -> Message {
-    let sender = chat_sender(chat_id, id);
-    let from_me = id.is_multiple_of(2);
+    // La conversacion demo (chat-0) siembra los Zaps: uno individual activo
+    // (995), una pila de tres seguidos del mismo remitente (996-998) y uno
+    // vencido hace mas de 24 h (950).
+    let zap_demo = chat_id == "chat-0" && matches!(id, 950 | 995 | 996 | 997 | 998);
+    let sender = chat_sender(chat_id, if zap_demo && id >= 996 { 996 } else { id });
+    let from_me = if zap_demo {
+        false
+    } else {
+        id.is_multiple_of(2)
+    };
+    let timestamp_ms = if chat_id == "chat-0" && id == 950 {
+        fake_now_ms() - 25 * 3_600_000
+    } else {
+        fake_timestamp_ms(id)
+    };
     // La mencion de un estado: el aviso no cita un mensaje del hilo sino el
     // estado, y su cuerpo es el texto de ese estado.
-    let status_mention = id % 31 == 7 && !id.is_multiple_of(23);
+    let status_mention = !zap_demo && id % 31 == 7 && !id.is_multiple_of(23);
     Message {
         id: format!("message-{id}"),
         chat_id: chat_id.into(),
@@ -3601,9 +3629,39 @@ pub fn fake_message(chat_id: &str, id: usize, profile_dir: &Path) -> Message {
         sender_name: if from_me { "You".into() } else { sender.name },
         sender_phone_number: if from_me { String::new() } else { sender.phone },
         from_me,
-        timestamp_ms: fake_timestamp_ms(id),
+        timestamp_ms,
         status: MessageStatus::Read as i32,
-        content: Some(if id % 23 == 8 {
+        is_zap: zap_demo,
+        expires_at_ms: if zap_demo {
+            timestamp_ms + 86_400_000
+        } else {
+            0
+        },
+        content: Some(if zap_demo {
+            // Un Zap real en disco, con su foto: el visor y la burbuja
+            // apilada se pueden probar con --fake-backend.
+            let picture = ensure_fake_image(profile_dir, id);
+            let path = picture.to_string_lossy().into_owned();
+            proto_message::Content::Image(ImageContent {
+                caption: if id == 950 {
+                    "Ayer en el patio".into()
+                } else if id >= 996 {
+                    String::new()
+                } else {
+                    photo_caption(id).into()
+                },
+                mime_type: "image/png".into(),
+                local_path: path.clone(),
+                thumbnail_path: path,
+                width: 320,
+                height: 240,
+                file_size: std::fs::metadata(&picture)
+                    .map(|meta| meta.len())
+                    .unwrap_or(0),
+                downloadable: true,
+                ..Default::default()
+            })
+        } else if id % 23 == 8 {
             // La tarjeta de un contacto compartido, con la vCard que manda
             // WhatsApp: el nombre en `FN` y el numero en `TEL` con su `waid`.
             proto_message::Content::Contacts(ContactsContent {

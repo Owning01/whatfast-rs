@@ -32,6 +32,8 @@ impl Store {
         for ddl in [
             "ALTER TABLE polls ADD COLUMN creator_jid TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE polls ADD COLUMN message_secret BLOB NOT NULL DEFAULT x''",
+            "ALTER TABLE messages ADD COLUMN is_zap INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 0",
         ] {
             if let Err(error) = conn.execute_batch(ddl)
                 && !error.to_string().contains("duplicate column name")

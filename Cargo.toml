@@ -30,6 +30,12 @@ repository = "https://github.com/Owning01/whatfast-rs"
 [patch."https://github.com/zed-industries/zed"]
 gpui_windows = { path = "vendor/gpui_windows" }
 
+# WhatsApp Zaps (fotos y videos efimeros de 24 h): los campos 135 y 140 del
+# Message no estan en el descriptor de upstream todavia. El vendor los inyecta
+# en build.rs con LOCAL_FIELDS, sin necesitar protoc.
+[patch."https://github.com/crmne/whatsapp-rust"]
+waproto = { path = "vendor/waproto" }
+
 [workspace.dependencies]
 anyhow = "1.0"
 async-channel = "2.5"

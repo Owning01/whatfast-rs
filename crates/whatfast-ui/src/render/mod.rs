@@ -62,8 +62,9 @@ pub(crate) use crate::app::{
     PANEL, PageDownMessages, PageUpMessages, PanelTab, ParticipantMenu, PinDialogMode,
     ScrollSurface, ScrollToBottomAction, ScrollToTopAction, SearchResultRow, SelectNextChat,
     SelectPreviousChat, ToggleAgents, ToggleArchived, ToggleChannels, ToggleShortcutsHelp,
-    ToggleStates, UI_SCALE_STEP, UpdatePhase, Whatfast, ZoomInAction, ZoomOutAction,
-    ZoomResetAction,
+    ToggleStates, UI_SCALE_STEP, UpdatePhase, Whatfast, ZAP_PHOTO_MS, ZapMediaKind, ZoomInAction,
+    ZoomOutAction, ZoomResetAction, zap_active_at, zap_expired_at, zap_expires_at_ms, zap_now_ms,
+    zap_remaining_label, zap_viewer_expiry_label,
 };
 pub(crate) use crate::emoji_recent;
 pub(crate) use crate::helpers::{
@@ -93,6 +94,9 @@ mod overlays;
 mod settings;
 mod sidebar;
 mod viewers;
+mod zaps;
+
+pub(crate) use zaps::{zap_is_active_visual, zap_pile_height};
 
 /// Ancho maximo de la burbuja de un album, antes de la escala.
 const ALBUM_MAX_WIDTH: f32 = 336.;
@@ -114,7 +118,13 @@ const ALBUM_FOUR_CELL: f32 = 156.;
 #[derive(Clone, Debug)]
 pub(crate) enum ChatDisplayRow {
     Single(usize),
-    PhotoAlbum { indices: Vec<usize> },
+    PhotoAlbum {
+        indices: Vec<usize>,
+    },
+    /// Dos o mas Zaps activos seguidos del mismo remitente, apilados.
+    ZapPile {
+        indices: Vec<usize>,
+    },
 }
 
 impl ChatDisplayRow {
@@ -122,7 +132,7 @@ impl ChatDisplayRow {
     pub(crate) fn first_message_index(&self) -> usize {
         match self {
             Self::Single(index) => *index,
-            Self::PhotoAlbum { indices } => indices[0],
+            Self::PhotoAlbum { indices } | Self::ZapPile { indices } => indices[0],
         }
     }
 
@@ -132,19 +142,21 @@ impl ChatDisplayRow {
             Self::Single(index) => messages
                 .get(*index)
                 .is_some_and(|message| message.id == message_id),
-            Self::PhotoAlbum { indices } => indices.iter().any(|&index| {
-                messages
-                    .get(index)
-                    .is_some_and(|message| message.id == message_id)
-            }),
+            Self::PhotoAlbum { indices } | Self::ZapPile { indices } => {
+                indices.iter().any(|&index| {
+                    messages
+                        .get(index)
+                        .is_some_and(|message| message.id == message_id)
+                })
+            }
         }
     }
 
-    /// El numero de fotos de la fila: uno en una burbuja suelta.
+    /// El numero de mensajes de la fila: uno en una burbuja suelta.
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Single(_) => 1,
-            Self::PhotoAlbum { indices } => indices.len(),
+            Self::PhotoAlbum { indices } | Self::ZapPile { indices } => indices.len(),
         }
     }
 }
@@ -157,6 +169,7 @@ fn album_caption(message: &proto::Message) -> &str {
 /// Si el mensaje puede entrar en un album de fotos.
 fn is_album_photo(message: &proto::Message) -> bool {
     !message.revoked
+        && !message.is_zap
         && !is_view_once_message(message)
         && matches!(
             &message.content,
@@ -341,7 +354,38 @@ fn reply_thumbnail(
 pub(crate) fn photo_albums(messages: &[proto::Message]) -> Vec<ChatDisplayRow> {
     let mut rows = Vec::with_capacity(messages.len());
     let mut index = 0;
+    let now = zap_now_ms();
     while index < messages.len() {
+        // Los Zaps activos del mismo remitente se apilan en una sola burbuja:
+        // el visor los recorre como una historia. Los vencidos se quedan
+        // sueltos para que digan "Zap vencido" en su propia burbuja.
+        if zap_is_active_visual(&messages[index], now) {
+            let first = &messages[index];
+            let from_me = first.from_me;
+            let sender_id = first.sender_id.clone();
+            let mut run = vec![index];
+            let mut cursor = index + 1;
+            while cursor < messages.len() {
+                let candidate = &messages[cursor];
+                if !zap_is_active_visual(candidate, now)
+                    || candidate.from_me != from_me
+                    || (!from_me && candidate.sender_id != sender_id)
+                    || starts_a_day(messages, cursor)
+                {
+                    break;
+                }
+                run.push(cursor);
+                cursor += 1;
+            }
+            let run_len = run.len();
+            if run_len >= 2 {
+                rows.push(ChatDisplayRow::ZapPile { indices: run });
+            } else {
+                rows.push(ChatDisplayRow::Single(index));
+            }
+            index += run_len;
+            continue;
+        }
         if !is_album_photo(&messages[index]) {
             // The container of an album is not a bubble: its photos are the
             // message. Hiding it also keeps its row under the photos instead
@@ -407,7 +451,7 @@ pub(crate) fn album_ids_for_message(messages: &[proto::Message], message_id: &st
                 .get(*index)
                 .map(|message| vec![message.id.clone()])
                 .unwrap_or_default(),
-            ChatDisplayRow::PhotoAlbum { indices } => indices
+            ChatDisplayRow::PhotoAlbum { indices } | ChatDisplayRow::ZapPile { indices } => indices
                 .iter()
                 .filter_map(|&index| messages.get(index).map(|message| message.id.clone()))
                 .collect(),
@@ -510,6 +554,10 @@ pub(crate) fn viewer_item(
     store: &whatfast_model::model::Store,
     message: &proto::Message,
 ) -> Option<crate::app::ViewerItem> {
+    // Los Zaps tienen su propio visor: el carrusel de fotos no los mezcla.
+    if message.is_zap {
+        return None;
+    }
     let Some(proto::message::Content::Image(image)) = message.content.as_ref() else {
         return None;
     };
@@ -890,6 +938,41 @@ impl Render for Whatfast {
                                 cx.notify();
                                 return;
                             }
+                        }
+                        _ => {}
+                    }
+                }
+                // El modal del Zap se cierra con escape.
+                if this.zap_composer.is_some() && event.keystroke.key == "escape" {
+                    this.close_zap_composer(cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                // El visor de Zaps: escape lo cierra, las flechas recorren la
+                // pila y el espacio pausa o reanuda, como una historia.
+                if this.zap_viewer.is_some() {
+                    match event.keystroke.key.as_str() {
+                        "escape" => {
+                            this.close_zap_viewer(cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        "arrowleft" | "left" => {
+                            this.step_zap_viewer(false, window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "arrowright" | "right" => {
+                            this.step_zap_viewer(true, window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "space" if !event.keystroke.modifiers.modified() => {
+                            this.toggle_zap_viewer_pause(cx);
+                            cx.stop_propagation();
+                            return;
                         }
                         _ => {}
                     }
@@ -1345,6 +1428,9 @@ impl Render for Whatfast {
             .when(self.image_viewer.is_some(), |root| {
                 root.child(self.render_image_viewer(window, cx))
             })
+            .when(self.zap_viewer.is_some(), |root| {
+                root.child(self.render_zap_viewer(window, cx))
+            })
             .when(self.image_context_menu.is_some(), |root| {
                 root.child(self.render_image_menu(window, cx))
             })
@@ -1495,6 +1581,9 @@ impl Render for Whatfast {
                                 .child(composer),
                         ),
                 )
+            })
+            .when(self.zap_composer.is_some(), |root| {
+                root.child(self.render_zap_composer(window, cx))
             })
             // El aviso de la llamada va arriba de todo lo que dibuja la
             // ventana: una llamada entra sola y tiene que verse aunque el

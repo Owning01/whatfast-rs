@@ -109,6 +109,14 @@ impl Whatfast {
                 cx.notify();
                 return;
             }
+            if matches!(&pending, PendingRequest::SendZap { .. }) {
+                if let Some(state) = self.zap_composer.as_mut() {
+                    state.pending = false;
+                    state.error = Some(i18n::t("The Zap could not be sent. Try again.").into());
+                }
+                cx.notify();
+                return;
+            }
             match &pending {
                 PendingRequest::SendText {
                     chat_id,
@@ -885,6 +893,11 @@ impl Whatfast {
                     self.play_sent_sound();
                 }
             }
+            (PendingRequest::SendZap { .. }, rpc_response::Result::SendImage(sent)) => {
+                if let Some(message) = sent.message {
+                    self.finish_zap_sent(message, window, cx);
+                }
+            }
             (PendingRequest::SetTyping, rpc_response::Result::SetTyping(_)) => {}
             (PendingRequest::ChatInfo { chat_id }, rpc_response::Result::GetChatInfo(info)) => {
                 if let Some(chat) = info.chat.clone() {
@@ -1149,6 +1162,11 @@ impl Whatfast {
                         self.scroll_to_bottom_generation = Some(self.message_generation);
                     }
                     self.play_sent_sound();
+                }
+            }
+            (PendingRequest::SendZap { .. }, rpc_response::Result::SendAttachment(sent)) => {
+                if let Some(message) = sent.message {
+                    self.finish_zap_sent(message, window, cx);
                 }
             }
             (

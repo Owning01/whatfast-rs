@@ -143,6 +143,10 @@ pub struct MessageRow {
     pub revoked: bool,
     pub forwarding_score: i64,
     pub unread: bool,
+    /// Un Zap de WhatsApp: una foto o un video corto efimero de 24 horas.
+    pub is_zap: bool,
+    /// Instante en milisegundos en que vence el Zap; cero si no es un Zap.
+    pub expires_at_ms: i64,
     /// The reactions the read helpers join in; empty on a fresh write.
     pub reactions: Vec<ReactionRow>,
     /// The wire proto this row came from (or went out as), kept so forwards
@@ -313,6 +317,8 @@ CREATE TABLE IF NOT EXISTS messages(
   revoked INTEGER NOT NULL DEFAULT 0,
   forwarding_score INTEGER NOT NULL DEFAULT 0,
   unread INTEGER NOT NULL DEFAULT 0,
+  is_zap INTEGER NOT NULL DEFAULT 0,
+  expires_at_ms INTEGER NOT NULL DEFAULT 0,
   image_mime TEXT NOT NULL DEFAULT '',
   image_caption TEXT NOT NULL DEFAULT '',
   image_thumbnail BLOB NOT NULL DEFAULT X'',
@@ -792,6 +798,8 @@ fn message_from_row(row: &Row) -> rusqlite::Result<MessageRow> {
         revoked: row.get::<_, i64>("revoked")? != 0,
         forwarding_score: row.get("forwarding_score")?,
         unread: row.get::<_, i64>("unread")? != 0,
+        is_zap: row.get::<_, i64>("is_zap")? != 0,
+        expires_at_ms: row.get("expires_at_ms")?,
         reactions: Vec::new(),
         payload: row.get("payload").unwrap_or_default(),
         image_mime: row.get("image_mime")?,
@@ -902,7 +910,7 @@ fn update_message_row(conn: &Connection, message: &MessageRow) -> rusqlite::Resu
            location_address=?46, location_url=?47, location_live=?48,
            link_preview_url=?49, link_preview_title=?50, link_preview_description=?51,
            link_preview_thumbnail=?52, link_preview_width=?53, link_preview_height=?54,
-           payload=?55
+           payload=?55, is_zap=?56, expires_at_ms=?57
          WHERE chat_jid=?1 AND id=?2",
         params![
             message.chat_jid,
@@ -959,7 +967,9 @@ fn update_message_row(conn: &Connection, message: &MessageRow) -> rusqlite::Resu
             message.link_preview_thumbnail,
             message.link_preview_width,
             message.link_preview_height,
-            message.payload
+            message.payload,
+            message.is_zap as i64,
+            message.expires_at_ms
         ],
     )?;
     Ok(())
@@ -1220,6 +1230,8 @@ fn merge_message(old: &MessageRow, new: &MessageRow, timestamp: i64) -> MessageR
         revoked: old.revoked || new.revoked,
         forwarding_score: old.forwarding_score.max(new.forwarding_score),
         unread: old.unread,
+        is_zap: old.is_zap || new.is_zap,
+        expires_at_ms: fill_number(new.expires_at_ms, old.expires_at_ms),
         reactions: Vec::new(),
         payload: fill_blob(&new.payload, &old.payload),
         image_mime: fill_text(&new.image_mime, &old.image_mime),

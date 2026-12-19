@@ -906,7 +906,8 @@ impl Whatfast {
                                     {
                                         match row {
                                             ChatDisplayRow::Single(index) => indices.push(*index),
-                                            ChatDisplayRow::PhotoAlbum { indices: album } => {
+                                            ChatDisplayRow::PhotoAlbum { indices: album }
+                                            | ChatDisplayRow::ZapPile { indices: album } => {
                                                 indices.extend_from_slice(album)
                                             }
                                         }
@@ -1007,6 +1008,9 @@ impl Whatfast {
                                             }
                                             Some(ChatDisplayRow::PhotoAlbum { indices }) => {
                                                 this.render_photo_album(indices, bubble_width, cx)
+                                            }
+                                            Some(ChatDisplayRow::ZapPile { indices }) => {
+                                                this.render_zap_pile(indices, bubble_width, cx)
                                             }
                                             None => div(),
                                         })
@@ -1249,6 +1253,21 @@ impl Whatfast {
                                             .bg(pill_background)
                                             .shadow_lg()
                                             .child(self.attachment_bar.clone())
+                                            // Acceso discreto al compositor de Zaps,
+                                            // pegado al clip y al emoji.
+                                            .child(
+                                                Button::new("composer-zap")
+                                                    .ghost()
+                                                    .icon(WhatfastIcon::Zap)
+                                                    .tooltip(i18n::t("Send a Zap"))
+                                                    .disabled(!connected)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.open_zap_composer(window, cx);
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
                                             .child(
                                                 Button::new("emoji-picker")
                                                     .ghost()

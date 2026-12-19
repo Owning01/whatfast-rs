@@ -40,6 +40,9 @@ const MAX_OUTGOING_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 8192;
 const MAX_IMAGE_PIXELS: u64 = 16_000_000;
 
+/// El video de un Zap dura hasta 12 segundos.
+const ZAP_MAX_VIDEO_SECONDS: u32 = 12;
+
 /// Reads the file of an outgoing message, off the async thread.
 ///
 /// The upload of the library takes the whole file as one buffer, so the read
@@ -98,6 +101,7 @@ pub async fn send_image(
     caption: &str,
     reply_to_message_id: &str,
     reply_to_chat_id: &str,
+    is_zap: bool,
 ) -> Result<MessageRow, (String, String, bool)> {
     let size = upload_size(image_path).await?;
     if size == 0 || size > MAX_OUTGOING_IMAGE_BYTES as u64 {
@@ -111,7 +115,11 @@ pub async fn send_image(
         ));
     }
     let bytes = read_upload(image_path, "image").await?;
-    let fingerprint = format!("image\u{0}{caption}\u{0}{}", hash_hex(&bytes));
+    let fingerprint = format!(
+        "image\u{0}{caption}\u{0}{}\u{0}{}",
+        u8::from(is_zap),
+        hash_hex(&bytes)
+    );
     if let Some(row) =
         crate::send::stored_outgoing(store, client_message_id, chat_id, &fingerprint)?
     {
@@ -142,7 +150,11 @@ pub async fn send_image(
         image.context_info = whatsapp_rust::waproto::buffa::MessageField::some(context);
     }
     let mut message = wa::Message::default();
-    message.image_message = whatsapp_rust::waproto::buffa::MessageField::some(image);
+    if is_zap {
+        message.instant_image_message = whatsapp_rust::waproto::buffa::MessageField::some(image);
+    } else {
+        message.image_message = whatsapp_rust::waproto::buffa::MessageField::some(image);
+    }
     deliver_media(
         session,
         store,
@@ -165,6 +177,7 @@ pub async fn send_image(
             duration: 0,
             voice: false,
             animated: false,
+            is_zap,
         },
         reply_to_message_id,
         reply_to_chat_id,
@@ -190,6 +203,8 @@ pub struct MediaKind {
     pub duration: u32,
     pub voice: bool,
     pub animated: bool,
+    /// True when the attachment is a WhatsApp Zap (24 h ephemeral).
+    pub is_zap: bool,
 }
 
 /// The text the local row of an outgoing attachment keeps when the file has
@@ -234,16 +249,28 @@ async fn deliver_media(
     } else {
         reply_to_chat_id.to_owned()
     };
+    let now = db::now_ms();
+    let text = if media.is_zap && media.caption.is_empty() {
+        "Zap".to_owned()
+    } else {
+        attachment_fallback(media.kind, &media.caption, &media.file_name, media.voice)
+    };
     let row = MessageRow {
         chat_jid: chat_id.to_owned(),
         transport_jid: chat_id.to_owned(),
         sender_jid: crate::send::own_sender_jid(session),
-        text: attachment_fallback(media.kind, &media.caption, &media.file_name, media.voice),
-        timestamp: db::now_ms(),
+        text,
+        timestamp: now,
         from_me: true,
         kind: media.kind.to_owned(),
         reply_to_id: reply_to_message_id.to_owned(),
         reply_to_chat_id: reply_chat_id,
+        is_zap: media.is_zap,
+        expires_at_ms: if media.is_zap {
+            now + crate::ingest::ZAP_TTL_MS
+        } else {
+            0
+        },
         image_mime: media.mime.clone(),
         image_caption: media.caption.clone(),
         image_local_path: media.local_path.clone(),
@@ -1044,6 +1071,7 @@ pub async fn send_attachment(
     reply_to_message_id: &str,
     reply_to_chat_id: &str,
     voice_note: bool,
+    is_zap: bool,
 ) -> Result<MessageRow, (String, String, bool)> {
     if caption.len() > 4096 {
         return Err((
@@ -1063,6 +1091,13 @@ pub async fn send_attachment(
         return Err((
             "invalid_argument".into(),
             "voice notes must be audio attachments".into(),
+            false,
+        ));
+    }
+    if is_zap && kind != whatfast_protocol::AttachmentKind::Video {
+        return Err((
+            "invalid_argument".into(),
+            "Zap attachments must be video attachments".into(),
             false,
         ));
     }
@@ -1149,8 +1184,16 @@ pub async fn send_attachment(
     } else {
         OutgoingMediaMetadata::default()
     };
+    if is_zap && metadata.duration_seconds > ZAP_MAX_VIDEO_SECONDS {
+        return Err((
+            "invalid_argument".into(),
+            format!("Zap videos must be {ZAP_MAX_VIDEO_SECONDS} seconds or shorter"),
+            false,
+        ));
+    }
     let fingerprint = format!(
-        "{wire_kind}\u{0}{caption}\u{0}{file_name}\u{0}{}",
+        "{wire_kind}\u{0}{caption}\u{0}{file_name}\u{0}{}\u{0}{}",
+        u8::from(is_zap),
         hash_hex(&bytes)
     );
     if let Some(row) =
@@ -1191,7 +1234,12 @@ pub async fn send_attachment(
             if let Some(context) = context.clone() {
                 video.context_info = whatsapp_rust::waproto::buffa::MessageField::some(context);
             }
-            message.video_message = whatsapp_rust::waproto::buffa::MessageField::some(video);
+            if is_zap {
+                message.instant_video_message =
+                    whatsapp_rust::waproto::buffa::MessageField::some(video);
+            } else {
+                message.video_message = whatsapp_rust::waproto::buffa::MessageField::some(video);
+            }
         }
         "audio" => {
             let mut audio = wa::message::AudioMessage::default();
@@ -1251,6 +1299,7 @@ pub async fn send_attachment(
             duration: metadata.duration_seconds,
             voice: voice_note && wire_kind == "audio",
             animated: metadata.animated,
+            is_zap,
         },
         reply_to_message_id,
         reply_to_chat_id,
@@ -1378,6 +1427,7 @@ pub(crate) async fn send_sticker(
             duration: 0,
             voice: false,
             animated,
+            is_zap: false,
         },
         reply_to_message_id,
         reply_to_chat_id,

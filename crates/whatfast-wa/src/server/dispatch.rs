@@ -1098,6 +1098,7 @@ impl Server {
                     &request.caption,
                     &request.reply_to_message_id,
                     &request.reply_to_chat_id,
+                    request.is_zap,
                 )
                 .await
                 .map_err(|(code, message, retryable)| Failure {
@@ -1648,6 +1649,7 @@ impl Server {
                     &request.reply_to_message_id,
                     &request.reply_to_chat_id,
                     request.voice_note,
+                    request.is_zap,
                 )
                 .await
                 .map_err(|(code, message, retryable)| Failure {

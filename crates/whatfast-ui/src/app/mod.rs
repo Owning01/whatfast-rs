@@ -106,6 +106,12 @@ mod navigation;
 mod rpc_events;
 mod settings;
 mod state;
+mod zaps;
+
+pub(crate) use zaps::{
+    ZAP_PHOTO_MS, ZapComposerState, ZapMediaKind, ZapViewerState, zap_active_at, zap_expired_at,
+    zap_expires_at_ms, zap_now_ms, zap_remaining_label, zap_viewer_expiry_label,
+};
 
 // The actions the application answers to.
 //
@@ -1175,6 +1181,16 @@ pub(crate) struct Whatfast {
     /// La posicion de la lista de publicaciones del canal abierto.
     pub(crate) newsletter_posts_scroll: ScrollHandle,
     pub(crate) image_viewer: Option<ImageViewer>,
+    /// El visor a pantalla completa de los Zaps.
+    pub(crate) zap_viewer: Option<ZapViewerState>,
+    /// El compositor de un Zap que se esta por enviar.
+    pub(crate) zap_composer: Option<ZapComposerState>,
+    /// El pie de foto opcional del modal de Zap.
+    pub(crate) zap_caption_input: Entity<InputState>,
+    /// Cuenta los Zaps enviados para el destello del boton.
+    pub(crate) zap_flash_serial: u64,
+    /// Generacion unica del visor de Zaps: los relojes viejos se apagan solos.
+    pub(crate) zap_viewer_generation: u64,
     /// La foto de perfil ampliada, cuando el usuario la mantuvo apretada.
     pub(crate) avatar_viewer: Option<AvatarViewer>,
     /// La foto que se esta apretando y desde cuando: el toque abre el estado

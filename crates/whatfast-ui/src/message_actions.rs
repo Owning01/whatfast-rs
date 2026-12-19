@@ -1825,6 +1825,8 @@ pub(crate) enum AttachmentAction {
     MakeSticker,
     /// El usuario pidio compartir un contacto.
     Contact,
+    /// El usuario pidio enviar un Zap (foto o video efimero de 24 h).
+    Zap,
 }
 
 /// The handler the button of the clip reports to.
@@ -2130,6 +2132,7 @@ impl AttachmentBar {
                     WhatfastIcon::Image,
                     AttachmentAction::Photo,
                 ),
+                ("Zap", WhatfastIcon::Zap, AttachmentAction::Zap),
                 ("Poll", WhatfastIcon::Poll, AttachmentAction::Poll),
                 ("Sticker", WhatfastIcon::Sticker, AttachmentAction::Sticker),
                 (

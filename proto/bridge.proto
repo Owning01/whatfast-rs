@@ -770,6 +770,8 @@ message SendImageRequest {
   string caption = 4;
   string reply_to_message_id = 5;
   string reply_to_chat_id = 6;
+  // True sends the photo as a WhatsApp Zap (24 h ephemeral).
+  bool is_zap = 7;
 }
 
 message SendImageResponse { Message message = 1; }
@@ -1041,6 +1043,9 @@ message Message {
   // estado (reply_to_message_id en `status@broadcast`) y el cuerpo es el
   // texto de ese estado.
   bool status_mention = 18;
+  // WhatsApp Zap: una foto o un video corto efimero de 24 horas. Se puede
+  // abrir y repetir varias veces hasta expires_at_ms.
+  bool is_zap = 19;
 
   oneof content {
     TextContent text = 20;
@@ -1481,6 +1486,8 @@ message SendAttachmentRequest {
   // Audio only. Voice notes must contain Ogg Opus data.
   bool voice_note = 7;
   string reply_to_chat_id = 8;
+  // True sends a short video as a WhatsApp Zap (24 h ephemeral).
+  bool is_zap = 9;
 }
 
 message SendAttachmentResponse { Message message = 1; }

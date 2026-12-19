@@ -463,6 +463,15 @@ const TRASH_OUTLINE: Glyph = Glyph {
     overlay: &[],
 };
 
+/// El rayo de un Zap de WhatsApp: una silueta filosa, sin curvas, para que
+/// se lea como una chispa electrica y no como un emoji.
+const ZAP: Glyph = Glyph {
+    path: "M13.7 1.2 4.2 13.4h5.9L9.9 22.8 20.1 9.9h-6.3z",
+    main: &["M13.7 1.2 4.2 13.4h5.9L9.9 22.8 20.1 9.9h-6.3z"],
+    cutout: &[],
+    overlay: &[("m13.7 3.6-6.1 7.9h4.1l-1 4.2 5.1-7.6h-4z", 0.38)],
+};
+
 /// The camera of a video call.
 ///
 /// The reference of WhatsApp Desktop draws the video call of a conversation
@@ -558,11 +567,12 @@ pub enum WhatfastIcon {
     Volume,
     VolumeMute,
     Warning,
+    Zap,
 }
 
 impl WhatfastIcon {
     /// Every icon of the set.
-    pub const ALL: [WhatfastIcon; 46] = [
+    pub const ALL: [WhatfastIcon; 47] = [
         WhatfastIcon::Archive,
         WhatfastIcon::Attach,
         WhatfastIcon::Bell,
@@ -609,6 +619,7 @@ impl WhatfastIcon {
         WhatfastIcon::Volume,
         WhatfastIcon::VolumeMute,
         WhatfastIcon::Warning,
+        WhatfastIcon::Zap,
     ];
 
     /// The path of the icon: the shapes of the glyph of the web client.
@@ -706,6 +717,7 @@ impl WhatfastIcon {
             WhatfastIcon::Volume => &VOLUME,
             WhatfastIcon::VolumeMute => &VOLUME_MUTE,
             WhatfastIcon::Warning => &WARNING,
+            WhatfastIcon::Zap => &ZAP,
         }
     }
 }

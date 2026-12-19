@@ -897,6 +897,7 @@ impl Whatfast {
                     caption,
                     reply_to_message_id: reply_to_message_id.clone().unwrap_or_default(),
                     reply_to_chat_id: String::new(),
+                    is_zap: false,
                 }),
                 PendingRequest::SendImage {
                     // port: the same quirk as in `send_text`.
@@ -930,6 +931,7 @@ impl Whatfast {
                         },
                         voice_note: false,
                         reply_to_chat_id: String::new(),
+                        is_zap: false,
                     },
                     // A failed send gives the caption and the file back.
                     if first {
@@ -1380,6 +1382,7 @@ impl Whatfast {
                     reply_to_message_id: reply_to_message_id.clone().unwrap_or_default(),
                     voice_note,
                     reply_to_chat_id: String::new(),
+                    is_zap: false,
                 },
                 // The file did not wait in the tray: there is no text nor
                 // tray entry to give back when the send fails.
@@ -2038,6 +2041,9 @@ impl Whatfast {
             }
             AttachmentAction::Contact => {
                 self.open_share_contact_picker(window, cx);
+            }
+            AttachmentAction::Zap => {
+                self.open_zap_composer(window, cx);
             }
         }
         let _ = window;

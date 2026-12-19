@@ -16,7 +16,19 @@ impl Whatfast {
         let line_height = window.line_height();
         let mut sizes = Vec::with_capacity(self.store.messages.len());
         for index in 0..self.store.messages.len() {
-            let height = if let Some(height) = {
+            let height = if self.store.messages[index].is_zap {
+                let message_id = self.store.messages[index].id.clone();
+                if let Some(height) = self.store.cached_message_height(&message_id, width_bucket) {
+                    height
+                } else {
+                    let height = f32::from(
+                        self.measure_zap_message_height(index, wrap_width, font_size, window),
+                    );
+                    self.store
+                        .cache_message_height(message_id, width_bucket, height);
+                    height
+                }
+            } else if let Some(height) = {
                 let message = &self.store.messages[index];
                 self.store.cached_message_height(&message.id, width_bucket)
             } {
@@ -420,6 +432,9 @@ impl Whatfast {
                         height
                     };
                     px(base) + separator_height + cluster_extra + bottom_slack
+                }
+                ChatDisplayRow::ZapPile { .. } => {
+                    zap_pile_height(self.ui_scale) + separator_height + cluster_extra + bottom_slack
                 }
             };
             display_sizes.push(size(px(1.), height));

@@ -117,6 +117,10 @@ pub(crate) enum PendingRequest {
         /// La foto que viaja en este pedido: si falla, vuelve a la bandeja.
         image_path: String,
     },
+    /// El envio de un Zap: una foto o un video efimero de 24 horas.
+    SendZap {
+        chat_id: String,
+    },
     SendSticker,
     /// La respuesta a un mensaje de un bot de negocios.
     InteractiveReply {
@@ -422,6 +426,7 @@ impl PendingRequest {
             // the sixty of a write, and an answer the client stopped waiting
             // for would be thrown away while the backend was still writing it.
             Self::SendAttachment { .. }
+            | Self::SendZap { .. }
             | Self::MessageAttachment { .. }
             | Self::MessageSound { .. }
             | Self::AgentAsk { .. } => RequestClass::Attachment,
@@ -553,6 +558,8 @@ pub(crate) struct OutgoingAttachment {
     pub(crate) reply_to_chat_id: String,
     /// True for a voice note, which cannot carry a caption.
     pub(crate) voice_note: bool,
+    /// True when the attachment travels as a 24 h ephemeral Zap.
+    pub(crate) is_zap: bool,
 }
 
 impl RpcClient {
@@ -718,6 +725,7 @@ impl RpcClient {
                 reply_to_message_id: attachment.reply_to_message_id,
                 voice_note: attachment.voice_note,
                 reply_to_chat_id: attachment.reply_to_chat_id,
+                is_zap: attachment.is_zap,
             }),
             PendingRequest::SendAttachment {
                 chat_id,
@@ -725,6 +733,50 @@ impl RpcClient {
                 reply_to_message_id,
                 tray_file,
             },
+        )
+    }
+
+    /// Sends a Zap photo: a 24 h ephemeral image.
+    pub(crate) fn request_send_zap_image(
+        &mut self,
+        chat_id: String,
+        image_path: String,
+        caption: String,
+    ) -> Result<u64> {
+        self.send(
+            rpc_request::Request::SendImage(whatfast_protocol::SendImageRequest {
+                client_message_id: uuid::Uuid::new_v4().to_string(),
+                chat_id: chat_id.clone(),
+                image_path,
+                caption,
+                reply_to_message_id: String::new(),
+                reply_to_chat_id: String::new(),
+                is_zap: true,
+            }),
+            PendingRequest::SendZap { chat_id },
+        )
+    }
+
+    /// Sends a Zap video: a 24 h ephemeral video of up to 12 seconds.
+    pub(crate) fn request_send_zap_video(
+        &mut self,
+        chat_id: String,
+        file_path: String,
+        caption: String,
+    ) -> Result<u64> {
+        self.send(
+            rpc_request::Request::SendAttachment(whatfast_protocol::SendAttachmentRequest {
+                client_message_id: uuid::Uuid::new_v4().to_string(),
+                chat_id: chat_id.clone(),
+                file_path,
+                kind: whatfast_protocol::AttachmentKind::Video as i32,
+                caption,
+                reply_to_message_id: String::new(),
+                reply_to_chat_id: String::new(),
+                voice_note: false,
+                is_zap: true,
+            }),
+            PendingRequest::SendZap { chat_id },
         )
     }
 

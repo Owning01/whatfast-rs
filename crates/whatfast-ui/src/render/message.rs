@@ -9,6 +9,15 @@ impl Whatfast {
         bubble_width: gpui::Pixels,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        // Los Zaps tienen su propia burbuja electrica con su contador de 24 h.
+        if self
+            .store
+            .messages
+            .get(index)
+            .is_some_and(|message| message.is_zap)
+        {
+            return self.render_zap_message(index, bubble_width, cx);
+        }
         let message = &self.store.messages[index];
         // The bubbles of the messages: the gray of the received ones and the
         // green of the sent ones, the same colors of the reference.

@@ -1358,6 +1358,7 @@ fn message_send_media(client: &mut Client, arguments: &Value) -> Result<Value, S
                 caption,
                 reply_to_message_id: reply_to,
                 reply_to_chat_id: String::new(),
+                is_zap: false,
             }),
             ATTACHMENT_TIMEOUT,
         )
@@ -1378,6 +1379,7 @@ fn message_send_media(client: &mut Client, arguments: &Value) -> Result<Value, S
                 reply_to_message_id: reply_to,
                 reply_to_chat_id: String::new(),
                 voice_note: is_voice,
+                is_zap: false,
             }),
             ATTACHMENT_TIMEOUT,
         )

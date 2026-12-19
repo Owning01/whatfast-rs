@@ -117,7 +117,7 @@ pub fn wire_message_polled(message: &MessageRow, poll: Option<&PollSnapshot>) ->
         status,
         edited: message.edited_at > 0,
         revoked: message.revoked,
-        expires_at_ms: 0,
+        expires_at_ms: message.expires_at_ms,
         sender_phone_number: String::new(),
         sender_avatar_path: String::new(),
         reactions,
@@ -128,6 +128,7 @@ pub fn wire_message_polled(message: &MessageRow, poll: Option<&PollSnapshot>) ->
         // La mencion de un estado se dibuja con el encabezado del estado
         // citado y su texto, como WhatsApp.
         status_mention: message.kind == "status_mention" || message.kind == "group_status_mention",
+        is_zap: message.is_zap,
         content: Some(content),
     }
 }

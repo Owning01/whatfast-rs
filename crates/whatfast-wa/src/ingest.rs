@@ -28,6 +28,9 @@ use crate::db::{ChatFlag, ChatRow, HdChild, MessageRow, ReactionRow, Store};
 /// messages; the value is not shown for them, so this is only about parity.
 const INBOUND_STATUS: i64 = MessageStatus::Delivered as i64;
 
+/// Cuanto dura un Zap de WhatsApp: 24 horas desde que se envia.
+pub(crate) const ZAP_TTL_MS: i64 = 86_400_000;
+
 /// The JID shape every id in the store uses: non-AD, canonical text.
 pub fn jid_text(jid: &whatsapp_rust::Jid) -> String {
     jid.to_non_ad_string()
@@ -47,6 +50,8 @@ pub struct Ingested {
 struct Content {
     kind: String,
     text: String,
+    /// Un Zap de WhatsApp (foto o video efimero de 24 h).
+    zap: bool,
     image: Option<(ImageParts, bool)>, // parts + sticker flag
     attachment: Option<AttachmentParts>,
     contacts: Vec<(String, String)>,
@@ -306,6 +311,12 @@ fn message_context_info(message: &wa::Message) -> Option<&wa::ContextInfo> {
     if let Some(image) = message.image_message.as_option() {
         return image.context_info.as_option();
     }
+    if let Some(image) = message.instant_image_message.as_option() {
+        return image.context_info.as_option();
+    }
+    if let Some(video) = message.instant_video_message.as_option() {
+        return video.context_info.as_option();
+    }
     if let Some(sticker) = message.sticker_message.as_option() {
         return sticker.context_info.as_option();
     }
@@ -422,12 +433,14 @@ fn message_content_field_name(message: &wa::Message) -> &'static str {
     }
     pick!(
         image_message => "imageMessage",
+        instant_image_message => "instantImageMessage",
         contact_message => "contactMessage",
         location_message => "locationMessage",
         extended_text_message => "extendedTextMessage",
         document_message => "documentMessage",
         audio_message => "audioMessage",
         video_message => "videoMessage",
+        instant_video_message => "instantVideoMessage",
         call => "call",
         chat => "chat",
         protocol_message => "protocolMessage",
@@ -746,6 +759,52 @@ fn classify(content: &wa::Message, stanza_type: &str) -> Content {
         return inner_out;
     }
 
+    // Un Zap de WhatsApp (Instants): una foto efimera de 24 h. Viaja en su
+    // propio campo del protocolo y se renderiza como una foto normal; la
+    // interfaz la reconoce por `is_zap`.
+    if let Some(image) = content.instant_image_message.as_option() {
+        out.kind = "image".into();
+        out.text = first_non_empty(&[&s(&image.caption)], "Zap").to_owned();
+        out.zap = true;
+        out.image = Some((
+            ImageParts {
+                mime: s(&image.mimetype),
+                caption: s(&image.caption),
+                direct_path: s(&image.direct_path),
+                media_key: image.media_key.clone().unwrap_or_default(),
+                file_sha256: image.file_sha256.clone().unwrap_or_default(),
+                file_enc_sha256: image.file_enc_sha256.clone().unwrap_or_default(),
+                width: image.width.unwrap_or(0),
+                height: image.height.unwrap_or(0),
+                file_size: image.file_length.unwrap_or(0),
+                thumbnail: image.jpeg_thumbnail.clone().unwrap_or_default(),
+                animated: false,
+            },
+            false,
+        ));
+        return out;
+    }
+    // Un Zap de video corto (hasta 12 s), efimero de 24 h.
+    if let Some(video) = content.instant_video_message.as_option() {
+        out.kind = "video".into();
+        out.text = first_non_empty(&[&s(&video.caption)], "Zap").to_owned();
+        out.zap = true;
+        out.attachment = Some(AttachmentParts {
+            mime: s(&video.mimetype),
+            caption: s(&video.caption),
+            direct_path: s(&video.direct_path),
+            media_key: video.media_key.clone().unwrap_or_default(),
+            file_sha256: video.file_sha256.clone().unwrap_or_default(),
+            file_enc_sha256: video.file_enc_sha256.clone().unwrap_or_default(),
+            width: video.width.unwrap_or(0),
+            height: video.height.unwrap_or(0),
+            file_size: video.file_length.unwrap_or(0),
+            duration: video.seconds.unwrap_or(0),
+            animated: video.gif_playback.unwrap_or(false),
+            ..Default::default()
+        });
+        return out;
+    }
     if let Some(image) = content.image_message.as_option() {
         out.kind = "image".into();
         out.text = first_non_empty(&[&s(&image.caption)], "📷 Photo").to_owned();
@@ -1397,6 +1456,12 @@ pub fn inbound_to_row(inbound: &InboundMessage, mine: &str) -> Option<Ingested> 
     }
     message.payload = payload;
     apply_content(&mut message, &classified);
+    if classified.zap {
+        message.is_zap = true;
+        if message.expires_at_ms == 0 {
+            message.expires_at_ms = timestamp + ZAP_TTL_MS;
+        }
+    }
 
     let chat = ChatRow {
         jid: message.chat_jid.clone(),
@@ -1453,6 +1518,12 @@ pub(crate) fn hydrate_from_payload(row: &mut MessageRow) -> bool {
         row.kind = classified.kind.clone();
     }
     apply_content(row, &classified);
+    if classified.zap {
+        row.is_zap = true;
+        if row.expires_at_ms == 0 {
+            row.expires_at_ms = row.timestamp + ZAP_TTL_MS;
+        }
+    }
     before
         != (
             row.image_direct_path.clone(),

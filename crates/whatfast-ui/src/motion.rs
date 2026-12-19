@@ -83,6 +83,86 @@ where
     )
 }
 
+/// Cuanto dura el golpe electrico de un Zap que aparece o se abre.
+pub(crate) const ZAP_BURST_MS: u64 = 280;
+
+/// Cuanto dura el pulso del rayo de un Zap activo.
+pub(crate) const ZAP_PULSE_MS: u64 = 1200;
+
+/// Cuanto dura el recorrido al pasar de un Zap a otro en el visor.
+pub(crate) const ZAP_SLIDE_MS: u64 = 240;
+
+/// Cuanto dura el destello al enviar un Zap.
+pub(crate) const ZAP_FLASH_MS: u64 = 420;
+
+/// La entrada de un Zap: un golpe electrico con rebote corto.
+///
+/// El rayo y la burbuja entran con un empujon que se pasa un poco de su
+/// sitio y vuelve, en menos de 300 ms: se siente la chispa sin esperar.
+pub(crate) fn zap_burst<E>(id: impl Into<ElementId>, panel: E, from: f32) -> impl gpui::IntoElement
+where
+    E: gpui::IntoElement + gpui::Styled + 'static,
+{
+    panel.with_animation(
+        id,
+        Animation::new(Duration::from_millis(ZAP_BURST_MS)),
+        move |element, progress| {
+            let recorrido = ease_out(progress);
+            let rebote = recorrido + 0.4 * (recorrido * std::f32::consts::PI).sin();
+            element
+                .opacity((progress * 2.2).min(1.0))
+                .mt(px(from * (rebote - 1.0)))
+        },
+    )
+}
+
+/// Un rayo que chispea mientras el Zap sigue activo.
+///
+/// Late la opacidad, sin mover nada: el contador de al lado no baila.
+pub(crate) fn zap_pulse<E>(id: impl Into<ElementId>, panel: E) -> impl gpui::IntoElement
+where
+    E: gpui::IntoElement + gpui::Styled + 'static,
+{
+    panel.with_animation(
+        id,
+        Animation::new(Duration::from_millis(ZAP_PULSE_MS)).repeat(),
+        |element, progress| {
+            let chispa = (progress * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            element.opacity(0.62 + 0.38 * chispa)
+        },
+    )
+}
+
+/// El recorrido lateral al pasar de un Zap a otro en el visor.
+pub(crate) fn zap_slide<E>(id: impl Into<ElementId>, panel: E, from: f32) -> impl gpui::IntoElement
+where
+    E: gpui::IntoElement + gpui::Styled + 'static,
+{
+    panel.with_animation(
+        id,
+        Animation::new(Duration::from_millis(ZAP_SLIDE_MS)),
+        move |element, progress| {
+            let recorrido = ease_out(progress);
+            element.opacity(progress).ml(px(from * (1.0 - recorrido)))
+        },
+    )
+}
+
+/// El destello del envio: el boton de mandar un Zap prende y se asienta.
+pub(crate) fn zap_flash<E>(id: impl Into<ElementId>, panel: E) -> impl gpui::IntoElement
+where
+    E: gpui::IntoElement + gpui::Styled + 'static,
+{
+    panel.with_animation(
+        id,
+        Animation::new(Duration::from_millis(ZAP_FLASH_MS)),
+        |element, progress| {
+            let pico = (progress * std::f32::consts::PI).sin();
+            element.opacity(0.55 + 0.45 * progress).mt(px(-4.0 * pico))
+        },
+    )
+}
+
 /// Un punto que late mientras la Grabacion sigue abierta.
 ///
 /// La animacion se repite: sube y baja la opacidad sin mover nada, para que

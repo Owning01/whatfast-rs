@@ -104,14 +104,16 @@ impl Store {
                    media_file_sha256,media_file_enc_sha256,media_width,media_height,media_size,
                    media_duration,media_voice,media_animated,media_caption,
                    contacts_json,location_lat,location_lng,location_name,location_address,location_url,location_live,
-                   link_preview_url,link_preview_title,link_preview_description,link_preview_thumbnail,link_preview_width,link_preview_height,payload
+                   link_preview_url,link_preview_title,link_preview_description,link_preview_thumbnail,link_preview_width,link_preview_height,payload,
+                   is_zap,expires_at_ms
                  ) VALUES(
                    ?1,?2,?3,?4,?5,?6,?7,?8,?9,
                    ?10,?11,?12,?13,?14,?15,
                    ?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,
                    ?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,
                    ?42,?43,?44,?45,?46,?47,?48,
-                   ?49,?50,?51,?52,?53,?54,?55
+                   ?49,?50,?51,?52,?53,?54,?55,
+                   ?56,?57
                  )",
                 params![
                     message.id, message.chat_jid, message.transport_jid, message.sender_jid,
@@ -132,7 +134,7 @@ impl Store {
                     message.link_preview_url, message.link_preview_title,
                     message.link_preview_description, message.link_preview_thumbnail,
                     message.link_preview_width, message.link_preview_height,
-                    message.payload
+                    message.payload, message.is_zap as i64, message.expires_at_ms
                 ],
             )
         };
