@@ -439,6 +439,20 @@ fn generate_tags(fds: &FileDescriptorSet, out_path: &std::path::Path) -> std::io
 
 fn ensure_proto_descriptor_hash() -> std::io::Result<()> {
     let proto = std::fs::read("src/whatsapp.proto")?;
+    // Un checkout con core.autocrlf (p. ej. windows-latest) convierte el .proto a
+    // CRLF y cambia el SHA-256 sin tocar el contenido. El hash de referencia es
+    // siempre el del archivo con finales LF.
+    let proto = if proto.contains(&b'\r') {
+        proto
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(index, byte)| *byte != b'\r' || proto.get(index + 1) != Some(&b'\n'))
+            .map(|(_, byte)| byte)
+            .collect::<Vec<u8>>()
+    } else {
+        proto
+    };
     let desc = std::fs::read("src/whatsapp.desc")?;
     let expected = read_expected_hashes("src/whatsapp.desc.sha256")?;
     let actual_proto = sha256_hex(&proto);

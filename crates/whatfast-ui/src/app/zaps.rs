@@ -326,6 +326,13 @@ fn extract_video_poster(path: &Path) -> Option<PathBuf> {
 }
 
 /// Toma una foto con la camara del sistema usando el ffmpeg de la maquina.
+#[cfg(not(any(windows, target_os = "linux")))]
+fn capture_camera_photo() -> Result<PathBuf, String> {
+    Err("the camera is not available on this system".to_string())
+}
+
+/// Toma una foto con la camara del sistema usando el ffmpeg de la maquina.
+#[cfg(any(windows, target_os = "linux"))]
 fn capture_camera_photo() -> Result<PathBuf, String> {
     use std::process::{Command, Stdio};
     let ffmpeg =
@@ -346,11 +353,6 @@ fn capture_camera_photo() -> Result<PathBuf, String> {
     #[cfg(target_os = "linux")]
     {
         command.args(["-f", "v4l2", "-i", &device]);
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let _ = &device;
-        return Err("the camera is not available on this system".to_string());
     }
     command
         .args(["-frames:v", "1", "-q:v", "2"])
