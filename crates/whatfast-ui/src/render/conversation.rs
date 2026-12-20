@@ -1045,31 +1045,42 @@ impl Whatfast {
                             )
                         },
                     )
-                    .when_some(self.sticky_date_label.clone(), |area, date_label| {
-                        area.child(
-                            div()
-                                .id("sticky-date-pill")
-                                .absolute()
-                                .top_2()
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(cx.theme().border)
-                                        .bg(cx.theme().background.opacity(0.92))
-                                        .shadow_sm()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(date_label),
-                                ),
-                        )
-                    })
+                    // Con el boton de cargar los viejos visible, la pastilla de
+                    // fecha fija pisaba el boton: ambos ocupan el borde de
+                    // arriba del area. El separador real de la lista ya da la
+                    // fecha.
+                    .when_some(
+                        if has_older {
+                            None
+                        } else {
+                            self.sticky_date_label.clone()
+                        },
+                        |area, date_label| {
+                            area.child(
+                                div()
+                                    .id("sticky-date-pill")
+                                    .absolute()
+                                    .top_2()
+                                    .left_0()
+                                    .right_0()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .bg(cx.theme().background.opacity(0.92))
+                                            .shadow_sm()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(date_label),
+                                    ),
+                            )
+                        },
+                    )
                     // The button that jumps to the latest messages floats over
                     // the list of the messages, the same way the web client
                     // draws it. It comes after the list, so the messages do
