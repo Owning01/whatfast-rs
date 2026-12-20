@@ -46,6 +46,7 @@ desktop.ini
 
 # Restos de trabajo de los agentes: no van al repositorio.
 .taste-skill/
+.gemini/
 scratch_*
 
 _build/
