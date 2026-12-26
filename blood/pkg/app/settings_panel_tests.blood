@@ -1,0 +1,694 @@
+namespace wf.app.settings_panel_tests
+
+// Tests of the pure state machine, option lists, clamps, keys and the smoke
+// drawing of wf.app.settings_panel.
+
+priv fn near(a: f32, b: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= 0.0001
+}
+
+priv fn cat() -> wf.i18n.Catalog {
+    wf.i18n.Catalog.fallback()
+}
+
+test "settings_panel: defaults, normalization and state helpers" {
+    let state = wf.app.settings_panel.default_state()
+    assert state.settings.ui_scale == 1.0
+    assert state.settings.language == "en"
+    assert state.settings.theme_id == ""
+    assert state.settings.density == wf.model.Density.Comfortable
+    assert state.settings.enter_to_send
+    assert state.settings.notifications_enabled
+    assert state.settings.notification_previews
+    assert state.settings.sounds_enabled
+    assert state.settings.sound_received == "builtin:pop"
+    assert state.settings.sound_sent == "builtin:ping"
+    assert state.settings.sound_notification == "builtin:bell"
+    assert !state.settings.split_view
+    assert !state.settings.battery_saver
+    assert state.settings.bubble_radius == -1.0
+    assert state.settings.bubble_width == -1.0
+    assert state.settings.message_font_scale == 1.0
+    assert state.settings.chat_background == wf.model.ChatBackground.Pattern
+    assert state.settings.chat_wallpaper == ""
+    assert state.settings.chat_wallpaper_opacity == 1.0
+    assert state.settings.check_updates
+    assert !state.settings.do_not_disturb
+    assert !state.settings.autostart
+    assert state.settings.auto_download_max_mb == 25u32
+    assert state.settings.skip_auto_download_metered
+    assert !state.settings.statuses_gallery
+    assert state.settings.rich_documents
+    assert !state.settings.high_contrast
+    assert !state.settings.reduced_motion
+    assert state.open_section == Option.Some(wf.app.settings_panel.Section.Appearance)
+    assert state.open_menu == Option.None
+    assert state.sound_menu == Option.None
+    assert !state.last_change.changed
+    assert wf.app.settings_panel.open_section_is(state, wf.app.settings_panel.Section.Appearance)
+    assert !wf.app.settings_panel.open_section_is(state, wf.app.settings_panel.Section.About)
+    assert !wf.app.settings_panel.menu_is_open(state, wf.app.settings_panel.MenuKind.Theme)
+    assert !wf.app.settings_panel.sound_menu_is_open(state, wf.app.sounds.SoundEvent.Sent)
+
+    // state_with normalizes the stored settings.
+    let raw = wf.model.Settings.default()
+    raw.ui_scale = 9.9
+    raw.language = " ES "
+    raw.bubble_radius = 99.0
+    raw.bubble_width = 0.1
+    raw.message_font_scale = 9.0
+    raw.chat_wallpaper_opacity = -3.0
+    raw.chat_background_color = " #AABBCC "
+    raw.chat_wallpaper = " wallpapers/x.jpg "
+    let clamped = wf.app.settings_panel.state_with(raw.clone())
+    assert clamped.settings.ui_scale == 1.5
+    assert clamped.settings.language == "es"
+    assert clamped.settings.bubble_radius == 20.0
+    assert clamped.settings.bubble_width == 0.45
+    assert clamped.settings.message_font_scale == 1.3
+    assert clamped.settings.chat_wallpaper_opacity == 0.15
+    assert clamped.settings.chat_background_color == "#aabbcc"
+    assert clamped.settings.chat_wallpaper == "wallpapers/x.jpg"
+
+    // Non-finite values fall back to the defaults of the model.
+    let bad = wf.model.Settings.default()
+    bad.ui_scale = std.f32.NAN
+    bad.bubble_radius = std.f32.NAN
+    bad.bubble_width = std.f32.NAN
+    bad.message_font_scale = std.f32.NAN
+    bad.chat_wallpaper_opacity = std.f32.NAN
+    let fixed = wf.app.settings_panel.state_with(bad.clone())
+    assert fixed.settings.ui_scale == 1.0
+    assert fixed.settings.bubble_radius == -1.0
+    assert fixed.settings.bubble_width == -1.0
+    assert fixed.settings.message_font_scale == 1.0
+    assert fixed.settings.chat_wallpaper_opacity == 1.0
+}
+
+test "settings_panel: clamps, percent labels and ui scale normalization" {
+    assert wf.app.settings_panel.normalize_ui_scale(1.0) == 1.0
+    assert wf.app.settings_panel.normalize_ui_scale(1.24) == 1.2
+    assert wf.app.settings_panel.normalize_ui_scale(1.25) == 1.3
+    assert wf.app.settings_panel.normalize_ui_scale(1.5) == 1.5
+    assert wf.app.settings_panel.normalize_ui_scale(9.0) == 1.5
+    assert wf.app.settings_panel.normalize_ui_scale(0.1) == 1.0
+    assert wf.app.settings_panel.normalize_ui_scale(std.f32.NAN) == 1.0
+    assert wf.app.settings_panel.normalize_ui_scale(std.f32.INFINITY) == 1.5
+    assert wf.app.settings_panel.normalize_ui_scale(std.f32.NEG_INFINITY) == 1.0
+
+    assert wf.app.settings_panel.scale_percent(1.0) == 100u64
+    assert wf.app.settings_panel.scale_percent(1.1) == 110u64
+    assert wf.app.settings_panel.scale_percent(1.26) == 130u64
+    assert wf.app.settings_panel.scale_percent(0.2) == 100u64
+    assert wf.app.settings_panel.ui_scale_text(1.1) == "110%"
+    assert wf.app.settings_panel.percent_u64(0.35) == 35u64
+    assert wf.app.settings_panel.percent_u64(0.6) == 60u64
+    assert wf.app.settings_panel.percent_u64(0.8) == 80u64
+    assert wf.app.settings_panel.percent_u64(1.0) == 100u64
+    assert wf.app.settings_panel.percent_u64(std.f32.NAN) == 0u64
+    assert wf.app.settings_panel.percent_label(0.85) == "85%"
+
+    let catalog = cat()
+    assert wf.app.settings_panel.bubble_radius_text(-1.0, catalog) == "Default"
+    assert wf.app.settings_panel.bubble_radius_text(std.f32.NAN, catalog) == "Default"
+    assert wf.app.settings_panel.bubble_radius_text(12.0, catalog) == "12 pt"
+    assert wf.app.settings_panel.bubble_width_slider_value(-1.0) == 0.65
+    assert near(wf.app.settings_panel.bubble_width_slider_value(0.6), 0.6)
+    assert near(wf.app.settings_panel.bubble_width_slider_value(0.95), 0.85)
+    assert near(wf.app.settings_panel.bubble_width_slider_value(0.2), 0.45)
+    assert wf.app.settings_panel.bubble_width_text(-1.0, catalog) == "Default"
+    assert wf.app.settings_panel.bubble_width_text(0.75, catalog) == "75%"
+    assert wf.app.settings_panel.bubble_width_text(0.2, catalog) == "45%"
+    assert wf.app.settings_panel.message_font_scale_text(1.0) == "100%"
+    assert wf.app.settings_panel.message_font_scale_text(0.1) == "85%"
+    assert wf.app.settings_panel.message_font_scale_text(9.0) == "130%"
+    assert wf.app.settings_panel.message_font_scale_text(std.f32.NAN) == "100%"
+    assert wf.app.settings_panel.wallpaper_opacity_text(0.35) == "35%"
+    assert wf.app.settings_panel.wallpaper_opacity_text(0.0) == "15%"
+    assert wf.app.settings_panel.wallpaper_opacity_text(9.0) == "100%"
+    assert wf.app.settings_panel.wallpaper_opacity_text(std.f32.NAN) == "100%"
+}
+
+test "settings_panel: theme catalog, options and appearance labels" {
+    let catalog = cat()
+    let options = wf.app.settings_panel.theme_options()
+    assert options.len() == wf.core.theme.builtin_theme_count()
+    assert options.len() == 9u64
+    assert options[0u64].id == "throwback-graphite"
+    assert options[0u64].name == "Throwback Graphite"
+    assert !options[0u64].light
+    assert options[1u64].id == "classic-messages"
+    assert options[1u64].light
+    assert options[7u64].id == "whatsapp-dark"
+    assert options[8u64].id == "whatsapp-light"
+    assert options[8u64].light
+    let names = wf.app.settings_panel.theme_option_labels()
+    assert names.len() == 9u64
+    assert names[5u64] == "Midnight"
+
+    // The empty id resolves to whatsapp-dark like wf.app.theme.theme_for_id.
+    assert wf.app.settings_panel.resolved_theme_id("") == "whatsapp-dark"
+    assert wf.app.settings_panel.resolved_theme_id("nope") == "whatsapp-dark"
+    assert wf.app.settings_panel.theme_index("") == Option.Some(7u64)
+    assert wf.app.settings_panel.theme_index("whatsapp-dark") == Option.Some(7u64)
+    assert wf.app.settings_panel.theme_index("midnight") == Option.Some(5u64)
+    assert wf.app.settings_panel.theme_index("nope") == Option.Some(7u64)
+    assert wf.app.settings_panel.theme_id_at(5u64) == Option.Some("midnight")
+    assert wf.app.settings_panel.theme_id_at(99u64) == Option.None
+    assert !wf.app.settings_panel.is_light_theme("")
+    assert !wf.app.settings_panel.is_light_theme("midnight")
+    assert wf.app.settings_panel.is_light_theme("whatsapp-light")
+    assert wf.app.settings_panel.is_light_theme("classic-messages")
+    let defaults = wf.model.Settings.default()
+    assert wf.app.settings_panel.active_theme_index(defaults) == 7u64
+    assert wf.app.settings_panel.appearance_index(defaults) == 0u64
+    let light = wf.model.Settings.default()
+    light.theme_id = "whatsapp-light"
+    assert wf.app.settings_panel.appearance_index(light.clone()) == 1u64
+    assert wf.app.settings_panel.is_light(light.clone())
+    assert wf.app.settings_panel.appearance_label("midnight", catalog) == "Dark"
+    assert wf.app.settings_panel.appearance_label("whatsapp-light", catalog) == "Light"
+    assert wf.app.settings_panel.theme_display_name("midnight") == "Midnight"
+    assert wf.app.settings_panel.theme_display_line("midnight", catalog) == "Midnight · Dark"
+    assert wf.app.settings_panel.theme_display_line("whatsapp-light", catalog) == "WhatsApp Light · Light"
+    let labels = wf.app.settings_panel.appearance_labels(catalog)
+    assert labels.len() == 2u64
+    assert labels[0u64] == "Dark"
+    assert labels[1u64] == "Light"
+}
+
+test "settings_panel: section titles, language, density and background options" {
+    let catalog = cat()
+    assert wf.app.settings_panel.TEXT_APPEARANCE == "Appearance"
+    assert wf.app.settings_panel.TEXT_BEHAVIOR == "Behavior"
+    assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.Appearance, catalog) == "Appearance"
+    assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.Language, catalog) == "Language"
+    assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.Behavior, catalog) == "Behavior"
+    assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.About, catalog) == "About"
+    assert wf.app.settings_panel.section_key(wf.app.settings_panel.Section.Appearance) == "sec-appearance"
+    assert wf.app.settings_panel.section_key(wf.app.settings_panel.Section.About) == "sec-about"
+    assert wf.app.settings_panel.SECTIONS.len() == 4u64
+
+    // The Spanish fallback translates the Language heading.
+    let es = cat()
+    wf.i18n.set_locale(mut es, .Es)
+    assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.Language, es) == "Idioma"
+    // The embedded fallback only carries the critical startup strings, so
+    // "Dark" stays as the key until the real locale folder is loaded.
+    assert wf.app.settings_panel.theme_display_line("midnight", es) == "Midnight · Dark"
+
+    let languages = wf.app.settings_panel.language_options()
+    assert languages.len() == 3u64
+    assert languages[0u64].code == "en"
+    assert languages[0u64].name == "English"
+    assert languages[1u64].code == "es"
+    assert languages[1u64].name == "Español"
+    assert languages[2u64].code == "zh"
+    assert languages[2u64].name == "中文"
+    let lang_labels = wf.app.settings_panel.language_labels()
+    assert lang_labels[2u64] == "中文"
+    assert wf.app.settings_panel.language_index("es") == Option.Some(1u64)
+    assert wf.app.settings_panel.language_index("ZH") == Option.Some(2u64)
+    assert wf.app.settings_panel.language_index("fr") == Option.None
+    assert wf.app.settings_panel.language_at(0u64) == Option.Some(wf.i18n.Locale.En)
+    assert wf.app.settings_panel.language_at(2u64) == Option.Some(wf.i18n.Locale.Zh)
+    assert wf.app.settings_panel.language_at(9u64) == Option.None
+    let lang_settings = wf.model.Settings.default()
+    lang_settings.language = "zh"
+    assert wf.app.settings_panel.language_index_for_settings(lang_settings.clone()) == 2u64
+    assert wf.app.settings_panel.locale_for_settings(lang_settings.clone()) == wf.i18n.Locale.Zh
+
+    let dens = wf.app.settings_panel.density_labels(catalog)
+    assert dens[0u64] == "Comfortable"
+    assert dens[1u64] == "Compact"
+    assert wf.app.settings_panel.density_index(wf.model.Density.Comfortable) == 0u64
+    assert wf.app.settings_panel.density_index(wf.model.Density.Compact) == 1u64
+    assert wf.app.settings_panel.density_at(1u64) == Option.Some(wf.model.Density.Compact)
+    assert wf.app.settings_panel.density_at(2u64) == Option.None
+    assert wf.app.settings_panel.density_key(wf.model.Density.Compact) == "compact"
+
+    let bgs = wf.app.settings_panel.background_options(catalog)
+    assert bgs.len() == 4u64
+    assert bgs[0u64] == "Pattern"
+    assert bgs[1u64] == "Color"
+    assert bgs[2u64] == "None"
+    assert bgs[3u64] == "Image"
+    assert wf.app.settings_panel.background_index(wf.model.ChatBackground.Pattern) == 0u64
+    assert wf.app.settings_panel.background_index(wf.model.ChatBackground.Color) == 1u64
+    assert wf.app.settings_panel.background_index(wf.model.ChatBackground.None) == 2u64
+    assert wf.app.settings_panel.background_index(wf.model.ChatBackground.Image) == 3u64
+    assert wf.app.settings_panel.background_at(2u64) == Option.Some(wf.model.ChatBackground.None)
+    assert wf.app.settings_panel.background_at(4u64) == Option.None
+    for i in 0..4u64 {
+        let bg = wf.app.settings_panel.background_at(i) ?? wf.model.ChatBackground.Pattern
+        assert wf.app.settings_panel.background_index(bg) == i
+        let key = wf.app.settings_panel.chat_background_key(bg)
+        assert wf.model.chat_background_from_key(key) == bg
+    }
+}
+
+test "settings_panel: wallpapers, sounds, auto downloads and about labels" {
+    let catalog = cat()
+    assert wf.app.settings_panel.wallpaper_names(catalog).len() == 10u64
+    let settings = wf.model.Settings.default()
+    assert !wf.app.settings_panel.wallpaper_active(settings.clone(), "ocean")
+    settings.chat_wallpaper = wf.assets.wallpaper_relative_path("ocean")
+    assert wf.app.settings_panel.wallpaper_active(settings.clone(), "ocean")
+    assert !wf.app.settings_panel.wallpaper_active(settings.clone(), "night-paper")
+    assert wf.app.settings_panel.wallpaper_active(settings.clone(), "ocean")
+
+    // Sounds: ten builtins plus silence.
+    let events = wf.app.settings_panel.sound_events()
+    assert events.len() == 3u64
+    assert wf.app.settings_panel.sound_default_builtin(wf.app.sounds.SoundEvent.Received) == wf.app.sounds.Builtin.Pop
+    assert wf.app.settings_panel.sound_default_builtin(wf.app.sounds.SoundEvent.Sent) == wf.app.sounds.Builtin.Ping
+    assert wf.app.settings_panel.sound_default_builtin(wf.app.sounds.SoundEvent.Notification) == wf.app.sounds.Builtin.Bell
+    assert wf.app.settings_panel.sound_event_label(wf.app.sounds.SoundEvent.Received, catalog) == "Sound when a message arrives"
+    assert wf.app.settings_panel.sound_event_label(wf.app.sounds.SoundEvent.Sent, catalog) == "Sound when I send a message"
+    assert wf.app.settings_panel.sound_event_label(wf.app.sounds.SoundEvent.Notification, catalog) == "Sound of a notification"
+    let sound_values = wf.app.settings_panel.sound_option_values()
+    assert sound_values.len() == 11u64
+    assert sound_values[0u64] == "builtin:pop"
+    assert sound_values[6u64] == "builtin:bell"
+    assert sound_values[10u64] == "none"
+    let sound_labels = wf.app.settings_panel.sound_option_labels(catalog)
+    assert sound_labels.len() == 11u64
+    assert sound_labels[0u64] == "Pop"
+    assert sound_labels[6u64] == "Bell"
+    assert sound_labels[10u64] == "No sound"
+    assert wf.app.settings_panel.sound_option_index("builtin:pop", wf.app.sounds.SoundEvent.Received) == Option.Some(0u64)
+    assert wf.app.settings_panel.sound_option_index("builtin:bell", wf.app.sounds.SoundEvent.Notification) == Option.Some(6u64)
+    assert wf.app.settings_panel.sound_option_index("none", wf.app.sounds.SoundEvent.Sent) == Option.Some(10u64)
+    // Unknown values resolve to the fallback builtin of the event.
+    assert wf.app.settings_panel.sound_option_index("builtin:zzz", wf.app.sounds.SoundEvent.Sent) == Option.Some(2u64)
+    assert wf.app.settings_panel.sound_option_index("", wf.app.sounds.SoundEvent.Notification) == Option.Some(6u64)
+    assert wf.app.settings_panel.sound_option_index("file:C:/a.wav", wf.app.sounds.SoundEvent.Received) == Option.None
+    assert wf.app.settings_panel.sound_value_at(6u64) == Option.Some("builtin:bell")
+    assert wf.app.settings_panel.sound_value_at(10u64) == Option.Some("none")
+    assert wf.app.settings_panel.sound_value_at(11u64) == Option.None
+    assert wf.app.settings_panel.sound_for_event(settings.clone(), wf.app.sounds.SoundEvent.Received) == "builtin:pop"
+    assert wf.app.settings_panel.sound_for_event(settings.clone(), wf.app.sounds.SoundEvent.Sent) == "builtin:ping"
+    assert wf.app.settings_panel.sound_for_event(settings.clone(), wf.app.sounds.SoundEvent.Notification) == "builtin:bell"
+
+    // Auto download sizes always include the stored value and the default 25 MB.
+    let presets = wf.app.settings_panel.auto_download_options(25u32)
+    assert presets.len() == 7u64
+    assert wf.app.settings_panel.auto_download_index(25u32) == Option.Some(2u64)
+    assert wf.app.settings_panel.auto_download_mb_at(25u32, 2u64) == Option.Some(25u32)
+    assert wf.app.settings_panel.auto_download_mb_at(25u32, 9u64) == Option.None
+    let custom = wf.app.settings_panel.auto_download_options(42u32)
+    assert custom.len() == 8u64
+    assert custom[7u64] == 42u32
+    assert wf.app.settings_panel.auto_download_index(42u32) == Option.Some(7u64)
+    let auto_labels = wf.app.settings_panel.auto_download_labels(25u32)
+    assert auto_labels[2u64] == "25 MB"
+    assert auto_labels[6u64] == "500 MB"
+    assert wf.app.settings_panel.download_dir_text("", catalog) == "Ask every time"
+    assert wf.app.settings_panel.download_dir_text("  ", catalog) == "Ask every time"
+    assert wf.app.settings_panel.download_dir_text("C:/Descargas", catalog) == "C:/Descargas"
+
+    // About.
+    assert wf.app.settings_panel.version_line() == "Whatfast 0.2.32"
+    assert wf.app.settings_panel.privacy_line(catalog) == "The messages stay on this device and the credentials never enter the interface."
+    assert wf.app.settings_panel.ACCENT_SWATCHES.len() == 10u64
+    assert wf.app.settings_panel.ACCENT_SWATCHES[0u64] == 0x25d366u32
+    assert wf.app.settings_panel.WALLPAPER_OPACITY_CHOICES[3u64] == 1.0
+}
+
+test "settings_panel: navigation, sections and dropdown menus" {
+    let state = wf.app.settings_panel.default_state()
+    let change = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ToggleSection { section: wf.app.settings_panel.Section.Appearance })
+    assert change.changed && !change.save
+    assert state.open_section == Option.None
+    let change2 = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ToggleSection { section: wf.app.settings_panel.Section.Language })
+    assert change2.changed && !change2.save
+    assert state.open_section == Option.Some(wf.app.settings_panel.Section.Language)
+    assert state.last_change.changed && !state.last_change.save
+
+    let open_theme = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ToggleMenu { menu: wf.app.settings_panel.MenuKind.Theme })
+    assert open_theme.changed && !open_theme.save
+    assert wf.app.settings_panel.menu_is_open(state, wf.app.settings_panel.MenuKind.Theme)
+    let open_bg = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ToggleMenu { menu: wf.app.settings_panel.MenuKind.Background })
+    assert wf.app.settings_panel.menu_is_open(state, wf.app.settings_panel.MenuKind.Background)
+    assert !wf.app.settings_panel.menu_is_open(state, wf.app.settings_panel.MenuKind.Theme)
+    let open_sound = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ToggleSoundMenu { event: wf.app.sounds.SoundEvent.Received })
+    assert wf.app.settings_panel.sound_menu_is_open(state, wf.app.sounds.SoundEvent.Received)
+    assert state.open_menu == Option.None
+    let close_sound = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ToggleSoundMenu { event: wf.app.sounds.SoundEvent.Received })
+    assert close_sound.changed
+    assert state.sound_menu == Option.None
+
+    let close = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.Close)
+    assert close.changed && close.close_requested && !close.save
+    let noop = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.Noop)
+    assert !noop.changed && !noop.save
+}
+
+test "settings_panel: theme, appearance, scale and density change every setting" {
+    let state = wf.app.settings_panel.default_state()
+    let catalog = cat()
+
+    // Theme by index and by id.
+    let theme_change = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectThemeIndex { index: 5u64 })
+    assert theme_change.changed && theme_change.save && theme_change.appearance_changed
+    assert state.settings.theme_id == "midnight"
+    let bad_index = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectThemeIndex { index: 99u64 })
+    assert !bad_index.changed
+    let by_id = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectTheme { id: "emerald" })
+    assert by_id.save && by_id.appearance_changed
+    assert state.settings.theme_id == "emerald"
+    let bad_id = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectTheme { id: "nope" })
+    assert !bad_id.changed && !bad_id.save
+    assert state.settings.theme_id == "emerald"
+
+    // Toggle theme walks the two WhatsApp palettes.
+    let toggle = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ToggleTheme)
+    assert toggle.appearance_changed && toggle.save
+    assert state.settings.theme_id == "whatsapp-light"
+    let toggle2 = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ToggleTheme)
+    assert toggle2.appearance_changed
+    assert state.settings.theme_id == "whatsapp-dark"
+
+    // Explicit appearance: light, idempotent, dark.
+    let light = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetAppearance { light: true })
+    assert light.appearance_changed && light.save
+    assert state.settings.theme_id == "whatsapp-light"
+    let again = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetAppearance { light: true })
+    assert !again.changed && !again.save
+    let dark = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetAppearance { light: false })
+    assert dark.appearance_changed
+    assert state.settings.theme_id == "whatsapp-dark"
+
+    // UI scale: clamp, round to tenths, step and reset.
+    let scale = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetUiScale { scale: 1.26 })
+    assert scale.changed && scale.save && scale.heights_invalidated
+    assert near(state.settings.ui_scale, 1.3)
+    let down = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.AdjustUiScale { delta: -0.1 })
+    assert down.heights_invalidated
+    assert near(state.settings.ui_scale, 1.2)
+    let up = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.AdjustUiScale { delta: 0.1 })
+    assert up.save
+    assert near(state.settings.ui_scale, 1.3)
+    let reset = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ResetUiScale)
+    assert reset.heights_invalidated
+    assert state.settings.ui_scale == 1.0
+    assert wf.app.settings_panel.ui_scale_text(state.settings.ui_scale) == "100%"
+
+    // Density: segmented index and explicit value, idempotent when equal.
+    let dens = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectDensityIndex { index: 1u64 })
+    assert dens.save && dens.heights_invalidated
+    assert state.settings.density == wf.model.Density.Compact
+    let same_dens = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetDensity { density: wf.model.Density.Compact })
+    assert !same_dens.changed && !same_dens.save
+    let bad_dens = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectDensityIndex { index: 7u64 })
+    assert !bad_dens.changed
+    let comfy = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetDensity { density: wf.model.Density.Comfortable })
+    assert comfy.heights_invalidated && comfy.save
+    assert state.settings.density == wf.model.Density.Comfortable
+
+    // High contrast and reduced motion live in Appearance.
+    let contrast = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetHighContrast { enabled: true })
+    assert contrast.save && contrast.appearance_changed
+    assert state.settings.high_contrast
+    let same_contrast = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetHighContrast { enabled: true })
+    assert !same_contrast.changed
+    let motion = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetReducedMotion { enabled: true })
+    assert motion.save && motion.motion_changed
+    assert state.settings.reduced_motion
+    let same_motion = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetReducedMotion { enabled: true })
+    assert !same_motion.changed
+}
+
+test "settings_panel: chat background, wallpapers, bubbles and font scale" {
+    let state = wf.app.settings_panel.default_state()
+    let catalog = cat()
+
+    // Background source clears the wallpaper unless the image stays selected.
+    let color = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectBackgroundIndex { index: 1u64 })
+    assert color.save && color.wallpaper_changed
+    assert state.settings.chat_background == wf.model.ChatBackground.Color
+    assert state.settings.chat_wallpaper == ""
+    let color_again = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetChatBackground { background: wf.model.ChatBackground.Color })
+    assert color_again.wallpaper_changed
+    let image = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetChatBackground { background: wf.model.ChatBackground.Image })
+    assert image.save && state.settings.chat_background == wf.model.ChatBackground.Image
+    let image_again = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetChatBackground { background: wf.model.ChatBackground.Image })
+    assert !image_again.changed && !image_again.save
+    let bad_bg = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectBackgroundIndex { index: 9u64 })
+    assert !bad_bg.changed
+
+    // A gallery wallpaper sets the relative path and switches to Image.
+    let ocean = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectGalleryWallpaper { id: "ocean" })
+    assert ocean.save && ocean.wallpaper_changed
+    assert state.settings.chat_wallpaper == "wallpapers/gallery-ocean.jpg"
+    assert state.settings.chat_background == wf.model.ChatBackground.Image
+    assert wf.app.settings_panel.wallpaper_active(state.settings, "ocean")
+    let bad_wp = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectGalleryWallpaper { id: "nope" })
+    assert !bad_wp.changed && !bad_wp.save
+    let custom_wp = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetChatWallpaper { relative: " wallpapers/custom.png " })
+    assert custom_wp.wallpaper_changed
+    assert state.settings.chat_wallpaper == "wallpapers/custom.png"
+    assert state.settings.chat_background == wf.model.ChatBackground.Image
+    let clear = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ClearChatWallpaper)
+    assert clear.wallpaper_changed && clear.save
+    assert state.settings.chat_background == wf.model.ChatBackground.Pattern
+    assert state.settings.chat_wallpaper == ""
+    let choose = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.RequestChooseWallpaper)
+    assert choose.changed && choose.choose_wallpaper_requested && !choose.save
+    let bg_color = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetChatBackgroundColor { color: " #112233 " })
+    assert bg_color.wallpaper_changed && state.settings.chat_background_color == "#112233"
+
+    // Wallpaper opacity clamps to [0.15, 1].
+    let opacity = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetWallpaperOpacity { opacity: 0.35 })
+    assert opacity.wallpaper_changed && near(state.settings.chat_wallpaper_opacity, 0.35)
+    let low = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetWallpaperOpacity { opacity: 0.0 })
+    assert low.save && near(state.settings.chat_wallpaper_opacity, 0.15)
+    let high = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetWallpaperOpacity { opacity: 9.0 })
+    assert near(state.settings.chat_wallpaper_opacity, 1.0)
+    let nan = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetWallpaperOpacity { opacity: std.f32.NAN })
+    assert near(state.settings.chat_wallpaper_opacity, 1.0)
+
+    // Bubble radius: clamp 0..20, -1 means theme default.
+    let radius = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetBubbleRadius { radius: 99.0 })
+    assert radius.save && radius.heights_invalidated
+    assert state.settings.bubble_radius == 20.0
+    let small_radius = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetBubbleRadius { radius: -5.0 })
+    assert small_radius.heights_invalidated
+    assert state.settings.bubble_radius == -5.0
+    let reset_radius = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ResetBubbleRadius)
+    assert reset_radius.heights_invalidated
+    assert state.settings.bubble_radius == -1.0
+    let nan_radius = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetBubbleRadius { radius: std.f32.NAN })
+    assert nan_radius.save && state.settings.bubble_radius == -1.0
+
+    // Bubble width: clamp 0.45..0.85, -1 means reference width.
+    let width = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetBubbleWidth { width: 0.2 })
+    assert width.heights_invalidated && state.settings.bubble_width == 0.45
+    let wide = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetBubbleWidth { width: 2.0 })
+    assert wide.save && state.settings.bubble_width == 0.85
+    let reset_width = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ResetBubbleWidth)
+    assert reset_width.heights_invalidated && state.settings.bubble_width == -1.0
+    let nan_width = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetBubbleWidth { width: std.f32.NAN })
+    assert nan_width.save && state.settings.bubble_width == -1.0
+
+    // Message text scale: clamp 0.85..1.3.
+    let font = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetMessageFontScale { scale: 9.0 })
+    assert font.heights_invalidated && state.settings.message_font_scale == 1.3
+    let tiny = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetMessageFontScale { scale: 0.1 })
+    assert tiny.save && state.settings.message_font_scale == 0.85
+    let nan_font = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetMessageFontScale { scale: std.f32.NAN })
+    assert nan_font.save && state.settings.message_font_scale == 1.0
+    assert wf.app.settings_panel.theme_display_line(state.settings.theme_id.clone(), catalog) == "WhatsApp Dark · Dark"
+}
+
+test "settings_panel: language, behavior, notifications and desktop toggles" {
+    let state = wf.app.settings_panel.default_state()
+
+    // Language: canonical code, idempotent invalid, index picker.
+    let es = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetLanguage { code: "ES" })
+    assert es.changed && es.save && es.language_changed
+    assert state.settings.language == "es"
+    let bad_lang = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetLanguage { code: "fr" })
+    assert !bad_lang.changed && !bad_lang.save
+    assert state.settings.language == "es"
+    let zh = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectLanguageIndex { index: 2u64 })
+    assert zh.language_changed && state.settings.language == "zh"
+    let bad_index = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectLanguageIndex { index: 9u64 })
+    assert !bad_index.changed && state.settings.language == "zh"
+    let en = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectLanguageIndex { index: 0u64 })
+    assert en.save && state.settings.language == "en"
+
+    // Behavior toggles refuse a no-op and save when they change.
+    let enter = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetEnterToSend { enabled: false })
+    assert enter.changed && enter.save && !state.settings.enter_to_send
+    let enter_again = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetEnterToSend { enabled: false })
+    assert !enter_again.changed && !enter_again.save
+    let split = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetSplitView { enabled: true })
+    assert split.save && state.settings.split_view
+    let battery = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetBatterySaver { enabled: true })
+    assert battery.save && battery.battery_saver_changed && state.settings.battery_saver
+    let rich = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetRichDocuments { enabled: false })
+    assert rich.save && rich.heights_invalidated && !state.settings.rich_documents
+    let statuses = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetStatusesGallery { enabled: true })
+    assert statuses.save && statuses.statuses_gallery_changed && state.settings.statuses_gallery
+
+    // Notifications.
+    let notes = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetNotifications { enabled: false })
+    assert notes.save && !state.settings.notifications_enabled
+    let previews = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetNotificationPreviews { enabled: false })
+    assert previews.save && !state.settings.notification_previews
+    let test_note = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.RequestTestNotification)
+    assert test_note.changed && test_note.test_notification && !test_note.save
+
+    // Downloads.
+    let dir = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetDownloadDir { directory: "C:/Descargas" })
+    assert dir.save && state.settings.download_dir == "C:/Descargas"
+    let clear_dir = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetDownloadDir { directory: "" })
+    assert clear_dir.save && state.settings.download_dir == ""
+    let choose_dir = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.RequestChooseDownloadDir)
+    assert choose_dir.changed && choose_dir.choose_download_dir_requested && !choose_dir.save
+    let size = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetAutoDownloadMaxMb { mb: 100u32 })
+    assert size.save && state.settings.auto_download_max_mb == 100u32
+    let same_size = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetAutoDownloadMaxMb { mb: 100u32 })
+    assert !same_size.changed && !same_size.save
+    let by_index = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectAutoDownloadIndex { index: 3u64 })
+    assert by_index.save && state.settings.auto_download_max_mb == 50u32
+    let pick25 = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectAutoDownloadIndex { index: 2u64 })
+    assert pick25.changed && pick25.save && state.settings.auto_download_max_mb == 25u32
+    let same_pick = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectAutoDownloadIndex { index: 2u64 })
+    assert same_pick.changed && !same_pick.save
+    let bad_size = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectAutoDownloadIndex { index: 99u64 })
+    assert !bad_size.changed
+    let metered = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetSkipAutoDownloadMetered { enabled: false })
+    assert metered.save && !state.settings.skip_auto_download_metered
+
+    // Desktop: autostart, do not disturb, updates.
+    let autostart = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetAutostart { enabled: true })
+    assert autostart.save && autostart.autostart_changed && state.settings.autostart
+    let dnd = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetDoNotDisturb { enabled: true })
+    assert dnd.save && dnd.do_not_disturb_changed && state.settings.do_not_disturb
+    let updates = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetCheckUpdates { enabled: false })
+    assert updates.save && updates.updates_changed && !state.settings.check_updates
+    let updates_again = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetCheckUpdates { enabled: false })
+    assert !updates_again.changed && !updates_again.save
+}
+
+test "settings_panel: sounds change the real profile fields and preview when enabled" {
+    let state = wf.app.settings_panel.default_state()
+    let button = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ToggleSoundMenu { event: wf.app.sounds.SoundEvent.Received })
+    assert button.changed && wf.app.settings_panel.sound_menu_is_open(state, wf.app.sounds.SoundEvent.Received)
+
+    let choose = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectSoundIndex { event: wf.app.sounds.SoundEvent.Received, index: 6u64 })
+    assert choose.save && choose.sounds_changed && choose.sound_preview
+    assert state.settings.sound_received == "builtin:bell"
+    assert state.sound_menu == Option.None
+
+    let silent = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectSoundIndex { event: wf.app.sounds.SoundEvent.Sent, index: 10u64 })
+    assert silent.save && silent.sounds_changed && state.settings.sound_sent == "none"
+    let bad = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectSoundIndex { event: wf.app.sounds.SoundEvent.Sent, index: 99u64 })
+    assert !bad.changed && !bad.save && state.settings.sound_sent == "none"
+
+    let sent = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetSoundSent { value: "builtin:chime" })
+    assert sent.save && sent.sounds_changed && sent.sound_preview
+    assert state.settings.sound_sent == "builtin:chime"
+    let received = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetSoundReceived { value: "builtin:ding" })
+    assert received.save && state.settings.sound_received == "builtin:ding"
+    let notification = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetSoundNotification { value: "builtin:wood" })
+    assert notification.save && state.settings.sound_notification == "builtin:wood"
+
+    // With sounds off the change is saved but no preview is scheduled.
+    let off = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetSounds { enabled: false })
+    assert off.save && off.sounds_changed && !off.sound_preview && !state.settings.sounds_enabled
+    let muted_change = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetSoundReceived { value: "builtin:pulse" })
+    assert muted_change.save && !muted_change.sound_preview
+    let on = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetSounds { enabled: true })
+    assert on.sounds_changed && on.sound_preview && state.settings.sounds_enabled
+}
+
+test "settings_panel: change JSON and settings serialization round trip" {
+    let state = wf.app.settings_panel.default_state()
+    let before = wf.app.settings_panel.change_to_json(state.last_change)
+    assert before.contains("\"changed\":false")
+    assert before.contains("\"save\":false")
+
+    let theme = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectTheme { id: "midnight" })
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetUiScale { scale: 1.26 })
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetLanguage { code: "es" })
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetDensity { density: wf.model.Density.Compact })
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SelectGalleryWallpaper { id: "ocean" })
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetBubbleRadius { radius: 8.0 })
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetAutoDownloadMaxMb { mb: 100u32 })
+    let json = wf.app.settings_panel.change_to_json(theme)
+    assert json.contains("\"save\":true")
+    assert json.contains("\"appearance_changed\":true")
+    assert wf.app.settings_panel.ACCENT_SWATCHES[3u64] == 0x7c4dffu32
+
+    let settings_text = wf.app.settings_panel.settings_json(state)
+    assert settings_text.contains("\"theme_id\":\"midnight\"")
+    let decoded = wf.model.Settings.from_json(settings_text)
+    assert decoded.theme_id == "midnight"
+    assert near(decoded.ui_scale, 1.3)
+    assert decoded.language == "es"
+    assert decoded.density == wf.model.Density.Compact
+    assert decoded.chat_background == wf.model.ChatBackground.Image
+    assert decoded.chat_wallpaper == "wallpapers/gallery-ocean.jpg"
+    assert decoded.bubble_radius == 8.0
+    assert decoded.auto_download_max_mb == 100u32
+}
+
+test "settings_panel: smoke draw of every section, theme and open dropdown" {
+    let catalog = cat()
+    let state = wf.app.settings_panel.default_state()
+    let v = ui.View.new<wf.app.settings_panel.SettingsMsg>(4096u64, wf.app.settings_panel.PANEL_WIDTH, wf.app.settings_panel.PANEL_HEIGHT)
+    wf.app.settings_panel.draw(state, catalog.clone(), mut v)
+    let base_nodes = v.node_count()
+    assert base_nodes > 60u64
+
+    // Every section draws its own content.
+    let sections = wf.app.settings_panel.SECTIONS
+    for i in 0..sections.len() {
+        let section_state = wf.app.settings_panel.default_state()
+        if !wf.app.settings_panel.open_section_is(section_state, sections[i]) {
+            let change = wf.app.settings_panel.update(mut section_state, wf.app.settings_panel.SettingsMsg.ToggleSection { section: sections[i] })
+            assert change.changed
+        }
+        assert wf.app.settings_panel.open_section_is(section_state, sections[i])
+        let view = ui.View.new<wf.app.settings_panel.SettingsMsg>(4096u64, wf.app.settings_panel.PANEL_WIDTH, wf.app.settings_panel.PANEL_HEIGHT)
+        wf.app.settings_panel.draw(section_state, catalog.clone(), mut view)
+        assert view.node_count() > 30u64
+    }
+
+    // With every section folded the accordion headers still draw.
+    let closed_state = wf.app.settings_panel.default_state()
+    wf.app.settings_panel.update(mut closed_state, wf.app.settings_panel.SettingsMsg.ToggleSection { section: wf.app.settings_panel.Section.Appearance })
+    let v_closed = ui.View.new<wf.app.settings_panel.SettingsMsg>(4096u64, wf.app.settings_panel.PANEL_WIDTH, wf.app.settings_panel.PANEL_HEIGHT)
+    wf.app.settings_panel.draw(closed_state, catalog.clone(), mut v_closed)
+    assert v_closed.node_count() >= 30u64
+
+    // Light theme changes the kit palette; the view still builds.
+    let light_state = wf.app.settings_panel.default_state()
+    wf.app.settings_panel.update(mut light_state, wf.app.settings_panel.SettingsMsg.SelectTheme { id: "whatsapp-light" })
+    let v_light = ui.View.new<wf.app.settings_panel.SettingsMsg>(4096u64, wf.app.settings_panel.PANEL_WIDTH, wf.app.settings_panel.PANEL_HEIGHT)
+    wf.app.settings_panel.draw(light_state, catalog.clone(), mut v_light)
+    assert v_light.node_count() > 60u64
+
+    // Open dropdowns add option rows above the same panel.
+    let menu_state = wf.app.settings_panel.default_state()
+    wf.app.settings_panel.update(mut menu_state, wf.app.settings_panel.SettingsMsg.ToggleMenu { menu: wf.app.settings_panel.MenuKind.Theme })
+    wf.app.settings_panel.update(mut menu_state, wf.app.settings_panel.SettingsMsg.ToggleSection { section: wf.app.settings_panel.Section.Behavior })
+    wf.app.settings_panel.update(mut menu_state, wf.app.settings_panel.SettingsMsg.ToggleSoundMenu { event: wf.app.sounds.SoundEvent.Received })
+    let v_menu = ui.View.new<wf.app.settings_panel.SettingsMsg>(4096u64, wf.app.settings_panel.PANEL_WIDTH, wf.app.settings_panel.PANEL_HEIGHT)
+    wf.app.settings_panel.draw(menu_state, catalog.clone(), mut v_menu)
+    assert v_menu.node_count() > 60u64
+
+    // A profile with custom values and a gallery wallpaper also draws.
+    let custom_state = wf.app.settings_panel.default_state()
+    wf.app.settings_panel.update(mut custom_state, wf.app.settings_panel.SettingsMsg.SetUiScale { scale: 1.4 })
+    wf.app.settings_panel.update(mut custom_state, wf.app.settings_panel.SettingsMsg.SelectGalleryWallpaper { id: "ocean" })
+    wf.app.settings_panel.update(mut custom_state, wf.app.settings_panel.SettingsMsg.SetNotifications { enabled: false })
+    wf.app.settings_panel.update(mut custom_state, wf.app.settings_panel.SettingsMsg.SetDownloadDir { directory: "C:/Descargas" })
+    wf.app.settings_panel.update(mut custom_state, wf.app.settings_panel.SettingsMsg.ToggleSection { section: wf.app.settings_panel.Section.Behavior })
+    let v_custom = ui.View.new<wf.app.settings_panel.SettingsMsg>(4096u64, wf.app.settings_panel.PANEL_WIDTH, wf.app.settings_panel.PANEL_HEIGHT)
+    wf.app.settings_panel.draw(custom_state, catalog.clone(), mut v_custom)
+    assert v_custom.node_count() > 60u64
+}

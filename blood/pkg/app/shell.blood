@@ -13,6 +13,15 @@ pub const LOADED_CHATS: u32 = 60u32
 /// How many messages of the selected conversation are loaded at once.
 pub const MESSAGE_LIMIT: u32 = 12u32
 
+/// The height of the pill that separates two days of the conversation.
+pub const DAY_SEPARATOR_HEIGHT: f32 = 22.0
+
+/// The vertical air around the pill of a day separator (py_2).
+pub const DAY_SEPARATOR_GAP: f32 = 8.0
+
+/// The extra gap above a message that starts a new cluster from a sender.
+pub const CLUSTER_SEPARATOR_GAP: f32 = 10.0
+
 /// The sections of the left navigation rail.
 @derive(Copy, Eq)
 pub enum Nav {
@@ -55,6 +64,18 @@ pub struct MessageItem {
     pub sender: str = ""
 }
 
+/// One row of the selected conversation as the view paints it: the full
+/// protocol message plus the day separator label and cluster start, and the
+/// resolved quote of a reply.
+pub struct ConversationRow {
+    pub message: wf.protocol.Message = wf.protocol.Message {}
+    pub day_label: str = ""
+    pub starts_day: bool = false
+    pub starts_cluster: bool = true
+    pub reply_author: Option<str> = .None
+    pub reply_preview: Option<str> = .None
+}
+
 /// The state of the window.
 pub struct App {
     pub backend: wf.protocol.FakeBackend
@@ -71,6 +92,9 @@ pub struct App {
     pub loaded_chat: str = ""
     pub tz_offset_min: i32 = 0i32
     pub total_chats: u64 = 0u64
+    /// The instant the view uses for the day labels ("Today", "Yesterday"),
+    /// taken from the backend clock so tests and the window agree.
+    pub now_ms: i64 = 0i64
 }
 
 pub fn App.new(
@@ -85,6 +109,7 @@ pub fn App.new(
         catalog: catalog.clone()
         profile_dir: profile_dir.clone()
         tz_offset_min: tz_offset_min
+        now_ms: backend.config.now_ms
     }
 }
 
@@ -439,6 +464,284 @@ pub fn message_items(app: App) -> std.Vec<MessageItem> {
 }
 
 // ---------------------------------------------------------------------------
+// Conversation rows: day separators, clusters, quotes and bubble context
+// ---------------------------------------------------------------------------
+
+/// The date locale of the date formatters, following the catalog language.
+pub fn date_locale(catalog: wf.i18n.Catalog) -> wf.core.message_format.DateLocale {
+    match wf.i18n.locale(catalog) {
+        .Es => .EsEs,
+        .Zh => .ZhCn,
+        _ => .EnUs,
+    }
+}
+
+/// The day key of an instant in the given timezone offset (dayKey).
+pub fn message_day_key(timestamp_ms: i64, tz_offset_min: i32) -> str {
+    wf.core.message_format.day_key(wf.core.message_format.LocalTimestamp.new(
+        timestamp_ms,
+        tz_offset_min,
+    ))
+}
+
+/// The label of the day separator pill for an instant.
+pub fn day_separator_label(
+    timestamp_ms: i64,
+    now_ms: i64,
+    tz_offset_min: i32,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    wf.core.message_format.message_day_label(
+        timestamp_ms,
+        now_ms,
+        tz_offset_min,
+        tz_offset_min,
+        date_locale(catalog),
+    )
+}
+
+/// Whether the message is the first one of its day (port of starts_a_day).
+pub fn starts_a_day(
+    messages: std.Vec<wf.protocol.Message>,
+    index: u64,
+    tz_offset_min: i32,
+) -> bool {
+    let message = match messages.get_cloned(index) {
+        .Some(m) => m,
+        .None => return false,
+    }
+    if message.timestamp_ms == 0i64 {
+        return false
+    }
+    let key = message_day_key(message.timestamp_ms, tz_offset_min)
+    if index == 0u64 {
+        return true
+    }
+    match messages.get_cloned(index - 1u64) {
+        .Some(previous) => {
+            if previous.timestamp_ms != 0i64 {
+                message_day_key(previous.timestamp_ms, tz_offset_min) != key
+            } else {
+                true
+            }
+        },
+        .None => true,
+    }
+}
+
+/// Whether the message begins a new cluster from a sender (port of
+/// starts_cluster): first row, day change, sender change or more than a
+/// minute since the previous message.
+pub fn starts_cluster(
+    messages: std.Vec<wf.protocol.Message>,
+    index: u64,
+    tz_offset_min: i32,
+) -> bool {
+    if index == 0u64 {
+        return true
+    }
+    if starts_a_day(messages.clone(), index, tz_offset_min) {
+        return true
+    }
+    let message = match messages.get_cloned(index) {
+        .Some(m) => m,
+        .None => return true,
+    }
+    let previous = match messages.get_cloned(index - 1u64) {
+        .Some(m) => m,
+        .None => return true,
+    }
+    if message.from_me != previous.from_me {
+        return true
+    }
+    if !message.from_me && message.sender_id != previous.sender_id {
+        return true
+    }
+    let diff = message.timestamp_ms - previous.timestamp_ms
+    let elapsed = if diff < 0i64 { -diff } else { diff }
+    elapsed > 60_000i64
+}
+
+/// The loaded message with the given id, when the thread has it.
+pub fn find_message(
+    messages: std.Vec<wf.protocol.Message>,
+    message_id: str,
+) -> Option<wf.protocol.Message> {
+    if message_id.is_empty() {
+        return .None
+    }
+    for i in 0..messages.len() {
+        if messages[i].id == message_id {
+            return .Some(messages[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn jid_local(id: str) -> str {
+    let trimmed = id.trim()
+    let at: Option<u64> = try {
+        .Some(trimmed.find("@")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match at {
+        .Some(pos) => trimmed[0u64..pos].clone(),
+        .None => trimmed.clone(),
+    }
+}
+
+/// The author of a quoted message (port of quoted_author_name): "You" for
+/// own messages, the sender name or phone, a matching chat title, the direct
+/// chat title, the JID user or "Unknown contact".
+pub fn quoted_author_name(
+    app: App,
+    chat: wf.protocol.Chat,
+    target: wf.protocol.Message,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    if target.from_me {
+        return catalog.t("You")
+    }
+    if !target.sender_name.trim().is_empty() {
+        return target.sender_name.trim().clone()
+    }
+    if !target.sender_phone_number.trim().is_empty() {
+        return wf.core.phone.format(target.sender_phone_number.trim())
+    }
+    let sender_local = jid_local(target.sender_id.clone())
+    for i in 0..app.store.chats.len() {
+        let candidate = app.store.chats[i].clone()
+        let candidate_local = jid_local(candidate.id.clone())
+        if !candidate_local.is_empty() && candidate_local == sender_local {
+            return candidate.title.clone()
+        }
+    }
+    let target_chat = match app.store.chat_by_id(target.chat_id.clone()) {
+        .Some(c) => c,
+        .None => chat.clone(),
+    }
+    let direct = match target_chat.kind {
+        .Direct => true,
+        _ => false,
+    }
+    if direct && !target_chat.title.trim().is_empty() {
+        return target_chat.title.trim().clone()
+    }
+    if !target.sender_id.trim().is_empty() {
+        return sender_local
+    }
+    catalog.t("Unknown contact")
+}
+
+/// The fallback sender name for the group header: the message name or phone,
+/// a matching chat title, or empty (the bubble then uses the JID user).
+pub fn sender_fallback(app: App, message: wf.protocol.Message) -> str {
+    if !message.sender_name.trim().is_empty() {
+        return message.sender_name.trim().clone()
+    }
+    if !message.sender_phone_number.trim().is_empty() {
+        return wf.core.phone.format(message.sender_phone_number.trim())
+    }
+    let sender_local = jid_local(message.sender_id.clone())
+    if sender_local.is_empty() {
+        return ""
+    }
+    for i in 0..app.store.chats.len() {
+        let candidate = app.store.chats[i].clone()
+        let candidate_local = jid_local(candidate.id.clone())
+        if !candidate_local.is_empty() && candidate_local == sender_local {
+            return candidate.title.clone()
+        }
+    }
+    ""
+}
+
+/// Builds the rows of the selected conversation, oldest first, with the day
+/// separator label, the cluster start, and the quote resolved against the
+/// loaded messages.
+pub fn conversation_rows(app: App, now_ms: i64) -> std.Vec<ConversationRow> {
+    let rows: std.Vec<ConversationRow> = []
+    let chat = match app.store.selected_chat() {
+        .Some(c) => c,
+        .None => return rows,
+    }
+    let messages = app.store.messages_for(chat.id.clone())
+    let locale = date_locale(app.catalog.clone())
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        let first_of_day = starts_a_day(messages.clone(), i, app.tz_offset_min)
+        let day_label = if first_of_day {
+            wf.core.message_format.message_day_label(
+                message.timestamp_ms,
+                now_ms,
+                app.tz_offset_min,
+                app.tz_offset_min,
+                locale,
+            )
+        } else {
+            ""
+        }
+        let cluster = starts_cluster(messages.clone(), i, app.tz_offset_min)
+        let reply_author: Option<str> = .None
+        let reply_preview: Option<str> = .None
+        if !message.reply_to_message_id.is_empty() {
+            match find_message(messages.clone(), message.reply_to_message_id.clone()) {
+                .Some(target) => {
+                    reply_author = .Some(quoted_author_name(
+                        app,
+                        chat.clone(),
+                        target.clone(),
+                        app.catalog.clone(),
+                    ))
+                    reply_preview = .Some(wf.app.helpers.message_preview(
+                        target.clone(),
+                        app.catalog.clone(),
+                    ))
+                },
+                .None => (),
+            }
+        }
+        rows.push(ConversationRow {
+            message: message.clone()
+            day_label: day_label
+            starts_day: first_of_day
+            starts_cluster: cluster
+            reply_author: reply_author
+            reply_preview: reply_preview
+        })
+    }
+    rows
+}
+
+/// The bubble context of one conversation row: theme, catalog, scale, group
+/// flag, sender name, quote, time zone and cluster start.
+pub fn bubble_ctx(
+    app: App,
+    chat: wf.protocol.Chat,
+    row: ConversationRow,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) -> wf.app.message_view.BubbleCtx {
+    let is_group = match chat.kind {
+        .Group => true,
+        _ => false,
+    }
+    let sender_name = sender_fallback(app, row.message.clone())
+    wf.app.message_view.BubbleCtx {
+        pal: pal
+        catalog: app.catalog.clone()
+        scale: scale
+        is_group: is_group
+        sender_name: sender_name
+        reply_author: row.reply_author.clone()
+        reply_preview: row.reply_preview.clone()
+        tz_offset_min: app.tz_offset_min
+        starts_cluster: row.starts_cluster
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------
 
@@ -596,18 +899,19 @@ priv fn draw_conversation(mut v: ui.View<Msg>, app: App, pal: wf.app.theme.Palet
             .Some(chat) => {
                 draw_header(mut v, app, chat.clone(), pal, met)
                 let scroll_key = "messages-${chat.id}"
+                let rows = conversation_rows(app, app.now_ms)
+                let row_chat = chat.clone()
                 v.scroll(scroll_key, ui.Box {
                     w: .Fill
                     h: .Fill
-                    gap: 6.0
-                    pad: ui.Insets.xy(26.0, 16.0)
+                    gap: 3.0 * met.scale
+                    pad: ui.Insets.all(16.0 * met.scale)
                 }, { mut v =>
-                    let items = message_items(app)
-                    if items.is_empty() {
+                    if rows.is_empty() {
                         v.text("messages-empty", app.catalog.t("No messages yet"), empty_st)
                     }
-                    for i in 0..items.len() {
-                        bubble(mut v, i, items[i].clone(), pal, met.scale)
+                    for i in 0..rows.len() {
+                        message_row_view(mut v, i, row_chat.clone(), rows[i].clone(), app, pal, met)
                     }
                 })
                 draw_composer(mut v, app, pal, met)
@@ -646,23 +950,71 @@ priv fn draw_header(mut v: ui.View<Msg>, app: App, chat: wf.protocol.Chat, pal: 
     v.rect("hdr-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
 }
 
-priv fn bubble(mut v: ui.View<Msg>, ix: u64, item: MessageItem, pal: wf.app.theme.Palette, scale: f32) {
-    let justify = if item.own { ui.Justify.End } else { ui.Justify.Start }
-    let bg = if item.own { pal.bubble_out_bg } else { pal.bubble_in_bg }
-    let fg = if item.own { pal.bubble_out_fg } else { pal.bubble_in_fg }
-    let bubble_st = v.style(ui.Style { bg: .Some(bg), radius: 10.0, pad: ui.Insets.xy(10.0, 7.0) })
-    let txt_st = v.style(wf.app.theme.text_style(13.5 * scale, fg))
-    let meta_fg = if item.own { pal.bubble_out_fg.with_alpha(0.65) } else { pal.fg_subtle }
-    let time_st = v.style(wf.app.theme.text_style(10.5 * scale, meta_fg))
-    v.row("mrow-${ix}", ui.Box { w: .Fill, h: .Hug, justify: justify }, { mut v =>
-        v.col("bubble", ui.Box { w: .Hug, h: .Hug, max_w: 520.0, gap: 2.0, style: bubble_st }, { mut v =>
-            v.text("btxt", item.text.clone(), txt_st)
-            v.row("bmeta", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .End, gap: 4.0 }, { mut v =>
-                v.text("btime", item.time.clone(), time_st)
-                if item.own {
-                    wf.app.uix.icon_view(mut v, "tick", 12.0 * scale, .DoubleCheck, meta_fg, 1.5)
-                }
-            })
+/// One message of the conversation: the day separator pill when the message
+/// opens a day, the cluster gap when it opens a block from the same sender,
+/// and the full bubble of wf.app.message_view with its context.
+priv fn message_row_view(
+    mut v: ui.View<Msg>,
+    ix: u64,
+    chat: wf.protocol.Chat,
+    row: ConversationRow,
+    app: App,
+    pal: wf.app.theme.Palette,
+    met: wf.app.theme.Metrics,
+) {
+    let scale = met.scale
+    let show_day = row.starts_day && !row.day_label.is_empty()
+    let cluster_gap = if ix > 0u64 && row.starts_cluster && !show_day {
+        CLUSTER_SEPARATOR_GAP * scale
+    } else {
+        0.0
+    }
+    let day_label = row.day_label.clone()
+    let message = row.message.clone()
+    let ctx = bubble_ctx(app, chat, row, pal, scale)
+    v.col("msg-row-${ix}", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets { left: 0.0, top: cluster_gap, right: 0.0, bottom: 0.0 }
+    }, { mut v =>
+        if show_day {
+            day_separator(mut v, "day-${ix}", day_label.clone(), pal, scale)
+        }
+        wf.app.message_view.bubble(mut v, "msg-${ix}", message.clone(), ctx)
+    })
+}
+
+/// The pill that separates two days of the conversation, centered over the
+/// list (port of the day separator of message.rs).
+priv fn day_separator(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let pill_st = v.style(ui.Style { bg: .Some(pal.bg_elevated), radius: 999.0 })
+    let label_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_muted))
+    v.row("${key}-row", ui.Box {
+        w: .Fill
+        h: .Hug
+        justify: .Center
+        pad: ui.Insets {
+            left: 0.0
+            top: DAY_SEPARATOR_GAP * scale
+            right: 0.0
+            bottom: DAY_SEPARATOR_GAP * scale
+        }
+    }, { mut v =>
+        v.row("${key}-pill", ui.Box {
+            w: .Hug
+            h: .Fixed { pt: DAY_SEPARATOR_HEIGHT * scale }
+            align: .Center
+            justify: .Center
+            pad: ui.Insets.xy(12.0 * scale, 0.0)
+            style: pill_st
+        }, { mut v =>
+            v.text_box("${key}-label", label.clone(), ui.Sizing.Hug, ui.Sizing.Hug, label_st)
         })
     })
 }

@@ -1,0 +1,1720 @@
+namespace wf.app.settings_panel
+
+// The Settings screen (port/adaptation of crates/whatfast-ui/src/render/settings.rs
+// and the actions of crates/whatfast-ui/src/app/settings.rs).
+//
+// The state transition is pure over wf.model.Settings: `update` mutates the
+// state and returns a `SettingsChange` with the side effects the application
+// shell has to run (persist, re-apply the theme, invalidate message heights,
+// change the language, play a sound preview, ask for a folder, ...).  The
+// drawing uses ui.View and ui.kit so the panel can be embedded in the shell.
+
+/// The step of the UI scale buttons (+ / -).
+pub const UI_SCALE_STEP: f32 = 0.1
+
+/// Width of the settings panel column.
+pub const PANEL_WIDTH: f32 = 440.0
+
+/// Default height of the settings panel column.
+pub const PANEL_HEIGHT: f32 = 980.0
+
+/// Width used by the sliders of the panel.
+pub const SLIDER_WIDTH: f32 = 280.0
+
+/// Width used by the segmented pickers of the panel.
+pub const SEGMENT_WIDTH: f32 = 280.0
+
+/// Theme used when the profile asks for the dark palette of WhatsApp.
+pub const DARK_FALLBACK_THEME_ID: str = "whatsapp-dark"
+
+/// Theme used when the profile asks for the light palette of WhatsApp.
+pub const LIGHT_THEME_ID: str = "whatsapp-light"
+
+/// Slider position shown while the bubble width follows the reference.
+pub const DEFAULT_BUBBLE_WIDTH_SLIDER: f32 = 0.65
+
+/// The opacity pills of the oracle's chat background section.
+pub const WALLPAPER_OPACITY_CHOICES: [f32; 4] = [0.35, 0.6, 0.8, 1.0]
+
+/// Sizes offered for automatic downloads (it always includes the default 25 MB).
+pub const AUTO_DOWNLOAD_PRESETS: [u32; 7] = [5u32, 10u32, 25u32, 50u32, 100u32, 250u32, 500u32]
+
+/// The colors of the accent that custom themes offer (ACCENT_SWATCHES of the oracle).
+pub const ACCENT_SWATCHES: [u32; 10] = [
+    0x25d366u32,
+    0x00a884u32,
+    0x0a84ffu32,
+    0x7c4dffu32,
+    0xe91e63u32,
+    0xff5722u32,
+    0xf59e0bu32,
+    0x10b981u32,
+    0x06b6d4u32,
+    0x64748bu32,
+]
+
+// Texts of the oracle that the dictionaries of the workspace do not carry yet.
+pub const TEXT_APPEARANCE: str = "Appearance"
+pub const TEXT_BEHAVIOR: str = "Behavior"
+pub const TEXT_THEME: str = "Theme"
+pub const TEXT_UI_SCALE: str = "UI scale"
+pub const TEXT_DENSITY: str = "Density"
+pub const TEXT_BUBBLE_RADIUS: str = "Bubble radius"
+pub const TEXT_BUBBLE_WIDTH: str = "Bubble width"
+pub const TEXT_MESSAGE_FONT_SCALE: str = "Message text size"
+pub const TEXT_WALLPAPER_OPACITY: str = "Wallpaper opacity"
+pub const TEXT_WALLPAPER: str = "Wallpaper"
+pub const TEXT_AUTO_DOWNLOAD: str = "Automatic downloads"
+pub const TEXT_SKIP_METERED: str = "Skip auto-download on metered networks"
+pub const TEXT_RICH_DOCUMENTS: str = "Rich documents"
+pub const TEXT_COLOR: str = "Color"
+pub const TEXT_NONE: str = "None"
+pub const TEXT_IMAGE: str = "Image"
+pub const TEXT_ACCESSIBILITY: str = "Accessibility"
+pub const TEXT_DESKTOP: str = "Desktop"
+
+/// The four sections of the panel.
+@derive(Copy, Eq, std.Show)
+pub enum Section {
+    Appearance,
+    Language,
+    Behavior,
+    About,
+}
+
+/// Every section, in the order of the screen.
+pub const SECTIONS: [Section; 4] = [
+    Section.Appearance,
+    Section.Language,
+    Section.Behavior,
+    Section.About,
+]
+
+/// The dropdown that is open, if any.
+@derive(Copy, Eq, std.Show)
+pub enum MenuKind {
+    Theme,
+    Background,
+    AutoDownload,
+}
+
+/// One theme of the catalog offered by the picker.
+pub struct ThemeOption {
+    pub id: str = ""
+    pub name: str = ""
+    pub light: bool = false
+}
+
+/// One language offered by the picker.
+pub struct LanguageOption {
+    pub code: str = ""
+    pub name: str = ""
+}
+
+/// Every event of the window that changes the settings or the panel.
+pub enum SettingsMsg {
+    ToggleSection { section: Section }
+    Close
+    ToggleMenu { menu: MenuKind }
+    ToggleSoundMenu { event: wf.app.sounds.SoundEvent }
+    SelectThemeIndex { index: u64 }
+    SelectTheme { id: str }
+    ToggleTheme
+    SetAppearance { light: bool }
+    SetUiScale { scale: f32 }
+    AdjustUiScale { delta: f32 }
+    ResetUiScale
+    SelectDensityIndex { index: u64 }
+    SetDensity { density: wf.model.Density }
+    SelectBackgroundIndex { index: u64 }
+    SetChatBackground { background: wf.model.ChatBackground }
+    SetChatBackgroundColor { color: str }
+    SelectGalleryWallpaper { id: str }
+    SetChatWallpaper { relative: str }
+    ClearChatWallpaper
+    RequestChooseWallpaper
+    SetWallpaperOpacity { opacity: f32 }
+    SetBubbleRadius { radius: f32 }
+    ResetBubbleRadius
+    SetBubbleWidth { width: f32 }
+    ResetBubbleWidth
+    SetMessageFontScale { scale: f32 }
+    SetLanguage { code: str }
+    SelectLanguageIndex { index: u64 }
+    SetEnterToSend { enabled: bool }
+    SetSplitView { enabled: bool }
+    SetBatterySaver { enabled: bool }
+    SetNotifications { enabled: bool }
+    SetNotificationPreviews { enabled: bool }
+    SetSounds { enabled: bool }
+    SetSoundReceived { value: str }
+    SetSoundSent { value: str }
+    SetSoundNotification { value: str }
+    SelectSoundIndex { event: wf.app.sounds.SoundEvent, index: u64 }
+    RequestTestNotification
+    SetAutoDownloadMaxMb { mb: u32 }
+    SelectAutoDownloadIndex { index: u64 }
+    SetSkipAutoDownloadMetered { enabled: bool }
+    RequestChooseDownloadDir
+    SetDownloadDir { directory: str }
+    SetCheckUpdates { enabled: bool }
+    SetDoNotDisturb { enabled: bool }
+    SetAutostart { enabled: bool }
+    SetHighContrast { enabled: bool }
+    SetReducedMotion { enabled: bool }
+    SetStatusesGallery { enabled: bool }
+    SetRichDocuments { enabled: bool }
+    Noop
+}
+
+/// The side effects that the shell must run after `update`.
+@derive(Copy, Eq, std.Json)
+pub struct SettingsChange {
+    pub changed: bool = false
+    pub save: bool = false
+    pub appearance_changed: bool = false
+    pub language_changed: bool = false
+    pub heights_invalidated: bool = false
+    pub battery_saver_changed: bool = false
+    pub autostart_changed: bool = false
+    pub do_not_disturb_changed: bool = false
+    pub motion_changed: bool = false
+    pub sounds_changed: bool = false
+    pub sound_preview: bool = false
+    pub wallpaper_changed: bool = false
+    pub statuses_gallery_changed: bool = false
+    pub updates_changed: bool = false
+    pub test_notification: bool = false
+    pub choose_wallpaper_requested: bool = false
+    pub choose_download_dir_requested: bool = false
+    pub close_requested: bool = false
+}
+
+/// The state of the settings screen: the profile settings plus the transient
+/// UI state (open section and open dropdown).
+pub struct SettingsState {
+    pub settings: wf.model.Settings
+    pub open_section: Option<Section> = Option.Some(Section.Appearance)
+    pub open_menu: Option<MenuKind> = Option.None
+    pub sound_menu: Option<wf.app.sounds.SoundEvent> = Option.None
+    pub last_change: SettingsChange = SettingsChange {}
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+/// A fresh screen with the default profile settings.
+pub fn default_state() -> SettingsState {
+    state_with(wf.model.Settings.default())
+}
+
+/// A screen over the given settings; the values are normalized first.
+pub fn state_with(settings: wf.model.Settings) -> SettingsState {
+    let copy = settings.clone()
+    copy.normalize()
+    SettingsState {
+        settings: copy
+    }
+}
+
+pub fn open_section_is(state: SettingsState, section: Section) -> bool {
+    match state.open_section {
+        .Some(current) => current == section,
+        .None => false,
+    }
+}
+
+pub fn menu_is_open(state: SettingsState, menu: MenuKind) -> bool {
+    match state.open_menu {
+        .Some(current) => current == menu,
+        .None => false,
+    }
+}
+
+pub fn sound_menu_is_open(state: SettingsState, event: wf.app.sounds.SoundEvent) -> bool {
+    match state.sound_menu {
+        .Some(current) => current == event,
+        .None => false,
+    }
+}
+
+/// The title of one section, translated by the catalog.
+pub fn section_title(section: Section, catalog: wf.i18n.Catalog) -> str {
+    match section {
+        .Appearance => catalog.t(TEXT_APPEARANCE),
+        .Language => catalog.t("Language"),
+        .Behavior => catalog.t(TEXT_BEHAVIOR),
+        .About => catalog.t("About"),
+    }
+}
+
+/// The stable key of one section in the view tree.
+pub fn section_key(section: Section) -> str {
+    match section {
+        .Appearance => "sec-appearance",
+        .Language => "sec-language",
+        .Behavior => "sec-behavior",
+        .About => "sec-about",
+    }
+}
+
+/// The theme in use: empty or unknown ids fall back to whatsapp-dark, the
+/// same way wf.app.theme.theme_for_id does.
+pub fn resolved_theme_id(theme_id: str) -> str {
+    wf.app.theme.theme_for_id(theme_id.clone()).id.clone()
+}
+
+pub fn is_light_theme(theme_id: str) -> bool {
+    wf.app.theme.theme_for_id(theme_id.clone()).appearance is .Light
+}
+
+pub fn is_light(settings: wf.model.Settings) -> bool {
+    is_light_theme(settings.theme_id.clone())
+}
+
+/// UI scale rule of the oracle (tokens::normalized_ui_scale): NaN is 1.0,
+/// non-finite values clamp to the bounds and the result snaps to tenths.
+pub fn normalize_ui_scale(scale: f32) -> f32 {
+    if std.f32.is_nan(scale) {
+        return wf.model.DEFAULT_UI_SCALE
+    }
+    let clamped = if scale < wf.model.MIN_UI_SCALE {
+        wf.model.MIN_UI_SCALE
+    } else if scale > wf.model.MAX_UI_SCALE {
+        wf.model.MAX_UI_SCALE
+    } else {
+        scale
+    }
+    let tenths = ((clamped * 10.0) + 0.5).to_u64()
+    tenths.to_f32() / 10.0
+}
+
+/// A ratio in [0, 1] as a whole percentage number (35 for 0.35).
+pub fn percent_u64(value: f32) -> u64 {
+    if !std.f32.is_finite(value) || value <= 0.0 {
+        return 0u64
+    }
+    ((value * 100.0) + 0.5).to_u64()
+}
+
+pub fn percent_label(value: f32) -> str {
+    "${percent_u64(value)}%"
+}
+
+pub fn scale_percent(scale: f32) -> u64 {
+    percent_u64(normalize_ui_scale(scale))
+}
+
+pub fn ui_scale_text(scale: f32) -> str {
+    "${scale_percent(scale)}%"
+}
+
+/// The readable value of the bubble radius: Default (theme) or N pt.
+pub fn bubble_radius_text(radius: f32, catalog: wf.i18n.Catalog) -> str {
+    if !std.f32.is_finite(radius) || radius < 0.0 {
+        return catalog.t("Default")
+    }
+    let whole = std.f32.round(radius).to_u64()
+    "${whole} pt"
+}
+
+/// The slider position of the bubble width: the stored part, or the middle
+/// of the range while the profile follows the reference width.
+pub fn bubble_width_slider_value(width: f32) -> f32 {
+    if std.f32.is_finite(width) && width >= 0.0 {
+        return std.num.clamp(width, wf.model.MIN_BUBBLE_WIDTH, wf.model.MAX_BUBBLE_WIDTH)
+    }
+    DEFAULT_BUBBLE_WIDTH_SLIDER
+}
+
+pub fn bubble_width_text(width: f32, catalog: wf.i18n.Catalog) -> str {
+    if !std.f32.is_finite(width) || width < 0.0 {
+        return catalog.t("Default")
+    }
+    percent_label(std.num.clamp(width, wf.model.MIN_BUBBLE_WIDTH, wf.model.MAX_BUBBLE_WIDTH))
+}
+
+pub fn message_font_scale_text(scale: f32) -> str {
+    percent_label(wf.model.clamp_message_font_scale(scale))
+}
+
+pub fn wallpaper_opacity_text(opacity: f32) -> str {
+    percent_label(wf.model.clamp_wallpaper_opacity(opacity))
+}
+
+/// The builtin themes of wf.core.theme as picker options, in catalog order.
+pub fn theme_options() -> Vec<ThemeOption> {
+    let list: Vec<ThemeOption> = []
+    let themes = wf.core.theme.builtin_themes()
+    for i in 0..themes.len() {
+        let theme = themes[i].clone()
+        list.push(ThemeOption {
+            id: theme.id.clone()
+            name: theme.name.clone()
+            light: theme.appearance is .Light
+        })
+    }
+    list
+}
+
+pub fn theme_option_labels() -> Vec<str> {
+    let labels: Vec<str> = []
+    for option in theme_options() {
+        labels.push(option.name.clone())
+    }
+    labels
+}
+
+/// Index of the theme that the id resolves to inside the builtin catalog.
+pub fn theme_index(theme_id: str) -> Option<u64> {
+    let resolved = resolved_theme_id(theme_id.clone())
+    let themes = wf.core.theme.builtin_themes()
+    for i in 0..themes.len() {
+        if themes[i].id == resolved {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+pub fn active_theme_index(settings: wf.model.Settings) -> u64 {
+    theme_index(settings.theme_id.clone()) ?? 0u64
+}
+
+pub fn theme_id_at(index: u64) -> Option<str> {
+    let themes = wf.core.theme.builtin_themes()
+    if index >= themes.len() {
+        return Option.None
+    }
+    Option.Some(themes[index].id.clone())
+}
+
+pub fn theme_display_name(theme_id: str) -> str {
+    wf.app.theme.theme_for_id(theme_id.clone()).name.clone()
+}
+
+pub fn appearance_label(theme_id: str, catalog: wf.i18n.Catalog) -> str {
+    if is_light_theme(theme_id) {
+        catalog.t("Light")
+    } else {
+        catalog.t("Dark")
+    }
+}
+
+pub fn theme_display_line(theme_id: str, catalog: wf.i18n.Catalog) -> str {
+    let name = theme_display_name(theme_id.clone())
+    let appearance = appearance_label(theme_id, catalog)
+    "${name} · ${appearance}"
+}
+
+pub fn appearance_labels(catalog: wf.i18n.Catalog) -> Vec<str> {
+    let labels: Vec<str> = []
+    labels.push(catalog.t("Dark"))
+    labels.push(catalog.t("Light"))
+    labels
+}
+
+pub fn appearance_index(settings: wf.model.Settings) -> u64 {
+    if is_light(settings) { 1u64 } else { 0u64 }
+}
+
+/// The three languages shipped with the application, English first.
+pub fn language_options() -> Vec<LanguageOption> {
+    let list: Vec<LanguageOption> = []
+    for locale in wf.i18n.languages() {
+        list.push(LanguageOption {
+            code: locale.code().clone()
+            name: locale.display_name().clone()
+        })
+    }
+    list
+}
+
+pub fn language_labels() -> Vec<str> {
+    let labels: Vec<str> = []
+    for locale in wf.i18n.languages() {
+        labels.push(locale.display_name().clone())
+    }
+    labels
+}
+
+pub fn language_at(index: u64) -> Option<wf.i18n.Locale> {
+    let list = wf.i18n.languages()
+    if index >= list.len() {
+        return Option.None
+    }
+    Option.Some(list[index])
+}
+
+pub fn language_index(code: str) -> Option<u64> {
+    match wf.i18n.Locale.try_from_code(code) {
+        .Some(locale) => {
+            let list = wf.i18n.languages()
+            for i in 0..list.len() {
+                if list[i] == locale {
+                    return Option.Some(i)
+                }
+            }
+            Option.None
+        }
+        .None => Option.None,
+    }
+}
+
+pub fn language_index_for_settings(settings: wf.model.Settings) -> u64 {
+    language_index(settings.language.clone()) ?? 0u64
+}
+
+pub fn locale_for_settings(settings: wf.model.Settings) -> wf.i18n.Locale {
+    wf.i18n.Locale.from_code(settings.language.clone())
+}
+
+/// The JSON key of a chat background (delegates to wf.model).
+pub fn chat_background_key(background: wf.model.ChatBackground) -> str {
+    wf.model.chat_background_key(background)
+}
+
+/// The JSON key of a density (delegates to wf.model).
+pub fn density_key(density: wf.model.Density) -> str {
+    wf.model.density_key(density)
+}
+
+pub fn density_labels(catalog: wf.i18n.Catalog) -> Vec<str> {
+    let labels: Vec<str> = []
+    labels.push(catalog.t("Comfortable"))
+    labels.push(catalog.t("Compact"))
+    labels
+}
+
+pub fn density_index(density: wf.model.Density) -> u64 {
+    match density {
+        .Comfortable => 0u64,
+        .Compact => 1u64,
+    }
+}
+
+pub fn density_at(index: u64) -> Option<wf.model.Density> {
+    match index {
+        0u64 => Option.Some(wf.model.Density.Comfortable),
+        1u64 => Option.Some(wf.model.Density.Compact),
+        _ => Option.None,
+    }
+}
+
+pub fn background_options(catalog: wf.i18n.Catalog) -> Vec<str> {
+    let labels: Vec<str> = []
+    labels.push(catalog.t("Pattern"))
+    labels.push(catalog.t(TEXT_COLOR))
+    labels.push(catalog.t(TEXT_NONE))
+    labels.push(catalog.t(TEXT_IMAGE))
+    labels
+}
+
+pub fn background_index(background: wf.model.ChatBackground) -> u64 {
+    match background {
+        .Pattern => 0u64,
+        .Color => 1u64,
+        .None => 2u64,
+        .Image => 3u64,
+    }
+}
+
+pub fn background_at(index: u64) -> Option<wf.model.ChatBackground> {
+    match index {
+        0u64 => Option.Some(wf.model.ChatBackground.Pattern),
+        1u64 => Option.Some(wf.model.ChatBackground.Color),
+        2u64 => Option.Some(wf.model.ChatBackground.None),
+        3u64 => Option.Some(wf.model.ChatBackground.Image),
+        _ => Option.None,
+    }
+}
+
+/// Whether the wallpaper of the gallery is the active picture.
+pub fn wallpaper_active(settings: wf.model.Settings, id: str) -> bool {
+    settings.chat_wallpaper == wf.assets.wallpaper_relative_path(id)
+}
+
+pub fn wallpaper_names(catalog: wf.i18n.Catalog) -> Vec<str> {
+    let names: Vec<str> = []
+    for wallpaper in wf.assets.WALLPAPERS {
+        names.push(catalog.t(wallpaper.name.clone()))
+    }
+    names
+}
+
+// Sounds --------------------------------------------------------------------
+
+pub fn sound_events() -> [wf.app.sounds.SoundEvent; 3] {
+    [wf.app.sounds.SoundEvent.Received, wf.app.sounds.SoundEvent.Sent, wf.app.sounds.SoundEvent.Notification]
+}
+
+pub fn sound_event_label(event: wf.app.sounds.SoundEvent, catalog: wf.i18n.Catalog) -> str {
+    match event {
+        .Received => catalog.t("Sound when a message arrives"),
+        .Sent => catalog.t("Sound when I send a message"),
+        .Notification => catalog.t("Sound of a notification"),
+    }
+}
+
+pub fn sound_default_builtin(event: wf.app.sounds.SoundEvent) -> wf.app.sounds.Builtin {
+    match event {
+        .Received => wf.app.sounds.Builtin.Pop,
+        .Sent => wf.app.sounds.Builtin.Ping,
+        .Notification => wf.app.sounds.Builtin.Bell,
+    }
+}
+
+pub fn builtin_label_key(builtin: wf.app.sounds.Builtin) -> str {
+    match builtin {
+        .Pop => "Pop",
+        .Ding => "Ding",
+        .Ping => "Ping",
+        .Chime => "Chime",
+        .Marimba => "Marimba",
+        .Bubble => "Bubble",
+        .Bell => "Bell",
+        .Wood => "Wood",
+        .Pulse => "Pulse",
+        .Sparkle => "Sparkle",
+        .Trash => "Trash",
+    }
+}
+
+/// The stored values offered by the sound picker: the ten builtins plus silence.
+pub fn sound_option_values() -> Vec<str> {
+    let values: Vec<str> = []
+    for builtin in wf.app.sounds.Builtin.all() {
+        values.push(wf.app.sounds.Choice.encode(wf.app.sounds.Choice.Builtin(builtin)))
+    }
+    values.push("none")
+    values
+}
+
+pub fn sound_option_labels(catalog: wf.i18n.Catalog) -> Vec<str> {
+    let labels: Vec<str> = []
+    for builtin in wf.app.sounds.Builtin.all() {
+        labels.push(catalog.t(builtin_label_key(builtin)))
+    }
+    labels.push(catalog.t("No sound"))
+    labels
+}
+
+pub fn sound_for_event(settings: wf.model.Settings, event: wf.app.sounds.SoundEvent) -> str {
+    match event {
+        .Received => settings.sound_received.clone(),
+        .Sent => settings.sound_sent.clone(),
+        .Notification => settings.sound_notification.clone(),
+    }
+}
+
+/// Index of the stored value inside [[sound_option_values]]; unknown values
+/// resolve to the fallback builtin of the event, as Choice.from_setting does.
+pub fn sound_option_index(value: str, event: wf.app.sounds.SoundEvent) -> Option<u64> {
+    let choice = wf.app.sounds.Choice.from_setting(value, sound_default_builtin(event))
+    match choice {
+        .Builtin(builtin) => {
+            let all = wf.app.sounds.Builtin.all()
+            let wanted = wf.app.sounds.Builtin.id(builtin)
+            for i in 0..all.len() {
+                if wf.app.sounds.Builtin.id(all[i]) == wanted {
+                    return Option.Some(i)
+                }
+            }
+            Option.None
+        }
+        .None => Option.Some(10u64),
+        .File(_) => Option.None,
+    }
+}
+
+pub fn sound_value_at(index: u64) -> Option<str> {
+    let all = wf.app.sounds.Builtin.all()
+    if index < all.len() {
+        return Option.Some(wf.app.sounds.Choice.encode(wf.app.sounds.Choice.Builtin(all[index])))
+    }
+    if index == 10u64 {
+        return Option.Some("none".clone())
+    }
+    Option.None
+}
+
+// Downloads ----------------------------------------------------------------
+
+/// The offered automatic download sizes; a custom current value is appended
+/// so the picker always shows what the profile stores.
+pub fn auto_download_options(current_mb: u32) -> Vec<u32> {
+    let list: Vec<u32> = []
+    for preset in AUTO_DOWNLOAD_PRESETS {
+        list.push(preset)
+    }
+    if !list.contains(current_mb) {
+        list.push(current_mb)
+    }
+    list
+}
+
+pub fn auto_download_labels(current_mb: u32) -> Vec<str> {
+    let labels: Vec<str> = []
+    for mb in auto_download_options(current_mb) {
+        labels.push("${mb} MB")
+    }
+    labels
+}
+
+pub fn auto_download_index(current_mb: u32) -> Option<u64> {
+    let list = auto_download_options(current_mb)
+    for i in 0..list.len() {
+        if list[i] == current_mb {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+pub fn auto_download_mb_at(current_mb: u32, index: u64) -> Option<u32> {
+    let list = auto_download_options(current_mb)
+    if index >= list.len() {
+        return Option.None
+    }
+    Option.Some(list[index])
+}
+
+pub fn download_dir_text(directory: str, catalog: wf.i18n.Catalog) -> str {
+    if directory.trim().is_empty() {
+        catalog.t("Ask every time")
+    } else {
+        directory.clone()
+    }
+}
+
+// About --------------------------------------------------------------------
+
+pub fn version_line() -> str {
+    "Whatfast ${wf.assets.APP_VERSION}"
+}
+
+pub fn privacy_line(catalog: wf.i18n.Catalog) -> str {
+    catalog.t("The messages stay on this device and the credentials never enter the interface.")
+}
+
+/// The JSON of the current settings (same shape as the profile file).
+pub fn settings_json(state: SettingsState) -> str {
+    wf.model.Settings.to_json(state.settings.clone())
+}
+
+pub fn change_to_json(change: SettingsChange) -> str {
+    std.json.encode<SettingsChange>(change)
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+/// Applies one message to the state and reports the side effects for the shell.
+pub fn update(mut state: SettingsState, move msg: SettingsMsg) -> SettingsChange {
+    let change = match move msg {
+        .ToggleSection { section } => {
+            let same = match state.open_section {
+                .Some(current) => current == section,
+                .None => false,
+            }
+            state.open_section = if same {
+                Option<Section>.None
+            } else {
+                Option<Section>.Some(section)
+            }
+            SettingsChange { changed: true }
+        }
+        .Close => SettingsChange { changed: true, close_requested: true },
+        .ToggleMenu { menu } => {
+            let same = match state.open_menu {
+                .Some(current) => current == menu,
+                .None => false,
+            }
+            state.open_menu = if same {
+                Option<MenuKind>.None
+            } else {
+                Option<MenuKind>.Some(menu)
+            }
+            state.sound_menu = Option<wf.app.sounds.SoundEvent>.None
+            SettingsChange { changed: true }
+        }
+        .ToggleSoundMenu { event } => {
+            let same = match state.sound_menu {
+                .Some(current) => current == event,
+                .None => false,
+            }
+            state.sound_menu = if same {
+                Option<wf.app.sounds.SoundEvent>.None
+            } else {
+                Option<wf.app.sounds.SoundEvent>.Some(event)
+            }
+            state.open_menu = Option<MenuKind>.None
+            SettingsChange { changed: true }
+        }
+        .SelectThemeIndex { index } => match theme_id_at(index) {
+            .Some(id) => {
+                state.settings.theme_id = id
+                state.open_menu = Option<MenuKind>.None
+                SettingsChange { changed: true, save: true, appearance_changed: true }
+            }
+            .None => SettingsChange {},
+        },
+        .SelectTheme { id } => match wf.core.theme.find_builtin_theme(id.clone()) {
+            .Some(_) => {
+                state.settings.theme_id = id
+                state.open_menu = Option<MenuKind>.None
+                SettingsChange { changed: true, save: true, appearance_changed: true }
+            }
+            .None => SettingsChange {},
+        },
+        .ToggleTheme => {
+            state.settings.theme_id = if is_light_theme(state.settings.theme_id.clone()) {
+                DARK_FALLBACK_THEME_ID.clone()
+            } else {
+                LIGHT_THEME_ID.clone()
+            }
+            SettingsChange { changed: true, save: true, appearance_changed: true }
+        }
+        .SetAppearance { light } => {
+            let current = is_light_theme(state.settings.theme_id.clone())
+            if current == light {
+                SettingsChange {}
+            } else {
+                state.settings.theme_id = if light {
+                    LIGHT_THEME_ID.clone()
+                } else {
+                    DARK_FALLBACK_THEME_ID.clone()
+                }
+                SettingsChange { changed: true, save: true, appearance_changed: true }
+            }
+        }
+        .SetUiScale { scale } => {
+            state.settings.ui_scale = normalize_ui_scale(scale)
+            state.settings.normalize()
+            SettingsChange { changed: true, save: true, heights_invalidated: true }
+        }
+        .AdjustUiScale { delta } => {
+            state.settings.ui_scale = normalize_ui_scale(state.settings.ui_scale + delta)
+            state.settings.normalize()
+            SettingsChange { changed: true, save: true, heights_invalidated: true }
+        }
+        .ResetUiScale => {
+            state.settings.ui_scale = wf.model.DEFAULT_UI_SCALE
+            state.settings.normalize()
+            SettingsChange { changed: true, save: true, heights_invalidated: true }
+        }
+        .SelectDensityIndex { index } => match density_at(index) {
+            .Some(density) => {
+                if state.settings.density == density {
+                    SettingsChange {}
+                } else {
+                    state.settings.density = density
+                    SettingsChange { changed: true, save: true, heights_invalidated: true }
+                }
+            }
+            .None => SettingsChange {},
+        },
+        .SetDensity { density } => {
+            if state.settings.density == density {
+                SettingsChange {}
+            } else {
+                state.settings.density = density
+                SettingsChange { changed: true, save: true, heights_invalidated: true }
+            }
+        }
+        .SelectBackgroundIndex { index } => match background_at(index) {
+            .Some(background) => {
+                if state.settings.chat_background == background && background == wf.model.ChatBackground.Image {
+                    SettingsChange {}
+                } else {
+                    state.settings.chat_background = background
+                    if background != wf.model.ChatBackground.Image {
+                        state.settings.chat_wallpaper = ""
+                    }
+                    SettingsChange { changed: true, save: true, wallpaper_changed: true }
+                }
+            }
+            .None => SettingsChange {},
+        },
+        .SetChatBackground { background } => {
+            if state.settings.chat_background == background && background == wf.model.ChatBackground.Image {
+                SettingsChange {}
+            } else {
+                state.settings.chat_background = background
+                if background != wf.model.ChatBackground.Image {
+                    state.settings.chat_wallpaper = ""
+                }
+                SettingsChange { changed: true, save: true, wallpaper_changed: true }
+            }
+        }
+        .SetChatBackgroundColor { color } => {
+            state.settings.chat_background_color = color
+            state.settings.normalize()
+            SettingsChange { changed: true, save: true, wallpaper_changed: true }
+        }
+        .SelectGalleryWallpaper { id } => match wf.assets.wallpaper_by_id(id.clone()) {
+            .Some(_) => {
+                state.settings.chat_wallpaper = wf.assets.wallpaper_relative_path(id)
+                state.settings.chat_background = wf.model.ChatBackground.Image
+                state.settings.normalize()
+                SettingsChange { changed: true, save: true, wallpaper_changed: true }
+            }
+            .None => SettingsChange {},
+        },
+        .SetChatWallpaper { relative } => {
+            state.settings.chat_wallpaper = relative
+            state.settings.chat_background = wf.model.ChatBackground.Image
+            state.settings.normalize()
+            SettingsChange { changed: true, save: true, wallpaper_changed: true }
+        }
+        .ClearChatWallpaper => {
+            state.settings.chat_background = wf.model.ChatBackground.Pattern
+            state.settings.chat_wallpaper = ""
+            SettingsChange { changed: true, save: true, wallpaper_changed: true }
+        }
+        .RequestChooseWallpaper => SettingsChange { changed: true, choose_wallpaper_requested: true },
+        .SetWallpaperOpacity { opacity } => {
+            state.settings.chat_wallpaper_opacity = opacity
+            state.settings.normalize()
+            SettingsChange { changed: true, save: true, wallpaper_changed: true }
+        }
+        .SetBubbleRadius { radius } => {
+            state.settings.bubble_radius = radius
+            state.settings.normalize()
+            SettingsChange { changed: true, save: true, heights_invalidated: true }
+        }
+        .ResetBubbleRadius => {
+            state.settings.bubble_radius = -1.0
+            state.settings.normalize()
+            SettingsChange { changed: true, save: true, heights_invalidated: true }
+        }
+        .SetBubbleWidth { width } => {
+            state.settings.bubble_width = width
+            state.settings.normalize()
+            SettingsChange { changed: true, save: true, heights_invalidated: true }
+        }
+        .ResetBubbleWidth => {
+            state.settings.bubble_width = -1.0
+            state.settings.normalize()
+            SettingsChange { changed: true, save: true, heights_invalidated: true }
+        }
+        .SetMessageFontScale { scale } => {
+            state.settings.message_font_scale = scale
+            state.settings.normalize()
+            SettingsChange { changed: true, save: true, heights_invalidated: true }
+        }
+        .SetLanguage { code } => match wf.i18n.Locale.try_from_code(code) {
+            .Some(locale) => {
+                state.settings.language = locale.code().clone()
+                SettingsChange { changed: true, save: true, language_changed: true }
+            }
+            .None => SettingsChange {},
+        },
+        .SelectLanguageIndex { index } => match language_at(index) {
+            .Some(locale) => {
+                state.settings.language = locale.code().clone()
+                SettingsChange { changed: true, save: true, language_changed: true }
+            }
+            .None => SettingsChange {},
+        },
+        .SetEnterToSend { enabled } => {
+            if state.settings.enter_to_send == enabled {
+                SettingsChange {}
+            } else {
+                state.settings.enter_to_send = enabled
+                SettingsChange { changed: true, save: true }
+            }
+        }
+        .SetSplitView { enabled } => {
+            if state.settings.split_view == enabled {
+                SettingsChange {}
+            } else {
+                state.settings.split_view = enabled
+                SettingsChange { changed: true, save: true }
+            }
+        }
+        .SetBatterySaver { enabled } => {
+            if state.settings.battery_saver == enabled {
+                SettingsChange {}
+            } else {
+                state.settings.battery_saver = enabled
+                SettingsChange { changed: true, save: true, battery_saver_changed: true }
+            }
+        }
+        .SetNotifications { enabled } => {
+            if state.settings.notifications_enabled == enabled {
+                SettingsChange {}
+            } else {
+                state.settings.notifications_enabled = enabled
+                SettingsChange { changed: true, save: true }
+            }
+        }
+        .SetNotificationPreviews { enabled } => {
+            if state.settings.notification_previews == enabled {
+                SettingsChange {}
+            } else {
+                state.settings.notification_previews = enabled
+                SettingsChange { changed: true, save: true }
+            }
+        }
+        .SetSounds { enabled } => {
+            if state.settings.sounds_enabled == enabled {
+                SettingsChange {}
+            } else {
+                state.settings.sounds_enabled = enabled
+                SettingsChange { changed: true, save: true, sounds_changed: true, sound_preview: enabled }
+            }
+        }
+        .SetSoundReceived { value } => {
+            state.settings.sound_received = value
+            let preview = state.settings.sounds_enabled
+            SettingsChange { changed: true, save: true, sounds_changed: true, sound_preview: preview }
+        }
+        .SetSoundSent { value } => {
+            state.settings.sound_sent = value
+            let preview = state.settings.sounds_enabled
+            SettingsChange { changed: true, save: true, sounds_changed: true, sound_preview: preview }
+        }
+        .SetSoundNotification { value } => {
+            state.settings.sound_notification = value
+            let preview = state.settings.sounds_enabled
+            SettingsChange { changed: true, save: true, sounds_changed: true, sound_preview: preview }
+        }
+        .SelectSoundIndex { event, index } => match sound_value_at(index) {
+            .Some(value) => {
+                match event {
+                    .Received => { state.settings.sound_received = value.clone() }
+                    .Sent => { state.settings.sound_sent = value.clone() }
+                    .Notification => { state.settings.sound_notification = value.clone() }
+                }
+                state.sound_menu = Option<wf.app.sounds.SoundEvent>.None
+                let preview = state.settings.sounds_enabled
+                SettingsChange { changed: true, save: true, sounds_changed: true, sound_preview: preview }
+            }
+            .None => SettingsChange {},
+        },
+        .RequestTestNotification => SettingsChange { changed: true, test_notification: true },
+        .SetAutoDownloadMaxMb { mb } => {
+            if state.settings.auto_download_max_mb == mb {
+                SettingsChange {}
+            } else {
+                state.settings.auto_download_max_mb = mb
+                SettingsChange { changed: true, save: true }
+            }
+        }
+        .SelectAutoDownloadIndex { index } => {
+            let current = state.settings.auto_download_max_mb
+            match auto_download_mb_at(current, index) {
+                .Some(mb) => {
+                    state.open_menu = Option<MenuKind>.None
+                    if mb == current {
+                        SettingsChange { changed: true }
+                    } else {
+                        state.settings.auto_download_max_mb = mb
+                        SettingsChange { changed: true, save: true }
+                    }
+                }
+                .None => SettingsChange {},
+            }
+        }
+        .SetSkipAutoDownloadMetered { enabled } => {
+            if state.settings.skip_auto_download_metered == enabled {
+                SettingsChange {}
+            } else {
+                state.settings.skip_auto_download_metered = enabled
+                SettingsChange { changed: true, save: true }
+            }
+        }
+        .RequestChooseDownloadDir => SettingsChange { changed: true, choose_download_dir_requested: true },
+        .SetDownloadDir { directory } => {
+            state.settings.download_dir = directory
+            SettingsChange { changed: true, save: true }
+        }
+        .SetCheckUpdates { enabled } => {
+            if state.settings.check_updates == enabled {
+                SettingsChange {}
+            } else {
+                state.settings.check_updates = enabled
+                SettingsChange { changed: true, save: true, updates_changed: true }
+            }
+        }
+        .SetDoNotDisturb { enabled } => {
+            if state.settings.do_not_disturb == enabled {
+                SettingsChange {}
+            } else {
+                state.settings.do_not_disturb = enabled
+                SettingsChange { changed: true, save: true, do_not_disturb_changed: true }
+            }
+        }
+        .SetAutostart { enabled } => {
+            if state.settings.autostart == enabled {
+                SettingsChange {}
+            } else {
+                state.settings.autostart = enabled
+                SettingsChange { changed: true, save: true, autostart_changed: true }
+            }
+        }
+        .SetHighContrast { enabled } => {
+            if state.settings.high_contrast == enabled {
+                SettingsChange {}
+            } else {
+                state.settings.high_contrast = enabled
+                SettingsChange { changed: true, save: true, appearance_changed: true }
+            }
+        }
+        .SetReducedMotion { enabled } => {
+            if state.settings.reduced_motion == enabled {
+                SettingsChange {}
+            } else {
+                state.settings.reduced_motion = enabled
+                SettingsChange { changed: true, save: true, motion_changed: true }
+            }
+        }
+        .SetStatusesGallery { enabled } => {
+            if state.settings.statuses_gallery == enabled {
+                SettingsChange {}
+            } else {
+                state.settings.statuses_gallery = enabled
+                SettingsChange { changed: true, save: true, statuses_gallery_changed: true }
+            }
+        }
+        .SetRichDocuments { enabled } => {
+            if state.settings.rich_documents == enabled {
+                SettingsChange {}
+            } else {
+                state.settings.rich_documents = enabled
+                SettingsChange { changed: true, save: true, heights_invalidated: true }
+            }
+        }
+        .Noop => SettingsChange {},
+    }
+    state.last_change = change
+    change
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+/// Draws the whole settings panel inside the view.
+pub fn draw(state: SettingsState, catalog: wf.i18n.Catalog, mut v: ui.View<SettingsMsg>) {
+    let active_id = resolved_theme_id(state.settings.theme_id.clone())
+    let pal = wf.app.theme.palette_for_id(active_id)
+    let theme: ui.tokens.Theme = if is_light(state.settings) { .Light } else { .Dark }
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.col("settings-root", ui.Box {
+        w: .Fixed { pt: PANEL_WIDTH }
+        h: .Hug
+        gap: 10.0
+        pad: ui.Insets.all(14.0)
+        style: root_st
+    }) { mut v =>
+        draw_header(mut v, state, catalog, pal, theme)
+        draw_sections(mut v, state, catalog, pal, theme)
+    }
+}
+
+priv fn draw_header(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let title_st = v.style(wf.app.theme.bold_style(20.0, pal.fg))
+    let sub_st = v.style(wf.app.theme.text_style(12.5, pal.fg_muted))
+    let profile_label = catalog.t("Profile")
+    let default_label = catalog.t("Default")
+    let subtitle = "${profile_label}: ${default_label}"
+    v.row("header", ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Center
+        justify: .SpaceBetween
+        gap: 8.0
+    }) { mut v =>
+        v.col("header-text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("title", catalog.t("Settings"), title_st)
+            v.text("subtitle", subtitle, sub_st)
+        }
+        let close_spec = ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }
+        ui.kit.button(mut v, "close-settings", "×", close_spec, theme, SettingsMsg.Close)
+    }
+}
+
+priv fn draw_sections(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    ui.kit.accordion(
+        mut v,
+        "sec-appearance",
+        section_title(Section.Appearance, catalog),
+        open_section_is(state, Section.Appearance),
+        theme,
+        SettingsMsg.ToggleSection { section: Section.Appearance },
+        |mut v| {
+            draw_appearance(mut v, state, catalog, pal, theme)
+        },
+    )
+    ui.kit.accordion(
+        mut v,
+        "sec-language",
+        section_title(Section.Language, catalog),
+        open_section_is(state, Section.Language),
+        theme,
+        SettingsMsg.ToggleSection { section: Section.Language },
+        |mut v| {
+            draw_language(mut v, state, catalog, pal, theme)
+        },
+    )
+    ui.kit.accordion(
+        mut v,
+        "sec-behavior",
+        section_title(Section.Behavior, catalog),
+        open_section_is(state, Section.Behavior),
+        theme,
+        SettingsMsg.ToggleSection { section: Section.Behavior },
+        |mut v| {
+            draw_behavior(mut v, state, catalog, pal, theme)
+        },
+    )
+    ui.kit.accordion(
+        mut v,
+        "sec-about",
+        section_title(Section.About, catalog),
+        open_section_is(state, Section.About),
+        theme,
+        SettingsMsg.ToggleSection { section: Section.About },
+        |mut v| {
+            draw_about(mut v, state, catalog, pal, theme)
+        },
+    )
+}
+
+priv fn draw_appearance(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let label_st = v.style(wf.app.theme.semi_style(12.5, pal.fg))
+    let muted_st = v.style(wf.app.theme.text_style(12.0, pal.fg_muted))
+    let small_st = v.style(wf.app.theme.text_style(11.5, pal.fg_muted))
+
+    // Themes and dark / light.
+    ui.kit.card(mut v, "appearance-themes", 10.0, 6.0, 8.0, theme, |mut v| {
+        ui.kit.section_heading(mut v, "themes-heading", catalog.t("Themes"), theme)
+        let names = theme_option_labels()
+        let selected: Option<u64> = Option.Some(active_theme_index(state.settings))
+        ui.kit.select(
+            mut v,
+            "theme-select",
+            catalog.t(TEXT_THEME),
+            names.view_of(),
+            selected,
+            menu_is_open(state, MenuKind.Theme),
+            theme,
+            SettingsMsg.ToggleMenu { menu: MenuKind.Theme },
+            |i| SettingsMsg.SelectThemeIndex { index: i },
+        )
+        v.text("theme-current", theme_display_line(state.settings.theme_id.clone(), catalog), muted_st)
+        v.text("appearance-label", catalog.t(TEXT_APPEARANCE), label_st)
+        let app_labels = appearance_labels(catalog)
+        ui.kit.segments(
+            mut v,
+            "appearance-segments",
+            app_labels.view_of(),
+            appearance_index(state.settings),
+            SEGMENT_WIDTH,
+            theme,
+            |i| SettingsMsg.SetAppearance { light: i == 1u64 },
+        )
+    })
+
+    // UI scale and density.
+    ui.kit.card(mut v, "appearance-interface", 10.0, 6.0, 8.0, theme, |mut v| {
+        ui.kit.section_heading(mut v, "interface-heading", catalog.t("Interface"), theme)
+        v.row("scale-head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("scale-label", catalog.t(TEXT_UI_SCALE), label_st)
+            v.text("scale-value", ui_scale_text(state.settings.ui_scale), muted_st)
+        }
+        v.row("scale-buttons", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let minus_spec = ui.kit.ButtonStyle {
+                kind: .Secondary
+                size: .Sm
+                radius: 6.0
+                disabled: state.settings.ui_scale <= wf.model.MIN_UI_SCALE
+            }
+            ui.kit.button(mut v, "scale-down", "−", minus_spec, theme, SettingsMsg.AdjustUiScale { delta: -UI_SCALE_STEP })
+            let plus_spec = ui.kit.ButtonStyle {
+                kind: .Secondary
+                size: .Sm
+                radius: 6.0
+                disabled: state.settings.ui_scale >= wf.model.MAX_UI_SCALE
+            }
+            ui.kit.button(mut v, "scale-up", "+", plus_spec, theme, SettingsMsg.AdjustUiScale { delta: UI_SCALE_STEP })
+            let reset_spec = ui.kit.ButtonStyle {
+                kind: .Secondary
+                size: .Sm
+                radius: 6.0
+                disabled: state.settings.ui_scale == wf.model.DEFAULT_UI_SCALE
+            }
+            ui.kit.button(mut v, "scale-reset", catalog.t("Reset"), reset_spec, theme, SettingsMsg.ResetUiScale)
+        }
+        v.text("scale-note", catalog.t("Saved automatically for future launches."), small_st)
+        v.text("density-label", catalog.t(TEXT_DENSITY), label_st)
+        let dens_labels = density_labels(catalog)
+        ui.kit.segments(
+            mut v,
+            "density-segments",
+            dens_labels.view_of(),
+            density_index(state.settings.density),
+            SEGMENT_WIDTH,
+            theme,
+            |i| SettingsMsg.SelectDensityIndex { index: i },
+        )
+        ui.kit.switch(
+            mut v,
+            "split-view-switch",
+            catalog.t("Keep the chat list beside the conversation"),
+            state.settings.split_view,
+            SettingsMsg.SetSplitView { enabled: !state.settings.split_view },
+            theme,
+        )
+        ui.kit.switch(
+            mut v,
+            "battery-saver-switch",
+            catalog.t("Battery saver"),
+            state.settings.battery_saver,
+            SettingsMsg.SetBatterySaver { enabled: !state.settings.battery_saver },
+            theme,
+        )
+        v.text("battery-note", catalog.t("The battery saver turns off the wallpaper and the smooth scrolling."), small_st)
+    })
+
+    // Bubbles and message text.
+    ui.kit.card(mut v, "appearance-bubbles", 10.0, 6.0, 8.0, theme, |mut v| {
+        ui.kit.section_heading(mut v, "bubbles-heading", catalog.t("Chat style"), theme)
+        v.row("radius-head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("radius-label", catalog.t(TEXT_BUBBLE_RADIUS), label_st)
+            v.text("radius-value", bubble_radius_text(state.settings.bubble_radius, catalog), muted_st)
+        }
+        let radius_spec = ui.kit.SliderSpec {
+            min: -1.0
+            max: wf.model.MAX_BUBBLE_RADIUS
+            step: 1.0
+            width: SLIDER_WIDTH
+        }
+        ui.kit.slider(
+            mut v,
+            "bubble-radius-slider",
+            catalog.t(TEXT_BUBBLE_RADIUS),
+            state.settings.bubble_radius,
+            radius_spec,
+            theme,
+            |value| SettingsMsg.SetBubbleRadius { radius: value },
+        )
+        let reset_radius_spec = ui.kit.ButtonStyle {
+            kind: .Ghost
+            size: .Sm
+            radius: 6.0
+            disabled: state.settings.bubble_radius < 0.0
+        }
+        ui.kit.button(mut v, "bubble-radius-reset", catalog.t("Default"), reset_radius_spec, theme, SettingsMsg.ResetBubbleRadius)
+
+        v.row("width-head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("width-label", catalog.t(TEXT_BUBBLE_WIDTH), label_st)
+            v.text("width-value", bubble_width_text(state.settings.bubble_width, catalog), muted_st)
+        }
+        let width_spec = ui.kit.SliderSpec {
+            min: wf.model.MIN_BUBBLE_WIDTH
+            max: wf.model.MAX_BUBBLE_WIDTH
+            step: 0.01
+            width: SLIDER_WIDTH
+        }
+        ui.kit.slider(
+            mut v,
+            "bubble-width-slider",
+            catalog.t(TEXT_BUBBLE_WIDTH),
+            bubble_width_slider_value(state.settings.bubble_width),
+            width_spec,
+            theme,
+            |value| SettingsMsg.SetBubbleWidth { width: value },
+        )
+        let reset_width_spec = ui.kit.ButtonStyle {
+            kind: .Ghost
+            size: .Sm
+            radius: 6.0
+            disabled: state.settings.bubble_width < 0.0
+        }
+        ui.kit.button(mut v, "bubble-width-reset", catalog.t("Default"), reset_width_spec, theme, SettingsMsg.ResetBubbleWidth)
+
+        v.row("font-head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("font-label", catalog.t(TEXT_MESSAGE_FONT_SCALE), label_st)
+            v.text("font-value", message_font_scale_text(state.settings.message_font_scale), muted_st)
+        }
+        let font_spec = ui.kit.SliderSpec {
+            min: wf.model.MIN_MESSAGE_FONT_SCALE
+            max: wf.model.MAX_MESSAGE_FONT_SCALE
+            step: 0.01
+            width: SLIDER_WIDTH
+        }
+        ui.kit.slider(
+            mut v,
+            "message-font-slider",
+            catalog.t(TEXT_MESSAGE_FONT_SCALE),
+            state.settings.message_font_scale,
+            font_spec,
+            theme,
+            |value| SettingsMsg.SetMessageFontScale { scale: value },
+        )
+    })
+
+    // Chat background: source, wallpaper gallery and intensity.
+    ui.kit.card(mut v, "appearance-background", 10.0, 6.0, 8.0, theme, |mut v| {
+        ui.kit.section_heading(mut v, "background-heading", catalog.t("Chat background"), theme)
+        let bg_labels = background_options(catalog)
+        ui.kit.select(
+            mut v,
+            "background-select",
+            catalog.t("Chat background"),
+            bg_labels.view_of(),
+            Option.Some(background_index(state.settings.chat_background)),
+            menu_is_open(state, MenuKind.Background),
+            theme,
+            SettingsMsg.ToggleMenu { menu: MenuKind.Background },
+            |i| SettingsMsg.SelectBackgroundIndex { index: i },
+        )
+        v.text("wallpaper-label", catalog.t(TEXT_WALLPAPER), label_st)
+        let cols: [ui.GridTrack; 2] = [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
+        let wallpapers = wf.assets.WALLPAPERS
+        v.grid("wallpaper-grid", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, cols, |mut v| {
+            for i in 0..wallpapers.len() {
+                let id = wallpapers[i].id.clone()
+                let name = catalog.t(wallpapers[i].name.clone())
+                let active = wallpaper_active(state.settings, id.clone())
+                let tile_st = v.style(ui.Style {
+                    bg: .Some(if active { pal.accent_soft } else { pal.bg_input })
+                    hover_bg: .Some(pal.bg_hover)
+                    border: .Some(if active { pal.accent } else { pal.border })
+                    border_w: 1.0
+                    radius: 8.0
+                    pad: ui.Insets.xy(8.0, 6.0)
+                })
+                let name_st = v.style(wf.app.theme.text_style(12.0, if active { pal.accent } else { pal.fg }))
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug, style: tile_st }, |mut v| {
+                    v.on_click(SettingsMsg.SelectGalleryWallpaper { id: id.clone() })
+                    v.text("name", name.clone(), name_st)
+                })
+            }
+        })
+        v.row("wallpaper-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let pattern_spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+            ui.kit.button(mut v, "wallpaper-pattern", catalog.t("Pattern"), pattern_spec, theme, SettingsMsg.ClearChatWallpaper)
+            let choose_spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+            ui.kit.button(mut v, "wallpaper-choose", catalog.t("Choose image..."), choose_spec, theme, SettingsMsg.RequestChooseWallpaper)
+            let has_wallpaper = !state.settings.chat_wallpaper.trim().is_empty()
+            let remove_spec = ui.kit.ButtonStyle {
+                kind: .Secondary
+                size: .Sm
+                radius: 6.0
+                disabled: !has_wallpaper
+            }
+            ui.kit.button(mut v, "wallpaper-remove", catalog.t("Remove"), remove_spec, theme, SettingsMsg.SetChatBackground { background: wf.model.ChatBackground.None })
+        }
+        v.row("opacity-head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("opacity-label", catalog.t(TEXT_WALLPAPER_OPACITY), label_st)
+            v.text("opacity-value", wallpaper_opacity_text(state.settings.chat_wallpaper_opacity), muted_st)
+        }
+        let opacity_spec = ui.kit.SliderSpec {
+            min: wf.model.MIN_WALLPAPER_OPACITY
+            max: wf.model.DEFAULT_WALLPAPER_OPACITY
+            step: 0.05
+            width: SLIDER_WIDTH
+            disabled: state.settings.chat_wallpaper.trim().is_empty()
+        }
+        ui.kit.slider(
+            mut v,
+            "wallpaper-opacity-slider",
+            catalog.t(TEXT_WALLPAPER_OPACITY),
+            state.settings.chat_wallpaper_opacity,
+            opacity_spec,
+            theme,
+            |value| SettingsMsg.SetWallpaperOpacity { opacity: value },
+        )
+        v.text("opacity-note", catalog.t("A softer picture leaves the bubbles easier to read."), small_st)
+    })
+
+    // Accessibility.
+    ui.kit.card(mut v, "appearance-accessibility", 10.0, 4.0, 8.0, theme, |mut v| {
+        ui.kit.section_heading(mut v, "accessibility-heading", catalog.t(TEXT_ACCESSIBILITY), theme)
+        ui.kit.switch(
+            mut v,
+            "high-contrast-switch",
+            catalog.t("High contrast"),
+            state.settings.high_contrast,
+            SettingsMsg.SetHighContrast { enabled: !state.settings.high_contrast },
+            theme,
+        )
+        ui.kit.switch(
+            mut v,
+            "reduced-motion-switch",
+            catalog.t("Reduced motion"),
+            state.settings.reduced_motion,
+            SettingsMsg.SetReducedMotion { enabled: !state.settings.reduced_motion },
+            theme,
+        )
+    })
+}
+
+priv fn draw_language(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let muted_st = v.style(wf.app.theme.text_style(12.0, pal.fg_muted))
+    let small_st = v.style(wf.app.theme.text_style(11.5, pal.fg_muted))
+    ui.kit.card(mut v, "language-card", 10.0, 6.0, 8.0, theme, |mut v| {
+        let names = language_labels()
+        ui.kit.segments(
+            mut v,
+            "language-segments",
+            names.view_of(),
+            language_index_for_settings(state.settings),
+            SEGMENT_WIDTH,
+            theme,
+            |i| SettingsMsg.SelectLanguageIndex { index: i },
+        )
+        v.text("language-note", catalog.t("The language of the interface."), muted_st)
+        let code = locale_for_settings(state.settings).code().clone()
+        v.text("language-code", "${code}", small_st)
+    })
+}
+
+priv fn draw_behavior(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let label_st = v.style(wf.app.theme.semi_style(12.5, pal.fg))
+    let muted_st = v.style(wf.app.theme.text_style(12.0, pal.fg_muted))
+    let small_st = v.style(wf.app.theme.text_style(11.5, pal.fg_muted))
+
+    // Chats.
+    ui.kit.card(mut v, "behavior-chats", 10.0, 4.0, 8.0, theme, |mut v| {
+        ui.kit.section_heading(mut v, "chats-heading", catalog.t("Chats"), theme)
+        ui.kit.switch(
+            mut v,
+            "enter-to-send-switch",
+            catalog.t("Enter sends the message"),
+            state.settings.enter_to_send,
+            SettingsMsg.SetEnterToSend { enabled: !state.settings.enter_to_send },
+            theme,
+        )
+        v.text("enter-note", catalog.t("Shift+Enter adds a line. With this off, Ctrl+Enter sends."), small_st)
+        ui.kit.switch(
+            mut v,
+            "rich-documents-switch",
+            catalog.t(TEXT_RICH_DOCUMENTS),
+            state.settings.rich_documents,
+            SettingsMsg.SetRichDocuments { enabled: !state.settings.rich_documents },
+            theme,
+        )
+    })
+
+    // Notifications.
+    ui.kit.card(mut v, "behavior-notifications", 10.0, 4.0, 8.0, theme, |mut v| {
+        ui.kit.section_heading(mut v, "notifications-heading", catalog.t("Notifications"), theme)
+        ui.kit.switch(
+            mut v,
+            "notifications-switch",
+            catalog.t("Show notifications"),
+            state.settings.notifications_enabled,
+            SettingsMsg.SetNotifications { enabled: !state.settings.notifications_enabled },
+            theme,
+        )
+        ui.kit.switch(
+            mut v,
+            "previews-switch",
+            catalog.t("Show a preview of the message"),
+            state.settings.notification_previews,
+            SettingsMsg.SetNotificationPreviews { enabled: !state.settings.notification_previews },
+            theme,
+        )
+        v.text("notifications-note", catalog.t("Toasts when a message arrives in the background."), small_st)
+    })
+
+    // Sounds.
+    ui.kit.card(mut v, "behavior-sounds", 10.0, 6.0, 8.0, theme, |mut v| {
+        ui.kit.section_heading(mut v, "sounds-heading", catalog.t("Sounds"), theme)
+        ui.kit.switch(
+            mut v,
+            "sounds-switch",
+            catalog.t("Play sounds"),
+            state.settings.sounds_enabled,
+            SettingsMsg.SetSounds { enabled: !state.settings.sounds_enabled },
+            theme,
+        )
+        let sound_labels = sound_option_labels(catalog)
+        v.text("sound-received-label", catalog.t("Sound when a message arrives"), label_st)
+        let received = state.settings.sound_received.clone()
+        ui.kit.select(
+            mut v,
+            "sound-received-select",
+            catalog.t("Choose a sound"),
+            sound_labels.view_of(),
+            sound_option_index(received, wf.app.sounds.SoundEvent.Received),
+            sound_menu_is_open(state, wf.app.sounds.SoundEvent.Received),
+            theme,
+            SettingsMsg.ToggleSoundMenu { event: wf.app.sounds.SoundEvent.Received },
+            |index| SettingsMsg.SelectSoundIndex { event: wf.app.sounds.SoundEvent.Received, index: index },
+        )
+        v.text("sound-sent-label", catalog.t("Sound when I send a message"), label_st)
+        let sent = state.settings.sound_sent.clone()
+        ui.kit.select(
+            mut v,
+            "sound-sent-select",
+            catalog.t("Choose a sound"),
+            sound_labels.view_of(),
+            sound_option_index(sent, wf.app.sounds.SoundEvent.Sent),
+            sound_menu_is_open(state, wf.app.sounds.SoundEvent.Sent),
+            theme,
+            SettingsMsg.ToggleSoundMenu { event: wf.app.sounds.SoundEvent.Sent },
+            |index| SettingsMsg.SelectSoundIndex { event: wf.app.sounds.SoundEvent.Sent, index: index },
+        )
+        v.text("sound-notification-label", catalog.t("Sound of a notification"), label_st)
+        let notification = state.settings.sound_notification.clone()
+        ui.kit.select(
+            mut v,
+            "sound-notification-select",
+            catalog.t("Choose a sound"),
+            sound_labels.view_of(),
+            sound_option_index(notification, wf.app.sounds.SoundEvent.Notification),
+            sound_menu_is_open(state, wf.app.sounds.SoundEvent.Notification),
+            theme,
+            SettingsMsg.ToggleSoundMenu { event: wf.app.sounds.SoundEvent.Notification },
+            |index| SettingsMsg.SelectSoundIndex { event: wf.app.sounds.SoundEvent.Notification, index: index },
+        )
+        let test_spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+        ui.kit.button(mut v, "test-notification-button", catalog.t("Send a test notification"), test_spec, theme, SettingsMsg.RequestTestNotification)
+    })
+
+    // Statuses.
+    ui.kit.card(mut v, "behavior-statuses", 10.0, 4.0, 8.0, theme, |mut v| {
+        ui.kit.section_heading(mut v, "statuses-heading", catalog.t("Statuses"), theme)
+        ui.kit.switch(
+            mut v,
+            "statuses-gallery-switch",
+            catalog.t("Show all statuses as a gallery"),
+            state.settings.statuses_gallery,
+            SettingsMsg.SetStatusesGallery { enabled: !state.settings.statuses_gallery },
+            theme,
+        )
+        v.text(
+            "statuses-note",
+            catalog.t("Every contact gets a row with all of their statuses, and the photos are downloaded to show them together."),
+            small_st,
+        )
+    })
+
+    // Downloads and automatic downloads.
+    ui.kit.card(mut v, "behavior-downloads", 10.0, 6.0, 8.0, theme, |mut v| {
+        ui.kit.section_heading(mut v, "downloads-heading", catalog.t("Downloads"), theme)
+        let folder_text = download_dir_text(state.settings.download_dir.clone(), catalog)
+        v.text("download-dir-text", folder_text, muted_st)
+        v.row("download-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let choose_spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+            ui.kit.button(mut v, "download-choose", catalog.t("Choose folder"), choose_spec, theme, SettingsMsg.RequestChooseDownloadDir)
+            let clear_spec = ui.kit.ButtonStyle {
+                kind: .Secondary
+                size: .Sm
+                radius: 6.0
+                disabled: state.settings.download_dir.trim().is_empty()
+            }
+            ui.kit.button(mut v, "download-clear", catalog.t("Ask every time"), clear_spec, theme, SettingsMsg.SetDownloadDir { directory: "" })
+        }
+        v.text("auto-download-label", catalog.t(TEXT_AUTO_DOWNLOAD), label_st)
+        let auto_labels = auto_download_labels(state.settings.auto_download_max_mb)
+        ui.kit.select(
+            mut v,
+            "auto-download-select",
+            catalog.t(TEXT_AUTO_DOWNLOAD),
+            auto_labels.view_of(),
+            auto_download_index(state.settings.auto_download_max_mb),
+            menu_is_open(state, MenuKind.AutoDownload),
+            theme,
+            SettingsMsg.ToggleMenu { menu: MenuKind.AutoDownload },
+            |index| SettingsMsg.SelectAutoDownloadIndex { index: index },
+        )
+        ui.kit.switch(
+            mut v,
+            "skip-metered-switch",
+            catalog.t(TEXT_SKIP_METERED),
+            state.settings.skip_auto_download_metered,
+            SettingsMsg.SetSkipAutoDownloadMetered { enabled: !state.settings.skip_auto_download_metered },
+            theme,
+        )
+    })
+
+    // Desktop settings.
+    ui.kit.card(mut v, "behavior-desktop", 10.0, 4.0, 8.0, theme, |mut v| {
+        ui.kit.section_heading(mut v, "desktop-heading", catalog.t(TEXT_DESKTOP), theme)
+        ui.kit.switch(
+            mut v,
+            "autostart-switch",
+            catalog.t("Autostart"),
+            state.settings.autostart,
+            SettingsMsg.SetAutostart { enabled: !state.settings.autostart },
+            theme,
+        )
+        ui.kit.switch(
+            mut v,
+            "dnd-switch",
+            catalog.t("Do Not Disturb"),
+            state.settings.do_not_disturb,
+            SettingsMsg.SetDoNotDisturb { enabled: !state.settings.do_not_disturb },
+            theme,
+        )
+        ui.kit.switch(
+            mut v,
+            "check-updates-switch",
+            catalog.t("Check for updates when Whatfast starts"),
+            state.settings.check_updates,
+            SettingsMsg.SetCheckUpdates { enabled: !state.settings.check_updates },
+            theme,
+        )
+    })
+}
+
+priv fn draw_about(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let title_st = v.style(wf.app.theme.semi_style(14.0, pal.fg))
+    let muted_st = v.style(wf.app.theme.text_style(12.0, pal.fg_muted))
+    let small_st = v.style(wf.app.theme.text_style(11.5, pal.fg_muted))
+    ui.kit.card(mut v, "about-card", 10.0, 6.0, 8.0, theme, |mut v| {
+        ui.kit.section_heading(mut v, "about-heading", catalog.t("About"), theme)
+        v.text("about-version", version_line(), title_st)
+        v.text("about-privacy", privacy_line(catalog), muted_st)
+        let profile_label = catalog.t("Profile")
+        let default_label = catalog.t("Default")
+        v.text("about-profile", "${profile_label}: ${default_label}", muted_st)
+        v.text("about-theme", theme_display_line(state.settings.theme_id.clone(), catalog), small_st)
+        v.text("about-saved", catalog.t("Saved automatically for future launches."), small_st)
+    })
+}

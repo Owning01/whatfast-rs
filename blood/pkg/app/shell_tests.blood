@@ -381,3 +381,217 @@ test "shell: draw builds the full window view" {
         assert v3.node_count() > 5u64
     }
 }
+priv fn test_msg(
+    id: str,
+    chat_id: str,
+    sender_id: str,
+    sender_name: str,
+    timestamp_ms: i64,
+    content: wf.protocol.Message_Content,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: chat_id.clone()
+        sender_id: sender_id.clone()
+        sender_name: sender_name.clone()
+        timestamp_ms: timestamp_ms
+        content: .Some(content.clone())
+    }
+}
+
+priv fn thread_app(
+    chat: wf.protocol.Chat,
+    messages: std.Vec<wf.protocol.Message>,
+) -> wf.app.shell.App {
+    let app = make_app()
+    app.store.upsert_chat(chat.clone())
+    app.store.select_chat(chat.id.clone())
+    app.store.set_messages(chat.id.clone(), messages)
+    app
+}
+
+test "shell: day separators and cluster starts follow the oracle rules" {
+    let midnight = (TEST_NOW_MS / 86_400_000i64) * 86_400_000i64
+    let chat_id = "g1@g.us"
+    let messages: std.Vec<wf.protocol.Message> = []
+    // Yesterday, Bruno.
+    messages.push(test_msg("m0", chat_id, "bruno@s.whatsapp.net", "Bruno", midnight - 3_600_000i64, .Text(wf.protocol.TextContent { text: "ayer" })))
+    // Today, Ana: first of the day, then +10s (same cluster) and +70s (new cluster).
+    messages.push(test_msg("m1", chat_id, "ana@s.whatsapp.net", "Ana", midnight + 1_000i64, .Text(wf.protocol.TextContent { text: "uno" })))
+    messages.push(test_msg("m2", chat_id, "ana@s.whatsapp.net", "Ana", midnight + 11_000i64, .Text(wf.protocol.TextContent { text: "dos" })))
+    messages.push(test_msg("m3", chat_id, "ana@s.whatsapp.net", "Ana", midnight + 81_000i64, .Text(wf.protocol.TextContent { text: "tres" })))
+    // Today, Bruno: sender change starts a new cluster.
+    messages.push(test_msg("m4", chat_id, "bruno@s.whatsapp.net", "Bruno", midnight + 85_000i64, .Text(wf.protocol.TextContent { text: "cuatro" })))
+    let chat = wf.protocol.Chat { id: chat_id.clone(), title: "Equipo", kind: .Group }
+    let app = thread_app(chat, messages)
+    let rows = wf.app.shell.conversation_rows(app, TEST_NOW_MS)
+    assert rows.len() == 5u64
+
+    assert rows[0u64].starts_day
+    assert rows[0u64].day_label == "Yesterday"
+    assert rows[0u64].starts_cluster
+
+    assert rows[1u64].starts_day
+    assert rows[1u64].day_label == "Today"
+    assert rows[1u64].starts_cluster
+
+    assert !rows[2u64].starts_day
+    assert rows[2u64].day_label.is_empty()
+    assert !rows[2u64].starts_cluster
+
+    assert !rows[3u64].starts_day
+    assert rows[3u64].starts_cluster
+
+    assert !rows[4u64].starts_day
+    assert rows[4u64].starts_cluster
+
+    // A message with no timestamp never opens a day.
+    let zero = test_msg("z", chat_id, "ana@s.whatsapp.net", "Ana", 0i64, .Text(wf.protocol.TextContent { text: "x" }))
+    let zero_list: std.Vec<wf.protocol.Message> = [zero]
+    assert !wf.app.shell.starts_a_day(zero_list.clone(), 0u64, 0i32)
+
+    // The date locale follows the catalog language.
+    let es = wf.i18n.Catalog.fallback()
+    wf.i18n.set_locale(mut es, .Es)
+    assert wf.app.shell.date_locale(es.clone()) == wf.core.message_format.DateLocale.EsEs
+    assert wf.app.shell.day_separator_label(midnight - 3_600_000i64, TEST_NOW_MS, 0i32, es.clone()) == "Ayer"
+    assert wf.app.shell.message_day_key(midnight, 0i32) != wf.app.shell.message_day_key(midnight - 3_600_000i64, 0i32)
+    // A timezone offset can move a message to the previous day.
+    let late = midnight + 23i64 * 3_600_000i64
+    assert wf.app.shell.message_day_key(late, 0i32) != wf.app.shell.message_day_key(late, 120i32)
+}
+
+test "shell: bubble ctx carries group sender, quote and reactions" {
+    let chat_id = "g1@g.us"
+    let chat = wf.protocol.Chat { id: chat_id.clone(), title: "Equipo", kind: .Group }
+    let target = test_msg("m1", chat_id, "ana@s.whatsapp.net", "Ana", TEST_NOW_MS - 20_000i64, .Text(wf.protocol.TextContent { text: "Hola mundo" }))
+    let own_target = wf.protocol.Message {
+        id: "m2"
+        chat_id: chat_id.clone()
+        from_me: true
+        timestamp_ms: TEST_NOW_MS - 15_000i64
+        content: .Some(.Text(wf.protocol.TextContent { text: "Mio" }))
+    }
+    let reply = wf.protocol.Message {
+        id: "m3"
+        chat_id: chat_id.clone()
+        sender_id: "bruno@s.whatsapp.net"
+        sender_name: "Bruno"
+        timestamp_ms: TEST_NOW_MS - 10_000i64
+        reply_to_message_id: "m1"
+        status: .Read
+        reactions: [wf.protocol.Reaction { emoji: "👍", from_me: true }, wf.protocol.Reaction { emoji: "👍", from_me: false }]
+        content: .Some(.Text(wf.protocol.TextContent { text: "Respuesta" }))
+    }
+    let reply_own = wf.protocol.Message {
+        id: "m4"
+        chat_id: chat_id.clone()
+        sender_id: "bruno@s.whatsapp.net"
+        sender_name: "Bruno"
+        timestamp_ms: TEST_NOW_MS - 5_000i64
+        reply_to_message_id: "m2"
+        content: .Some(.Text(wf.protocol.TextContent { text: "Cita propia" }))
+    }
+    let missing = wf.protocol.Message {
+        id: "m5"
+        chat_id: chat_id.clone()
+        sender_id: "bruno@s.whatsapp.net"
+        sender_name: "Bruno"
+        timestamp_ms: TEST_NOW_MS - 1_000i64
+        reply_to_message_id: "gone"
+        content: .Some(.Text(wf.protocol.TextContent { text: "Cita perdida" }))
+    }
+    let messages: std.Vec<wf.protocol.Message> = [target, own_target, reply, reply_own, missing]
+    let app = thread_app(chat.clone(), messages)
+    let rows = wf.app.shell.conversation_rows(app, TEST_NOW_MS)
+    assert rows.len() == 5u64
+
+    let pal = wf.app.theme.palette_for_id("whatsapp-dark")
+    let ctx = wf.app.shell.bubble_ctx(app, chat.clone(), rows[2u64].clone(), pal, 1.25)
+    assert ctx.is_group
+    assert ctx.sender_name == "Bruno"
+    assert ctx.scale == 1.25
+    assert ctx.tz_offset_min == 0i32
+    assert ctx.starts_cluster
+    match ctx.reply_author.clone() {
+        .Some(author) => assert author == "Ana",
+        .None => assert false,
+    }
+    match ctx.reply_preview.clone() {
+        .Some(preview) => assert preview == "Hola mundo",
+        .None => assert false,
+    }
+    // Reactions and read ticks travel in the message the bubble draws.
+    assert rows[2u64].message.reactions.len() == 2u64
+    assert wf.app.message_view.reaction_counts(rows[2u64].message.clone()).len() == 1u64
+    let own_read = wf.protocol.Message { id: "s1", chat_id: chat_id.clone(), from_me: true, status: .Read }
+    assert wf.app.message_view.status_glyph_of(own_read.clone()) is .Some(.Read)
+
+    // A reply to an own message names it "You".
+    let own_ctx = wf.app.shell.bubble_ctx(app, chat.clone(), rows[3u64].clone(), pal, 1.0)
+    match own_ctx.reply_author.clone() {
+        .Some(author) => assert author == "You",
+        .None => assert false,
+    }
+
+    // A missing quote leaves the context empty so the bubble says unavailable.
+    let missing_ctx = wf.app.shell.bubble_ctx(app, chat.clone(), rows[4u64].clone(), pal, 1.0)
+    assert missing_ctx.reply_author is .None
+    assert missing_ctx.reply_preview is .None
+    match wf.app.message_view.reply_meta(rows[4u64].message.clone(), missing_ctx.clone()) {
+        .Some(pair) => {
+            assert pair.0 == "Original message"
+            assert pair.1 == "Message unavailable"
+        },
+        .None => assert false,
+    }
+
+    // A direct chat does not show the group sender header.
+    let direct = wf.protocol.Chat { id: "c1@s.whatsapp.net", title: "Ana", kind: .Direct }
+    let direct_app = thread_app(direct.clone(), [])
+    let direct_ctx = wf.app.shell.bubble_ctx(direct_app, direct, wf.app.shell.ConversationRow {}, pal, 1.0)
+    assert !direct_ctx.is_group
+
+    // The group sender falls back to the chat title that matches the JID.
+    let contact = wf.protocol.Chat { id: "549381550102@s.whatsapp.net", title: "Ana Lopez" }
+    direct_app.store.upsert_chat(contact.clone())
+    let nameless = test_msg("n1", chat_id, "549381550102@s.whatsapp.net", "", TEST_NOW_MS, .Text(wf.protocol.TextContent { text: "hola" }))
+    assert wf.app.shell.sender_fallback(direct_app, nameless.clone()) == "Ana Lopez"
+}
+
+test "shell: conversation draws message_view bubbles, day pills and attachment cards" {
+    let midnight = (TEST_NOW_MS / 86_400_000i64) * 86_400_000i64
+    let chat_id = "c1@s.whatsapp.net"
+    let chat = wf.protocol.Chat { id: chat_id.clone(), title: "Ana", kind: .Direct }
+    let messages: std.Vec<wf.protocol.Message> = []
+    messages.push(test_msg("m0", chat_id, "ana@s.whatsapp.net", "Ana", midnight - 3_600_000i64, .Text(wf.protocol.TextContent { text: "Buenas" })))
+    messages.push(test_msg("m1", chat_id, "ana@s.whatsapp.net", "Ana", midnight + 1_000i64, .Image(wf.protocol.ImageContent { caption: "foto", downloadable: true, width: 640u32, height: 480u32 })))
+    messages.push(test_msg("m2", chat_id, "ana@s.whatsapp.net", "Ana", midnight + 2_000i64, .Attachment(wf.protocol.AttachmentContent { kind: "document", mime_type: "application/pdf", file_name: "contrato.pdf", file_size: 2048u64, downloadable: true })))
+    messages.push(test_msg("m3", chat_id, "ana@s.whatsapp.net", "Ana", midnight + 3_000i64, .Attachment(wf.protocol.AttachmentContent { kind: "audio", mime_type: "audio/ogg", file_name: "nota.ogg", duration_seconds: 12u32, voice_note: true, downloadable: true })))
+    messages.push(test_msg("m4", chat_id, "ana@s.whatsapp.net", "Ana", midnight + 4_000i64, .Attachment(wf.protocol.AttachmentContent { kind: "video", mime_type: "video/mp4", file_name: "clip.mp4", width: 1280u32, height: 720u32, duration_seconds: 9u32, downloadable: true })))
+    messages.push(test_msg("m5", chat_id, "ana@s.whatsapp.net", "Ana", midnight + 5_000i64, .Location(wf.protocol.LocationContent { latitude: -31.4f64, longitude: -64.2f64, name: "Plaza", address: "Cordoba" })))
+    let contacts: std.Vec<wf.protocol.ContactContent> = [wf.protocol.ContactContent { display_name: "Ana", vcard: "BEGIN:VCARD\nFN:Ana\nTEL;waid=549381550102:549381550102\nEND:VCARD" }]
+    messages.push(test_msg("m6", chat_id, "ana@s.whatsapp.net", "Ana", midnight + 6_000i64, .Contacts(wf.protocol.ContactsContent { contacts: contacts })))
+    let options: std.Vec<wf.protocol.PollOption> = [wf.protocol.PollOption { name: "Si", vote_count: 2u32 }, wf.protocol.PollOption { name: "No", vote_count: 1u32 }]
+    messages.push(test_msg("m7", chat_id, "ana@s.whatsapp.net", "Ana", midnight + 7_000i64, .Poll(wf.protocol.PollContent { question: "Vamos?", options: options, selectable_options_count: 1u32 })))
+
+    let app = thread_app(chat, messages)
+    let rows = wf.app.shell.conversation_rows(app, TEST_NOW_MS)
+    assert rows.len() == 8u64
+    assert rows[0u64].starts_day
+    assert rows[0u64].day_label == "Yesterday"
+    assert rows[1u64].starts_day
+    assert rows[1u64].day_label == "Today"
+    assert !rows[2u64].starts_day
+
+    let v = ui.View.new<wf.app.shell.Msg>(512u64, wf.app.shell.WINDOW_W, wf.app.shell.WINDOW_H)
+    wf.app.shell.draw(app, mut v)
+    assert v.node_count() > 100u64
+
+    // Light theme draws the same conversation too.
+    let light_app = thread_app(wf.protocol.Chat { id: chat_id.clone(), title: "Ana", kind: .Direct }, app.store.messages_for(chat_id.clone()))
+    light_app.light = true
+    let v2 = ui.View.new<wf.app.shell.Msg>(512u64, wf.app.shell.WINDOW_W, wf.app.shell.WINDOW_H)
+    wf.app.shell.draw(light_app, mut v2)
+    assert v2.node_count() > 100u64
+}

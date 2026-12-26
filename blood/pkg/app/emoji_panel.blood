@@ -1,0 +1,853 @@
+namespace wf.app.emoji_panel
+
+// El panel de emojis del compositor (port de `render_emoji_picker`,
+// `render_emoji_categories` y `render_panel_tabs` de
+// `crates/whatfast-ui/src/render/conversation.rs`, y de las funciones de
+// emoji de `crates/whatfast-ui/src/app/composer.rs`).
+//
+// El catalogo y el filtrado viven en `wf.model` (emoji_picker.blood). Este
+// modulo tiene el estado del panel, las acciones (`EmojiMsg`), las funciones
+// puras de armado y el dibujo sobre `pkg/ui`.
+
+// Medidas del panel y de la grilla (1:1 con el oraculo Rust).
+pub const EMOJI_CELL: f32 = 44.0
+pub const EMOJI_GLYPH: f32 = 24.0
+pub const EMOJI_GAP: f32 = 2.0
+pub const EMOJI_PADDING: f32 = 8.0
+pub const EMOJI_PANEL_HEIGHT: f32 = 380.0
+pub const EMOJI_PANEL_GAP: f32 = 8.0
+pub const EMOJI_PANEL_MARGIN: f32 = 12.0
+pub const EMOJI_COLUMNS: u64 = 9u64
+pub const MIN_PANEL_HEIGHT: f32 = 200.0
+
+// Medidas de la fila de categorias y del pie de tabs.
+pub const CATEGORY_SIZE: f32 = 34.0
+pub const CATEGORY_GLYPH: f32 = 19.0
+pub const CATEGORY_LINE: f32 = 20.0
+pub const TAB_SIZE: f32 = 28.0
+pub const TAB_WIDTH: f32 = 44.0
+
+/// Las pestanas del pie del panel del compositor.
+@derive(Copy, Eq)
+pub enum ComposerTab {
+    Emoji,
+    Gif,
+    Sticker,
+}
+
+/// Lo que el panel pide que haga el dueno del estado al procesar un mensaje.
+pub enum EmojiAction {
+    None,
+    Picked { emoji: str }
+    RemoveReaction
+    TabSelected { tab: ComposerTab }
+    Closed
+}
+
+/// Los eventos del panel de emojis.
+pub enum EmojiMsg {
+    SearchChanged { text: str }
+    SelectCategory { category: wf.model.EmojiCategory }
+    PickEmoji { emoji: str }
+    HoverEmoji { emoji: Option<str> }
+    ScrollChanged { offset: f32 }
+    SelectTab { tab: ComposerTab }
+    RemoveReaction
+    Open
+    Toggle
+    Close
+}
+
+/// El estado del panel de emojis.
+pub struct EmojiPanelState {
+    /// Si el panel esta abierto.
+    pub open: bool = false
+    /// La categoria activa.
+    pub category: wf.model.EmojiCategory = wf.model.EmojiCategory.All
+    /// El texto del buscador.
+    pub query: str = ""
+    /// La posicion del desplazamiento de la grilla.
+    pub scroll: f32 = 0.0
+    /// Los emojis recientes que se dibujan en la seccion "Recent", el mas
+    /// nuevo primero (la foto congelada mientras el panel esta abierto).
+    pub recent: Vec<str> = []
+    /// El almacen persistente de los recientes (archivo y orden congelado).
+    pub recent_store: wf.app.emoji_recent.RecentEmojis
+    /// Si el panel se abrio para elegir la reaccion de un mensaje.
+    pub reaction_mode: bool = false
+    /// Si el mensaje de la reaccion ya tiene la reaccion propia.
+    pub has_own_reaction: bool = false
+    /// El emoji bajo el puntero, si hay alguno.
+    pub hovered: Option<str> = Option<str>.None
+    /// El ultimo emoji elegido en el panel.
+    pub last_picked: str = ""
+    /// La pestana activa del pie (emojis, GIF o stickers).
+    pub tab: ComposerTab = ComposerTab.Emoji
+}
+
+/// Un estado nuevo y vacio (los recientes se leen al abrir o con
+/// `load_recents`).
+pub fn EmojiPanelState.new() -> EmojiPanelState {
+    EmojiPanelState { recent_store: wf.app.emoji_recent.RecentEmojis.new() }
+}
+
+/// Un estado nuevo con los recientes ya leidos del disco.
+pub fn start() -> EmojiPanelState needs { std.sys.Env, std.sys.Fs } {
+    let state = EmojiPanelState.new()
+    state.load_recents()
+    state
+}
+
+/// Refresca la foto de recientes que se muestra en el panel.
+pub fn EmojiPanelState.load_recents(mut state: EmojiPanelState) needs { std.sys.Env, std.sys.Fs } {
+    state.recent = state.recent_store.recent_emojis()
+}
+
+// ---------------------------------------------------------------------------
+// Funciones puras (testeables)
+// ---------------------------------------------------------------------------
+
+/// Cuantas columnas tiene la grilla: una mas que las del diseno original
+/// (`EMOJI_COLUMNS + 1`).
+pub fn columns() -> u64 {
+    EMOJI_COLUMNS + 1u64
+}
+
+/// El alto del panel: el preferido, recortado al hueco sobre el campo y sin
+/// bajar del minimo (1:1 con el oraculo).
+pub fn panel_height(viewport_height: f32, scale: f32) -> f32 {
+    let s = if scale <= 0.0 { 1.0 } else { scale }
+    let preferred = EMOJI_PANEL_HEIGHT * s
+    let available = viewport_height - 200.0 * s
+    let floor_h = MIN_PANEL_HEIGHT * s
+    std.f32.max(std.f32.min(preferred, available), floor_h)
+}
+
+/// El ancho del panel: la grilla y el relleno de sus filas.
+pub fn panel_width(scale: f32) -> f32 {
+    let cols = columns().to_f32()
+    let inner = cols * (EMOJI_CELL + EMOJI_GAP) - EMOJI_GAP
+    (inner + EMOJI_PADDING * 2.0) * scale
+}
+
+/// La etiqueta (glifo) de una pestana de categoria.
+pub fn category_glyph(category: wf.model.EmojiCategory) -> str {
+    wf.model.EmojiCategory.label(category)
+}
+
+/// El titulo de la seccion de la grilla (1:1 con el oraculo: "Smileys and
+/// people" para All, el nombre de la categoria para el resto).
+pub fn section_label(category: wf.model.EmojiCategory, catalog: wf.i18n.Catalog) -> str {
+    if category == wf.model.EmojiCategory.All {
+        return catalog.t("Smileys and people")
+    }
+    if category == wf.model.EmojiCategory.Recent {
+        return catalog.t("Recent")
+    }
+    wf.model.EmojiCategory.label(category)
+}
+
+/// Los emojis que muestra la grilla de una categoria con una consulta.
+///
+/// La categoria `Recent` sale de la lista de recientes con
+/// `filtered_with_recent`; el resto usa `filtered`.
+pub fn filter_emojis(
+    category: wf.model.EmojiCategory,
+    query: str,
+    recent: Vec<str>,
+) -> Vec<wf.model.Emoji> {
+    if category == wf.model.EmojiCategory.Recent {
+        wf.model.filtered_with_recent(category, query, recent)
+    } else {
+        wf.model.filtered(category, query)
+    }
+}
+
+/// Los glifos de la grilla, en el orden del catalogo.
+pub fn emoji_glyphs(
+    category: wf.model.EmojiCategory,
+    query: str,
+    recent: Vec<str>,
+) -> Vec<str> {
+    let entries = filter_emojis(category, query, recent)
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        out.push(entries[i].emoji.clone())
+    }
+    out
+}
+
+/// Los emojis de la seccion "Recent" que va al frente del panel: solo en la
+/// categoria All y sin repetidos ni vacios (1:1 con el oraculo).
+pub fn recent_section(category: wf.model.EmojiCategory, recent: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if category != wf.model.EmojiCategory.All {
+        return out
+    }
+    for i in 0..recent.len() {
+        let item = recent[i].trim()
+        if item.is_empty() {
+            continue
+        }
+        let found = false
+        for j in 0..out.len() {
+            if out[j] == item {
+                found = true
+            }
+        }
+        if !found {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Si la seccion de recientes se muestra arriba de la grilla.
+pub fn show_recent(category: wf.model.EmojiCategory, recent: Vec<str>) -> bool {
+    !recent_section(category, recent).is_empty()
+}
+
+/// Cuantos renglones ocupa una cantidad de celdas en `columns` columnas.
+pub fn div_ceil_count(n: u64, columns: u64) -> u64 {
+    let den = if columns == 0u64 { 1u64 } else { columns }
+    if n == 0u64 {
+        return 0u64
+    }
+    let extra = if n % den != 0u64 { 1u64 } else { 0u64 }
+    n / den + extra
+}
+
+/// Una celda de la grilla (o de la seccion de recientes).
+@derive(Eq)
+pub struct EmojiCell {
+    pub emoji: str
+    pub index: u64
+    pub recent: bool
+}
+
+/// Arma las celdas con su indice global a partir de los glifos.
+pub fn cells_of(glyphs: Vec<str>, recent: bool) -> Vec<EmojiCell> {
+    let cells: Vec<EmojiCell> = []
+    for i in 0..glyphs.len() {
+        cells.push(EmojiCell {
+            emoji: glyphs[i].clone()
+            index: i
+            recent: recent
+        })
+    }
+    cells
+}
+
+/// Parte las celdas en filas de hasta `columns` columnas.
+pub fn chunk_cells(cells: Vec<EmojiCell>, columns: u64) -> Vec<Vec<EmojiCell>> {
+    let width = if columns == 0u64 { 1u64 } else { columns }
+    let rows: Vec<Vec<EmojiCell>> = []
+    if cells.is_empty() {
+        return rows
+    }
+    let start: u64 = 0u64
+    while start < cells.len() {
+        let row: Vec<EmojiCell> = []
+        let col: u64 = 0u64
+        while col < width && start + col < cells.len() {
+            row.push(cells[start + col].clone())
+            col += 1u64
+        }
+        rows.push(row)
+        start += width
+    }
+    rows
+}
+
+/// El tipo de un renglon de la lista uniforme del panel (1:1 con las ramas de
+/// `render_emoji_picker`).
+pub enum PanelRowKind {
+    RecentTitle { label: str }
+    RecentRow { cells: Vec<EmojiCell> }
+    SectionTitle { label: str }
+    Empty { label: str }
+    GridRow { cells: Vec<EmojiCell> }
+}
+
+/// Un renglon del panel con su numero de fila.
+pub struct PanelRow {
+    pub row: u64
+    pub kind: PanelRowKind
+}
+
+/// Arma todos los renglones del panel: titulo de recientes, recientes,
+/// titulo de la seccion (o el aviso de vacio) y la grilla.
+pub fn panel_rows(
+    category: wf.model.EmojiCategory,
+    query: str,
+    recent: Vec<str>,
+    columns: u64,
+    catalog: wf.i18n.Catalog,
+) -> Vec<PanelRow> {
+    let width = if columns == 0u64 { 1u64 } else { columns }
+    let rows: Vec<PanelRow> = []
+    let recents = recent_section(category, recent.clone())
+    let row_index: u64 = 0u64
+    if !recents.is_empty() {
+        rows.push(PanelRow {
+            row: row_index
+            kind: PanelRowKind.RecentTitle { label: catalog.t("Recent") }
+        })
+        row_index += 1u64
+        let rec_cells = cells_of(recents, true)
+        let rec_rows = chunk_cells(rec_cells, width)
+        for r in 0..rec_rows.len() {
+            rows.push(PanelRow {
+                row: row_index
+                kind: PanelRowKind.RecentRow { cells: rec_rows[r].clone() }
+            })
+            row_index += 1u64
+        }
+    }
+    let results = emoji_glyphs(category, query, recent)
+    if results.is_empty() {
+        rows.push(PanelRow {
+            row: row_index
+            kind: PanelRowKind.Empty { label: catalog.t("No emoji found") }
+        })
+        return rows
+    }
+    rows.push(PanelRow {
+        row: row_index
+        kind: PanelRowKind.SectionTitle { label: section_label(category, catalog) }
+    })
+    row_index += 1u64
+    let cells = cells_of(results, false)
+    let grid = chunk_cells(cells, width)
+    for r in 0..grid.len() {
+        rows.push(PanelRow {
+            row: row_index
+            kind: PanelRowKind.GridRow { cells: grid[r].clone() }
+        })
+        row_index += 1u64
+    }
+    rows
+}
+
+/// Las cuentas y medidas del panel para un estado dado.
+pub struct PanelLayout {
+    pub columns: u64
+    pub recent_len: u64
+    pub results_len: u64
+    pub show_recent: bool
+    pub recent_rows: u64
+    pub grid_rows: u64
+    pub title_rows: u64
+    pub total_rows: u64
+    pub width: f32
+    pub height: f32
+}
+
+/// Las cuentas de renglones y las medidas del panel (1:1 con las de
+/// `render_emoji_picker`).
+pub fn panel_layout(
+    category: wf.model.EmojiCategory,
+    query: str,
+    recent: Vec<str>,
+    viewport_height: f32,
+    scale: f32,
+) -> PanelLayout {
+    let cols = columns()
+    let recents = recent_section(category, recent.clone())
+    let results = emoji_glyphs(category, query, recent)
+    let show = !recents.is_empty()
+    let recent_rows = div_ceil_count(recents.len(), cols)
+    let grid_rows = div_ceil_count(results.len(), cols)
+    let title_rows = if show { 1u64 + recent_rows } else { 0u64 }
+    PanelLayout {
+        columns: cols
+        recent_len: recents.len()
+        results_len: results.len()
+        show_recent: show
+        recent_rows: recent_rows
+        grid_rows: grid_rows
+        title_rows: title_rows
+        total_rows: title_rows + 1u64 + grid_rows
+        width: panel_width(scale)
+        height: panel_height(viewport_height, scale)
+    }
+}
+
+/// Limita el desplazamiento a valores no negativos.
+pub fn clamp_scroll_offset(offset: f32) -> f32 {
+    if offset < 0.0 { 0.0 } else { offset }
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+/// Procesa un mensaje del panel y devuelve lo que el dueno del estado debe
+/// hacer (insertar el emoji elegido, quitar la reaccion, etc.).
+pub fn update(mut state: EmojiPanelState, move msg: EmojiMsg) -> EmojiAction needs { std.sys.Env, std.sys.Fs } {
+    match move msg {
+        .SearchChanged { text } => {
+            state.query = text
+            state.hovered = Option<str>.None
+            EmojiAction.None
+        },
+        .SelectCategory { category } => {
+            state.category = category
+            state.scroll = 0.0
+            state.hovered = Option<str>.None
+            EmojiAction.None
+        },
+        .PickEmoji { emoji } => {
+            let trimmed = emoji.trim()
+            if trimmed.is_empty() {
+                return EmojiAction.None
+            }
+            let picked = trimmed.clone()
+            state.recent_store.remember_emoji(picked.clone())
+            state.recent = state.recent_store.recent_emojis()
+            state.last_picked = picked.clone()
+            state.hovered = Option<str>.None
+            if state.reaction_mode {
+                state.open = false
+                state.recent_store.release()
+                state.recent = state.recent_store.recent_emojis()
+            }
+            EmojiAction.Picked { emoji: picked }
+        },
+        .HoverEmoji { emoji } => {
+            state.hovered = emoji
+            EmojiAction.None
+        },
+        .ScrollChanged { offset } => {
+            state.scroll = clamp_scroll_offset(offset)
+            EmojiAction.None
+        },
+        .SelectTab { tab } => {
+            state.tab = tab
+            EmojiAction.TabSelected { tab: tab }
+        },
+        .RemoveReaction => {
+            state.open = false
+            state.hovered = Option<str>.None
+            state.recent_store.release()
+            state.recent = state.recent_store.recent_emojis()
+            EmojiAction.RemoveReaction
+        },
+        .Open => {
+            state.open = true
+            state.recent_store.hold()
+            state.recent = state.recent_store.recent_emojis()
+            EmojiAction.None
+        },
+        .Toggle => {
+            if state.open {
+                state.open = false
+                state.hovered = Option<str>.None
+                state.recent_store.release()
+                state.recent = state.recent_store.recent_emojis()
+                EmojiAction.Closed
+            } else {
+                state.open = true
+                state.recent_store.hold()
+                state.recent = state.recent_store.recent_emojis()
+                EmojiAction.None
+            }
+        },
+        .Close => {
+            state.open = false
+            state.hovered = Option<str>.None
+            state.recent_store.release()
+            state.recent = state.recent_store.recent_emojis()
+            EmojiAction.Closed
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo (ui.View)
+// ---------------------------------------------------------------------------
+
+/// Dibuja el panel de emojis: categorias, buscador, recientes al frente,
+/// grilla y pie (o el aviso de reaccion).
+pub fn draw(
+    mut v: ui.View<EmojiMsg>,
+    state: EmojiPanelState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    viewport_height: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let category = state.category
+    let query = state.query.clone()
+    let recent = state.recent.clone()
+    let hovered = state.hovered.clone()
+    let reaction_mode = state.reaction_mode
+    let has_own_reaction = state.has_own_reaction
+    let tab = state.tab
+    let layout = panel_layout(category, query.clone(), recent.clone(), viewport_height, scale)
+    let cell = EMOJI_CELL * scale
+    let gap = EMOJI_GAP * scale
+    let padding = EMOJI_PADDING * scale
+    let glyph_size = EMOJI_GLYPH * scale
+    let panel_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        clip_children: true
+    })
+    v.col("emoji-panel", ui.Box {
+        w: .Fixed { pt: layout.width }
+        h: .Fixed { pt: layout.height }
+        style: panel_st
+    }, { mut v =>
+        draw_categories(mut v, category, pal, scale)
+        draw_search(mut v, query.clone(), reaction_mode, has_own_reaction, pal, scale, catalog.clone())
+        let rows = panel_rows(category, query.clone(), recent.clone(), layout.columns, catalog.clone())
+        v.scroll("emoji-results", ui.Box {
+            w: .Fill
+            h: .Fill
+        }, { mut v =>
+            for i in 0..rows.len() {
+                let row = rows[i].clone()
+                let row_key = row_key_of(row.row)
+                draw_panel_row(mut v, row_key, row, hovered.clone(), pal, scale, cell, gap, padding, glyph_size)
+            }
+        })
+        if reaction_mode {
+            let hint_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+            v.row("emoji-reaction-hint", ui.Box {
+                w: .Fill
+                h: .Hug
+                pad: ui.Insets { left: 12.0 * scale, top: 0.0, right: 12.0 * scale, bottom: 4.0 * scale }
+            }, { mut v =>
+                v.text("hint", catalog.t("Choose one emoji to react"), hint_st)
+            })
+        } else {
+            draw_footer_tabs(mut v, tab, pal, scale, catalog.clone())
+        }
+    })
+}
+
+priv fn row_key_of(row: u64) -> str {
+    "row-${row}"
+}
+
+/// La fila de las 9 categorias de `wf.model.ALL`, con su glifo y la linea
+/// verde de la categoria activa.
+priv fn draw_categories(
+    mut v: ui.View<EmojiMsg>,
+    active: wf.model.EmojiCategory,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let cats = wf.model.ALL
+    let tab_size = CATEGORY_SIZE * scale
+    v.row("emoji-cats", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 4.0 * scale
+        align: .Center
+        pad: ui.Insets.xy(8.0 * scale, 8.0 * scale)
+    }, { mut v =>
+        for i in 0..cats.len {
+            let category = cats[i]
+            let is_active = category == active
+            let bg: Option<ui.Color> = if is_active { .Some(pal.accent.with_alpha(0.15)) } else { .None }
+            let tab_st = v.style(ui.Style {
+                bg: bg
+                hover_bg: .Some(pal.bg_hover)
+                radius: 8.0 * scale
+            })
+            let fg = if is_active { pal.accent } else { pal.fg }
+            let label = category_glyph(category)
+            let label_size = if category == wf.model.EmojiCategory.All { 12.0 * scale } else { CATEGORY_GLYPH * scale }
+            let txt_st = v.style(wf.app.theme.semi_style(label_size, fg))
+            let line_bg: Option<ui.Color> = if is_active { .Some(pal.accent) } else { .None }
+            let line_st = v.style(ui.Style { bg: line_bg, radius: 999.0 })
+            v.col("emoji-cat-${i}", ui.Box {
+                w: .Fixed { pt: tab_size }
+                h: .Fixed { pt: tab_size }
+                align: .Center
+                justify: .Center
+                gap: 2.0 * scale
+                style: tab_st
+            }, { mut v =>
+                v.on_click(EmojiMsg.SelectCategory { category: category })
+                v.text("glyph", label.clone(), txt_st)
+                v.rect("line", ui.Box { w: .Fixed { pt: CATEGORY_LINE * scale }, h: .Fixed { pt: 2.0 }, style: line_st })
+            })
+        }
+    })
+}
+
+/// El buscador, con la lupa y el boton "Remove mine" cuando corresponde.
+priv fn draw_search(
+    mut v: ui.View<EmojiMsg>,
+    query: str,
+    reaction_mode: bool,
+    has_own_reaction: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.accent)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.xy(12.0 * scale, 8.0 * scale)
+        color: .Some(pal.fg)
+        font: ui.Font.sized(13.5 * scale, ui.FACE_REGULAR)
+    })
+    let spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 36.0 * scale }
+        font: .Some(ui.Font.sized(13.5 * scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+    v.row("emoji-search-wrap", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 8.0 * scale
+        align: .Center
+        pad: ui.Insets { left: 12.0 * scale, top: 0.0, right: 12.0 * scale, bottom: 8.0 * scale }
+    }, { mut v =>
+        wf.app.uix.icon_view(mut v, "emoji-search-icon", 16.0 * scale, .Search, pal.fg_muted, 1.6)
+        v.field("emoji-search", catalog.t("Search emoji"), query.clone(), spec) { move value =>
+            EmojiMsg.SearchChanged { text: move value }
+        }
+        if reaction_mode && has_own_reaction {
+            wf.app.uix.action_btn(mut v, "emoji-remove-mine", catalog.t("Remove mine"), false, false, pal, scale, EmojiMsg.RemoveReaction)
+        }
+    })
+}
+
+/// Un renglon de la lista: titulo, recientes, titulo de seccion, vacio o
+/// grilla.
+priv fn draw_panel_row(
+    mut v: ui.View<EmojiMsg>,
+    key: str,
+    row: PanelRow,
+    hovered: Option<str>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    cell: f32,
+    gap: f32,
+    padding: f32,
+    glyph_size: f32,
+) {
+    match row.kind {
+        .RecentTitle { label } => {
+            let st = v.style(wf.app.theme.semi_style(13.0 * scale, pal.fg))
+            v.row(key, ui.Box {
+                w: .Fill
+                h: .Fixed { pt: cell }
+                align: .Center
+                pad: ui.Insets.xy(padding, 0.0)
+            }, { mut v =>
+                v.text("label", label.clone(), st)
+            })
+        },
+        .RecentRow { cells } => {
+            draw_cell_row(mut v, key, cells, hovered.clone(), pal, scale, cell, gap, padding, glyph_size)
+        },
+        .SectionTitle { label } => {
+            let st = v.style(wf.app.theme.semi_style(13.0 * scale, pal.fg))
+            v.row(key, ui.Box {
+                w: .Fill
+                h: .Fixed { pt: cell }
+                align: .Center
+                pad: ui.Insets.xy(padding, 0.0)
+            }, { mut v =>
+                v.text("label", label.clone(), st)
+            })
+        },
+        .Empty { label } => {
+            let st = v.style(wf.app.theme.text_style(13.0 * scale, pal.fg_muted))
+            v.row(key, ui.Box {
+                w: .Fill
+                h: .Fixed { pt: cell }
+                align: .Center
+                justify: .Center
+                pad: ui.Insets.xy(padding, 0.0)
+            }, { mut v =>
+                v.text("label", label.clone(), st)
+            })
+        },
+        .GridRow { cells } => {
+            draw_cell_row(mut v, key, cells, hovered.clone(), pal, scale, cell, gap, padding, glyph_size)
+        },
+    }
+}
+
+/// Una fila de celdas de emoji, con el espacio y el relleno del diseno.
+priv fn draw_cell_row(
+    mut v: ui.View<EmojiMsg>,
+    key: str,
+    cells: Vec<EmojiCell>,
+    hovered: Option<str>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    cell: f32,
+    gap: f32,
+    padding: f32,
+    glyph_size: f32,
+) {
+    let row_key = "${key}-row"
+    v.row(row_key, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: cell }
+        gap: gap
+        align: .Center
+        pad: ui.Insets { left: padding, top: 0.0, right: padding, bottom: 0.0 }
+    }, { mut v =>
+        for i in 0..cells.len() {
+            let item = cells[i].clone()
+            draw_cell(mut v, item, hovered.clone(), pal, scale, cell, glyph_size)
+        }
+    })
+}
+
+/// Una celda de emoji: al apretarla se elige (y se recuerda en recientes).
+priv fn draw_cell(
+    mut v: ui.View<EmojiMsg>,
+    item: EmojiCell,
+    hovered: Option<str>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    cell: f32,
+    glyph_size: f32,
+) {
+    let glyph = item.emoji.clone()
+    let is_hovered = match hovered {
+        .Some(h) => h == glyph,
+        .None => false,
+    }
+    let bg: Option<ui.Color> = if is_hovered { .Some(pal.bg_hover) } else { .None }
+    let st = v.style(ui.Style {
+        bg: bg
+        hover_bg: .Some(pal.bg_hover)
+        radius: 8.0 * scale
+    })
+    let txt = v.style(wf.app.theme.text_style(glyph_size, pal.fg))
+    let prefix = if item.recent { "recent" } else { "emoji" }
+    let key = "${prefix}-${item.index}"
+    v.row(key, ui.Box {
+        w: .Fixed { pt: cell }
+        h: .Fixed { pt: cell }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        v.on_click(EmojiMsg.PickEmoji { emoji: glyph.clone() })
+        v.text("g", glyph.clone(), txt)
+    })
+}
+
+/// El pie del panel: la pildora con las tres pestanas (emojis, GIF y
+/// stickers).
+priv fn draw_footer_tabs(
+    mut v: ui.View<EmojiMsg>,
+    active: ComposerTab,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let div_st = v.style(ui.Style { bg: .Some(pal.border) })
+    v.rect("emoji-tabs-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        radius: 999.0
+        pad: ui.Insets.all(3.0 * scale)
+    })
+    v.row("emoji-tabs", ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.xy(0.0, 8.0 * scale)
+    }, { mut v =>
+        v.row("emoji-tabs-pill", ui.Box {
+            w: .Hug
+            h: .Hug
+            gap: 2.0 * scale
+            align: .Center
+            style: pill_st
+        }, { mut v =>
+            draw_tab(mut v, ComposerTab.Emoji, active, pal, scale, catalog.clone())
+            draw_tab(mut v, ComposerTab.Gif, active, pal, scale, catalog.clone())
+            draw_tab(mut v, ComposerTab.Sticker, active, pal, scale, catalog.clone())
+        })
+    })
+}
+
+/// Una pestana del pie.
+priv fn draw_tab(
+    mut v: ui.View<EmojiMsg>,
+    tab: ComposerTab,
+    active: ComposerTab,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let is_active = tab == active
+    let bg: Option<ui.Color> = if is_active { .Some(pal.accent.with_alpha(0.18)) } else { .None }
+    let st = v.style(ui.Style {
+        bg: bg
+        hover_bg: .Some(pal.bg_hover)
+        radius: 999.0
+    })
+    let fg = if is_active { pal.accent } else { pal.fg_muted }
+    let w = TAB_WIDTH * scale
+    let h = TAB_SIZE * scale
+    let key = "emoji-tab-${tab_key(tab)}"
+    match tab {
+        .Emoji => {
+            v.row(key, ui.Box {
+                w: .Fixed { pt: w }
+                h: .Fixed { pt: h }
+                align: .Center
+                justify: .Center
+                style: st
+            }, { mut v =>
+                v.on_click(EmojiMsg.SelectTab { tab: tab })
+                wf.app.uix.icon_view(mut v, "ic", 18.0 * scale, .Emoji, fg, 1.7)
+            })
+        },
+        .Gif => {
+            let txt = v.style(wf.app.theme.semi_style(12.0 * scale, fg))
+            let label = catalog.t("GIF")
+            v.row(key, ui.Box {
+                w: .Fixed { pt: w }
+                h: .Fixed { pt: h }
+                align: .Center
+                justify: .Center
+                style: st
+            }, { mut v =>
+                v.on_click(EmojiMsg.SelectTab { tab: tab })
+                v.text("lbl", label.clone(), txt)
+            })
+        },
+        .Sticker => {
+            v.row(key, ui.Box {
+                w: .Fixed { pt: w }
+                h: .Fixed { pt: h }
+                align: .Center
+                justify: .Center
+                style: st
+            }, { mut v =>
+                v.on_click(EmojiMsg.SelectTab { tab: tab })
+                wf.app.uix.icon_view(mut v, "ic", 18.0 * scale, .Sticker, fg, 1.7)
+            })
+        },
+    }
+}
+
+priv fn tab_key(tab: ComposerTab) -> str {
+    match tab {
+        .Emoji => "emoji",
+        .Gif => "gif",
+        .Sticker => "sticker",
+    }
+}

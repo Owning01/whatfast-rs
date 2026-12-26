@@ -1,0 +1,360 @@
+namespace wf.app.emoji_panel_tests
+
+// Tests of wf.app.emoji_panel: categories and measures, filtering by category
+// and query, recent section at the front, grid cells, update transitions and
+// render smoke tests in a ui.View.
+
+priv fn vec_of(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+priv fn same_strs(actual: Vec<str>, expected: [str]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "emoji_panel: categories, labels and measures match the oracle" {
+    assert wf.app.emoji_panel.columns() == 10u64
+    assert wf.model.ALL.len == 9
+    assert wf.model.GROUPS.len == 7
+    assert wf.app.emoji_panel.category_glyph(.Recent) == wf.model.EmojiCategory.label(.Recent)
+    assert wf.app.emoji_panel.category_glyph(.Faces) == wf.model.EmojiCategory.label(.Faces)
+    let cat = wf.i18n.Catalog.fallback()
+    assert wf.app.emoji_panel.section_label(.All, cat.clone()) == "Smileys and people"
+    assert wf.app.emoji_panel.section_label(.Recent, cat.clone()) == "Recent"
+    assert wf.app.emoji_panel.section_label(.Faces, cat.clone()) == wf.model.EmojiCategory.label(.Faces)
+
+    // El alto: preferido 380, el hueco disponible sobre el campo y el minimo 200.
+    assert wf.app.emoji_panel.panel_height(800.0, 1.0) == 380.0
+    assert wf.app.emoji_panel.panel_height(300.0, 1.0) == 200.0
+    assert wf.app.emoji_panel.panel_height(500.0, 1.0) == 300.0
+    assert wf.app.emoji_panel.panel_height(800.0, 1.5) == 500.0
+    assert wf.app.emoji_panel.panel_height(400.0, 1.5) == 300.0
+
+    // El ancho: 10 columnas de 44 + 2 de espacio, con 8 de relleno a cada lado.
+    let w = wf.app.emoji_panel.panel_width(1.0)
+    assert w > 473.9 && w < 474.1
+    let w_scaled = wf.app.emoji_panel.panel_width(1.5)
+    assert w_scaled > 710.9 && w_scaled < 711.1
+}
+
+test "emoji_panel: filter by category and query" {
+    let empty: Vec<str> = []
+    let all = wf.app.emoji_panel.emoji_glyphs(.All, "", empty.clone())
+    assert all.len() == 673u64
+    let faces = wf.app.emoji_panel.emoji_glyphs(.Faces, "", empty.clone())
+    assert faces.len() == wf.model.emoji_count_for(.Faces)
+    assert faces.len() == 101u64
+    let rocket = wf.app.emoji_panel.emoji_glyphs(.All, "rocket", empty.clone())
+    assert same_strs(rocket, ["🚀"])
+    let rocket_upper = wf.app.emoji_panel.emoji_glyphs(.All, "  ROCKET ", empty.clone())
+    assert same_strs(rocket_upper, ["🚀"])
+    let travel_rocket = wf.app.emoji_panel.emoji_glyphs(.Travel, "rocket", empty.clone())
+    assert same_strs(travel_rocket, ["🚀"])
+    let faces_rocket = wf.app.emoji_panel.emoji_glyphs(.Faces, "rocket", empty.clone())
+    assert faces_rocket.is_empty()
+    let hearts = wf.app.emoji_panel.emoji_glyphs(.Faces, "HEART", empty.clone())
+    assert hearts.len() > 0u64
+    let none = wf.app.emoji_panel.emoji_glyphs(.Symbols, "zzzz-no-emoji", empty.clone())
+    assert none.is_empty()
+    assert wf.app.emoji_panel.filter_emojis(.Recent, "", empty.clone()).is_empty()
+}
+
+test "emoji_panel: recent category and recent section order" {
+    let recent = vec_of(["🚀", "😀", "🚀", "  ", "unknown"])
+    let shown = wf.app.emoji_panel.emoji_glyphs(.Recent, "", recent.clone())
+    assert same_strs(shown, ["🚀", "😀", "unknown"])
+    let only_rocket = wf.app.emoji_panel.emoji_glyphs(.Recent, "rock", recent.clone())
+    assert same_strs(only_rocket, ["🚀"])
+    let no_query = vec_of(["❤️", "🔥"])
+    let all_recent = wf.app.emoji_panel.emoji_glyphs(.Recent, "", no_query.clone())
+    assert same_strs(all_recent, ["❤️", "🔥"])
+
+    // La seccion de recientes va solo en All, en orden, sin vacios ni repetidos.
+    let section = wf.app.emoji_panel.recent_section(.All, recent.clone())
+    assert same_strs(section, ["🚀", "😀", "unknown"])
+    assert wf.app.emoji_panel.recent_section(.Faces, recent.clone()).is_empty()
+    assert wf.app.emoji_panel.show_recent(.All, recent.clone())
+    assert !wf.app.emoji_panel.show_recent(.Faces, recent.clone())
+    let empty: Vec<str> = []
+    assert !wf.app.emoji_panel.show_recent(.All, empty.clone())
+
+    // Los renglones empiezan por el titulo de recientes, los recientes y el titulo de la seccion.
+    let cat = wf.i18n.Catalog.fallback()
+    let rows = wf.app.emoji_panel.panel_rows(.All, "", recent.clone(), 10u64, cat.clone())
+    let layout = wf.app.emoji_panel.panel_layout(.All, "", recent.clone(), 800.0, 1.0)
+    assert rows.len() == layout.total_rows
+    assert layout.show_recent
+    assert layout.recent_len == 3u64
+    assert layout.results_len == 673u64
+    assert layout.recent_rows == 1u64
+    assert layout.grid_rows == 68u64
+    assert layout.title_rows == 2u64
+    assert layout.total_rows == 71u64
+    let row0 = rows[0u64].clone()
+    match row0.kind {
+        .RecentTitle { label } => assert label == "Recent",
+        _ => assert false,
+    }
+    let row1 = rows[1u64].clone()
+    match row1.kind {
+        .RecentRow { cells } => {
+            assert cells.len() == 3u64
+            assert cells[0u64].emoji == "🚀" && cells[0u64].recent
+            assert cells[1u64].emoji == "😀" && cells[2u64].emoji == "unknown"
+        },
+        _ => assert false,
+    }
+    let row2 = rows[2u64].clone()
+    match row2.kind {
+        .SectionTitle { label } => assert label == "Smileys and people",
+        _ => assert false,
+    }
+    let row3 = rows[3u64].clone()
+    match row3.kind {
+        .GridRow { cells } => {
+            assert cells.len() == 10u64
+            assert cells[0u64].index == 0u64
+            assert !cells[0u64].recent
+        },
+        _ => assert false,
+    }
+    let last = rows[rows.len() - 1u64].clone()
+    match last.kind {
+        .GridRow { cells } => assert cells.len() == 3u64,
+        _ => assert false,
+    }
+}
+
+test "emoji_panel: grid cells and empty state" {
+    let glyphs = vec_of(["a", "b", "c", "d", "e"])
+    let cells = wf.app.emoji_panel.cells_of(glyphs, true)
+    assert cells.len() == 5u64
+    assert cells[0u64].recent
+    assert cells[0u64].index == 0u64
+    assert cells[4u64].index == 4u64
+    let chunks = wf.app.emoji_panel.chunk_cells(cells, 2u64)
+    assert chunks.len() == 3u64
+    assert chunks[0u64].len() == 2u64
+    assert chunks[2u64].len() == 1u64
+    assert chunks[2u64][0u64].index == 4u64
+    assert chunks[2u64][0u64].emoji == "e"
+
+    // Cero columnas se comporta como una sola columna.
+    let two = wf.app.emoji_panel.cells_of(vec_of(["x", "y"]), false)
+    let one = wf.app.emoji_panel.chunk_cells(two, 0u64)
+    assert one.len() == 2u64
+    let empty: Vec<str> = []
+    let empty_cells = wf.app.emoji_panel.cells_of(empty.clone(), false)
+    assert wf.app.emoji_panel.chunk_cells(empty_cells, 10u64).is_empty()
+    assert wf.app.emoji_panel.div_ceil_count(0u64, 10u64) == 0u64
+    assert wf.app.emoji_panel.div_ceil_count(1u64, 10u64) == 1u64
+    assert wf.app.emoji_panel.div_ceil_count(10u64, 10u64) == 1u64
+    assert wf.app.emoji_panel.div_ceil_count(11u64, 10u64) == 2u64
+
+    // Sin resultados queda un unico renglon Empty en vez del titulo y la grilla.
+    let cat = wf.i18n.Catalog.fallback()
+    let no_recent: Vec<str> = []
+    let rows = wf.app.emoji_panel.panel_rows(.Faces, "zzzz-no-emoji", no_recent.clone(), 10u64, cat.clone())
+    assert rows.len() == 1u64
+    let r0 = rows[0u64].clone()
+    match r0.kind {
+        .Empty { label } => assert label == "No emoji found",
+        _ => assert false,
+    }
+    // Faces sin recientes: titulo de seccion + 101 caras en 10 columnas = 11 filas.
+    let layout = wf.app.emoji_panel.panel_layout(.Faces, "", no_recent.clone(), 800.0, 1.0)
+    assert !layout.show_recent
+    assert layout.grid_rows == 11u64
+    assert layout.total_rows == 12u64
+}
+
+test "emoji_panel: update search, category, hover, scroll and tabs" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let state = wf.app.emoji_panel.EmojiPanelState.new()
+        assert !state.open
+        assert state.category == wf.model.EmojiCategory.All
+        assert state.query.is_empty()
+        assert state.scroll == 0.0
+        assert state.tab == wf.app.emoji_panel.ComposerTab.Emoji
+        assert state.last_picked.is_empty()
+
+        let act = wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.SearchChanged { text: "rocket" })
+        match act {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.query == "rocket"
+        let act2 = wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.SelectCategory { category: wf.model.EmojiCategory.Travel })
+        match act2 {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.category == wf.model.EmojiCategory.Travel
+        assert state.query == "rocket"
+        let hits = wf.app.emoji_panel.emoji_glyphs(state.category, state.query.clone(), state.recent.clone())
+        assert same_strs(hits, ["🚀"])
+
+        wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.SelectCategory { category: wf.model.EmojiCategory.Faces })
+        let misses = wf.app.emoji_panel.emoji_glyphs(state.category, state.query.clone(), state.recent.clone())
+        assert misses.is_empty()
+
+        wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.SelectCategory { category: wf.model.EmojiCategory.All })
+        wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.SearchChanged { text: "" })
+        assert state.category == wf.model.EmojiCategory.All
+        assert wf.app.emoji_panel.emoji_glyphs(state.category, state.query.clone(), state.recent.clone()).len() == 673u64
+
+        wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.HoverEmoji { emoji: .Some("😀") })
+        match state.hovered.clone() {
+            .Some(value) => assert value == "😀",
+            .None => assert false,
+        }
+        wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.HoverEmoji { emoji: .None })
+        assert state.hovered.is_none()
+
+        wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.ScrollChanged { offset: 42.5 })
+        assert state.scroll == 42.5
+        wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.ScrollChanged { offset: -10.0 })
+        assert state.scroll == 0.0
+
+        let tab_act = wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.SelectTab { tab: wf.app.emoji_panel.ComposerTab.Gif })
+        assert state.tab == wf.app.emoji_panel.ComposerTab.Gif
+        match tab_act {
+            .TabSelected { tab } => assert tab == wf.app.emoji_panel.ComposerTab.Gif,
+            _ => assert false,
+        }
+    }
+}
+
+test "emoji_panel: pick, recents, reaction mode and freeze" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-emoji-panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", dir.clone())
+
+        let state = wf.app.emoji_panel.EmojiPanelState.new()
+        let picked = wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.PickEmoji { emoji: "🚀" })
+        match picked {
+            .Picked { emoji } => assert emoji == "🚀",
+            _ => assert false,
+        }
+        assert state.last_picked == "🚀"
+        assert same_strs(state.recent.clone(), ["🚀"])
+        wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.PickEmoji { emoji: "😀" })
+        assert same_strs(state.recent.clone(), ["😀", "🚀"])
+        let blank = wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.PickEmoji { emoji: "   " })
+        match blank {
+            .None => (),
+            _ => assert false,
+        }
+        assert same_strs(state.recent.clone(), ["😀", "🚀"])
+
+        // La lista quedo escrita en <data>/recent-emojis.json.
+        let fresh = wf.app.emoji_recent.RecentEmojis.new()
+        assert same_strs(fresh.recent_emojis(), ["😀", "🚀"])
+
+        // Abrir congela el orden: elegir mientras esta abierto actualiza el
+        // almacen pero no la lista que se muestra.
+        wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.Open)
+        assert state.open
+        assert same_strs(state.recent.clone(), ["😀", "🚀"])
+        wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.PickEmoji { emoji: "🔥" })
+        assert same_strs(state.recent.clone(), ["😀", "🚀"])
+        let closed = wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.Close)
+        assert !state.open
+        match closed {
+            .Closed => (),
+            _ => assert false,
+        }
+        assert same_strs(state.recent.clone(), ["🔥", "😀", "🚀"])
+
+        // Toggle abre y cierra.
+        let t1 = wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.Toggle)
+        assert state.open
+        match t1 {
+            .None => (),
+            _ => assert false,
+        }
+        let t2 = wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.Toggle)
+        assert !state.open
+        match t2 {
+            .Closed => (),
+            _ => assert false,
+        }
+
+        // Modo reaccion: elegir cierra el panel y devuelve el emoji.
+        state.reaction_mode = true
+        state.open = true
+        let rx = wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.PickEmoji { emoji: "❤️" })
+        assert !state.open
+        match rx {
+            .Picked { emoji } => assert emoji == "❤️",
+            _ => assert false,
+        }
+
+        // Quitar la reaccion propia cierra y avisa al dueno.
+        state.open = true
+        state.has_own_reaction = true
+        let remove = wf.app.emoji_panel.update(mut state, wf.app.emoji_panel.EmojiMsg.RemoveReaction)
+        assert !state.open
+        match remove {
+            .RemoveReaction => (),
+            _ => assert false,
+        }
+
+        // start() lee los recientes del archivo a la foto del panel.
+        let started = wf.app.emoji_panel.start()
+        assert started.recent[0u64] == "❤️"
+        assert started.recent.len() == 4u64
+    }
+}
+
+test "emoji_panel: draw builds the panel, recents, empty and reaction views" {
+    let cat = wf.i18n.Catalog.fallback()
+    let pal = wf.app.theme.palette_for_id("whatsapp-dark")
+
+    let state = wf.app.emoji_panel.EmojiPanelState.new()
+    state.recent = vec_of(["🚀", "😀"])
+    let v = ui.View.new<wf.app.emoji_panel.EmojiMsg>(2048u64, 800.0, 700.0)
+    wf.app.emoji_panel.draw(mut v, state, pal, 1.0, 700.0, cat.clone())
+    assert v.node_count() > 200u64
+
+    // Categoria vacia en tema claro: aviso "No emoji found".
+    let faces = wf.app.emoji_panel.EmojiPanelState.new()
+    faces.category = wf.model.EmojiCategory.Faces
+    faces.query = "zzzz-no-emoji"
+    let v2 = ui.View.new<wf.app.emoji_panel.EmojiMsg>(256u64, 480.0, 400.0)
+    wf.app.emoji_panel.draw(mut v2, faces, wf.app.theme.palette_for_id("whatsapp-light"), 1.0, 400.0, cat.clone())
+    assert v2.node_count() > 10u64
+
+    // Modo reaccion con reaccion propia y pestana de Recientes, a escala 1.25.
+    let rx = wf.app.emoji_panel.EmojiPanelState.new()
+    rx.open = true
+    rx.reaction_mode = true
+    rx.has_own_reaction = true
+    rx.category = wf.model.EmojiCategory.Recent
+    rx.recent = vec_of(["🚀", "😀", "🔥"])
+    let v3 = ui.View.new<wf.app.emoji_panel.EmojiMsg>(256u64, 480.0, 400.0)
+    wf.app.emoji_panel.draw(mut v3, rx, pal, 1.25, 400.0, cat.clone())
+    assert v3.node_count() > 20u64
+
+    // Categoria Recent sin recientes: estado vacio del panel.
+    let empty_recent = wf.app.emoji_panel.EmojiPanelState.new()
+    empty_recent.category = wf.model.EmojiCategory.Recent
+    empty_recent.open = true
+    let v4 = ui.View.new<wf.app.emoji_panel.EmojiMsg>(256u64, 480.0, 400.0)
+    wf.app.emoji_panel.draw(mut v4, empty_recent, pal, 1.0, 400.0, cat.clone())
+    assert v4.node_count() > 10u64
+}
