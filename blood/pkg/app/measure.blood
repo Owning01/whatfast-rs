@@ -1,0 +1,1206 @@
+﻿namespace wf.app.measure
+
+// La medida de las filas del hilo virtual (port de
+// crates/whatfast-ui/src/render/measure.rs, con la medida de Zaps de
+// render/zaps.rs, la de albumes de render/album.rs y la estimacion inicial de
+// whatfast-model/src/model.rs).
+//
+// Estado puro: MeasureStore guarda los tamaños medidos por ancho (width
+// bucket), la cache de altura por id+bucket y las ultimas filas de display.
+// Las funciones de actualizacion reciben el estado por prefijo mut y las
+// formulas puras reciben la funcion que mide texto, porque ui 0.0.23 no
+// expone el text layout system del oracle.
+//
+// Adaptaciones documentadas:
+// - El shaper de texto de GPUI (window.text_system().shape_text) se recibe
+//   como shape: |str, f32, f32| -> f32 que devuelve la altura del texto
+//   envuelto al ancho dado. estimate_shape() es la estimacion sustituible.
+// - El ancho de la hora (bubble_time_width) se recibe como
+//   time_width: |str, f32| -> f32; bubble_time_width_estimate() es la
+//   estimacion sustituible.
+// - window.line_height() y theme.font_size llegan en MeasureCtx.
+// - gpui::hash de la firma de reacciones del album se reemplaza por una
+//   FNV-1a 1:1 en estructura (mismos campos: emoji y count de cada reaccion).
+// - los attachment_failures del oracle se modelan en el mapa
+//   failed_attachments de MeasureCtx con la clave "chat_id:message_id".
+
+// ---------------------------------------------------------------------------
+// Constantes
+// ---------------------------------------------------------------------------
+
+/// El tamano de un bucket de ancho: (wrap_width / 8).round().
+pub const WIDTH_BUCKET_SIZE: f32 = 8.0
+
+pub const DAY_SEPARATOR_HEIGHT: f32 = 22.0
+pub const DAY_SEPARATOR_PAD_COMPACT: f32 = 8.0
+pub const DAY_SEPARATOR_PAD_COMFORTABLE: f32 = 16.0
+pub const CLUSTER_SEPARATOR_GAP: f32 = 10.0
+pub const BOTTOM_SLACK: f32 = 8.0
+
+pub const TEXT_MIN_WRAP: f32 = 60.0
+pub const TIME_ROW_HEIGHT: f32 = 18.0
+pub const TICKS_WIDTH: f32 = 18.0
+pub const TIME_GAP: f32 = 8.0
+pub const TIME_MARGIN: f32 = 2.0
+pub const REPLY_HEIGHT: f32 = 54.0
+pub const REACTION_HEIGHT: f32 = 30.0
+pub const SENDER_HEADER_HEIGHT: f32 = 22.0
+pub const BLOCK_GAP: f32 = 4.0
+
+pub const LINK_PREVIEW_CARD: f32 = 62.0
+pub const LINK_PREVIEW_CARD_DESCRIPTION: f32 = 82.0
+pub const LINK_PREVIEW_THUMB: f32 = 144.0
+
+pub const INTERACTIVE_SECTION_HEIGHT: f32 = 22.0
+pub const INTERACTIVE_OPTION_HEIGHT: f32 = 36.0
+pub const INTERACTIVE_DESCRIPTION_HEIGHT: f32 = 20.0
+pub const INTERACTIVE_GAP: f32 = 4.0
+
+pub const VIEW_ONCE_WIDTH: f32 = 330.0
+pub const VIEW_ONCE_BADGE: f32 = 22.0
+pub const VIEW_ONCE_EXTRA: f32 = 4.0
+
+// Zaps (render/zaps.rs)
+pub const ZAP_HEADER_H: f32 = 22.0
+pub const ZAP_FOOTER_H: f32 = 18.0
+pub const ZAP_CAPTION_H: f32 = 18.0
+pub const ZAP_PILE_PEEK: f32 = 8.0
+pub const ZAP_PILE_PADDING: f32 = 8.0
+pub const ZAP_PILE_HEADER: f32 = 22.0
+pub const ZAP_PILE_IMAGE: f32 = 152.0
+pub const ZAP_PILE_FOOTER: f32 = 18.0
+pub const ZAP_PILE_GAP: f32 = 4.0
+/// El alto total de la pila de Zaps, antes de la escala (224 px).
+pub const ZAP_PILE_HEIGHT: f32 = 224.0
+
+// Albumes (render/mod.rs y render/album.rs)
+pub const ALBUM_MAX_WIDTH: f32 = 336.0
+pub const ALBUM_GAP: f32 = 3.0
+pub const ALBUM_THREE_TOP: f32 = 172.0
+pub const ALBUM_THREE_BOTTOM: f32 = 136.0
+pub const ALBUM_FOUR_CELL: f32 = 156.0
+pub const ALBUM_FOOTER_HEIGHT: f32 = 28.0
+pub const ALBUM_CAPTION_INSET: f32 = 16.0
+pub const ALBUM_CAPTION_MIN_WIDTH: f32 = 60.0
+
+// Estimacion inicial (whatfast-model/src/model.rs)
+pub const ESTIMATE_LINE_CHARS: f32 = 46.0
+pub const ESTIMATE_LINE_HEIGHT: f32 = 18.0
+pub const ESTIMATE_BASE_HEIGHT: f32 = 26.0
+pub const ESTIMATE_IMAGE_FALLBACK: f32 = 220.0
+pub const ESTIMATE_STICKER_EDGE: f32 = 220.0
+pub const ESTIMATE_PHOTO_EDGE: f32 = 320.0
+
+// Estimador de texto sustituible
+pub const ESTIMATE_CHAR_ADVANCE: f32 = 0.55
+pub const ESTIMATE_LINE_FACTOR: f32 = 1.35
+
+/// La clave de la firma de un album: id de la primera foto, cantidad,
+/// editado y hash de las reacciones agregadas.
+pub const ALBUM_KEY_PREFIX: str = "album"
+
+// ---------------------------------------------------------------------------
+// Estado y cache
+// ---------------------------------------------------------------------------
+
+/// El tamaño de una fila, como el Size<Pixels> del oracle.
+@derive(Copy)
+pub struct MessageSize {
+    pub width: f32 = 1.0
+    pub height: f32 = 0.0
+}
+
+/// El estado de la medida: tamaños actuales, bucket medido y cache por
+/// id+bucket, mas las filas de display que arma rebuild_display_rows.
+pub struct MeasureStore {
+    pub message_sizes: Vec<MessageSize> = []
+    pub measured_width_bucket: Option<i32> = .None
+    /// bucket (como texto) -> id de mensaje -> altura de la burbuja.
+    pub message_height_cache: Map<str, Map<str, f32>> = Map.new()
+    pub display_rows: Vec<wf.core.grouping.GroupingRow> = []
+    pub display_sizes: Vec<MessageSize> = []
+}
+
+pub fn MeasureStore.new() -> MeasureStore {
+    MeasureStore {
+        message_sizes: []
+        measured_width_bucket: Option<i32>.None
+        message_height_cache: Map.new()
+        display_rows: []
+        display_sizes: []
+    }
+}
+
+/// El contexto de la medida: ancho, fuente, densidad y escala.
+pub struct MeasureCtx {
+    pub wrap_width: f32 = 400.0
+    pub bubble_width: f32 = 520.0
+    pub font_size: f32 = 13.5
+    pub line_height: f32 = 18.0
+    pub scale: f32 = 1.0
+    pub density: wf.model.Density = wf.model.Density.Comfortable
+    pub rich_documents: bool = true
+    pub is_group_chat: bool = false
+    pub tz_offset_min: i32 = 0i32
+    /// "chat_id:message_id" -> true si la descarga del adjunto fallo.
+    pub failed_attachments: Map<str, bool> = Map.new()
+}
+
+pub fn MeasureCtx.new() -> MeasureCtx {
+    MeasureCtx {}
+}
+
+/// El bucket de ancho: round(wrap_width / 8).
+pub fn width_bucket(wrap_width: f32) -> i32 {
+    std.f32.round(wrap_width / WIDTH_BUCKET_SIZE).to_i32()
+}
+
+pub fn effective_scale(scale: f32) -> f32 {
+    if scale > 0.0 && std.f32.is_finite(scale) {
+        scale
+    } else {
+        1.0
+    }
+}
+
+pub fn is_compact(ctx: MeasureCtx) -> bool {
+    match ctx.density {
+        .Compact => true,
+        _ => false,
+    }
+}
+
+priv fn bucket_key(width_bucket: i32) -> str {
+    "${width_bucket}"
+}
+
+pub fn message_sizes_need_measurement(
+    store: MeasureStore,
+    width_bucket_value: i32,
+    message_count: u64,
+) -> bool {
+    let same_bucket = match store.measured_width_bucket {
+        Option.Some(bucket) => bucket == width_bucket_value,
+        Option.None => false,
+    }
+    !same_bucket || store.message_sizes.len() != message_count
+}
+
+pub fn cached_message_height(
+    store: MeasureStore,
+    id: str,
+    width_bucket_value: i32,
+) -> Option<f32> {
+    let bkey = bucket_key(width_bucket_value)
+    match store.message_height_cache.lookup_str(bkey) {
+        Option.Some(heights) => match heights.lookup_str(id) {
+            Option.Some(height) => Option.Some(height),
+            Option.None => Option<f32>.None,
+        },
+        Option.None => Option<f32>.None,
+    }
+}
+
+pub fn cache_message_height(
+    mut store: MeasureStore,
+    id: str,
+    width_bucket_value: i32,
+    height: f32,
+) {
+    let bkey = bucket_key(width_bucket_value)
+    let heights: Map<str, f32> = match store.message_height_cache.remove(bkey.clone()) {
+        Option.Some(value) => value,
+        Option.None => Map.new(),
+    }
+    heights.insert(id.clone(), height)
+    store.message_height_cache.insert(bkey.clone(), heights)
+}
+
+pub fn set_measured_message_sizes(
+    mut store: MeasureStore,
+    width_bucket_value: i32,
+    sizes: Vec<MessageSize>,
+) {
+    store.message_sizes = sizes.clone()
+    store.measured_width_bucket = Option.Some(width_bucket_value)
+    let current = bucket_key(width_bucket_value)
+    let keys = store.message_height_cache.keys()
+    for i in 0..keys.len() {
+        if keys[i] != current {
+            let _ = store.message_height_cache.remove(keys[i].clone())
+        }
+    }
+}
+
+pub fn invalidate_all_message_heights(mut store: MeasureStore) {
+    store.message_height_cache = Map.new()
+    store.measured_width_bucket = Option<i32>.None
+}
+
+pub fn invalidate_height(mut store: MeasureStore, message_id: str) {
+    let keys = store.message_height_cache.keys()
+    for i in 0..keys.len() {
+        let bkey = keys[i].clone()
+        match store.message_height_cache.remove(bkey.clone()) {
+            Option.Some(heights) => {
+                let _ = heights.remove(message_id.clone())
+                store.message_height_cache.insert(bkey.clone(), heights)
+            },
+            Option.None => (),
+        }
+    }
+    store.measured_width_bucket = Option<i32>.None
+}
+
+/// Rearma los tamaños estimados de todos los mensajes cuando cambia el hilo.
+pub fn rebuild_message_sizes(mut store: MeasureStore, messages: Vec<wf.protocol.Message>) {
+    let sizes: Vec<MessageSize> = []
+    for i in 0..messages.len() {
+        sizes.push(MessageSize {
+            width: 1.0
+            height: estimate_message_height(messages[i].clone())
+        })
+    }
+    store.message_sizes = sizes
+    store.measured_width_bucket = Option<i32>.None
+}
+
+// ---------------------------------------------------------------------------
+// Estimacion de texto sustituible
+// ---------------------------------------------------------------------------
+
+/// Un ancho de texto estimado: cada caracter ocupa 0.55 del tamano de fuente.
+pub fn estimate_text_width(text: str, font_size: f32) -> f32 {
+    let size = if font_size > 0.0 { font_size } else { 14.0 }
+    let advance = size * ESTIMATE_CHAR_ADVANCE
+    std.text.char_count(text).to_f32() * advance
+}
+
+/// Una altura de texto envuelto estimada, con la misma firma que el shaper
+/// que el oracle obtiene de window.text_system().
+pub fn estimate_shape(text: str, font_size: f32, width: f32) -> f32 {
+    let size = if font_size > 0.0 { font_size } else { 14.0 }
+    let line_height = size * ESTIMATE_LINE_FACTOR
+    if text.is_empty() {
+        return line_height
+    }
+    let advance = size * ESTIMATE_CHAR_ADVANCE
+    let usable = if width > advance { width } else { advance }
+    let chars_per_line = std.f32.floor(usable / advance)
+    let per_line = if chars_per_line < 1.0 { 1.0 } else { chars_per_line }
+    let lines: f32 = 0.0
+    for line in text.split("\n") {
+        let count = std.text.char_count(line).to_f32()
+        let chars = if count < 1.0 { 1.0 } else { count }
+        lines += std.f32.ceil(chars / per_line)
+    }
+    if lines < 1.0 { lines = 1.0 }
+    lines * line_height
+}
+
+/// El ancho de la hora de una burbuja, con la estimacion de texto.
+///
+/// port: bubble_time_width mide la hora a 0.75 del tamano de fuente, suma el
+/// hueco de 0.25 de la fila y 2 px de margen.
+pub fn bubble_time_width_estimate(label: str, font_size: f32) -> f32 {
+    let size = if font_size > 0.0 { font_size } else { 14.0 }
+    estimate_text_width(label, size * 0.75) + size * 0.25 + TIME_MARGIN
+}
+
+// ---------------------------------------------------------------------------
+// Reglas puras de texto y contenido
+// ---------------------------------------------------------------------------
+
+/// Normaliza el texto como la vista: CRLF y CR a LF, tabulador a 4 espacios.
+pub fn normalize_bubble_text(text: str) -> str {
+    let crlf = std.text.replace(text, "\r\n", "\n")
+    let cr = std.text.replace(crlf, "\r", "\n")
+    std.text.replace(cr, "\t", "    ")
+}
+
+/// El texto que mide la fila de un mensaje.
+///
+/// port: view-once mide su propio bloque (texto vacio), un aviso de llamada
+/// usa su etiqueta traducida, las tarjetas de ubicacion/contacto no
+/// repiten texto y el resto usa bubble_text.
+pub fn measure_bubble_text(message: wf.protocol.Message, catalog: wf.i18n.Catalog) -> str {
+    if wf.app.message_view.is_view_once(message.clone()) {
+        return ""
+    }
+    match wf.app.calllog.bubble_label(message.clone(), catalog) {
+        Option.Some(label) => return normalize_bubble_text(label),
+        Option.None => (),
+    }
+    let is_card = match message.content.clone() {
+        Option.Some(content) => wf.app.attachments.is_card_content(content),
+        Option.None => false,
+    }
+    if is_card {
+        return ""
+    }
+    let raw = wf.app.attachments.bubble_text(message.clone())
+    normalize_bubble_text(raw)
+}
+
+/// Si el texto es multilinea (salto o mas de 38 caracteres).
+pub fn is_multiline_text(text: str) -> bool {
+    text.contains("\n") || std.text.char_count(text) > 38u64
+}
+
+/// La altura de la tarjeta de una vista previa de link, en pixeles escalados.
+pub fn link_preview_height(preview: Option<wf.protocol.LinkPreview>, scale_in: f32) -> f32 {
+    let scale = effective_scale(scale_in)
+    match preview {
+        Option.Some(value) => {
+            let thumbnail = !value.jpeg_thumbnail.is_empty()
+            let description = !value.description.trim().is_empty()
+            let card = if description { LINK_PREVIEW_CARD_DESCRIPTION } else { LINK_PREVIEW_CARD }
+            let thumb = if thumbnail { LINK_PREVIEW_THUMB } else { 0.0 }
+            (thumb + card) * scale
+        },
+        Option.None => 0.0,
+    }
+}
+
+/// La altura de las opciones de un mensaje interactivo (bot), en pixeles
+/// escalados. Cero si no tiene opciones.
+pub fn interactive_height(content: wf.protocol.InteractiveContent, scale_in: f32) -> f32 {
+    if content.options.is_empty() {
+        return 0.0
+    }
+    let scale = effective_scale(scale_in)
+    let rows: f32 = 0.0
+    let last_section = ""
+    for i in 0..content.options.len() {
+        let option = content.options[i].clone()
+        if !option.section.is_empty() && option.section != last_section {
+            last_section = option.section.clone()
+            rows += INTERACTIVE_SECTION_HEIGHT
+        }
+        rows += INTERACTIVE_OPTION_HEIGHT
+        if !option.description.is_empty() {
+            rows += INTERACTIVE_DESCRIPTION_HEIGHT
+        }
+    }
+    rows += INTERACTIVE_GAP * content.options.len().to_f32()
+    rows * scale
+}
+
+/// El lado de las fotos de la respuesta de un bot (wrap_width -> lado).
+pub fn bot_pictures_height(
+    content: wf.protocol.BotContent,
+    wrap_width: f32,
+    scale_in: f32,
+) -> f32 {
+    if content.pictures.is_empty() {
+        return 0.0
+    }
+    let scale = effective_scale(scale_in)
+    wf.app.message_view.bot_pictures_side(content.pictures.len(), wrap_width, scale)
+}
+
+/// El aviso de visualizacion unica y su enlace se miden como un bloque.
+pub fn view_once_height(
+    message: wf.protocol.Message,
+    ctx: MeasureCtx,
+    catalog: wf.i18n.Catalog,
+    shape: |str, f32, f32| -> f32,
+) -> f32 {
+    if !wf.app.message_view.is_view_once(message.clone()) {
+        return 0.0
+    }
+    let scale = effective_scale(ctx.scale)
+    let notice = if message.from_me {
+        catalog.t("You sent a view once message. For added privacy, it can only be opened on your phone.")
+    } else {
+        catalog.t("You received a view once message. For added privacy, you can only open it on your phone.")
+    }
+    let more = catalog.t("More information")
+    let block = "${notice}\n${more}"
+    let raw_wrap = (VIEW_ONCE_WIDTH - VIEW_ONCE_BADGE - TIME_GAP) * scale
+    let wrap = if raw_wrap > TEXT_MIN_WRAP { raw_wrap } else { TEXT_MIN_WRAP }
+    let measured = shape(block, ctx.font_size, wrap)
+    let height = if measured > 0.0 { measured } else { ctx.line_height * 3.0 }
+    height + VIEW_ONCE_EXTRA * scale
+}
+
+// ---------------------------------------------------------------------------
+// Zaps
+// ---------------------------------------------------------------------------
+
+/// El alto de la pila de Zaps, escalado.
+pub fn zap_pile_height(scale_in: f32) -> f32 {
+    ZAP_PILE_HEIGHT * effective_scale(scale_in)
+}
+
+/// El pie de un Zap, si trae uno distinto del relleno "Zap".
+pub fn zap_caption_from(message: wf.protocol.Message) -> str {
+    let caption = match message.content {
+        Option.Some(.Image(image)) => image.caption.trim().clone(),
+        Option.Some(.Attachment(attachment)) => attachment.caption.trim().clone(),
+        _ => "",
+    }
+    if caption == "Zap" {
+        return ""
+    }
+    caption
+}
+
+pub fn zap_vertical_padding(
+    messages: Vec<wf.protocol.Message>,
+    index: u64,
+    ctx: MeasureCtx,
+) -> f32 {
+    let starts_cluster = wf.app.shell.starts_cluster(messages, index, ctx.tz_offset_min)
+    let scale = effective_scale(ctx.scale)
+    let base = if is_compact(ctx) {
+        if starts_cluster { 4.0 } else { 3.0 }
+    } else if starts_cluster {
+        7.0
+    } else {
+        5.0
+    }
+    base * scale
+}
+
+/// El tamano de la foto o de la caja del video de un Zap con el ancho del
+/// texto de la burbuja ya descontado.
+pub fn zap_image_area_for_text_width(
+    message: wf.protocol.Message,
+    text_width: f32,
+    scale_in: f32,
+) -> (f32, f32) {
+    let scale = effective_scale(scale_in)
+    match message.content.clone() {
+        Option.Some(.Image(image)) => wf.app.helpers.image_render_size(image, scale, text_width),
+        Option.Some(.Attachment(attachment)) if wf.app.attachments.is_video(attachment.clone()) => {
+            let size = wf.app.attachments.video_box_size(attachment.width, attachment.height, scale)
+            let source = size.0
+            if source <= 0.0 {
+                return (0.0, 0.0)
+            }
+            let fitted = if source < text_width { source } else { text_width }
+            let fitted_height = size.1 * (fitted / source)
+            (fitted, fitted_height)
+        },
+        _ => (0.0, 0.0),
+    }
+}
+
+/// Mide la burbuja de un Zap suelto con las mismas sumas que la dibuja.
+///
+/// En la medida de la lista, bubble_width ya es el ancho del texto.
+pub fn measure_zap_message_height(
+    messages: Vec<wf.protocol.Message>,
+    index: u64,
+    bubble_width: f32,
+    ctx: MeasureCtx,
+) -> f32 {
+    if index >= messages.len() {
+        return 0.0
+    }
+    let scale = effective_scale(ctx.scale)
+    let message = messages[index].clone()
+    let padding = zap_vertical_padding(messages.clone(), index, ctx) * 2.0
+    let area = zap_image_area_for_text_width(message.clone(), bubble_width, scale)
+    let image_height = area.1
+    let caption_height = if zap_caption_from(message.clone()).is_empty() {
+        0.0
+    } else {
+        ZAP_CAPTION_H * scale
+    }
+    let blocks: f32 = 2.0
+    if image_height > 0.0 {
+        blocks += 1.0
+    }
+    if caption_height > 0.0 {
+        blocks += 1.0
+    }
+    let gap = BLOCK_GAP * scale * (blocks - 1.0)
+    padding
+        + ZAP_HEADER_H * scale
+        + image_height
+        + caption_height
+        + ZAP_FOOTER_H * scale
+        + gap
+}
+
+// ---------------------------------------------------------------------------
+// Albumes
+// ---------------------------------------------------------------------------
+
+/// Una reaccion agregada de todas las fotos del album.
+pub struct AlbumReaction {
+    pub emoji: str = ""
+    pub count: u32 = 0
+    pub from_me: bool = false
+    pub message_id: str = ""
+}
+
+/// Suma las reacciones de todas las fotos del album por emoji.
+pub fn album_reactions(
+    messages: Vec<wf.protocol.Message>,
+    indices: Vec<u64>,
+) -> Vec<AlbumReaction> {
+    let reactions: Vec<AlbumReaction> = []
+    for i in 0..indices.len() {
+        let index = indices[i]
+        if index >= messages.len() {
+            continue
+        }
+        let message = messages[index].clone()
+        let counts = wf.app.message_view.reaction_counts(message.clone())
+        for j in 0..counts.len() {
+            let count = counts[j].clone()
+            let found: Option<u64> = Option<u64>.None
+            let k: u64 = 0u64
+            while k < reactions.len() && found is .None {
+                if reactions[k].emoji == count.emoji {
+                    found = Option.Some(k)
+                }
+                k += 1u64
+            }
+            match found {
+                Option.Some(at) => {
+                    reactions[at].count += count.count
+                    if count.from_me {
+                        reactions[at].from_me = true
+                    }
+                },
+                Option.None => {
+                    reactions.push(AlbumReaction {
+                        emoji: count.emoji.clone()
+                        count: count.count
+                        from_me: count.from_me
+                        message_id: message.id.clone()
+                    })
+                },
+            }
+        }
+    }
+    reactions
+}
+
+/// Un hash estable de la firma de reacciones (emoji, count) de un album.
+///
+/// El oracle usa gpui::hash; aca una FNV-1a de 64 bits con la misma entrada.
+pub fn reaction_signature_hash(reactions: Vec<AlbumReaction>) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..reactions.len() {
+        let reaction = reactions[i].clone()
+        let raw: [u8] = reaction.emoji.clone()
+        for j in 0..raw.len() {
+            h = h ^ raw[j].to_u64()
+            h = std.u64.wrapping_mul(h, 0x100000001b3u64)
+        }
+        h = h ^ reaction.count.to_u64()
+        h = std.u64.wrapping_mul(h, 0x100000001b3u64)
+    }
+    h
+}
+
+/// La clave de cache de un album: incluye fotos, editado y reacciones.
+pub fn album_measure_key(
+    messages: Vec<wf.protocol.Message>,
+    indices: Vec<u64>,
+    reactions: Vec<AlbumReaction>,
+) -> str {
+    if indices.is_empty() || indices[0] >= messages.len() {
+        return "${ALBUM_KEY_PREFIX}:empty"
+    }
+    let edited = false
+    for i in 0..indices.len() {
+        let index = indices[i]
+        if index < messages.len() && messages[index].edited {
+            edited = true
+        }
+    }
+    let first_id = messages[indices[0]].id.clone()
+    let edited_flag = if edited { "1" } else { "0" }
+    let hash = reaction_signature_hash(reactions)
+    "${ALBUM_KEY_PREFIX}:${first_id}:${indices.len()}:${edited_flag}:${hash}"
+}
+
+/// El alto de la rejilla de un album, antes de la escala.
+pub fn album_grid_height(count: u64, scale_in: f32) -> f32 {
+    let scale = effective_scale(scale_in)
+    if count == 3u64 {
+        (ALBUM_THREE_TOP + ALBUM_GAP + ALBUM_THREE_BOTTOM) * scale
+    } else {
+        (ALBUM_FOUR_CELL * 2.0 + ALBUM_GAP) * scale
+    }
+}
+
+/// El relleno vertical de la burbuja de un album (igual al de una burbuja
+/// suelta sin sticker).
+pub fn bubble_padding(starts_cluster: bool, ctx: MeasureCtx) -> f32 {
+    let scale = effective_scale(ctx.scale)
+    if is_compact(ctx) {
+        (if starts_cluster { 6.0 } else { 4.0 }) * scale
+    } else {
+        (if starts_cluster { 10.0 } else { 7.0 }) * scale
+    }
+}
+
+/// Mide la burbuja que dibuja el album con las mismas sumas.
+pub fn measure_album_height(
+    messages: Vec<wf.protocol.Message>,
+    indices: Vec<u64>,
+    ctx: MeasureCtx,
+    shape: |str, f32, f32| -> f32,
+) -> f32 {
+    if indices.is_empty() || indices[0] >= messages.len() {
+        return 0.0
+    }
+    let scale = effective_scale(ctx.scale)
+    let album_width = if ctx.bubble_width < ALBUM_MAX_WIDTH * scale {
+        ctx.bubble_width
+    } else {
+        ALBUM_MAX_WIDTH * scale
+    }
+    let caption_raw = album_width - ALBUM_CAPTION_INSET * scale
+    let caption_width = if caption_raw > ALBUM_CAPTION_MIN_WIDTH {
+        caption_raw
+    } else {
+        ALBUM_CAPTION_MIN_WIDTH
+    }
+    let first = messages[indices[0]].clone()
+    let group_incoming = !first.from_me && ctx.is_group_chat
+    let caption: Option<str> = {
+        let found: Option<str> = Option<str>.None
+        for i in 0..indices.len() {
+            let index = indices[i]
+            if index >= messages.len() {
+                continue
+            }
+            let text = wf.app.attachments.bubble_text(messages[index].clone())
+            if !text.is_empty() {
+                found = Option.Some(text)
+                break
+            }
+        }
+        found
+    }
+    let caption_height: f32 = match caption {
+        Option.Some(text) => {
+            let measured = shape(text, ctx.font_size, caption_width)
+            if measured > 0.0 { measured } else { ctx.line_height }
+        },
+        Option.None => 0.0,
+    }
+    let reactions = album_reactions(messages.clone(), indices.clone())
+    let has_reply = !first.reply_to_message_id.is_empty()
+    let blocks = 2u64
+    if group_incoming {
+        blocks += 1u64
+    }
+    if has_reply {
+        blocks += 1u64
+    }
+    if caption_height > 0.0 {
+        blocks += 1u64
+    }
+    if !reactions.is_empty() {
+        blocks += 1u64
+    }
+    let gaps = BLOCK_GAP * scale * (blocks - 1u64).to_f32()
+    let starts_cluster = wf.app.shell.starts_cluster(
+        messages.clone(),
+        indices[0],
+        ctx.tz_offset_min,
+    )
+    let padding = bubble_padding(starts_cluster, ctx) * 2.0
+    let header_height = if group_incoming { 22.0 * scale } else { 0.0 }
+    let reply_height = if has_reply { REPLY_HEIGHT * scale } else { 0.0 }
+    let reactions_height = if reactions.is_empty() { 0.0 } else { REACTION_HEIGHT * scale }
+    header_height
+        + reply_height
+        + album_grid_height(indices.len(), scale)
+        + caption_height
+        + ALBUM_FOOTER_HEIGHT * scale
+        + reactions_height
+        + gaps
+        + padding
+}
+
+// ---------------------------------------------------------------------------
+// Medida de un mensaje suelto
+// ---------------------------------------------------------------------------
+
+/// El alto de la burbuja de un mensaje suelto, sin cachear.
+pub fn measure_message_height(
+    messages: Vec<wf.protocol.Message>,
+    index: u64,
+    ctx: MeasureCtx,
+    catalog: wf.i18n.Catalog,
+    shape: |str, f32, f32| -> f32,
+    time_width: |str, f32| -> f32,
+) -> f32 needs { std.sys.Fs } {
+    if index >= messages.len() {
+        return 0.0
+    }
+    let scale = effective_scale(ctx.scale)
+    let message = messages[index].clone()
+    if message.is_zap {
+        return measure_zap_message_height(messages.clone(), index, ctx.wrap_width, ctx)
+    }
+    let text = measure_bubble_text(message.clone(), catalog.clone())
+    let multiline = is_multiline_text(text.clone())
+    let text_width = ctx.wrap_width
+    let text_wrap_width: f32 = 0.0
+    let time_row_height: f32 = 0.0
+    if text.is_empty() {
+        text_wrap_width = ctx.wrap_width
+        time_row_height = 0.0
+    } else if multiline {
+        text_wrap_width = text_width
+        time_row_height = TIME_ROW_HEIGHT * scale
+    } else {
+        let label = wf.core.message_format.bubble_time_label(
+            message.timestamp_ms,
+            ctx.tz_offset_min,
+        )
+        let ticks = if message.from_me { TICKS_WIDTH * scale } else { 0.0 }
+        let measured_time = time_width(label, ctx.font_size) + ticks
+        let wrap = ctx.wrap_width - measured_time - TIME_GAP * scale
+        text_wrap_width = if wrap > TEXT_MIN_WRAP { wrap } else { TEXT_MIN_WRAP }
+        time_row_height = 0.0
+    }
+    let text_height = 0.0
+    if !text.is_empty() {
+        let documented: Option<f32> = if ctx.rich_documents {
+            wf.app.document.document_height(
+                text.clone(),
+                text_wrap_width,
+                ctx.font_size,
+                ctx.line_height,
+                scale,
+                shape,
+            )
+        } else {
+            Option<f32>.None
+        }
+        match documented {
+            Option.Some(doc_h) => text_height = doc_h,
+            Option.None => {
+                let measured = shape(text.clone(), ctx.font_size, text_wrap_width)
+                text_height = if measured > 0.0 { measured } else { ctx.line_height }
+            },
+        }
+    }
+    let image_height = match message.content.clone() {
+        Option.Some(.Image(image)) => {
+            let size = wf.app.helpers.image_render_size(image, scale, ctx.wrap_width)
+            size.1
+        },
+        _ => 0.0,
+    }
+    let link_height = match message.content.clone() {
+        Option.Some(.Text(text_content)) => {
+            link_preview_height(text_content.link_preview.clone(), scale)
+        },
+        _ => 0.0,
+    }
+    let interactive = match message.content.clone() {
+        Option.Some(.Interactive(content)) => interactive_height(content, scale),
+        _ => 0.0,
+    }
+    let bot_height = match message.content.clone() {
+        Option.Some(.Bot(content)) => bot_pictures_height(content, ctx.wrap_width, scale),
+        _ => 0.0,
+    }
+    let reaction_height = if wf.app.message_view.reaction_counts(message.clone()).is_empty() {
+        0.0
+    } else {
+        REACTION_HEIGHT * scale
+    }
+    let reply_height = if message.reply_to_message_id.is_empty() {
+        0.0
+    } else {
+        REPLY_HEIGHT * scale
+    }
+    let sender_header_height = if !message.from_me && ctx.is_group_chat {
+        SENDER_HEADER_HEIGHT * scale
+    } else {
+        0.0
+    }
+    let failure_key = "${message.chat_id}:${message.id}"
+    let failed = ctx.failed_attachments.contains_str(failure_key)
+    let attachment_h = wf.app.attachments.attachment_height(
+        wf.model.Store.new(),
+        message.clone(),
+        scale,
+        failed,
+    )
+    let card_height = match message.content.clone() {
+        Option.Some(content) => {
+            if wf.app.attachments.is_card_content(content.clone()) {
+                wf.app.attachments.content_card_height(content, scale)
+            } else {
+                0.0
+            }
+        },
+        Option.None => 0.0,
+    }
+    let sticker = match message.content.clone() {
+        Option.Some(.Image(image)) => image.sticker,
+        _ => false,
+    }
+    let starts_cluster = wf.app.shell.starts_cluster(messages.clone(), index, ctx.tz_offset_min)
+    let vertical_padding = if sticker { 0.0 } else { bubble_padding(starts_cluster, ctx) }
+    let view_once_h = view_once_height(message.clone(), ctx, catalog.clone(), shape)
+    let any_media = image_height > 0.0
+        || attachment_h > 0.0
+        || view_once_h > 0.0
+        || card_height > 0.0
+    let time_fallback = if text.is_empty() && !sticker && any_media {
+        TIME_ROW_HEIGHT * scale
+    } else {
+        0.0
+    }
+    let blocks = 0u64
+    if sender_header_height > 0.0 {
+        blocks += 1u64
+    }
+    if reply_height > 0.0 {
+        blocks += 1u64
+    }
+    if view_once_h > 0.0 {
+        blocks += 1u64
+    }
+    if image_height > 0.0 && !sticker {
+        blocks += 1u64
+    }
+    if link_height > 0.0 {
+        blocks += 1u64
+    }
+    if attachment_h > 0.0 {
+        blocks += 1u64
+    }
+    if card_height > 0.0 {
+        blocks += 1u64
+    }
+    if interactive > 0.0 {
+        blocks += 1u64
+    }
+    if bot_height > 0.0 {
+        blocks += 1u64
+    }
+    if !text.is_empty() || time_fallback > 0.0 {
+        blocks += 1u64
+    }
+    if reaction_height > 0.0 {
+        blocks += 1u64
+    }
+    let children_gap = if blocks > 1u64 {
+        BLOCK_GAP * scale * (blocks - 1u64).to_f32()
+    } else {
+        0.0
+    }
+    text_height
+        + time_row_height
+        + image_height
+        + link_height
+        + attachment_h
+        + card_height
+        + interactive
+        + bot_height
+        + view_once_h
+        + vertical_padding
+        + time_fallback
+        + reaction_height
+        + reply_height
+        + sender_header_height
+        + children_gap
+}
+
+/// Un alto estimado de un mensaje para la carga inicial, antes de medir
+/// (whatfast-model/src/model.rs).
+pub fn estimate_message_height(message: wf.protocol.Message) -> f32 {
+    let text = wf.model.message_text(message.clone())
+    let lines: f32 = {
+        let total = 0.0
+        for line in text.lines() {
+            let count = std.text.char_count(line).to_f32()
+            let chars = if count < 1.0 { 1.0 } else { count }
+            total += std.f32.ceil(chars / ESTIMATE_LINE_CHARS)
+        }
+        if total < 1.0 { 1.0 } else { total }
+    }
+    let image_height = match message.content {
+        Option.Some(.Image(image)) => estimate_image_height(image),
+        _ => 0.0,
+    }
+    let reply = if message.reply_to_message_id.is_empty() {
+        0.0
+    } else {
+        REPLY_HEIGHT
+    }
+    ESTIMATE_BASE_HEIGHT + (lines - 1.0) * ESTIMATE_LINE_HEIGHT + image_height + reply
+}
+
+/// La altura estimada de una imagen: caja de 220 para stickers o sin datos,
+/// y el lado mayor a 320 para fotos, conservando la relacion.
+pub fn estimate_image_height(image: wf.protocol.ImageContent) -> f32 {
+    if image.width == 0u32 || image.height == 0u32 {
+        return ESTIMATE_IMAGE_FALLBACK
+    }
+    let max_edge = if image.sticker { ESTIMATE_STICKER_EDGE } else { ESTIMATE_PHOTO_EDGE }
+    let source_width = image.width.to_f32()
+    let source_height = image.height.to_f32()
+    let fit_w = max_edge / source_width
+    let fit_h = max_edge / source_height
+    let fit = if fit_w < fit_h { fit_w } else { fit_h }
+    source_height * fit
+}
+
+// ---------------------------------------------------------------------------
+// Medida de todo el hilo
+// ---------------------------------------------------------------------------
+
+/// Mide todas las filas del hilo si el bucket o la cantidad cambiaron.
+///
+/// Devuelve true si midio (equivale a haber pasado message_sizes_need_measurement).
+pub fn measure_message_heights(
+    mut store: MeasureStore,
+    messages: Vec<wf.protocol.Message>,
+    ctx: MeasureCtx,
+    catalog: wf.i18n.Catalog,
+    shape: |str, f32, f32| -> f32,
+    time_width: |str, f32| -> f32,
+) -> bool needs { std.sys.Fs } {
+    let bucket = width_bucket(ctx.wrap_width)
+    if !message_sizes_need_measurement(store, bucket, messages.len()) {
+        return false
+    }
+    let scale = effective_scale(ctx.scale)
+    let sizes: Vec<MessageSize> = []
+    for index in 0..messages.len() {
+        let message = messages[index].clone()
+        let height: f32 = if message.is_zap {
+            match cached_message_height(store, message.id.clone(), bucket) {
+                Option.Some(value) => value,
+                Option.None => {
+                    let measured = measure_zap_message_height(
+                        messages.clone(),
+                        index,
+                        ctx.wrap_width,
+                        ctx,
+                    )
+                    cache_message_height(mut store, message.id.clone(), bucket, measured)
+                    measured
+                },
+            }
+        } else {
+            match cached_message_height(store, message.id.clone(), bucket) {
+                Option.Some(value) => value,
+                Option.None => {
+                    let measured = measure_message_height(
+                        messages.clone(),
+                        index,
+                        ctx,
+                        catalog.clone(),
+                        shape,
+                        time_width,
+                    )
+                    cache_message_height(mut store, message.id.clone(), bucket, measured)
+                    measured
+                },
+            }
+        }
+        let starts_cluster = wf.app.shell.starts_cluster(
+            messages.clone(),
+            index,
+            ctx.tz_offset_min,
+        )
+        let starts_day = wf.app.shell.starts_a_day(messages.clone(), index, ctx.tz_offset_min)
+        let cluster_extra = if index > 0u64 && starts_cluster && !starts_day {
+            CLUSTER_SEPARATOR_GAP * scale
+        } else {
+            0.0
+        }
+        let separator = if starts_day {
+            let pad = if is_compact(ctx) {
+                DAY_SEPARATOR_PAD_COMPACT
+            } else {
+                DAY_SEPARATOR_PAD_COMFORTABLE
+            }
+            (DAY_SEPARATOR_HEIGHT + pad) * scale
+        } else {
+            0.0
+        }
+        let bottom_slack = if index + 1u64 == messages.len() {
+            BOTTOM_SLACK * scale
+        } else {
+            0.0
+        }
+        sizes.push(MessageSize {
+            width: 1.0
+            height: height + separator + cluster_extra + bottom_slack
+        })
+    }
+    set_measured_message_sizes(mut store, bucket, sizes)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Filas de display (albumes y pilas de Zaps)
+// ---------------------------------------------------------------------------
+
+/// Convierte un mensaje del protocolo al mensaje que entiende el agrupador.
+pub fn to_grouping_message(
+    message: wf.protocol.Message,
+    tz_offset_min: i32,
+) -> wf.core.grouping.GroupingMessage {
+    let content = match message.content.clone() {
+        Option.Some(.Text(text)) => wf.core.grouping.GroupContent.Text {
+            text: text.text.clone()
+        },
+        Option.Some(.Image(image)) => wf.core.grouping.GroupContent.Image {
+            sticker: image.sticker
+            caption: image.caption.clone()
+        },
+        Option.Some(.Attachment(attachment)) => wf.core.grouping.GroupContent.Attachment {
+            kind: attachment.kind.clone()
+            caption: attachment.caption.clone()
+            file_name: attachment.file_name.clone()
+            mime_type: attachment.mime_type.clone()
+            voice_note: attachment.voice_note
+        },
+        Option.Some(.Unsupported(unsupported)) => wf.core.grouping.GroupContent.Unsupported {
+            type_name: unsupported.type_name.clone()
+            fallback_text: unsupported.fallback_text.clone()
+        },
+        Option.Some(.Contacts(_)) => wf.core.grouping.GroupContent.Other {
+            text: wf.model.message_text(message.clone())
+        },
+        Option.Some(.Location(_)) => wf.core.grouping.GroupContent.Other {
+            text: wf.model.message_text(message.clone())
+        },
+        Option.Some(.Poll(_)) => wf.core.grouping.GroupContent.Other {
+            text: wf.model.message_text(message.clone())
+        },
+        Option.Some(.Interactive(_)) => wf.core.grouping.GroupContent.Other {
+            text: wf.model.message_text(message.clone())
+        },
+        Option.Some(.Bot(_)) => wf.core.grouping.GroupContent.Other {
+            text: wf.model.message_text(message.clone())
+        },
+        Option.None => wf.core.grouping.GroupContent.None,
+    }
+    wf.core.grouping.GroupingMessage {
+        id: message.id.clone()
+        from_me: message.from_me
+        sender_id: message.sender_id.clone()
+        timestamp_ms: message.timestamp_ms
+        utc_offset_minutes: tz_offset_min
+        revoked: message.revoked
+        is_zap: message.is_zap
+        expires_at_ms: message.expires_at_ms
+        reply_to_message_id: message.reply_to_message_id.clone()
+        content: content
+    }
+}
+
+pub fn to_grouping_messages(
+    messages: Vec<wf.protocol.Message>,
+    tz_offset_min: i32,
+) -> Vec<wf.core.grouping.GroupingMessage> {
+    let out: Vec<wf.core.grouping.GroupingMessage> = []
+    for i in 0..messages.len() {
+        out.push(to_grouping_message(messages[i].clone(), tz_offset_min))
+    }
+    out
+}
+
+/// Proyecta los mensajes en filas: albumes de fotos y pilas de Zaps activos.
+pub fn display_rows(
+    messages: Vec<wf.protocol.Message>,
+    now_ms: i64,
+    tz_offset_min: i32,
+) -> Vec<wf.core.grouping.GroupingRow> {
+    let converted = to_grouping_messages(messages, tz_offset_min)
+    wf.core.grouping.group_messages(converted, now_ms)
+}
+
+/// Reconstruye la proyeccion de filas y sus tamaños (equivale a
+/// rebuild_display_rows del oracle).
+pub fn rebuild_display_rows(
+    mut store: MeasureStore,
+    messages: Vec<wf.protocol.Message>,
+    ctx: MeasureCtx,
+    now_ms: i64,
+    catalog: wf.i18n.Catalog,
+    shape: |str, f32, f32| -> f32,
+) -> Vec<MessageSize> {
+    let rows = display_rows(messages.clone(), now_ms, ctx.tz_offset_min)
+    let bucket = width_bucket(ctx.wrap_width)
+    let sizes = store.message_sizes.clone()
+    let scale = effective_scale(ctx.scale)
+    let display_sizes: Vec<MessageSize> = []
+    for display_index in 0..rows.len() {
+        let row = rows[display_index].clone()
+        let first = row.clone().first_message_index()
+        let starts_day = wf.app.shell.starts_a_day(messages.clone(), first, ctx.tz_offset_min)
+        let separator = if starts_day {
+            let pad = if is_compact(ctx) {
+                DAY_SEPARATOR_PAD_COMPACT
+            } else {
+                DAY_SEPARATOR_PAD_COMFORTABLE
+            }
+            (DAY_SEPARATOR_HEIGHT + pad) * scale
+        } else {
+            0.0
+        }
+        let starts_cluster = wf.app.shell.starts_cluster(
+            messages.clone(),
+            first,
+            ctx.tz_offset_min,
+        )
+        let cluster_extra = if first > 0u64 && starts_cluster && !starts_day {
+            CLUSTER_SEPARATOR_GAP * scale
+        } else {
+            0.0
+        }
+        let bottom_slack = if display_index + 1u64 == rows.len() {
+            BOTTOM_SLACK * scale
+        } else {
+            0.0
+        }
+        let height = match row.clone() {
+            .Single { index } => match sizes.get_cloned(index) {
+                Option.Some(entry) => entry.height,
+                Option.None => 0.0,
+            },
+            .PhotoAlbum { group } => {
+                let indices = group.indices.clone()
+                let key = {
+                    let reactions = album_reactions(messages.clone(), indices.clone())
+                    album_measure_key(messages.clone(), indices.clone(), reactions)
+                }
+                let base: f32 = match cached_message_height(store, key.clone(), bucket) {
+                    Option.Some(value) => value,
+                    Option.None => {
+                        let measured = measure_album_height(
+                            messages.clone(),
+                            indices.clone(),
+                            ctx,
+                            shape,
+                        )
+                        cache_message_height(mut store, key.clone(), bucket, measured)
+                        measured
+                    },
+                }
+                base + separator + cluster_extra + bottom_slack
+            },
+            .ZapStack { group } => {
+                let _ = group
+                zap_pile_height(scale) + separator + cluster_extra + bottom_slack
+            },
+        }
+        display_sizes.push(MessageSize { width: 1.0, height: height })
+    }
+    store.display_rows = rows.clone()
+    store.display_sizes = display_sizes.clone()
+    display_sizes
+}

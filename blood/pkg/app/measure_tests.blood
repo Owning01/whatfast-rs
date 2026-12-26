@@ -1,0 +1,764 @@
+﻿namespace wf.app.measure_tests
+
+// Tests de wf.app.measure: buckets y cache, estimadores sustituibles, texto,
+// previews, interactivos, bots, Zaps, albumes, medida de mensajes sueltos,
+// medida del hilo con cache y proyeccion de filas de display.
+
+priv fn approx(a: f32, b: f32) -> bool {
+    let diff = a - b
+    if diff < 0.0 {
+        diff = -diff
+    }
+    diff < 0.0001
+}
+
+/// Shaper determinista: 20 px por texto no vacio.
+priv fn shape_const(text: str, size: f32, width: f32) -> f32 {
+    if text.is_empty() {
+        0.0
+    } else {
+        20.0
+    }
+}
+
+/// Shaper determinista: un pixel por caracter.
+priv fn shape_chars(text: str, size: f32, width: f32) -> f32 {
+    std.text.char_count(text).to_f32()
+}
+
+/// Shaper que siempre falla (0): dispara el fallback de line_height.
+priv fn shape_zero(text: str, size: f32, width: f32) -> f32 {
+    0.0
+}
+
+/// Ancho de hora determinista.
+priv fn time_const(label: str, size: f32) -> f32 {
+    30.0
+}
+
+priv fn long_run(count: u64, ch: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < count {
+        out.push(ch.clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn text_message(id: str, ts: i64, text: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "chat-1".clone()
+        sender_id: "s1".clone()
+        timestamp_ms: ts
+        content: Option.Some(wf.protocol.Message_Content.Text(wf.protocol.TextContent {
+            text: text.clone()
+        }))
+    }
+}
+
+priv fn image_message_full(
+    id: str,
+    ts: i64,
+    width: u32,
+    height: u32,
+    caption: str,
+    sticker: bool,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "chat-1".clone()
+        sender_id: "s1".clone()
+        timestamp_ms: ts
+        content: Option.Some(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {
+            caption: caption.clone()
+            width: width
+            height: height
+            sticker: sticker
+        }))
+    }
+}
+
+priv fn image_message(id: str, ts: i64, width: u32, height: u32, caption: str) -> wf.protocol.Message {
+    image_message_full(id, ts, width, height, caption, false)
+}
+
+priv fn attachment_message_full(
+    id: str,
+    ts: i64,
+    kind: str,
+    mime: str,
+    width: u32,
+    height: u32,
+    caption: str,
+    voice_note: bool,
+    file_name: str,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "chat-1".clone()
+        sender_id: "s1".clone()
+        timestamp_ms: ts
+        content: Option.Some(wf.protocol.Message_Content.Attachment(wf.protocol.AttachmentContent {
+            kind: kind.clone()
+            mime_type: mime.clone()
+            width: width
+            height: height
+            caption: caption.clone()
+            voice_note: voice_note
+            file_name: file_name.clone()
+        }))
+    }
+}
+
+priv fn attachment_message(id: str, ts: i64, kind: str) -> wf.protocol.Message {
+    attachment_message_full(id, ts, kind.clone(), "", 0u32, 0u32, "", false, "")
+}
+
+priv fn unsupported_message(id: str, ts: i64, type_name: str, fallback: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "chat-1".clone()
+        sender_id: "s1".clone()
+        timestamp_ms: ts
+        content: Option.Some(wf.protocol.Message_Content.Unsupported(wf.protocol.UnsupportedContent {
+            type_name: type_name.clone()
+            fallback_text: fallback.clone()
+        }))
+    }
+}
+
+priv fn location_message(id: str, ts: i64) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "chat-1".clone()
+        sender_id: "s1".clone()
+        timestamp_ms: ts
+        content: Option.Some(wf.protocol.Message_Content.Location(wf.protocol.LocationContent {
+            name: "Casa".clone()
+        }))
+    }
+}
+
+priv fn contacts_message(id: str, ts: i64, count: u64) -> wf.protocol.Message {
+    let contacts: Vec<wf.protocol.ContactContent> = []
+    for i in 0..count {
+        contacts.push(wf.protocol.ContactContent {
+            display_name: "C${i}".clone()
+            vcard: "BEGIN:VCARD".clone()
+        })
+    }
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "chat-1".clone()
+        sender_id: "s1".clone()
+        timestamp_ms: ts
+        content: Option.Some(wf.protocol.Message_Content.Contacts(wf.protocol.ContactsContent {
+            contacts: contacts.clone()
+        }))
+    }
+}
+
+priv fn reaction(emoji: str, from_me: bool) -> wf.protocol.Reaction {
+    wf.protocol.Reaction {
+        chat_id: "chat-1".clone()
+        message_id: "m1".clone()
+        sender_id: if from_me { "me" } else { "s1" }
+        emoji: emoji.clone()
+        from_me: from_me
+    }
+}
+
+priv fn base_ctx() -> wf.app.measure.MeasureCtx {
+    let ctx = wf.app.measure.MeasureCtx.new()
+    ctx.rich_documents = false
+    ctx
+}
+
+test "measure: bucket, scale, text estimates and height cache" {
+    let cat = wf.i18n.Catalog.fallback()
+    let _ = cat
+    assert wf.app.measure.WIDTH_BUCKET_SIZE == 8.0
+    assert wf.app.measure.width_bucket(400.0) == 50i32
+    assert wf.app.measure.width_bucket(408.0) == 51i32
+    assert wf.app.measure.width_bucket(80.0) == 10i32
+    assert wf.app.measure.width_bucket(0.0) == 0i32
+    assert wf.app.measure.effective_scale(0.0) == 1.0
+    assert wf.app.measure.effective_scale(-1.0) == 1.0
+    assert wf.app.measure.effective_scale(1.5) == 1.5
+
+    let ctx = base_ctx()
+    assert !wf.app.measure.is_compact(ctx.clone())
+    let compact = ctx.clone()
+    compact.density = wf.model.Density.Compact
+    assert wf.app.measure.is_compact(compact)
+
+    assert approx(wf.app.measure.estimate_text_width("abcd", 10.0), 22.0)
+    assert wf.app.measure.estimate_text_width("", 10.0) == 0.0
+    assert approx(wf.app.measure.estimate_text_width("abcd", 0.0), 30.8)
+    assert approx(wf.app.measure.estimate_shape("", 10.0, 100.0), 13.5)
+    assert approx(wf.app.measure.estimate_shape("abc", 10.0, 100.0), 13.5)
+    // 20 caracteres, 5.5 px cada uno, 22 px de ancho -> 4 por linea -> 5 lineas.
+    assert approx(wf.app.measure.estimate_shape("aaaaaaaaaaaaaaaaaaaa", 10.0, 22.0), 67.5)
+    assert approx(wf.app.measure.estimate_shape("a\nbb", 10.0, 100.0), 27.0)
+    assert approx(wf.app.measure.bubble_time_width_estimate("10:00", 14.0), 34.375)
+
+    assert wf.app.measure.normalize_bubble_text("a\r\nb\rc\td") == "a\nb\nc    d"
+    assert !wf.app.measure.is_multiline_text(long_run(38u64, "a"))
+    assert wf.app.measure.is_multiline_text(long_run(39u64, "a"))
+    assert wf.app.measure.is_multiline_text("a\nb")
+    assert !wf.app.measure.is_multiline_text("")
+
+    let store = wf.app.measure.MeasureStore.new()
+    assert store.message_sizes.is_empty()
+    assert store.measured_width_bucket.is_none()
+    assert wf.app.measure.message_sizes_need_measurement(store.clone(), 50i32, 0u64)
+
+    wf.app.measure.cache_message_height(mut store, "m1".clone(), 50i32, 120.5)
+    assert wf.app.measure.cached_message_height(store.clone(), "m1".clone(), 50i32) == Option.Some(120.5)
+    assert wf.app.measure.cached_message_height(store.clone(), "m1".clone(), 51i32).is_none()
+    assert wf.app.measure.cached_message_height(store.clone(), "other".clone(), 50i32).is_none()
+    wf.app.measure.cache_message_height(mut store, "m1".clone(), 60i32, 130.0)
+    assert wf.app.measure.cached_message_height(store.clone(), "m1".clone(), 60i32) == Option.Some(130.0)
+
+    let sizes: Vec<wf.app.measure.MessageSize> = []
+    sizes.push(wf.app.measure.MessageSize { width: 1.0, height: 30.0 })
+    wf.app.measure.set_measured_message_sizes(mut store, 50i32, sizes)
+    assert store.measured_width_bucket == Option.Some(50i32)
+    assert store.message_sizes.len() == 1u64
+    assert approx(store.message_sizes[0u64].height, 30.0)
+    // El bucket viejo se descarta; el actual se conserva.
+    assert wf.app.measure.cached_message_height(store.clone(), "m1".clone(), 60i32).is_none()
+    assert wf.app.measure.cached_message_height(store.clone(), "m1".clone(), 50i32) == Option.Some(120.5)
+    assert !wf.app.measure.message_sizes_need_measurement(store.clone(), 50i32, 1u64)
+    assert wf.app.measure.message_sizes_need_measurement(store.clone(), 51i32, 1u64)
+    assert wf.app.measure.message_sizes_need_measurement(store.clone(), 50i32, 2u64)
+
+    wf.app.measure.invalidate_height(mut store, "m1".clone())
+    assert wf.app.measure.cached_message_height(store.clone(), "m1".clone(), 50i32).is_none()
+    assert store.measured_width_bucket.is_none()
+    assert wf.app.measure.message_sizes_need_measurement(store.clone(), 50i32, 1u64)
+
+    wf.app.measure.cache_message_height(mut store, "m2".clone(), 50i32, 10.0)
+    wf.app.measure.cache_message_height(mut store, "m2".clone(), 51i32, 11.0)
+    wf.app.measure.invalidate_height(mut store, "m2".clone())
+    assert wf.app.measure.cached_message_height(store.clone(), "m2".clone(), 50i32).is_none()
+    assert wf.app.measure.cached_message_height(store.clone(), "m2".clone(), 51i32).is_none()
+    wf.app.measure.cache_message_height(mut store, "m3".clone(), 50i32, 12.0)
+    wf.app.measure.invalidate_all_message_heights(mut store)
+    assert wf.app.measure.cached_message_height(store.clone(), "m3".clone(), 50i32).is_none()
+    assert store.measured_width_bucket.is_none()
+}
+
+test "measure: initial estimate and rebuild_message_sizes" {
+    let ts = 1_700_000_000_000i64
+    assert approx(wf.app.measure.estimate_message_height(text_message("e1", ts, "hola")), 26.0)
+    assert approx(wf.app.measure.estimate_message_height(text_message("e2", ts, long_run(50u64, "a"))), 44.0)
+    let reply = text_message("e3", ts, "hola")
+    reply.reply_to_message_id = "prev".clone()
+    assert approx(wf.app.measure.estimate_message_height(reply), 80.0)
+    assert approx(wf.app.measure.estimate_message_height(image_message("e4", ts, 640u32, 320u32, "")), 186.0)
+    assert approx(wf.app.measure.estimate_message_height(image_message_full("e5", ts, 100u32, 100u32, "", true)), 246.0)
+    assert approx(wf.app.measure.estimate_message_height(attachment_message("e6", ts, "document")), 26.0)
+
+    let empty_dims = wf.protocol.ImageContent { width: 0u32, height: 0u32 }
+    assert wf.app.measure.estimate_image_height(empty_dims) == 220.0
+    let photo = wf.protocol.ImageContent { width: 640u32, height: 320u32 }
+    assert approx(wf.app.measure.estimate_image_height(photo), 160.0)
+    let wide_sticker = wf.protocol.ImageContent { width: 400u32, height: 100u32, sticker: true }
+    assert approx(wf.app.measure.estimate_image_height(wide_sticker), 55.0)
+
+    let store = wf.app.measure.MeasureStore.new()
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(text_message("m1", ts, "hola"))
+    msgs.push(text_message("m2", ts, long_run(50u64, "a")))
+    msgs.push(image_message("m3", ts, 640u32, 320u32, ""))
+    wf.app.measure.rebuild_message_sizes(mut store, msgs)
+    assert store.message_sizes.len() == 3u64
+    assert store.measured_width_bucket.is_none()
+    assert approx(store.message_sizes[0u64].height, 26.0)
+    assert approx(store.message_sizes[1u64].height, 44.0)
+    assert approx(store.message_sizes[2u64].height, 186.0)
+}
+
+test "measure: bubble text, link previews, interactive options and bot pictures" {
+    let cat = wf.i18n.Catalog.fallback()
+    let ts = 1_700_000_000_000i64
+    assert wf.app.measure.measure_bubble_text(text_message("t1", ts, "a\tb\r\nc"), cat.clone()) == "a    b\nc"
+    assert wf.app.measure.measure_bubble_text(text_message("t2", ts, "Missed call"), cat.clone()) == cat.t("Missed call")
+    let revoked = text_message("t3", ts, "x")
+    revoked.revoked = true
+    assert wf.app.measure.measure_bubble_text(revoked, cat.clone()) == cat.t("This message was deleted")
+    assert wf.app.measure.measure_bubble_text(unsupported_message("t4", ts, "view_once", ""), cat.clone()) == ""
+    assert wf.app.measure.measure_bubble_text(location_message("t5", ts), cat.clone()) == ""
+    assert wf.app.measure.measure_bubble_text(contacts_message("t6", ts, 1u64), cat.clone()) == ""
+    assert wf.app.measure.measure_bubble_text(image_message("t7", ts, 10u32, 10u32, "pie\nlinea"), cat.clone()) == "pie\nlinea"
+    let att_caption = attachment_message_full("t8", ts, "document", "", 0u32, 0u32, " cap\tx ", false, "f.pdf")
+    assert wf.app.measure.measure_bubble_text(att_caption.clone(), cat.clone()) == " cap    x "
+    assert wf.app.measure.measure_bubble_text(attachment_message("t9", ts, "document"), cat.clone()) == ""
+
+    assert wf.app.measure.link_preview_height(Option.None, 1.0) == 0.0
+    let empty_preview = wf.protocol.LinkPreview {}
+    assert wf.app.measure.link_preview_height(Option.Some(empty_preview.clone()), 1.0) == 62.0
+    let blank_desc = wf.protocol.LinkPreview { description: "   ".clone() }
+    assert wf.app.measure.link_preview_height(Option.Some(blank_desc), 1.0) == 62.0
+    let with_desc = wf.protocol.LinkPreview { description: "Una nota".clone() }
+    assert wf.app.measure.link_preview_height(Option.Some(with_desc.clone()), 1.0) == 82.0
+    assert approx(wf.app.measure.link_preview_height(Option.Some(with_desc), 1.5), 123.0)
+    let with_thumb = wf.protocol.LinkPreview {
+        description: "Una nota".clone()
+        jpeg_thumbnail: [1u8, 2u8, 3u8]
+    }
+    assert wf.app.measure.link_preview_height(Option.Some(with_thumb.clone()), 1.0) == 226.0
+    assert approx(wf.app.measure.link_preview_height(Option.Some(with_thumb), 1.5), 339.0)
+
+    let none_interactive = wf.protocol.InteractiveContent {}
+    assert wf.app.measure.interactive_height(none_interactive, 1.0) == 0.0
+    let options: Vec<wf.protocol.InteractiveOption> = []
+    options.push(wf.protocol.InteractiveOption { label: "A".clone() })
+    options.push(wf.protocol.InteractiveOption { label: "B".clone(), description: "det".clone() })
+    options.push(wf.protocol.InteractiveOption { label: "C".clone(), section: "S".clone() })
+    options.push(wf.protocol.InteractiveOption { label: "D".clone(), section: "S".clone() })
+    let interactive = wf.protocol.InteractiveContent { text: "Elegi".clone(), options: options.clone() }
+    // 36 + (36+20) + (22+36) + 36 + 4*4 = 186 + 16 = 202.
+    assert approx(wf.app.measure.interactive_height(interactive.clone(), 1.0), 202.0)
+    assert approx(wf.app.measure.interactive_height(interactive, 2.0), 404.0)
+
+    let none_bot = wf.protocol.BotContent {}
+    assert wf.app.measure.bot_pictures_height(none_bot, 400.0, 1.0) == 0.0
+    let pics: Vec<wf.protocol.BotPicture> = []
+    pics.push(wf.protocol.BotPicture { url: "u1".clone() })
+    pics.push(wf.protocol.BotPicture { url: "u2".clone() })
+    let bot = wf.protocol.BotContent { text: "hola".clone(), pictures: pics.clone() }
+    assert approx(wf.app.measure.bot_pictures_height(bot.clone(), 400.0, 1.0), 198.0)
+    assert approx(wf.app.measure.bot_pictures_height(bot.clone(), 100.0, 1.0), 48.0)
+    assert approx(wf.app.measure.bot_pictures_height(bot, 20.0, 1.0), 40.0)
+    let one_pic = wf.protocol.BotContent { pictures: [wf.protocol.BotPicture { url: "u".clone() }] }
+    assert approx(wf.app.measure.bot_pictures_height(one_pic, 400.0, 1.0), 400.0)
+
+    let ctx = base_ctx()
+    let view_once = unsupported_message("v1", ts, "view_once", "")
+    assert approx(wf.app.measure.view_once_height(view_once.clone(), ctx.clone(), cat.clone(), shape_const), 24.0)
+    let fallback = wf.app.measure.view_once_height(view_once.clone(), ctx.clone(), cat.clone(), shape_zero)
+    assert approx(fallback, 58.0)
+    let sized = wf.app.measure.view_once_height(view_once.clone(), ctx.clone(), cat.clone(), shape_chars)
+    let received_notice = cat.t("You received a view once message. For added privacy, you can only open it on your phone.")
+    let more = cat.t("More information")
+    let expected_block = "${received_notice}\n${more}"
+    assert approx(sized, std.text.char_count(expected_block).to_f32() + 4.0)
+    assert approx(wf.app.measure.view_once_height(text_message("v2", ts, "hola"), ctx, cat, shape_const), 0.0)
+}
+
+test "measure: Zaps height, padding, captions and pile" {
+    let ts = 1_700_000_000_000i64
+    assert wf.app.measure.ZAP_PILE_HEIGHT == 224.0
+    assert wf.app.measure.zap_pile_height(1.0) == 224.0
+    assert approx(wf.app.measure.zap_pile_height(1.5), 336.0)
+
+    let photo = image_message("z1", ts, 200u32, 100u32, "");
+    assert wf.app.measure.zap_caption_from(photo.clone()) == ""
+    let captioned = image_message("z2", ts, 200u32, 100u32, " Hola ");
+    assert wf.app.measure.zap_caption_from(captioned.clone()) == "Hola"
+    let zap_default = image_message("z3", ts, 200u32, 100u32, " Zap ");
+    assert wf.app.measure.zap_caption_from(zap_default.clone()) == ""
+    let att_cap = attachment_message_full("z4", ts, "video", "video/mp4", 320u32, 180u32, " pie ", false, "");
+    assert wf.app.measure.zap_caption_from(att_cap.clone()) == "pie"
+    assert wf.app.measure.zap_caption_from(attachment_message("z5", ts, "document")) == ""
+    assert wf.app.measure.zap_caption_from(text_message("z6", ts, "hola")) == ""
+
+    // single: base 7*2=14, header 22, image 160, footer 18, gap 4.
+    assert approx(wf.app.measure.measure_zap_message_height([photo.clone()], 0u64, 520.0, base_ctx()), 222.0)
+    assert approx(wf.app.measure.measure_zap_message_height([captioned.clone()], 0u64, 520.0, base_ctx()), 244.0)
+    assert approx(wf.app.measure.measure_zap_message_height([zap_default.clone()], 0u64, 520.0, base_ctx()), 222.0)
+    assert approx(wf.app.measure.measure_zap_message_height([], 0u64, 520.0, base_ctx()), 0.0)
+    assert approx(wf.app.measure.measure_zap_message_height([photo.clone()], 3u64, 520.0, base_ctx()), 0.0)
+
+    // Dos mensajes: el segundo comparte cluster (padding base 5 -> 10).
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(text_message("m0", ts, "hola"))
+    let second = image_message("z7", ts + 1_000i64, 200u32, 100u32, "")
+    msgs.push(second)
+    assert approx(wf.app.measure.zap_vertical_padding(msgs.clone(), 0u64, base_ctx()), 7.0)
+    assert approx(wf.app.measure.zap_vertical_padding(msgs.clone(), 1u64, base_ctx()), 5.0)
+    let compact = base_ctx()
+    compact.density = wf.model.Density.Compact
+    assert approx(wf.app.measure.zap_vertical_padding(msgs.clone(), 0u64, compact.clone()), 4.0)
+    assert approx(wf.app.measure.zap_vertical_padding(msgs.clone(), 1u64, compact.clone()), 3.0)
+    assert approx(wf.app.measure.measure_zap_message_height(msgs.clone(), 1u64, 520.0, base_ctx()), 218.0)
+    assert approx(wf.app.measure.measure_zap_message_height(msgs, 1u64, 520.0, compact), 214.0)
+
+    // Area de imagen/video del Zap.
+    let area_img = wf.app.measure.zap_image_area_for_text_width(photo.clone(), 520.0, 1.0)
+    assert approx(area_img.0, 320.0)
+    assert approx(area_img.1, 160.0)
+    let small_img = image_message("z8", ts, 1000u32, 1000u32, "");
+    let clamped_img = wf.app.measure.zap_image_area_for_text_width(small_img, 200.0, 1.0)
+    assert approx(clamped_img.0, 200.0)
+    assert approx(clamped_img.1, 200.0)
+
+    let video = attachment_message_full("z9", ts, "video", "video/mp4", 320u32, 180u32, "", false, "");
+    let area_video = wf.app.measure.zap_image_area_for_text_width(video.clone(), 520.0, 1.0)
+    assert approx(area_video.0, 420.0)
+    assert approx(area_video.1, 236.25)
+    let narrow_video = wf.app.measure.zap_image_area_for_text_width(video.clone(), 300.0, 1.0)
+    assert approx(narrow_video.0, 300.0)
+    assert approx(narrow_video.1, 168.75)
+    assert approx(wf.app.measure.measure_zap_message_height([video], 0u64, 520.0, base_ctx()), 14.0 + 22.0 + 236.25 + 18.0 + 8.0)
+    let doc_area = wf.app.measure.zap_image_area_for_text_width(attachment_message("z10", ts, "document"), 520.0, 1.0)
+    assert doc_area == (0.0, 0.0)
+    let text_area = wf.app.measure.zap_image_area_for_text_width(text_message("z11", ts, "hola"), 520.0, 1.0)
+    assert text_area == (0.0, 0.0)
+}
+
+test "measure: albums, reactions, keys and grid heights" {
+    let ts = 1_700_000_000_000i64
+    let ctx = base_ctx()
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(image_message("m1", ts, 100u32, 100u32, ""))
+    msgs.push(image_message("m2", ts + 1_000i64, 100u32, 100u32, ""))
+    msgs.push(image_message("m3", ts + 2_000i64, 100u32, 100u32, ""))
+    let indices: Vec<u64> = [0u64, 1u64, 2u64]
+    assert wf.app.measure.album_grid_height(3u64, 1.0) == 311.0
+    assert wf.app.measure.album_grid_height(4u64, 1.0) == 315.0
+    assert wf.app.measure.album_grid_height(3u64, 2.0) == 622.0
+    assert wf.app.measure.bubble_padding(true, ctx.clone()) == 10.0
+    assert wf.app.measure.bubble_padding(false, ctx.clone()) == 7.0
+    let compact = ctx.clone()
+    compact.density = wf.model.Density.Compact
+    assert wf.app.measure.bubble_padding(true, compact.clone()) == 6.0
+    assert wf.app.measure.bubble_padding(false, compact) == 4.0
+
+    // 311 grilla + 28 pie + 4 hueco + 20 padding = 363.
+    assert approx(wf.app.measure.measure_album_height(msgs.clone(), indices.clone(), ctx.clone(), shape_const), 363.0)
+    assert wf.app.measure.measure_album_height(msgs.clone(), [], ctx.clone(), shape_const) == 0.0
+    assert wf.app.measure.measure_album_height(msgs.clone(), [9u64], ctx.clone(), shape_const) == 0.0
+
+    let captioned = msgs.clone()
+    captioned[1u64].content = Option.Some(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {
+        caption: "Hola".clone()
+        width: 100u32
+        height: 100u32
+    }))
+    // +20 caption + 4 hueco extra.
+    assert approx(wf.app.measure.measure_album_height(captioned, indices.clone(), ctx.clone(), shape_const), 387.0)
+
+    let group_ctx = ctx.clone()
+    group_ctx.is_group_chat = true
+    // +22 header + 4 hueco extra.
+    assert approx(wf.app.measure.measure_album_height(msgs.clone(), indices.clone(), group_ctx, shape_const), 389.0)
+
+    let replied = msgs.clone()
+    replied[0u64].reply_to_message_id = "prev".clone()
+    // +54 reply + 4 hueco extra.
+    assert approx(wf.app.measure.measure_album_height(replied, indices.clone(), ctx.clone(), shape_const), 421.0)
+
+    let reacted = msgs.clone();
+    reacted[1u64].reactions.push(reaction("like", true));
+    reacted[2u64].reactions.push(reaction("like", false));
+    reacted[2u64].reactions.push(reaction("heart", true));
+    let aggregated = wf.app.measure.album_reactions(reacted.clone(), indices.clone());
+    assert aggregated.len() == 2u64
+    assert aggregated[0u64].emoji == "like"
+    assert aggregated[0u64].count == 2u32
+    assert aggregated[0u64].from_me
+    assert aggregated[0u64].message_id == "m2"
+    assert aggregated[1u64].emoji == "heart"
+    assert aggregated[1u64].count == 1u32
+    assert aggregated[1u64].from_me
+    assert aggregated[1u64].message_id == "m3"
+    assert wf.app.measure.album_reactions(reacted.clone(), [9u64]).is_empty()
+    // +30 reacciones + 4 hueco extra.
+    assert approx(wf.app.measure.measure_album_height(reacted.clone(), indices.clone(), ctx.clone(), shape_const), 397.0)
+
+    let key_base = wf.app.measure.album_measure_key(msgs.clone(), indices.clone(), []);
+    assert key_base.starts_with("album:m1:3:0:")
+    let edited = msgs.clone()
+    edited[0u64].edited = true
+    let key_edited = wf.app.measure.album_measure_key(edited, indices.clone(), []);
+    assert key_edited.starts_with("album:m1:3:1:")
+    assert key_edited != key_base
+    let key_reacted = wf.app.measure.album_measure_key(reacted, indices.clone(), aggregated.clone());
+    assert key_reacted != key_base
+    assert key_reacted.starts_with("album:m1:3:0:")
+    assert wf.app.measure.album_measure_key(msgs.clone(), [], []) == "album:empty"
+    assert wf.app.measure.reaction_signature_hash([]) == 0xcbf29ce484222325u64
+    assert wf.app.measure.reaction_signature_hash(aggregated.clone()) == wf.app.measure.reaction_signature_hash(aggregated.clone())
+    let one_reaction = wf.app.measure.album_reactions(reacted, [1u64]);
+    assert wf.app.measure.reaction_signature_hash(one_reaction) != wf.app.measure.reaction_signature_hash(aggregated)
+}
+
+test "measure: single message bubble heights" {
+    provide { std.sys.MemFs } {
+        let cat = wf.i18n.Catalog.fallback()
+        let ts = 1_700_000_000_000i64
+        let ctx = base_ctx()
+        let short: Vec<wf.protocol.Message> = []
+        short.push(text_message("t1", ts, "hola"))
+        assert approx(wf.app.measure.measure_message_height(short.clone(), 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 30.0)
+        assert approx(wf.app.measure.measure_message_height([], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 0.0)
+        assert approx(wf.app.measure.measure_message_height(short.clone(), 5u64, ctx.clone(), cat.clone(), shape_const, time_const), 0.0)
+
+        let multiline = text_message("t2", ts, "a\nb");
+        assert approx(wf.app.measure.measure_message_height([multiline], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 48.0)
+        let long = text_message("t3", ts, long_run(39u64, "a"));
+        assert approx(wf.app.measure.measure_message_height([long], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 48.0)
+        let empty = text_message("t4", ts, "");
+        assert approx(wf.app.measure.measure_message_height([empty], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 10.0)
+        let call = text_message("t5", ts, "Missed call");
+        assert approx(wf.app.measure.measure_message_height([call], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 30.0)
+
+        let replied = text_message("t6", ts, "hola")
+        replied.reply_to_message_id = "prev".clone()
+        assert approx(wf.app.measure.measure_message_height([replied], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 88.0)
+        let reacted = text_message("t7", ts, "hola")
+        reacted.reactions.push(reaction("like", false))
+        assert approx(wf.app.measure.measure_message_height([reacted], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 64.0)
+
+        let group_ctx = ctx.clone()
+        group_ctx.is_group_chat = true
+        let incoming = text_message("t8", ts, "hola");
+        assert approx(wf.app.measure.measure_message_height([incoming.clone()], 0u64, group_ctx.clone(), cat.clone(), shape_const, time_const), 56.0)
+        let outgoing = incoming.clone()
+        outgoing.from_me = true
+        assert approx(wf.app.measure.measure_message_height([outgoing], 0u64, group_ctx, cat.clone(), shape_const, time_const), 30.0)
+
+        assert approx(wf.app.measure.measure_message_height([image_message("i1", ts, 200u32, 100u32, "")], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 192.0)
+        assert approx(wf.app.measure.measure_message_height([image_message_full("i2", ts, 100u32, 100u32, "", true)], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 220.0)
+        assert approx(wf.app.measure.measure_message_height([image_message("i3", ts, 200u32, 100u32, "pie")], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 194.0)
+
+        let preview = wf.protocol.TextContent { text: "mira x".clone() }
+        preview.link_preview = Option.Some(wf.protocol.LinkPreview { description: "Una nota".clone() })
+        let link_msg = wf.protocol.Message {
+            id: "l1".clone()
+            chat_id: "chat-1".clone()
+            sender_id: "s1".clone()
+            timestamp_ms: ts
+            content: Option.Some(wf.protocol.Message_Content.Text(preview))
+        }
+        assert approx(wf.app.measure.measure_message_height([link_msg.clone()], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 116.0)
+        let preview_thumb = wf.protocol.TextContent { text: "mira x".clone() }
+        preview_thumb.link_preview = Option.Some(wf.protocol.LinkPreview {
+            description: "Una nota".clone()
+            jpeg_thumbnail: [1u8]
+        })
+        let link_thumb = link_msg
+        link_thumb.content = Option.Some(wf.protocol.Message_Content.Text(preview_thumb))
+        assert approx(wf.app.measure.measure_message_height([link_thumb], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 260.0)
+
+        let options: Vec<wf.protocol.InteractiveOption> = []
+        options.push(wf.protocol.InteractiveOption { label: "A".clone() })
+        options.push(wf.protocol.InteractiveOption { label: "B".clone(), description: "det".clone() })
+        let interactive = wf.protocol.Message {
+            id: "in1".clone()
+            chat_id: "chat-1".clone()
+            sender_id: "s1".clone()
+            timestamp_ms: ts
+            content: Option.Some(wf.protocol.Message_Content.Interactive(wf.protocol.InteractiveContent {
+                text: "Elegi".clone()
+                options: options
+            }))
+        }
+        assert approx(wf.app.measure.measure_message_height([interactive], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 134.0)
+
+        let pics: Vec<wf.protocol.BotPicture> = []
+        pics.push(wf.protocol.BotPicture { url: "1".clone() })
+        pics.push(wf.protocol.BotPicture { url: "2".clone() })
+        let bot = wf.protocol.Message {
+            id: "b1".clone()
+            chat_id: "chat-1".clone()
+            sender_id: "s1".clone()
+            timestamp_ms: ts
+            content: Option.Some(wf.protocol.Message_Content.Bot(wf.protocol.BotContent {
+                text: "hola bot".clone()
+                pictures: pics
+            }))
+        }
+        assert approx(wf.app.measure.measure_message_height([bot], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 232.0)
+
+        let doc = attachment_message("att1", ts, "document");
+        assert approx(wf.app.measure.measure_message_height([doc.clone()], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 94.0)
+        let with_failure = ctx.clone()
+        with_failure.failed_attachments.insert("chat-1:att1".clone(), true)
+        assert approx(wf.app.measure.measure_message_height([doc], 0u64, with_failure, cat.clone(), shape_const, time_const), 111.5)
+
+        assert approx(wf.app.measure.measure_message_height([location_message("loc1", ts)], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 99.0)
+        assert approx(wf.app.measure.measure_message_height([contacts_message("con1", ts, 2u64)], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 171.0)
+        let view_once = unsupported_message("vo1", ts, "view_once", "");
+        assert approx(wf.app.measure.measure_message_height([view_once], 0u64, ctx.clone(), cat.clone(), shape_const, time_const), 56.0)
+
+        // Documentos enriquecidos: heading + gap 0.45 * 13.5 = 6.075.
+        let rich = ctx.clone()
+        rich.rich_documents = true
+        let heading = text_message("h1", ts, "# Hola");
+        assert approx(wf.app.measure.measure_message_height([heading], 0u64, rich, cat.clone(), shape_const, time_const), 20.0 + 13.5 * 0.45 + 10.0)
+
+        // Segundo mensaje del mismo cluster: padding 7 en vez de 10.
+        let pair: Vec<wf.protocol.Message> = []
+        pair.push(text_message("p1", ts, "hola"))
+        pair.push(text_message("p2", ts + 1_000i64, "hola"))
+        assert approx(wf.app.measure.measure_message_height(pair, 1u64, ctx.clone(), cat.clone(), shape_const, time_const), 27.0)
+    }
+}
+
+test "measure: measure_message_heights caches, separators and invalidation" {
+    provide { std.sys.MemFs } {
+        let cat = wf.i18n.Catalog.fallback()
+        let ts = 1_700_000_000_000i64
+        let ctx = base_ctx()
+        let msgs: Vec<wf.protocol.Message> = []
+        msgs.push(text_message("m1", ts, "hola"))
+        msgs.push(text_message("m2", ts + 1_000i64, "hola"))
+        msgs.push(text_message("m3", ts + 120_000i64, "hola"))
+        let store = wf.app.measure.MeasureStore.new()
+        assert wf.app.measure.measure_message_heights(mut store, msgs.clone(), ctx.clone(), cat.clone(), shape_const, time_const)
+        assert store.message_sizes.len() == 3u64
+        assert store.measured_width_bucket == Option.Some(50i32)
+        // m1: 30 + separador de dia 38 = 68; m2: 27 sin extras; m3: 30 + cluster 10 + slack 8 = 48.
+        assert approx(store.message_sizes[0u64].height, 68.0)
+        assert approx(store.message_sizes[1u64].height, 27.0)
+        assert approx(store.message_sizes[2u64].height, 48.0)
+        assert wf.app.measure.cached_message_height(store.clone(), "m1".clone(), 50i32) == Option.Some(30.0)
+        assert wf.app.measure.cached_message_height(store.clone(), "m2".clone(), 50i32) == Option.Some(27.0)
+        assert wf.app.measure.cached_message_height(store.clone(), "m3".clone(), 50i32) == Option.Some(30.0)
+
+        // Mismo bucket y misma cantidad: no vuelve a medir.
+        assert !wf.app.measure.measure_message_heights(mut store, msgs.clone(), ctx.clone(), cat.clone(), shape_const, time_const)
+
+        // Otro ancho (bucket 51): mide de nuevo, descarta el bucket viejo.
+        let wide = ctx.clone()
+        wide.wrap_width = 408.0
+        assert wf.app.measure.measure_message_heights(mut store, msgs.clone(), wide.clone(), cat.clone(), shape_const, time_const)
+        assert store.measured_width_bucket == Option.Some(51i32)
+        assert wf.app.measure.cached_message_height(store.clone(), "m1".clone(), 50i32).is_none()
+        assert wf.app.measure.cached_message_height(store.clone(), "m1".clone(), 51i32) == Option.Some(30.0)
+
+        // Un mensaje nuevo fuerza medir; los cacheados se reusan.
+        let four = msgs.clone()
+        four.push(text_message("m4", ts + 121_000i64, "hola"))
+        assert wf.app.measure.measure_message_heights(mut store, four.clone(), wide.clone(), cat.clone(), shape_const, time_const)
+        assert store.message_sizes.len() == 4u64
+
+        // Invalida m2 y altera la cache de m1: la proxima medida usa la cache.
+        wf.app.measure.invalidate_height(mut store, "m2".clone())
+        assert store.measured_width_bucket.is_none()
+        wf.app.measure.cache_message_height(mut store, "m1".clone(), 51i32, 999.0)
+        assert wf.app.measure.measure_message_heights(mut store, four.clone(), wide.clone(), cat.clone(), shape_const, time_const)
+        assert approx(store.message_sizes[0u64].height, 999.0 + 38.0)
+        assert approx(store.message_sizes[1u64].height, 27.0)
+        assert wf.app.measure.cached_message_height(store.clone(), "m1".clone(), 51i32) == Option.Some(999.0)
+    }
+}
+
+test "measure: display rows, album cache and zap piles" {
+    let ts = 1_700_000_000_000i64
+    let ctx = base_ctx()
+    let cat = wf.i18n.Catalog.fallback()
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(image_message("m1", ts, 100u32, 100u32, ""))
+    msgs.push(image_message("m2", ts + 1_000i64, 100u32, 100u32, ""))
+    msgs.push(image_message("m3", ts + 2_000i64, 100u32, 100u32, ""))
+    let zap1 = image_message("z1", ts + 3_000i64, 200u32, 100u32, "")
+    zap1.is_zap = true
+    let zap2 = image_message("z2", ts + 4_000i64, 200u32, 100u32, "")
+    zap2.is_zap = true
+    msgs.push(zap1)
+    msgs.push(zap2)
+    msgs.push(text_message("m4", ts + 5_000i64, "hola"));
+    let now = ts + 10_000i64
+
+    let rows = wf.app.measure.display_rows(msgs.clone(), now, 0i32);
+    assert rows.len() == 3u64
+    match rows[0u64].clone() {
+        .PhotoAlbum { group } => {
+            assert group.indices.len() == 3u64
+            assert group.indices[0u64] == 0u64
+            assert group.indices[2u64] == 2u64
+        },
+        _ => assert false,
+    }
+    match rows[1u64].clone() {
+        .ZapStack { group } => {
+            assert group.indices.len() == 2u64
+            assert group.indices[0u64] == 3u64
+            assert group.indices[1u64] == 4u64
+        },
+        _ => assert false,
+    }
+    match rows[2u64].clone() {
+        .Single { index } => assert index == 5u64,
+        _ => assert false,
+    }
+
+    let store = wf.app.measure.MeasureStore.new()
+    provide { std.sys.MemFs } {
+        assert wf.app.measure.measure_message_heights(mut store, msgs.clone(), ctx.clone(), cat.clone(), shape_const, time_const)
+    }
+    let display = wf.app.measure.rebuild_display_rows(mut store, msgs.clone(), ctx.clone(), now, cat.clone(), shape_const);
+    assert display.len() == 3u64
+    assert store.display_rows.len() == 3u64
+    assert store.display_sizes.len() == 3u64
+    // Album 363 + separador de dia 38 = 401.
+    assert approx(display[0u64].height, 401.0)
+    // Pila de Zaps: 224 sin separadores extra.
+    assert approx(display[1u64].height, 224.0)
+    // Single: la medida de message_sizes[5] (27 + slack 8 = 35).
+    assert approx(display[2u64].height, 35.0)
+    let key = wf.app.measure.album_measure_key(msgs.clone(), [0u64, 1u64, 2u64], []);
+    assert wf.app.measure.cached_message_height(store.clone(), key.clone(), 50i32) == Option.Some(363.0)
+    let again = wf.app.measure.rebuild_display_rows(mut store, msgs, ctx, now, cat, shape_const);
+    assert again.len() == 3u64
+    assert approx(again[0u64].height, 401.0)
+}
+
+test "measure: message conversion for grouping" {
+    let ts = 1_700_000_000_000i64
+    let text = wf.app.measure.to_grouping_message(text_message("m1", ts, "hola"), -180i32)
+    assert text.id == "m1"
+    assert text.utc_offset_minutes == -180i32
+    assert text.content is .Text { text: "hola" }
+
+    let img = wf.app.measure.to_grouping_message(image_message_full("m2", ts, 10u32, 10u32, "pie", true), 0i32)
+    match img.content.clone() {
+        .Image { sticker, caption } => {
+            assert sticker
+            assert caption == "pie"
+        },
+        _ => assert false,
+    }
+    let att = wf.app.measure.to_grouping_message(
+        attachment_message_full("m3", ts, "video", "video/mp4", 10u32, 10u32, "cap", false, "v.mp4"),
+        0i32,
+    )
+    match att.content.clone() {
+        .Attachment { kind, caption, file_name, mime_type, voice_note } => {
+            assert kind == "video"
+            assert caption == "cap"
+            assert file_name == "v.mp4"
+            assert mime_type == "video/mp4"
+            assert !voice_note
+        },
+        _ => assert false,
+    }
+    let unsupported = wf.app.measure.to_grouping_message(unsupported_message("m4", ts, "view_once", "prev"), 0i32)
+    match unsupported.content.clone() {
+        .Unsupported { type_name, fallback_text } => {
+            assert type_name == "view_once"
+            assert fallback_text == "prev"
+        },
+        _ => assert false,
+    }
+    let loc = wf.app.measure.to_grouping_message(location_message("m5", ts), 0i32)
+    match loc.content.clone() {
+        .Other { text } => assert text == "Casa",
+        _ => assert false,
+    }
+    let empty_msg = wf.protocol.Message { id: "m6".clone(), chat_id: "chat-1".clone(), timestamp_ms: ts };
+    let none = wf.app.measure.to_grouping_message(empty_msg, 0i32)
+    match none.content.clone() {
+        .None => (),
+        _ => assert false,
+    }
+    let converted = wf.app.measure.to_grouping_messages([text_message("m7", ts, "a"), text_message("m8", ts, "b")], 0i32);
+    assert converted.len() == 2u64
+}

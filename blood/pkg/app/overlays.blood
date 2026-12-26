@@ -1,0 +1,2384 @@
+namespace wf.app.overlays
+
+// The screens and dialogs that cover the window, ported 1:1 from
+// crates/whatfast-ui/src/render/overlays.rs: pairing, backend recovery,
+// delete/chat/logout confirmations, app lock, PIN dialog and create group.
+//
+// Adaptation notes:
+// - GPUI entities, InputState, subscriptions and the motion wrappers do not
+//   exist here: the state is plain data, widgets emit OverlaysMsg and update
+//   returns the action the app has to run (delete, chat action, logout, PIN
+//   dialog result, create group request, lock key handled).
+// - The UI layer has no QR encoder: the QR card reuses
+//   wf.app.helpers.qr_canvas, which paints the deterministic matrix of
+//   wf.app.icons.paint_qr_matrix. The matrix helper here mirrors that layout
+//   for pure tests; no real QR encoder or phone-scannable payload is claimed.
+// - wf.app.icons has no Warning/Chat/Shield glyphs: Warning maps to Info,
+//   Chat to Chats and Shield to Lock; Check is exact.
+// - Theme tokens map to wf.app.theme.Palette as other ports do: popover/secondary ->
+//   bg_elevated, background -> bg_app, muted surface -> bg_hover,
+//   muted_foreground -> fg_muted, foreground -> fg, danger -> danger,
+//   accent -> accent. The light pairing placeholder uses PANEL = 0xf7faf9.
+// - Dialog widths use the oracle 380/440 px times scale, capped at 92% of the
+//   viewport (dialog_width/create_group_width) because Box has no relative().
+// - ui.FieldSpec has no placeholder, masked input or disabled flag: PIN fields
+//   show the PIN / Repeat the PIN labels and are not masked; name and filter
+//   fields of the create group dialog are drawn as static muted boxes while
+//   the request is pending.
+// - Create group avatars use helpers.avatar_element with ImageId.none() (the
+//   initials fallback); the avatar photo cache is app-only. Title truncation
+//   uses ellipsize_chars with GROUP_TITLE_MAX_CHARS.
+// - The scrollbar overlay and motion enter/pop wrappers are omitted; ui.scroll
+//   handles scrolling and the state transitions are kept.
+// - GPUI's Button widget is replaced by draw_button with Default/Outline/
+//   Primary/Danger kinds modelled on the other Blood ports.
+
+// ---------------------------------------------------------------------------
+// Constants of the oracle
+// ---------------------------------------------------------------------------
+
+/// The light panel color of the pairing placeholder (`rgb(PANEL)`).
+pub const PANEL: u32 = 0xf7faf9u32
+
+/// The opacity of the backdrop of every dialog (`rgba(0x000000a6)`).
+pub const BACKDROP_ALPHA: f32 = 0.6509804
+
+/// The size of the QR card (px(240.)).
+pub const PAIRING_QR_SIZE: f32 = 240.0
+/// The gap of the pairing screen (gap_4 = 16).
+pub const PAIRING_GAP: f32 = 16.0
+/// The title of the pairing screen (text_2xl = 24).
+pub const PAIRING_TITLE_SIZE: f32 = 24.0
+/// The subtitle of the pairing screen (default text size 16).
+pub const PAIRING_SUBTITLE_SIZE: f32 = 16.0
+/// The text inside the QR placeholder (default text size 16).
+pub const PAIRING_PLACEHOLDER_SIZE: f32 = 16.0
+/// The note under the QR (text_sm = 14).
+pub const PAIRING_NOTE_SIZE: f32 = 14.0
+
+/// The gap of the centered status screen (gap_3 = 12).
+pub const CENTER_GAP: f32 = 12.0
+/// The title of the centered status screen (text_xl = 20).
+pub const CENTER_TITLE_SIZE: f32 = 20.0
+/// The detail of the centered status screen (text_sm = 14).
+pub const CENTER_DETAIL_SIZE: f32 = 14.0
+
+/// The gap of the recovery screen (gap_3 = 12).
+pub const RECOVERY_GAP: f32 = 12.0
+/// The horizontal padding of the recovery screen (px_6 = 24).
+pub const RECOVERY_PADDING_X: f32 = 24.0
+/// The size of the circular recovery badge (px(56. * scale)).
+pub const RECOVERY_BADGE_SIZE: f32 = 56.0
+/// The opacity of the recovery badge background (.opacity(0.14)).
+pub const RECOVERY_BADGE_ALPHA: f32 = 0.14
+/// The icon size of the recovery badge (px(26. * scale)).
+pub const RECOVERY_ICON_SIZE: f32 = 26.0
+/// The title of the recovery screen (text_xl = 20).
+pub const RECOVERY_TITLE_SIZE: f32 = 20.0
+/// The largest width of the recovery detail (px(420. * scale)).
+pub const RECOVERY_DETAIL_MAX_WIDTH: f32 = 420.0
+/// The detail of the recovery screen (text_sm = 14).
+pub const RECOVERY_DETAIL_SIZE: f32 = 14.0
+/// The hint of the non fatal recovery screen (text_xs = 12).
+pub const RECOVERY_HINT_SIZE: f32 = 12.0
+/// The padding above the hint (pt_2 = 8).
+pub const RECOVERY_HINT_PADDING_TOP: f32 = 8.0
+/// The padding above the restart button (pt_1 = 4).
+pub const RECOVERY_BUTTON_PADDING_TOP: f32 = 4.0
+
+/// The confirmation card width (px(380. * scale)).
+pub const DIALOG_WIDTH: f32 = 380.0
+/// The fraction of the viewport a card may take (max_w(relative(0.92))).
+pub const DIALOG_MAX_WIDTH_FRACTION: f32 = 0.92
+/// The padding of a confirmation card (px(22. * scale)).
+pub const DIALOG_PADDING: f32 = 22.0
+/// The gap of a confirmation card (gap_3 = 12).
+pub const DIALOG_GAP: f32 = 12.0
+/// The corner radius of a card (rounded_lg = 8).
+pub const DIALOG_RADIUS: f32 = 8.0
+/// The title of a confirmation card (text_base = 16).
+pub const DIALOG_TITLE_SIZE: f32 = 16.0
+/// The description of a confirmation card (text_sm = 14).
+pub const DIALOG_DESCRIPTION_SIZE: f32 = 14.0
+/// The gap between dialog buttons (gap_2 = 8).
+pub const DIALOG_ACTIONS_GAP: f32 = 8.0
+
+/// The radius of a button (6 px in the other ports).
+pub const BUTTON_RADIUS: f32 = 6.0
+/// The horizontal padding of a button.
+pub const BUTTON_PADDING_X: f32 = 10.0
+/// The vertical padding of a button.
+pub const BUTTON_PADDING_Y: f32 = 5.0
+/// The font size of a button.
+pub const BUTTON_FONT_SIZE: f32 = 12.5
+
+/// The radius of an input box (6 px).
+pub const INPUT_RADIUS: f32 = 6.0
+/// The horizontal padding of an input box.
+pub const INPUT_PADDING_X: f32 = 10.0
+/// The vertical padding of an input box.
+pub const INPUT_PADDING_Y: f32 = 6.0
+/// The font size of an input box.
+pub const INPUT_FONT_SIZE: f32 = 13.5
+/// The height of the PIN dialog inputs.
+pub const PIN_INPUT_HEIGHT: f32 = 36.0
+
+/// The gap of the app lock column (gap_4 = 16).
+pub const LOCK_GAP: f32 = 16.0
+/// The badge of the app lock (px(64. * scale)).
+pub const LOCK_BADGE_SIZE: f32 = 64.0
+/// The shield icon of the app lock (px(30. * scale)).
+pub const LOCK_ICON_SIZE: f32 = 30.0
+/// The title of the app lock (text_lg = 18).
+pub const LOCK_TITLE_SIZE: f32 = 18.0
+/// The subtitle of the app lock (text_sm = 14).
+pub const LOCK_SUBTITLE_SIZE: f32 = 14.0
+/// The height of the row of PIN dots (px(40. * scale)).
+pub const LOCK_DOTS_HEIGHT: f32 = 40.0
+/// The gap between PIN dots (gap_3 = 12).
+pub const LOCK_DOTS_GAP: f32 = 12.0
+/// The diameter of one PIN dot (px(12. * scale)).
+pub const LOCK_DOT_SIZE: f32 = 12.0
+/// The border width of one PIN dot (border_1).
+pub const LOCK_DOT_BORDER: f32 = 1.0
+/// The footer of the app lock (text_xs = 12).
+pub const LOCK_NOTE_SIZE: f32 = 12.0
+
+/// The width of the create group dialog (px(440. * scale)).
+pub const CREATE_GROUP_WIDTH: f32 = 440.0
+/// The largest height of the create group dialog (px(560. * scale)).
+pub const CREATE_GROUP_MAX_HEIGHT: f32 = 560.0
+/// The padding of the create group dialog (px(20. * scale)).
+pub const CREATE_GROUP_PADDING: f32 = 20.0
+/// The gap of the create group dialog (gap_3 = 12).
+pub const CREATE_GROUP_GAP: f32 = 12.0
+/// The height of the group name input (px(40. * scale)).
+pub const GROUP_NAME_HEIGHT: f32 = 40.0
+/// The height of the participant filter input (px(36. * scale)).
+pub const GROUP_FILTER_HEIGHT: f32 = 36.0
+/// The largest height of the participant list (px(300. * scale)).
+pub const GROUP_LIST_MAX_HEIGHT: f32 = 300.0
+/// The bottom padding of the participant list (pb(px(8. * scale))).
+pub const GROUP_LIST_PADDING_BOTTOM: f32 = 8.0
+/// The gap between participant rows (px(2. * scale)).
+pub const GROUP_LIST_GAP: f32 = 2.0
+/// The vertical padding of the empty list message (py_4 = 16).
+pub const GROUP_EMPTY_PADDING_Y: f32 = 16.0
+/// The height of one participant row (px(44. * scale)).
+pub const GROUP_ROW_HEIGHT: f32 = 44.0
+/// The horizontal padding of one participant row (px(6. * scale)).
+pub const GROUP_ROW_PADDING_X: f32 = 6.0
+/// The gap of one participant row (gap_3 = 12).
+pub const GROUP_ROW_GAP: f32 = 12.0
+/// The radius of one participant row (rounded_md = 6).
+pub const GROUP_ROW_RADIUS: f32 = 6.0
+/// The avatar size of a participant row (px(30. * scale)).
+pub const GROUP_AVATAR_SIZE: f32 = 30.0
+/// The check circle of a participant row (px(20. * scale)).
+pub const GROUP_CHECK_SIZE: f32 = 20.0
+/// The check icon inside the circle (px(12. * scale)).
+pub const GROUP_CHECK_ICON_SIZE: f32 = 12.0
+/// The font of the "Participants" label (text_sm = 14).
+pub const GROUP_LABEL_SIZE: f32 = 14.0
+/// The font of the selected count (text_xs = 12).
+pub const GROUP_COUNT_SIZE: f32 = 12.0
+/// The font of the empty list message (text_sm = 14).
+pub const GROUP_EMPTY_SIZE: f32 = 14.0
+/// The font of a participant title (text_sm = 14).
+pub const GROUP_ROW_TITLE_SIZE: f32 = 14.0
+/// The character budget used to approximate `.truncate()`.
+pub const GROUP_TITLE_MAX_CHARS: u64 = 44u64
+/// The most direct chats the dialog lists (200).
+pub const GROUP_MAX_CANDIDATES: u64 = 200u64
+
+/// The side of the deterministic QR matrix (25 modules).
+pub const QR_MATRIX_SIZE: u64 = 25u64
+/// The side of each finder square (7 modules).
+pub const QR_FINDER_SIZE: u64 = 7u64
+
+// i18n keys of the oracle, verbatim.
+pub const TEXT_LINK_WHATFAST: str = "Link Whatfast"
+pub const TEXT_LINK_DEVICES: str = "WhatsApp → Linked devices → Link a device"
+pub const TEXT_WAITING_FOR_QR: str = "Waiting for QR…"
+pub const TEXT_CODE_REFRESHES: str = "The code refreshes automatically."
+pub const TEXT_REFRESH_PAIRING: str = "Refresh pairing code"
+pub const TEXT_STARTING_WHATFAST: str = "Starting Whatfast"
+pub const TEXT_CONNECTING_BACKEND: str = "Connecting to the local WhatsApp backend"
+pub const TEXT_SYNCING_CHATS: str = "Syncing your chats"
+pub const TEXT_SYNC_COUNTS: str = "{chats} chats · {messages} messages"
+pub const TEXT_NEEDS_ATTENTION: str = "Whatfast needs attention"
+pub const TEXT_UNKNOWN_BACKEND_ERROR: str = "Unknown backend error"
+pub const TEXT_RESTARTING_BACKEND: str = "Restarting backend…"
+pub const TEXT_KILL_ALL_RESTART: str = "Kill all & restart"
+pub const TEXT_RECOVERY_HINT: str = "Taking too long? Reset the local backend to reconnect."
+pub const TEXT_DELETE_EVERYONE_QUESTION: str = "Delete message for everyone?"
+pub const TEXT_DELETE_COUNT_QUESTION: str = "Delete {count} messages?"
+pub const TEXT_DELETE_MESSAGE_QUESTION: str = "Delete message?"
+pub const TEXT_DELETE_EVERYONE_DESC: str = "Are you sure you want to delete this message for everyone in this chat?"
+pub const TEXT_DELETE_MULTI_EVERYONE_DESC: str = "You can delete these messages from this device only, or for everyone in this chat."
+pub const TEXT_DELETE_MULTI_ME_DESC: str = "Are you sure you want to delete these messages? They will only be removed from this device."
+pub const TEXT_DELETE_SINGLE_ME_DESC: str = "Are you sure you want to delete this message? It will only be removed from this device."
+pub const TEXT_DELETE_FOR_EVERYONE: str = "Delete for everyone"
+pub const TEXT_DELETE_FOR_ME: str = "Delete for me"
+pub const TEXT_CANCEL: str = "Cancel"
+pub const TEXT_DELETE_CHAT_QUESTION: str = "Delete this chat?"
+pub const TEXT_CLEAR_CHAT_QUESTION: str = "Clear this chat?"
+pub const TEXT_DELETE_CHAT_DESC: str = "This will permanently remove {chat} and its messages from your chat list."
+pub const TEXT_CLEAR_CHAT_DESC: str = "All messages in {chat} will be removed. The chat will stay in your list."
+pub const TEXT_DELETE_CHAT: str = "Delete chat"
+pub const TEXT_CLEAR_CHAT: str = "Clear chat"
+pub const TEXT_LOGOUT_QUESTION: str = "Log out of WhatsApp?"
+pub const TEXT_LOGOUT_DESC: str = "The messages of this device stay here. To use Whatfast again you have to link the device with the QR code."
+pub const TEXT_LOGOUT: str = "Log out"
+pub const TEXT_APP_LOCK: str = "App lock"
+pub const TEXT_ENTER_PIN: str = "Enter your PIN to open WhatsApp"
+pub const TEXT_UNLOCK: str = "Unlock"
+pub const TEXT_PIN_LOCAL_NOTE: str = "The PIN is local to this device. It is not the PIN of your WhatsApp account."
+pub const TEXT_TURN_ON_APP_LOCK: str = "Turn on the app lock"
+pub const TEXT_TURN_OFF_APP_LOCK: str = "Turn off the app lock"
+pub const TEXT_TURN_ON_DESC: str = "Ask for a PIN of 4 to 8 digits when the app starts."
+pub const TEXT_TURN_OFF_DESC: str = "Write the PIN you already have to remove the lock."
+pub const TEXT_TURN_ON: str = "Turn on"
+pub const TEXT_TURN_OFF: str = "Turn off"
+pub const TEXT_PIN_LABEL: str = "PIN"
+pub const TEXT_REPEAT_PIN_LABEL: str = "Repeat the PIN"
+pub const TEXT_PIN_LENGTH_ERROR: str = "The PIN needs 4 to 8 digits"
+pub const TEXT_PIN_MISMATCH_ERROR: str = "The two PINs are not the same"
+pub const TEXT_WRONG_PIN_ERROR: str = "Wrong PIN. Try again."
+pub const TEXT_CONVERSATION: str = "Conversation"
+pub const TEXT_NEW_GROUP: str = "New group"
+pub const TEXT_PARTICIPANTS: str = "Participants"
+pub const TEXT_NO_DIRECT_CHAT: str = "There is no direct chat to add yet"
+pub const TEXT_CREATING_GROUP: str = "Creating the group…"
+pub const TEXT_CREATE_GROUP: str = "Create group"
+pub const TEXT_GROUP_NAME: str = "Group name"
+pub const TEXT_SEARCH_PARTICIPANTS: str = "Search participants"
+pub const TEXT_GROUP_CREATE_FAILED: str = "The group could not be created"
+
+// ---------------------------------------------------------------------------
+// Colors and numbers
+// ---------------------------------------------------------------------------
+
+/// The color of a 0xRRGGBB value.
+pub fn rgb(hex: u32) -> ui.Color {
+    let r = ((hex >> 16u32) & 255u32).to_u8()
+    let g = ((hex >> 8u32) & 255u32).to_u8()
+    let b = (hex & 255u32).to_u8()
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+/// The light panel color of the pairing placeholder.
+pub fn panel_color() -> ui.Color {
+    rgb(PANEL)
+}
+
+/// The color of the backdrop of every dialog.
+pub fn backdrop_color() -> ui.Color {
+    ui.Color.srgb(0u8, 0u8, 0u8, BACKDROP_ALPHA)
+}
+
+/// Pure white used by danger buttons and the selected check glyph.
+pub fn white_color() -> ui.Color {
+    ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 1.0)
+}
+
+/// Normalizes a ui scale to the oracle range 1.0..=1.5 in tenths.
+pub fn normalized_scale(scale: f32) -> f32 {
+    if std.f32.is_nan(scale) {
+        return 1.0
+    }
+    let clamped = std.f32.clamp(scale, 1.0, 1.5)
+    let tenths = ((clamped * 10.0) + 0.5).to_u64()
+    tenths.to_f32() / 10.0
+}
+
+/// The width of a 380 * scale card capped at 92% of the viewport.
+pub fn dialog_width(scale: f32, viewport_w: f32) -> f32 {
+    let base = DIALOG_WIDTH * scale
+    if viewport_w <= 0.0 || std.f32.is_nan(viewport_w) {
+        return base
+    }
+    std.f32.min(base, viewport_w * DIALOG_MAX_WIDTH_FRACTION)
+}
+
+/// The width of the create group dialog capped at 92% of the viewport.
+pub fn create_group_width(scale: f32, viewport_w: f32) -> f32 {
+    let base = CREATE_GROUP_WIDTH * scale
+    if viewport_w <= 0.0 || std.f32.is_nan(viewport_w) {
+        return base
+    }
+    std.f32.min(base, viewport_w * DIALOG_MAX_WIDTH_FRACTION)
+}
+
+/// The largest height of the create group dialog.
+pub fn create_group_max_height(scale: f32) -> f32 {
+    CREATE_GROUP_MAX_HEIGHT * scale
+}
+
+// ---------------------------------------------------------------------------
+// Icon, tone and label helpers
+// ---------------------------------------------------------------------------
+
+/// The icon of the recovery badge (Warning -> Info, Chat -> Chats).
+pub fn recovery_icon(fatal: bool) -> wf.app.icons.Icon {
+    if fatal { .Info } else { .Chats }
+}
+
+/// The tone of the recovery badge background.
+pub fn recovery_badge_color(pal: wf.app.theme.Palette, fatal: bool) -> ui.Color {
+    if fatal {
+        pal.danger.with_alpha(RECOVERY_BADGE_ALPHA)
+    } else {
+        pal.accent.with_alpha(RECOVERY_BADGE_ALPHA)
+    }
+}
+
+/// The foreground tone of the recovery badge.
+pub fn recovery_icon_color(pal: wf.app.theme.Palette, fatal: bool) -> ui.Color {
+    if fatal { pal.danger } else { pal.accent }
+}
+
+/// The restart button kind: primary on fatal errors, outline otherwise.
+pub fn recovery_button_kind(fatal: bool) -> OverlayButtonKind {
+    if fatal { OverlayButtonKind.Primary } else { OverlayButtonKind.Outline }
+}
+
+/// The label of the restart button (Restarting backend… while pending).
+pub fn recovery_label(restarting: bool, catalog: wf.i18n.Catalog) -> str {
+    if restarting {
+        catalog.t(TEXT_RESTARTING_BACKEND)
+    } else {
+        catalog.t(TEXT_KILL_ALL_RESTART)
+    }
+}
+
+/// The number of PIN dots: at least MIN_PIN_LENGTH, growing with the buffer.
+pub fn lock_dot_count(pin_length: u64) -> u64 {
+    let minimum = wf.platform.app_lock.MIN_PIN_LENGTH
+    if pin_length < minimum { minimum } else { pin_length }
+}
+
+/// The number of filled dots of the app lock.
+pub fn lock_dot_filled(index: u64, pin_length: u64) -> bool {
+    index < pin_length
+}
+
+/// The texts of a centered status screen.
+@derive(Eq)
+pub struct ScreenTexts {
+    pub title: str = ""
+    pub detail: str = ""
+}
+
+/// The texts of the Starting screen.
+pub fn starting_texts(catalog: wf.i18n.Catalog) -> ScreenTexts {
+    ScreenTexts {
+        title: catalog.t(TEXT_STARTING_WHATFAST)
+        detail: catalog.t(TEXT_CONNECTING_BACKEND)
+    }
+}
+
+/// The texts of the Syncing screen with its two counters.
+pub fn syncing_texts(chats: u64, messages: u64, catalog: wf.i18n.Catalog) -> ScreenTexts {
+    ScreenTexts {
+        title: catalog.t(TEXT_SYNCING_CHATS)
+        detail: catalog.t_args(TEXT_SYNC_COUNTS, [("chats", "${chats}"), ("messages", "${messages}")])
+    }
+}
+
+/// The texts of the Fatal screen; an absent detail falls back to the oracle
+/// "Unknown backend error" string.
+pub fn fatal_texts(detail: Option<str>, catalog: wf.i18n.Catalog) -> ScreenTexts {
+    ScreenTexts {
+        title: catalog.t(TEXT_NEEDS_ATTENTION)
+        detail: match detail {
+            .Some(message) => message.clone()
+            .None => catalog.t(TEXT_UNKNOWN_BACKEND_ERROR)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+/// The phase of the pairing screen.
+@derive(Copy, Eq)
+pub enum PairingStatus {
+    /// No QR code yet: the placeholder is shown.
+    Waiting
+    /// A QR code arrived and is rendered.
+    Qr
+    /// The device finished linking.
+    Linked
+    /// Pairing failed; the detail holds the reason.
+    Error
+    /// The QR code passed its expires_at_ms.
+    Expired
+}
+
+/// The state of the pairing screen.
+@derive(Eq)
+pub struct PairingState {
+    pub status: PairingStatus = PairingStatus.Waiting
+    pub qr_code: str = ""
+    pub qr_expires_at_ms: i64 = 0i64
+    pub error: str = ""
+}
+
+/// A new, empty pairing state: waiting for the first QR code.
+pub fn PairingState.new() -> PairingState {
+    PairingState {}
+}
+
+/// The message and selection to confirm deleting one or more messages.
+@derive(Eq)
+pub struct ConfirmDeleteMessageState {
+    pub message_ids: Vec<str> = []
+    pub delete_for_everyone: bool = false
+}
+
+/// Builds the delete confirmation of one message.
+pub fn ConfirmDeleteMessageState.single(message_id: str, delete_for_everyone: bool) -> ConfirmDeleteMessageState {
+    let ids: Vec<str> = Vec.new<str>()
+    ids.push(message_id.clone())
+    ConfirmDeleteMessageState {
+        message_ids: ids
+        delete_for_everyone: delete_for_everyone
+    }
+}
+
+/// The confirmation of deleting or clearing a chat.
+@derive(Eq)
+pub struct ConfirmChatActionState {
+    pub chat_id: str = ""
+    pub title: str = ""
+    pub delete: bool = false
+}
+
+/// What the PIN dialog does: set the lock or remove it.
+@derive(Copy, Eq)
+pub enum PinDialogMode {
+    Enable
+    Disable
+}
+
+/// The state of the PIN dialog.
+@derive(Eq)
+pub struct PinDialogState {
+    pub mode: PinDialogMode = PinDialogMode.Enable
+    pub pin: str = ""
+    pub repeat: str = ""
+    pub error: Option<str> = Option.None
+}
+
+/// The state of the create group dialog.
+@derive(Eq)
+pub struct CreateGroupState {
+    pub name: str = ""
+    pub filter: str = ""
+    pub selected: Vec<str> = []
+    pub pending: bool = false
+}
+
+/// The state of every overlay.
+@derive(Eq)
+pub struct OverlaysState {
+    pub pairing: PairingState = PairingState {}
+    pub backend_restarting: bool = false
+    pub confirm_delete_message: Option<ConfirmDeleteMessageState> = Option.None
+    pub confirm_chat_action: Option<ConfirmChatActionState> = Option.None
+    pub confirm_logout_open: bool = false
+    pub locked: bool = false
+    pub lock_salt: str = ""
+    pub lock_hash: str = ""
+    pub pin_buffer: str = ""
+    pub lock_error: Option<str> = Option.None
+    pub pin_dialog: Option<PinDialogState> = Option.None
+    pub create_group: Option<CreateGroupState> = Option.None
+}
+
+/// A new overlay state with every dialog closed and the app unlocked.
+pub fn OverlaysState.new() -> OverlaysState {
+    OverlaysState {}
+}
+
+/// Copies the lock credentials of the profile and locks the window when a
+/// hash is present (oracle: initial `locked = !app_lock_hash.is_empty()`).
+pub fn OverlaysState.configure_lock(mut state: OverlaysState, salt: str, hash: str) {
+    state.lock_salt = salt.clone()
+    state.lock_hash = hash.clone()
+    state.locked = !hash.is_empty()
+    state.pin_buffer = ""
+    state.lock_error = Option.None
+}
+
+/// The kind of a dialog button.
+@derive(Copy, Eq)
+pub enum OverlayButtonKind {
+    Default
+    Outline
+    Primary
+    Danger
+}
+
+/// What a message of the overlays asks the app to do.
+pub enum OverlaysAction {
+    None
+    RefreshPairing
+    HardRestartBackend
+    DeleteMessages { message_ids: Vec<str>, for_everyone: bool }
+    ChatAction { chat_id: str, delete: bool }
+    Logout
+    EnableAppLock { pin: str }
+    DisableAppLock
+    CreateGroup { subject: str, participant_jids: Vec<str> }
+    CreateGroupCreated { chat: wf.protocol.Chat }
+    CreateGroupFailed { message: str }
+    LockKeyHandled { handled: bool }
+}
+
+/// Every event the overlays react to.
+pub enum OverlaysMsg {
+    PairingRefresh
+    PairingQr { code: str, expires_at_ms: i64 }
+    PairingLinked
+    PairingFailed { detail: str }
+    PairingExpired
+    BackendRestart
+    BackendRestarted
+    PromptDeleteMessage { target: ConfirmDeleteMessageState }
+    CancelDeleteMessage
+    ConfirmDeleteMessage { for_everyone: bool }
+    PromptChatAction { target: ConfirmChatActionState }
+    CancelChatAction
+    ConfirmChatAction
+    PromptLogout
+    CancelLogout
+    ConfirmLogout
+    Lock
+    LockKey { key: str }
+    Unlock
+    OpenPinDialog { mode: PinDialogMode }
+    ChangePin { text: str }
+    ChangePinRepeat { text: str }
+    SubmitPinDialog
+    CancelPinDialog
+    OpenCreateGroup
+    ChangeGroupName { text: str }
+    ChangeGroupFilter { text: str }
+    ToggleGroupParticipant { jid: str }
+    SubmitCreateGroup
+    CloseCreateGroup
+    CreateGroupResponse { chat: Option<wf.protocol.Chat> }
+    CreateGroupFailed
+}
+
+// ---------------------------------------------------------------------------
+// Pure QR helpers
+// ---------------------------------------------------------------------------
+
+/// The FNV-1a seed that wf.app.icons.paint_qr_matrix mixes per payload.
+pub fn qr_seed(payload: str) -> u64 {
+    let seed: u64 = 0xcbf2_9ce4_8422_2325u64
+    for i in 0..payload.len() {
+        seed = std.u64.wrapping_mul(seed ^ payload.byte(i).to_u64(), 0x1000_0000_01b3u64)
+    }
+    seed
+}
+
+priv fn qr_cell_for_seed(seed: u64, row: u64, col: u64) -> bool {
+    let n = QR_MATRIX_SIZE
+    let in_tl = row < 7u64 && col < 7u64
+    let in_tr = row < 7u64 && col >= n - 7u64
+    let in_bl = row >= n - 7u64 && col < 7u64
+    if in_tl || in_tr || in_bl {
+        let lr = if row >= n - 7u64 { row - (n - 7u64) } else { row }
+        let lc = if col >= n - 7u64 { col - (n - 7u64) } else { col }
+        lr == 0u64 || lr == 6u64 || lc == 0u64 || lc == 6u64
+            || (lr >= 2u64 && lr <= 4u64 && lc >= 2u64 && lc <= 4u64)
+    } else {
+        let mix = std.u64.wrapping_mul(
+            seed ^ (row * 131u64 + col * 17u64),
+            0x9e37_79b9_7f4a_7c15u64,
+        )
+        ((mix >> 29u64) & 1u64) == 1u64
+    }
+}
+
+/// One module of the deterministic 25x25 matrix of a payload.
+pub fn qr_cell_on(payload: str, row: u64, col: u64) -> bool {
+    qr_cell_for_seed(qr_seed(payload), row, col)
+}
+
+/// The whole 25x25 row-major matrix of a payload (625 bools), mirroring
+/// wf.app.icons.paint_qr_matrix for pure checks.
+pub fn qr_matrix(payload: str) -> Vec<bool> {
+    let seed = qr_seed(payload)
+    let out: Vec<bool> = Vec.new<bool>()
+    for row in 0..QR_MATRIX_SIZE {
+        for col in 0..QR_MATRIX_SIZE {
+            out.push(qr_cell_for_seed(seed, row, col))
+        }
+    }
+    out
+}
+
+/// Whether a pairing state renders a QR code (status Qr and non empty code).
+pub fn qr_payload(pairing: PairingState) -> Option<str> {
+    if pairing.status == PairingStatus.Qr && !pairing.qr_code.is_empty() {
+        Option.Some(pairing.qr_code.clone())
+    } else {
+        Option.None
+    }
+}
+
+/// The QR payload of a pairing state, or the empty string when absent.
+pub fn qr_code(pairing: PairingState) -> str {
+    match qr_payload(pairing) {
+        .Some(code) => code
+        .None => ""
+    }
+}
+
+/// Whether the QR code of a pairing state has passed its deadline.
+pub fn qr_expired(pairing: PairingState, now_ms: i64) -> bool {
+    pairing.qr_expires_at_ms > 0i64 && now_ms >= pairing.qr_expires_at_ms
+}
+
+/// The status of the pairing screen at an instant: a Qr code past its
+/// deadline reads as Expired.
+pub fn qr_state_at(pairing: PairingState, now_ms: i64) -> PairingStatus {
+    if pairing.status == PairingStatus.Qr && qr_expired(pairing, now_ms) {
+        PairingStatus.Expired
+    } else {
+        pairing.status
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure confirmation helpers
+// ---------------------------------------------------------------------------
+
+/// Whether the delete selection offers "Delete for everyone": not already
+/// deleting for everyone, more than one message, and every id exists in
+/// messages as a non revoked message from the user.
+pub fn offer_for_everyone(target: ConfirmDeleteMessageState, messages: [wf.protocol.Message]) -> bool {
+    if target.delete_for_everyone || target.message_ids.len() <= 1u64 {
+        return false
+    }
+    for i in 0..target.message_ids.len() {
+        let id = target.message_ids[i].clone()
+        let found = false
+        let mine = false
+        for j in 0..messages.len() {
+            let message = messages[j].clone()
+            if message.id == id {
+                found = true
+                mine = message.from_me && !message.revoked
+                break
+            }
+        }
+        if !found || !mine {
+            return false
+        }
+    }
+    true
+}
+
+/// The texts of the delete message confirmation.
+@derive(Eq)
+pub struct ConfirmDeleteTexts {
+    pub title: str = ""
+    pub description: str = ""
+    pub confirm_label: str = ""
+}
+
+/// The title, description and confirm label of the delete message dialog.
+pub fn confirm_delete_texts(
+    target: ConfirmDeleteMessageState,
+    messages: [wf.protocol.Message],
+    catalog: wf.i18n.Catalog,
+) -> ConfirmDeleteTexts {
+    let offer = offer_for_everyone(target.clone(), messages)
+    let count = target.message_ids.len()
+    let multiple = count > 1u64
+    let title = if target.delete_for_everyone {
+        catalog.t(TEXT_DELETE_EVERYONE_QUESTION)
+    } else if multiple {
+        catalog.t_args(TEXT_DELETE_COUNT_QUESTION, [("count", "${count}")])
+    } else {
+        catalog.t(TEXT_DELETE_MESSAGE_QUESTION)
+    }
+    let description = if target.delete_for_everyone {
+        catalog.t(TEXT_DELETE_EVERYONE_DESC)
+    } else if offer {
+        catalog.t(TEXT_DELETE_MULTI_EVERYONE_DESC)
+    } else if multiple {
+        catalog.t(TEXT_DELETE_MULTI_ME_DESC)
+    } else {
+        catalog.t(TEXT_DELETE_SINGLE_ME_DESC)
+    }
+    let confirm_label = if target.delete_for_everyone || offer {
+        catalog.t(TEXT_DELETE_FOR_EVERYONE)
+    } else {
+        catalog.t(TEXT_DELETE_FOR_ME)
+    }
+    ConfirmDeleteTexts {
+        title: title
+        description: description
+        confirm_label: confirm_label
+    }
+}
+
+/// Whether confirming the main button deletes for everyone.
+pub fn delete_confirm_for_everyone(target: ConfirmDeleteMessageState, offer: bool) -> bool {
+    target.delete_for_everyone || offer
+}
+
+/// The texts of the delete/clear chat confirmation.
+@derive(Eq)
+pub struct ConfirmChatTexts {
+    pub title: str = ""
+    pub description: str = ""
+    pub confirm_label: str = ""
+}
+
+/// The title of a chat confirmation: a blank title falls back to Conversation.
+pub fn resolved_chat_title(title: str, catalog: wf.i18n.Catalog) -> str {
+    if title.trim().is_empty() {
+        catalog.t(TEXT_CONVERSATION)
+    } else {
+        title.clone()
+    }
+}
+
+/// The title, description and confirm label of the chat action dialog.
+pub fn confirm_chat_texts(target: ConfirmChatActionState, catalog: wf.i18n.Catalog) -> ConfirmChatTexts {
+    let chat_title = resolved_chat_title(target.title.clone(), catalog.clone())
+    if target.delete {
+        ConfirmChatTexts {
+            title: catalog.t(TEXT_DELETE_CHAT_QUESTION)
+            description: catalog.t_args(TEXT_DELETE_CHAT_DESC, [("chat", chat_title)])
+            confirm_label: catalog.t(TEXT_DELETE_CHAT)
+        }
+    } else {
+        ConfirmChatTexts {
+            title: catalog.t(TEXT_CLEAR_CHAT_QUESTION)
+            description: catalog.t_args(TEXT_CLEAR_CHAT_DESC, [("chat", chat_title)])
+            confirm_label: catalog.t(TEXT_CLEAR_CHAT)
+        }
+    }
+}
+
+/// The texts of the logout confirmation.
+pub fn logout_texts(catalog: wf.i18n.Catalog) -> ConfirmChatTexts {
+    ConfirmChatTexts {
+        title: catalog.t(TEXT_LOGOUT_QUESTION)
+        description: catalog.t(TEXT_LOGOUT_DESC)
+        confirm_label: catalog.t(TEXT_LOGOUT)
+    }
+}
+
+/// The texts of the PIN dialog.
+@derive(Eq)
+pub struct PinDialogTexts {
+    pub title: str = ""
+    pub description: str = ""
+    pub submit_label: str = ""
+}
+
+/// The title, description and submit label of the PIN dialog.
+pub fn pin_dialog_texts(mode: PinDialogMode, catalog: wf.i18n.Catalog) -> PinDialogTexts {
+    if mode == PinDialogMode.Enable {
+        PinDialogTexts {
+            title: catalog.t(TEXT_TURN_ON_APP_LOCK)
+            description: catalog.t(TEXT_TURN_ON_DESC)
+            submit_label: catalog.t(TEXT_TURN_ON)
+        }
+    } else {
+        PinDialogTexts {
+            title: catalog.t(TEXT_TURN_OFF_APP_LOCK)
+            description: catalog.t(TEXT_TURN_OFF_DESC)
+            submit_label: catalog.t(TEXT_TURN_OFF)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure create group helpers
+// ---------------------------------------------------------------------------
+
+/// One selectable direct chat of the create group dialog.
+@derive(Eq)
+pub struct GroupCandidate {
+    pub jid: str = ""
+    pub title: str = ""
+    pub avatar_path: str = ""
+    pub selected: bool = false
+}
+
+/// Whether a jid is among the marked participants.
+pub fn group_is_selected(selected: [str], jid: str) -> bool {
+    for i in 0..selected.len() {
+        if selected[i].clone() == jid.clone() {
+            return true
+        }
+    }
+    false
+}
+
+/// Marks or unmarks a jid, keeping the insertion order of the selection.
+pub fn group_toggle_selected(selected: [str], jid: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let removed = false
+    for i in 0..selected.len() {
+        if !removed && selected[i].clone() == jid.clone() {
+            removed = true
+        } else {
+            out.push(selected[i].clone())
+        }
+    }
+    if !removed {
+        out.push(jid.clone())
+    }
+    out
+}
+
+/// The direct chats the create group dialog lists: direct kind, a transport
+/// jid, a non empty title, the filter matching title (lowered) or jid, at
+/// most 200 rows, with the selected flag resolved.
+pub fn group_candidates(chats: [wf.protocol.Chat], filter: str, selected: [str]) -> Vec<GroupCandidate> {
+    let filter_query = std.text.lower(filter.trim())
+    let out: Vec<GroupCandidate> = Vec.new<GroupCandidate>()
+    for i in 0..chats.len() {
+        let chat = chats[i].clone()
+        let direct = chat.kind is .Direct
+        if !direct || chat.transport_jid.is_empty() {
+            continue
+        }
+        if chat.title.trim().is_empty() {
+            continue
+        }
+        let jid = chat.transport_jid.clone()
+        if !filter_query.is_empty() {
+            let title_hit = std.text.lower(chat.title.clone()).contains(filter_query.clone())
+            let jid_hit = jid.contains(filter_query.clone())
+            if !title_hit && !jid_hit {
+                continue
+            }
+        }
+        out.push(GroupCandidate {
+            jid: jid.clone()
+            title: chat.title.clone()
+            avatar_path: chat.avatar_path.clone()
+            selected: group_is_selected(selected, jid.clone())
+        })
+        if out.len() >= GROUP_MAX_CANDIDATES {
+            break
+        }
+    }
+    out
+}
+
+/// Whether the create group button can send the request.
+pub fn can_create_group(group: CreateGroupState, connected: bool) -> bool {
+    !group.pending
+        && !group.name.trim().is_empty()
+        && group.selected.len() > 0u64
+        && connected
+}
+
+/// The mode the PIN dialog opens in, mirroring open_pin_dialog.
+pub fn pin_dialog_mode_for(has_lock: bool) -> PinDialogMode {
+    if has_lock { PinDialogMode.Disable } else { PinDialogMode.Enable }
+}
+
+// ---------------------------------------------------------------------------
+// Lock helpers
+// ---------------------------------------------------------------------------
+
+/// Handles one key of the app lock screen, mirroring lock_key: enter tries
+/// the PIN, backspace removes the last digit and clears the error, escape is
+/// handled silently, and a single ASCII digit appends while under
+/// MAX_PIN_LENGTH. Returns whether the key belonged to the lock screen.
+pub fn lock_key(mut state: OverlaysState, key: str, catalog: wf.i18n.Catalog) -> bool {
+    if key == "enter" {
+        try_unlock(mut state, catalog.clone())
+        return true
+    }
+    if key == "backspace" {
+        if state.pin_buffer.len() > 0u64 {
+            let keep = state.pin_buffer.len() - 1u64
+            state.pin_buffer = state.pin_buffer[0u64..keep].clone()
+        }
+        state.lock_error = Option.None
+        return true
+    }
+    if key == "escape" {
+        return true
+    }
+    if key.len() != 1u64 {
+        return false
+    }
+    let byte = std.text.byte(key, 0u64)
+    if byte < '0' || byte > '9' || state.pin_buffer.len() >= wf.platform.app_lock.MAX_PIN_LENGTH {
+        return false
+    }
+    state.pin_buffer = "${state.pin_buffer}${key}"
+    state.lock_error = Option.None
+    true
+}
+
+/// Checks the buffered PIN against the lock credentials. A wrong PIN sets the
+/// catalog error; the attempt always clears the buffer.
+pub fn try_unlock(mut state: OverlaysState, catalog: wf.i18n.Catalog) -> bool {
+    let pin = state.pin_buffer.clone()
+    let ok = wf.platform.app_lock.verify(pin.clone(), state.lock_salt.clone(), state.lock_hash.clone())
+    if ok {
+        state.locked = false
+        state.lock_error = Option.None
+    } else {
+        state.lock_error = Option.Some(catalog.t(TEXT_WRONG_PIN_ERROR))
+    }
+    state.pin_buffer = ""
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+/// Applies one overlay message and returns the action the app has to run.
+pub fn update(mut state: OverlaysState, move msg: OverlaysMsg, catalog: wf.i18n.Catalog) -> OverlaysAction {
+    match move msg {
+        .PairingRefresh => {
+            state.pairing = PairingState {}
+            OverlaysAction.RefreshPairing
+        }
+        .PairingQr { code, expires_at_ms } => {
+            state.pairing = PairingState {
+                status: PairingStatus.Qr
+                qr_code: code
+                qr_expires_at_ms: expires_at_ms
+                error: ""
+            }
+            OverlaysAction.None
+        }
+        .PairingLinked => {
+            state.pairing = PairingState {
+                status: PairingStatus.Linked
+                qr_code: ""
+                qr_expires_at_ms: 0i64
+                error: ""
+            }
+            OverlaysAction.None
+        }
+        .PairingFailed { detail } => {
+            state.pairing = PairingState {
+                status: PairingStatus.Error
+                qr_code: ""
+                qr_expires_at_ms: 0i64
+                error: detail
+            }
+            OverlaysAction.None
+        }
+        .PairingExpired => {
+            state.pairing = PairingState {
+                status: PairingStatus.Expired
+                qr_code: ""
+                qr_expires_at_ms: 0i64
+                error: ""
+            }
+            OverlaysAction.None
+        }
+        .BackendRestart => {
+            if state.backend_restarting {
+                OverlaysAction.None
+            } else {
+                state.backend_restarting = true
+                OverlaysAction.HardRestartBackend
+            }
+        }
+        .BackendRestarted => {
+            state.backend_restarting = false
+            OverlaysAction.None
+        }
+        .PromptDeleteMessage { target } => {
+            state.confirm_delete_message = Option.Some(target)
+            OverlaysAction.None
+        }
+        .CancelDeleteMessage => {
+            state.confirm_delete_message = Option.None
+            OverlaysAction.None
+        }
+        .ConfirmDeleteMessage { for_everyone } => {
+            match state.confirm_delete_message.clone() {
+                .Some(target) => {
+                    state.confirm_delete_message = Option.None
+                    OverlaysAction.DeleteMessages {
+                        message_ids: target.message_ids.clone()
+                        for_everyone: for_everyone
+                    }
+                }
+                .None => OverlaysAction.None,
+            }
+        }
+        .PromptChatAction { target } => {
+            state.confirm_chat_action = Option.Some(target)
+            OverlaysAction.None
+        }
+        .CancelChatAction => {
+            state.confirm_chat_action = Option.None
+            OverlaysAction.None
+        }
+        .ConfirmChatAction => {
+            match state.confirm_chat_action.clone() {
+                .Some(target) => {
+                    state.confirm_chat_action = Option.None
+                    OverlaysAction.ChatAction {
+                        chat_id: target.chat_id.clone()
+                        delete: target.delete
+                    }
+                }
+                .None => OverlaysAction.None,
+            }
+        }
+        .PromptLogout => {
+            state.confirm_logout_open = true
+            OverlaysAction.None
+        }
+        .CancelLogout => {
+            state.confirm_logout_open = false
+            OverlaysAction.None
+        }
+        .ConfirmLogout => {
+            if state.confirm_logout_open {
+                state.confirm_logout_open = false
+                OverlaysAction.Logout
+            } else {
+                OverlaysAction.None
+            }
+        }
+        .Lock => {
+            state.locked = true
+            state.pin_buffer = ""
+            state.lock_error = Option.None
+            OverlaysAction.None
+        }
+        .LockKey { key } => {
+            if !state.locked {
+                OverlaysAction.LockKeyHandled { handled: false }
+            } else {
+                let handled = lock_key(mut state, key, catalog.clone())
+                OverlaysAction.LockKeyHandled { handled: handled }
+            }
+        }
+        .Unlock => {
+            if state.locked {
+                try_unlock(mut state, catalog.clone())
+            }
+            OverlaysAction.None
+        }
+        .OpenPinDialog { mode } => {
+            state.pin_dialog = Option.Some(PinDialogState {
+                mode: mode
+                pin: ""
+                repeat: ""
+                error: Option.None
+            })
+            OverlaysAction.None
+        }
+        .ChangePin { text } => {
+            match state.pin_dialog.clone() {
+                .Some(dialog) => {
+                    state.pin_dialog = Option.Some(PinDialogState {
+                        mode: dialog.mode
+                        pin: text
+                        repeat: dialog.repeat.clone()
+                        error: dialog.error.clone()
+                    })
+                }
+                .None => ()
+            }
+            OverlaysAction.None
+        }
+        .ChangePinRepeat { text } => {
+            match state.pin_dialog.clone() {
+                .Some(dialog) => {
+                    state.pin_dialog = Option.Some(PinDialogState {
+                        mode: dialog.mode
+                        pin: dialog.pin.clone()
+                        repeat: text
+                        error: dialog.error.clone()
+                    })
+                }
+                .None => ()
+            }
+            OverlaysAction.None
+        }
+        .SubmitPinDialog => {
+            match state.pin_dialog.clone() {
+                .Some(dialog) => {
+                    let pin = dialog.pin.trim().clone()
+                    let repeat = dialog.repeat.trim().clone()
+                    if dialog.mode == PinDialogMode.Enable {
+                        if !wf.platform.app_lock.is_valid_pin(pin.clone()) {
+                            state.pin_dialog = Option.Some(PinDialogState {
+                                mode: dialog.mode
+                                pin: dialog.pin.clone()
+                                repeat: dialog.repeat.clone()
+                                error: Option.Some(catalog.t(TEXT_PIN_LENGTH_ERROR))
+                            })
+                            return OverlaysAction.None
+                        }
+                        if pin != repeat {
+                            state.pin_dialog = Option.Some(PinDialogState {
+                                mode: dialog.mode
+                                pin: dialog.pin.clone()
+                                repeat: dialog.repeat.clone()
+                                error: Option.Some(catalog.t(TEXT_PIN_MISMATCH_ERROR))
+                            })
+                            return OverlaysAction.None
+                        }
+                        state.pin_dialog = Option.None
+                        OverlaysAction.EnableAppLock { pin: pin }
+                    } else {
+                        if !wf.platform.app_lock.verify(
+                            pin.clone(),
+                            state.lock_salt.clone(),
+                            state.lock_hash.clone(),
+                        ) {
+                            state.pin_dialog = Option.Some(PinDialogState {
+                                mode: dialog.mode
+                                pin: dialog.pin.clone()
+                                repeat: dialog.repeat.clone()
+                                error: Option.Some(catalog.t(TEXT_WRONG_PIN_ERROR))
+                            })
+                            return OverlaysAction.None
+                        }
+                        state.lock_salt = ""
+                        state.lock_hash = ""
+                        state.locked = false
+                        state.pin_dialog = Option.None
+                        OverlaysAction.DisableAppLock
+                    }
+                }
+                .None => OverlaysAction.None,
+            }
+        }
+        .CancelPinDialog => {
+            state.pin_dialog = Option.None
+            OverlaysAction.None
+        }
+        .OpenCreateGroup => {
+            state.create_group = Option.Some(CreateGroupState {})
+            OverlaysAction.None
+        }
+        .ChangeGroupName { text } => {
+            match state.create_group.clone() {
+                .Some(group) => {
+                    state.create_group = Option.Some(CreateGroupState {
+                        name: text
+                        filter: group.filter.clone()
+                        selected: group.selected.clone()
+                        pending: group.pending
+                    })
+                }
+                .None => ()
+            }
+            OverlaysAction.None
+        }
+        .ChangeGroupFilter { text } => {
+            match state.create_group.clone() {
+                .Some(group) => {
+                    state.create_group = Option.Some(CreateGroupState {
+                        name: group.name.clone()
+                        filter: text
+                        selected: group.selected.clone()
+                        pending: group.pending
+                    })
+                }
+                .None => ()
+            }
+            OverlaysAction.None
+        }
+        .ToggleGroupParticipant { jid } => {
+            match state.create_group.clone() {
+                .Some(group) => {
+                    state.create_group = Option.Some(CreateGroupState {
+                        name: group.name.clone()
+                        filter: group.filter.clone()
+                        selected: group_toggle_selected(group.selected.clone(), jid.clone())
+                        pending: group.pending
+                    })
+                }
+                .None => ()
+            }
+            OverlaysAction.None
+        }
+        .SubmitCreateGroup => {
+            match state.create_group.clone() {
+                .Some(group) => {
+                    let subject = group.name.trim().clone()
+                    if group.pending || subject.is_empty() || group.selected.len() == 0u64 {
+                        return OverlaysAction.None
+                    }
+                    state.create_group = Option.Some(CreateGroupState {
+                        name: group.name.clone()
+                        filter: group.filter.clone()
+                        selected: group.selected.clone()
+                        pending: true
+                    })
+                    OverlaysAction.CreateGroup {
+                        subject: subject
+                        participant_jids: group.selected.clone()
+                    }
+                }
+                .None => OverlaysAction.None,
+            }
+        }
+        .CloseCreateGroup => {
+            state.create_group = Option.None
+            OverlaysAction.None
+        }
+        .CreateGroupResponse { chat } => {
+            match state.create_group.clone() {
+                .Some(group) => {
+                    state.create_group = Option.Some(CreateGroupState {
+                        name: group.name.clone()
+                        filter: group.filter.clone()
+                        selected: group.selected.clone()
+                        pending: false
+                    })
+                }
+                .None => ()
+            }
+            match chat {
+                .Some(created) => {
+                    state.create_group = Option.None
+                    OverlaysAction.CreateGroupCreated { chat: created }
+                }
+                .None => OverlaysAction.CreateGroupFailed { message: catalog.t(TEXT_GROUP_CREATE_FAILED) },
+            }
+        }
+        .CreateGroupFailed => {
+            match state.create_group.clone() {
+                .Some(group) => {
+                    state.create_group = Option.Some(CreateGroupState {
+                        name: group.name.clone()
+                        filter: group.filter.clone()
+                        selected: group.selected.clone()
+                        pending: false
+                    })
+                }
+                .None => ()
+            }
+            OverlaysAction.CreateGroupFailed { message: catalog.t(TEXT_GROUP_CREATE_FAILED) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+priv fn centered_text_style(mut v: ui.View<OverlaysMsg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(color)
+        font: ui.Font.aligned(size, face, ui.TextAlign.Center)
+    })
+}
+
+priv fn draw_button(
+    mut v: ui.View<OverlaysMsg>,
+    key: str,
+    label: str,
+    kind: OverlayButtonKind,
+    disabled: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    move msg: OverlaysMsg,
+) {
+    let bg: Option<ui.Color> = if disabled {
+        Option.Some(pal.bg_input)
+    } else {
+        match kind {
+            .Default => Option.Some(pal.bg_input)
+            .Outline => Option.None
+            .Primary => Option.Some(pal.accent)
+            .Danger => Option.Some(pal.danger)
+        }
+    }
+    let hover_bg: Option<ui.Color> = if disabled {
+        Option.None
+    } else {
+        match kind {
+            .Default | .Outline => Option.Some(pal.bg_hover)
+            .Primary => Option.Some(pal.accent_hover)
+            .Danger => Option.Some(pal.danger)
+        }
+    }
+    let border: Option<ui.Color> = match kind {
+        .Default => Option.Some(pal.border)
+        .Outline => Option.Some(pal.border_strong)
+        .Primary | .Danger => Option.None
+    }
+    let border_w = match kind {
+        .Default | .Outline => 1.0
+        .Primary | .Danger => 0.0
+    }
+    let fg = if disabled {
+        pal.fg_subtle
+    } else {
+        match kind {
+            .Primary => pal.accent_fg
+            .Danger => white_color()
+            .Default | .Outline => pal.fg
+        }
+    }
+    let st = v.style(ui.Style {
+        bg: bg
+        hover_bg: hover_bg
+        pressed_bg: hover_bg
+        border: border
+        border_w: border_w
+        radius: BUTTON_RADIUS * scale
+    })
+    let txt = v.style(wf.app.theme.semi_style(BUTTON_FONT_SIZE * scale, fg))
+    v.row(key, ui.Box {
+        w: .Hug
+        h: .Hug
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.xy(BUTTON_PADDING_X * scale, BUTTON_PADDING_Y * scale)
+        style: st
+    }) { mut v =>
+        if !disabled {
+            v.on_click(move msg)
+        }
+        v.text("lbl", label.clone(), txt)
+    }
+}
+
+priv fn field_spec(
+    mut v: ui.View<OverlaysMsg>,
+    height: f32,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) -> ui.FieldSpec {
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: INPUT_RADIUS * scale
+        pad: ui.Insets.xy(INPUT_PADDING_X * scale, INPUT_PADDING_Y * scale)
+        color: .Some(pal.fg)
+        font: ui.Font.sized(INPUT_FONT_SIZE * scale, ui.FACE_REGULAR)
+    })
+    ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: height }
+        font: Option.Some(ui.Font.sized(INPUT_FONT_SIZE * scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+}
+
+priv fn draw_disabled_input(
+    mut v: ui.View<OverlaysMsg>,
+    key: str,
+    label: str,
+    value: str,
+    height: f32,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: INPUT_RADIUS * scale
+        pad: ui.Insets.xy(INPUT_PADDING_X * scale, 0.0)
+    })
+    let txt = if value.is_empty() { label.clone() } else { value.clone() }
+    let txt_st = v.style(wf.app.theme.text_style(INPUT_FONT_SIZE * scale, pal.fg_muted))
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: height }
+        align: .Center
+        style: st
+    }) { mut v =>
+        v.text("value", txt.clone(), txt_st)
+    }
+}
+
+/// Draws the pairing screen: title, steps, QR card or placeholder, note and
+/// refresh button. Unscaled, like the oracle.
+pub fn draw_pairing(
+    pairing: PairingState,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+    mut v: ui.View<OverlaysMsg>,
+) {
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    let title_st = v.style(wf.app.theme.bold_style(PAIRING_TITLE_SIZE, pal.fg))
+    let sub_st = v.style(wf.app.theme.text_style(PAIRING_SUBTITLE_SIZE, pal.fg))
+    let placeholder_st = v.style(ui.Style {
+        bg: .Some(if pal.is_dark { pal.bg_elevated } else { panel_color() })
+        radius: DIALOG_RADIUS
+    })
+    let placeholder_txt = v.style(wf.app.theme.text_style(PAIRING_PLACEHOLDER_SIZE, pal.fg))
+    let note_st = v.style(wf.app.theme.text_style(PAIRING_NOTE_SIZE, pal.fg_muted))
+
+    v.col("pairing-root", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        gap: PAIRING_GAP
+        style: root_st
+    }) { mut v =>
+        v.text("pairing-title", catalog.t(TEXT_LINK_WHATFAST), title_st)
+        v.text("pairing-steps", catalog.t(TEXT_LINK_DEVICES), sub_st)
+        match qr_payload(pairing.clone()) {
+            .Some(code) => wf.app.helpers.qr_canvas(mut v, "pairing-qr", code, PAIRING_QR_SIZE),
+            .None => {
+                v.row("pairing-qr-placeholder", ui.Box {
+                    w: .Fixed { pt: PAIRING_QR_SIZE }
+                    h: .Fixed { pt: PAIRING_QR_SIZE }
+                    align: .Center
+                    justify: .Center
+                    style: placeholder_st
+                }) { mut v =>
+                    v.text("waiting", catalog.t(TEXT_WAITING_FOR_QR), placeholder_txt)
+                }
+            }
+        }
+        v.text("pairing-note", catalog.t(TEXT_CODE_REFRESHES), note_st)
+        draw_button(
+            mut v,
+            "retry-pairing",
+            catalog.t(TEXT_REFRESH_PAIRING),
+            OverlayButtonKind.Default,
+            false,
+            pal,
+            1.0,
+            OverlaysMsg.PairingRefresh,
+        )
+    }
+}
+
+/// Draws a centered status screen (Starting / Syncing). Unscaled.
+pub fn draw_center(
+    title: str,
+    detail: str,
+    pal: wf.app.theme.Palette,
+    mut v: ui.View<OverlaysMsg>,
+) {
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    let title_st = v.style(wf.app.theme.bold_style(CENTER_TITLE_SIZE, pal.fg))
+    let detail_st = v.style(wf.app.theme.text_style(CENTER_DETAIL_SIZE, pal.fg))
+    v.col("center-root", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        gap: CENTER_GAP
+        style: root_st
+    }) { mut v =>
+        v.text("center-title", title.clone(), title_st)
+        v.text("center-detail", detail.clone(), detail_st)
+    }
+}
+
+/// Draws the recovery screen: badge, title, detail, optional hint and the
+/// hard restart button (disabled while backend_restarting).
+pub fn draw_center_with_recovery(
+    state: OverlaysState,
+    title: str,
+    detail: str,
+    fatal: bool,
+    scale: f32,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+    mut v: ui.View<OverlaysMsg>,
+) {
+    let s = normalized_scale(scale)
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(recovery_badge_color(pal.clone(), fatal))
+        radius: RECOVERY_BADGE_SIZE * s * 0.5
+    })
+    let title_st = centered_text_style(
+        mut v,
+        RECOVERY_TITLE_SIZE * s,
+        ui.FACE_BOLD,
+        pal.fg,
+    )
+    let detail_st = centered_text_style(
+        mut v,
+        RECOVERY_DETAIL_SIZE * s,
+        ui.FACE_REGULAR,
+        pal.fg_muted,
+    )
+    let hint_st = centered_text_style(
+        mut v,
+        RECOVERY_HINT_SIZE * s,
+        ui.FACE_REGULAR,
+        pal.fg_muted,
+    )
+
+    v.col("recovery-root", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        gap: RECOVERY_GAP * s
+        pad: ui.Insets.xy(RECOVERY_PADDING_X * s, 0.0)
+        style: root_st
+    }) { mut v =>
+        v.row("recovery-badge", ui.Box {
+            w: .Fixed { pt: RECOVERY_BADGE_SIZE * s }
+            h: .Fixed { pt: RECOVERY_BADGE_SIZE * s }
+            align: .Center
+            justify: .Center
+            style: badge_st
+        }) { mut v =>
+            wf.app.uix.icon_view(
+                mut v,
+                "icon",
+                RECOVERY_ICON_SIZE * s,
+                recovery_icon(fatal),
+                recovery_icon_color(pal.clone(), fatal),
+                1.7,
+            )
+        }
+        v.text_box("recovery-title", title.clone(), .Fill, .Hug, title_st)
+        v.col("recovery-detail-wrap", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+        }) { mut v =>
+            v.col("recovery-detail-box", ui.Box {
+                w: .Fill
+                h: .Hug
+                max_w: RECOVERY_DETAIL_MAX_WIDTH * s
+            }) { mut v =>
+                v.text_box("recovery-detail", detail.clone(), .Fill, .Hug, detail_st)
+            }
+        }
+        if !fatal {
+            v.col("recovery-hint-wrap", ui.Box {
+                w: .Fill
+                h: .Hug
+                pad: ui.Insets { left: 0.0, top: RECOVERY_HINT_PADDING_TOP * s, right: 0.0, bottom: 0.0 }
+            }) { mut v =>
+                v.text_box("recovery-hint", catalog.t(TEXT_RECOVERY_HINT), .Fill, .Hug, hint_st)
+            }
+        }
+        v.col("recovery-action", ui.Box {
+            w: .Hug
+            h: .Hug
+            pad: ui.Insets { left: 0.0, top: RECOVERY_BUTTON_PADDING_TOP * s, right: 0.0, bottom: 0.0 }
+        }) { mut v =>
+            draw_button(
+                mut v,
+                "hard-restart-backend",
+                recovery_label(state.backend_restarting, catalog.clone()),
+                recovery_button_kind(fatal),
+                state.backend_restarting,
+                pal.clone(),
+                s,
+                OverlaysMsg.BackendRestart,
+            )
+        }
+    }
+}
+
+/// Draws the delete message confirmation. Returns without drawing when no
+/// confirmation is open. `messages` resolves whether "Delete for everyone" is
+/// offered.
+pub fn draw_confirm_delete_message(
+    state: OverlaysState,
+    messages: [wf.protocol.Message],
+    scale: f32,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+    mut v: ui.View<OverlaysMsg>,
+) {
+    let target = match state.confirm_delete_message.clone() {
+        .Some(value) => value
+        .None => return
+    }
+    let s = normalized_scale(scale)
+    let offer = offer_for_everyone(target.clone(), messages)
+    let texts = confirm_delete_texts(target.clone(), messages, catalog.clone())
+    let main_everyone = delete_confirm_for_everyone(target.clone(), offer)
+    let viewport_w = v.width()
+
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(backdrop_color())
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        radius: DIALOG_RADIUS * s
+    })
+    let title_st = v.style(wf.app.theme.semi_style(DIALOG_TITLE_SIZE * s, pal.fg))
+    let desc_st = v.style(wf.app.theme.text_style(DIALOG_DESCRIPTION_SIZE * s, pal.fg_muted))
+
+    v.stack("delete-message-confirm-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: scrim_st
+    }) { mut v =>
+        v.rect("delete-message-confirm-hit", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(OverlaysMsg.CancelDeleteMessage)
+        v.decorative()
+        v.col("delete-message-confirm-center", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            v.col("delete-message-confirm-card", ui.Box {
+                w: .Fixed { pt: dialog_width(s, viewport_w) }
+                h: .Hug
+                gap: DIALOG_GAP * s
+                pad: ui.Insets.all(DIALOG_PADDING * s)
+                style: card_st
+            }) { mut v =>
+                v.text_box("title", texts.title.clone(), .Fill, .Hug, title_st)
+                v.text_box("description", texts.description.clone(), .Fill, .Hug, desc_st)
+                v.row("delete-message-confirm-actions", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    justify: .End
+                    gap: DIALOG_ACTIONS_GAP * s
+                }) { mut v =>
+                    draw_button(
+                        mut v,
+                        "delete-message-cancel",
+                        catalog.t(TEXT_CANCEL),
+                        OverlayButtonKind.Default,
+                        false,
+                        pal.clone(),
+                        s,
+                        OverlaysMsg.CancelDeleteMessage,
+                    )
+                    if offer {
+                        draw_button(
+                            mut v,
+                            "delete-message-confirm-me",
+                            catalog.t(TEXT_DELETE_FOR_ME),
+                            OverlayButtonKind.Default,
+                            false,
+                            pal.clone(),
+                            s,
+                            OverlaysMsg.ConfirmDeleteMessage { for_everyone: false },
+                        )
+                    }
+                    draw_button(
+                        mut v,
+                        "delete-message-confirm-button",
+                        texts.confirm_label.clone(),
+                        OverlayButtonKind.Danger,
+                        false,
+                        pal.clone(),
+                        s,
+                        OverlaysMsg.ConfirmDeleteMessage { for_everyone: main_everyone },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Draws the delete/clear chat confirmation. Returns without drawing when no
+/// confirmation is open.
+pub fn draw_confirm_chat_action(
+    state: OverlaysState,
+    scale: f32,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+    mut v: ui.View<OverlaysMsg>,
+) {
+    let target = match state.confirm_chat_action.clone() {
+        .Some(value) => value
+        .None => return
+    }
+    let s = normalized_scale(scale)
+    let texts = confirm_chat_texts(target.clone(), catalog.clone())
+    let viewport_w = v.width()
+
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(backdrop_color())
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        radius: DIALOG_RADIUS * s
+    })
+    let title_st = v.style(wf.app.theme.semi_style(DIALOG_TITLE_SIZE * s, pal.fg))
+    let desc_st = v.style(wf.app.theme.text_style(DIALOG_DESCRIPTION_SIZE * s, pal.fg_muted))
+
+    v.stack("chat-action-confirm-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: scrim_st
+    }) { mut v =>
+        v.rect("chat-action-confirm-hit", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(OverlaysMsg.CancelChatAction)
+        v.decorative()
+        v.col("chat-action-confirm-center", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            v.col("chat-action-confirm-card", ui.Box {
+                w: .Fixed { pt: dialog_width(s, viewport_w) }
+                h: .Hug
+                gap: DIALOG_GAP * s
+                pad: ui.Insets.all(DIALOG_PADDING * s)
+                style: card_st
+            }) { mut v =>
+                v.text_box("title", texts.title.clone(), .Fill, .Hug, title_st)
+                v.text_box("description", texts.description.clone(), .Fill, .Hug, desc_st)
+                v.row("chat-action-confirm-actions", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    justify: .End
+                    gap: DIALOG_ACTIONS_GAP * s
+                }) { mut v =>
+                    draw_button(
+                        mut v,
+                        "chat-action-cancel",
+                        catalog.t(TEXT_CANCEL),
+                        OverlayButtonKind.Default,
+                        false,
+                        pal.clone(),
+                        s,
+                        OverlaysMsg.CancelChatAction,
+                    )
+                    draw_button(
+                        mut v,
+                        "chat-action-confirm-button",
+                        texts.confirm_label.clone(),
+                        OverlayButtonKind.Danger,
+                        false,
+                        pal.clone(),
+                        s,
+                        OverlaysMsg.ConfirmChatAction,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Draws the logout confirmation. The caller mounts it when
+/// state.confirm_logout_open is true (as the oracle does).
+pub fn draw_logout_confirm(
+    scale: f32,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+    mut v: ui.View<OverlaysMsg>,
+) {
+    let s = normalized_scale(scale)
+    let texts = logout_texts(catalog.clone())
+    let viewport_w = v.width()
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(backdrop_color())
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        radius: DIALOG_RADIUS * s
+    })
+    let title_st = v.style(wf.app.theme.semi_style(DIALOG_TITLE_SIZE * s, pal.fg))
+    let desc_st = v.style(wf.app.theme.text_style(DIALOG_DESCRIPTION_SIZE * s, pal.fg_muted))
+
+    v.stack("logout-confirm-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: scrim_st
+    }) { mut v =>
+        v.rect("logout-confirm-hit", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(OverlaysMsg.CancelLogout)
+        v.decorative()
+        v.col("logout-confirm-center", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            v.col("logout-confirm", ui.Box {
+                w: .Fixed { pt: dialog_width(s, viewport_w) }
+                h: .Hug
+                gap: DIALOG_GAP * s
+                pad: ui.Insets.all(DIALOG_PADDING * s)
+                style: card_st
+            }) { mut v =>
+                v.text_box("title", texts.title.clone(), .Fill, .Hug, title_st)
+                v.text_box("description", texts.description.clone(), .Fill, .Hug, desc_st)
+                v.row("logout-confirm-actions", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    justify: .End
+                    gap: DIALOG_ACTIONS_GAP * s
+                }) { mut v =>
+                    draw_button(
+                        mut v,
+                        "logout-cancel",
+                        catalog.t(TEXT_CANCEL),
+                        OverlayButtonKind.Default,
+                        false,
+                        pal.clone(),
+                        s,
+                        OverlaysMsg.CancelLogout,
+                    )
+                    draw_button(
+                        mut v,
+                        "logout-confirm-button",
+                        texts.confirm_label.clone(),
+                        OverlayButtonKind.Primary,
+                        false,
+                        pal.clone(),
+                        s,
+                        OverlaysMsg.ConfirmLogout,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Draws the opaque app lock screen with its PIN dots, error and Unlock
+/// button. The caller mounts it when state.locked is true.
+pub fn draw_app_lock(
+    state: OverlaysState,
+    scale: f32,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+    mut v: ui.View<OverlaysMsg>,
+) {
+    let s = normalized_scale(scale)
+    let root_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_app)
+    })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(pal.bg_hover)
+        radius: LOCK_BADGE_SIZE * s * 0.5
+    })
+    let title_st = v.style(wf.app.theme.semi_style(LOCK_TITLE_SIZE * s, pal.fg))
+    let subtitle_st = v.style(wf.app.theme.text_style(LOCK_SUBTITLE_SIZE * s, pal.fg_muted))
+    let error_st = v.style(wf.app.theme.text_style(DIALOG_DESCRIPTION_SIZE * s, pal.danger))
+    let note_st = centered_text_style(mut v, LOCK_NOTE_SIZE * s, ui.FACE_REGULAR, pal.fg_muted)
+    let pin_length = state.pin_buffer.len()
+    let dot_count = lock_dot_count(pin_length)
+
+    v.col("app-lock", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        gap: LOCK_GAP * s
+        style: root_st
+    }) { mut v =>
+        v.row("app-lock-badge", ui.Box {
+            w: .Fixed { pt: LOCK_BADGE_SIZE * s }
+            h: .Fixed { pt: LOCK_BADGE_SIZE * s }
+            align: .Center
+            justify: .Center
+            style: badge_st
+        }) { mut v =>
+            wf.app.uix.icon_view(
+                mut v,
+                "icon",
+                LOCK_ICON_SIZE * s,
+                wf.app.icons.Icon.Lock,
+                pal.fg.clone(),
+                1.7,
+            )
+        }
+        v.text("app-lock-title", catalog.t(TEXT_APP_LOCK), title_st)
+        v.text("app-lock-subtitle", catalog.t(TEXT_ENTER_PIN), subtitle_st)
+        v.row("app-lock-dots", ui.Box {
+            w: .Hug
+            h: .Fixed { pt: LOCK_DOTS_HEIGHT * s }
+            align: .Center
+            justify: .Center
+            gap: LOCK_DOTS_GAP * s
+        }) { mut v =>
+            for index in 0..dot_count {
+                let filled = lock_dot_filled(index, pin_length)
+                let dot_st = v.style(ui.Style {
+                    bg: if filled { Option.Some(pal.fg.clone()) } else { Option.None }
+                    border: Option.Some(pal.fg_muted.clone())
+                    border_w: LOCK_DOT_BORDER
+                    radius: LOCK_DOT_SIZE * s * 0.5
+                })
+                v.rect("pin-dot-${index}-${filled}", ui.Box {
+                    w: .Fixed { pt: LOCK_DOT_SIZE * s }
+                    h: .Fixed { pt: LOCK_DOT_SIZE * s }
+                    style: dot_st
+                })
+            }
+        }
+        match state.lock_error.clone() {
+            .Some(message) => v.text("app-lock-error", message.clone(), error_st),
+            .None => ()
+        }
+        draw_button(
+            mut v,
+            "app-lock-unlock",
+            catalog.t(TEXT_UNLOCK),
+            OverlayButtonKind.Primary,
+            false,
+            pal.clone(),
+            s,
+            OverlaysMsg.Unlock,
+        )
+        v.col("app-lock-note-wrap", ui.Box {
+            w: .Fill
+            h: .Hug
+        }) { mut v =>
+            v.text_box("app-lock-note", catalog.t(TEXT_PIN_LOCAL_NOTE), .Fill, .Hug, note_st)
+        }
+    }
+}
+
+/// Draws the PIN dialog. Returns without drawing when state.pin_dialog is
+/// absent.
+pub fn draw_pin_dialog(
+    state: OverlaysState,
+    scale: f32,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+    mut v: ui.View<OverlaysMsg>,
+) {
+    let dialog = match state.pin_dialog.clone() {
+        .Some(value) => value
+        .None => return
+    }
+    let s = normalized_scale(scale)
+    let enabling = dialog.mode == PinDialogMode.Enable
+    let texts = pin_dialog_texts(dialog.mode, catalog.clone())
+    let viewport_w = v.width()
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(backdrop_color())
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        radius: DIALOG_RADIUS * s
+    })
+    let title_st = v.style(wf.app.theme.semi_style(DIALOG_TITLE_SIZE * s, pal.fg))
+    let desc_st = v.style(wf.app.theme.text_style(DIALOG_DESCRIPTION_SIZE * s, pal.fg_muted))
+    let error_st = v.style(wf.app.theme.text_style(DIALOG_DESCRIPTION_SIZE * s, pal.danger))
+    let spec = field_spec(mut v, PIN_INPUT_HEIGHT * s, pal.clone(), s)
+
+    v.stack("pin-dialog-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: scrim_st
+    }) { mut v =>
+        v.rect("pin-dialog-hit", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(OverlaysMsg.CancelPinDialog)
+        v.decorative()
+        v.col("pin-dialog-center", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            v.col("pin-dialog", ui.Box {
+                w: .Fixed { pt: dialog_width(s, viewport_w) }
+                h: .Hug
+                gap: DIALOG_GAP * s
+                pad: ui.Insets.all(DIALOG_PADDING * s)
+                style: card_st
+            }) { mut v =>
+                v.text_box("title", texts.title.clone(), .Fill, .Hug, title_st)
+                v.text_box("description", texts.description.clone(), .Fill, .Hug, desc_st)
+                v.field(
+                    "pin-dialog-pin",
+                    catalog.t(TEXT_PIN_LABEL),
+                    dialog.pin.clone(),
+                    spec,
+                ) { move value =>
+                    OverlaysMsg.ChangePin { text: move value }
+                }
+                if enabling {
+                    v.field(
+                        "pin-dialog-repeat",
+                        catalog.t(TEXT_REPEAT_PIN_LABEL),
+                        dialog.repeat.clone(),
+                        spec,
+                    ) { move value =>
+                        OverlaysMsg.ChangePinRepeat { text: move value }
+                    }
+                }
+                match dialog.error.clone() {
+                    .Some(message) => v.text_box("error", message.clone(), .Fill, .Hug, error_st),
+                    .None => ()
+                }
+                v.row("pin-dialog-actions", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    justify: .End
+                    gap: DIALOG_ACTIONS_GAP * s
+                }) { mut v =>
+                    draw_button(
+                        mut v,
+                        "pin-dialog-cancel",
+                        catalog.t(TEXT_CANCEL),
+                        OverlayButtonKind.Default,
+                        false,
+                        pal.clone(),
+                        s,
+                        OverlaysMsg.CancelPinDialog,
+                    )
+                    draw_button(
+                        mut v,
+                        "pin-dialog-submit",
+                        texts.submit_label.clone(),
+                        OverlayButtonKind.Primary,
+                        false,
+                        pal.clone(),
+                        s,
+                        OverlaysMsg.SubmitPinDialog,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Draws the create group dialog with its name, participants filter,
+/// selectable direct chats and footer. Returns without drawing when
+/// state.create_group is absent.
+pub fn draw_create_group(
+    state: OverlaysState,
+    chats: [wf.protocol.Chat],
+    connected: bool,
+    scale: f32,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+    mut v: ui.View<OverlaysMsg>,
+) {
+    let group = match state.create_group.clone() {
+        .Some(value) => value
+        .None => return
+    }
+    let s = normalized_scale(scale)
+    let viewport_w = v.width()
+    let candidates = group_candidates(chats, group.filter.clone(), group.selected.clone())
+    let can_create = can_create_group(group.clone(), connected)
+    let pending = group.pending
+    let selected_count = group.selected.len()
+    let has_candidates = !candidates.is_empty()
+
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(backdrop_color())
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        radius: DIALOG_RADIUS * s
+        clip_children: true
+    })
+    let title_st = v.style(wf.app.theme.semi_style(DIALOG_TITLE_SIZE * s, pal.fg))
+    let label_st = v.style(ui.Style {
+        color: .Some(pal.fg)
+        font: ui.Font.sized(GROUP_LABEL_SIZE * s, ui.FACE_MEDIUM)
+    })
+    let count_st = v.style(wf.app.theme.text_style(GROUP_COUNT_SIZE * s, pal.fg_muted))
+    let empty_st = v.style(wf.app.theme.text_style(GROUP_EMPTY_SIZE * s, pal.fg_muted))
+    let row_st = v.style(ui.Style {
+        hover_bg: .Some(pal.bg_hover)
+        radius: GROUP_ROW_RADIUS * s
+    })
+    let row_title_st = v.style(wf.app.theme.text_style(GROUP_ROW_TITLE_SIZE * s, pal.fg))
+    let check_size = GROUP_CHECK_SIZE * s
+    let check_on_st = v.style(ui.Style {
+        bg: .Some(pal.accent)
+        border: .Some(pal.accent)
+        border_w: 1.0
+        radius: check_size * 0.5
+    })
+    let check_off_st = v.style(ui.Style {
+        bg: .Some(pal.bg_app)
+        border: .Some(pal.fg_muted)
+        border_w: 1.0
+        radius: check_size * 0.5
+    })
+
+    v.stack("create-group-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: scrim_st
+    }) { mut v =>
+        v.rect("create-group-hit", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(OverlaysMsg.CloseCreateGroup)
+        v.decorative()
+        v.col("create-group-center", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            v.col("create-group-dialog", ui.Box {
+                w: .Fixed { pt: create_group_width(s, viewport_w) }
+                h: .Hug
+                max_h: create_group_max_height(s)
+                gap: CREATE_GROUP_GAP * s
+                pad: ui.Insets.all(CREATE_GROUP_PADDING * s)
+                style: card_st
+            }) { mut v =>
+                v.text("title", catalog.t(TEXT_NEW_GROUP), title_st)
+                if pending {
+                    draw_disabled_input(
+                        mut v,
+                        "create-group-name",
+                        catalog.t(TEXT_GROUP_NAME),
+                        group.name.clone(),
+                        GROUP_NAME_HEIGHT * s,
+                        pal.clone(),
+                        s,
+                    )
+                } else {
+                    let name_spec = field_spec(mut v, GROUP_NAME_HEIGHT * s, pal.clone(), s)
+                    v.field(
+                        "create-group-name",
+                        catalog.t(TEXT_GROUP_NAME),
+                        group.name.clone(),
+                        name_spec,
+                    ) { move value =>
+                        OverlaysMsg.ChangeGroupName { text: move value }
+                    }
+                }
+                v.row("create-group-participants", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    justify: .SpaceBetween
+                }) { mut v =>
+                    v.text("label", catalog.t(TEXT_PARTICIPANTS), label_st)
+                    v.text("count", "${selected_count}", count_st)
+                }
+                if pending {
+                    draw_disabled_input(
+                        mut v,
+                        "create-group-filter",
+                        catalog.t(TEXT_SEARCH_PARTICIPANTS),
+                        group.filter.clone(),
+                        GROUP_FILTER_HEIGHT * s,
+                        pal.clone(),
+                        s,
+                    )
+                } else {
+                    let filter_spec = field_spec(mut v, GROUP_FILTER_HEIGHT * s, pal.clone(), s)
+                    v.field(
+                        "create-group-filter",
+                        catalog.t(TEXT_SEARCH_PARTICIPANTS),
+                        group.filter.clone(),
+                        filter_spec,
+                    ) { move value =>
+                        OverlaysMsg.ChangeGroupFilter { text: move value }
+                    }
+                }
+                v.scroll("create-group-contacts", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    max_h: GROUP_LIST_MAX_HEIGHT * s
+                    gap: GROUP_LIST_GAP * s
+                    pad: ui.Insets {
+                        left: 0.0
+                        top: 0.0
+                        right: 0.0
+                        bottom: GROUP_LIST_PADDING_BOTTOM * s
+                    }
+                }) { mut v =>
+                    if !has_candidates {
+                        v.col("create-group-empty", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            pad: ui.Insets.xy(0.0, GROUP_EMPTY_PADDING_Y * s)
+                        }) { mut v =>
+                            v.text("empty", catalog.t(TEXT_NO_DIRECT_CHAT), empty_st)
+                        }
+                    } else {
+                        for i in 0..candidates.len() {
+                            let candidate = candidates[i].clone()
+                            let jid = candidate.jid.clone()
+                            let title = candidate.title.clone()
+                            let selected = candidate.selected
+                            v.row("group-contact-${jid}", ui.Box {
+                                w: .Fill
+                                h: .Fixed { pt: GROUP_ROW_HEIGHT * s }
+                                align: .Center
+                                gap: GROUP_ROW_GAP * s
+                                pad: ui.Insets.xy(GROUP_ROW_PADDING_X * s, 0.0)
+                                style: row_st
+                            }) { mut v =>
+                                v.on_click(OverlaysMsg.ToggleGroupParticipant { jid: jid.clone() })
+                                wf.app.helpers.avatar_element(
+                                    mut v,
+                                    "avatar",
+                                    title.clone(),
+                                    ui.ImageId.none(),
+                                    GROUP_AVATAR_SIZE * s,
+                                    pal.clone(),
+                                )
+                                v.col("name", ui.Box {
+                                    w: .Fill
+                                    h: .Hug
+                                }) { mut v =>
+                                    v.text(
+                                        "title",
+                                        wf.app.uix.ellipsize_chars(title.clone(), GROUP_TITLE_MAX_CHARS),
+                                        row_title_st,
+                                    )
+                                }
+                                if selected {
+                                    v.row("check", ui.Box {
+                                        w: .Fixed { pt: check_size }
+                                        h: .Fixed { pt: check_size }
+                                        align: .Center
+                                        justify: .Center
+                                        style: check_on_st
+                                    }) { mut v =>
+                                        wf.app.uix.icon_view(
+                                            mut v,
+                                            "check-icon",
+                                            GROUP_CHECK_ICON_SIZE * s,
+                                            wf.app.icons.Icon.Check,
+                                            white_color(),
+                                            1.8,
+                                        )
+                                    }
+                                } else {
+                                    v.rect("check", ui.Box {
+                                        w: .Fixed { pt: check_size }
+                                        h: .Fixed { pt: check_size }
+                                        style: check_off_st
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                v.row("create-group-actions", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    justify: .End
+                    gap: DIALOG_ACTIONS_GAP * s
+                }) { mut v =>
+                    draw_button(
+                        mut v,
+                        "create-group-cancel",
+                        catalog.t(TEXT_CANCEL),
+                        OverlayButtonKind.Default,
+                        pending,
+                        pal.clone(),
+                        s,
+                        OverlaysMsg.CloseCreateGroup,
+                    )
+                    let submit_label = if pending {
+                        catalog.t(TEXT_CREATING_GROUP)
+                    } else {
+                        catalog.t(TEXT_CREATE_GROUP)
+                    }
+                    draw_button(
+                        mut v,
+                        "create-group-submit",
+                        submit_label,
+                        OverlayButtonKind.Primary,
+                        !can_create,
+                        pal.clone(),
+                        s,
+                        OverlaysMsg.SubmitCreateGroup,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Draws every active overlay dialog in the oracle layer order: logout,
+/// delete message, chat action, create group, PIN dialog and finally the app
+/// lock. Screens (pairing, starting, syncing, recovery) are drawn separately.
+pub fn draw_overlays(
+    state: OverlaysState,
+    messages: [wf.protocol.Message],
+    chats: [wf.protocol.Chat],
+    connected: bool,
+    scale: f32,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+    mut v: ui.View<OverlaysMsg>,
+) {
+    if state.confirm_logout_open {
+        draw_logout_confirm(scale, pal.clone(), catalog.clone(), mut v)
+    }
+    if state.confirm_delete_message.is_some() {
+        draw_confirm_delete_message(
+            state.clone(),
+            messages,
+            scale,
+            pal.clone(),
+            catalog.clone(),
+            mut v,
+        )
+    }
+    if state.confirm_chat_action.is_some() {
+        draw_confirm_chat_action(
+            state.clone(),
+            scale,
+            pal.clone(),
+            catalog.clone(),
+            mut v,
+        )
+    }
+    if state.create_group.is_some() {
+        draw_create_group(
+            state.clone(),
+            chats,
+            connected,
+            scale,
+            pal.clone(),
+            catalog.clone(),
+            mut v,
+        )
+    }
+    if state.pin_dialog.is_some() {
+        draw_pin_dialog(state.clone(), scale, pal.clone(), catalog.clone(), mut v)
+    }
+    if state.locked {
+        draw_app_lock(state.clone(), scale, pal.clone(), catalog.clone(), mut v)
+    }
+}

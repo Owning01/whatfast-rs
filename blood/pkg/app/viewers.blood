@@ -1,0 +1,1781 @@
+namespace wf.app.viewers
+
+// Los visores de foto y avatar, y sus capas flotantes (port 1:1 de
+// `crates/whatfast-ui/src/render/viewers.rs` y del estado de visores de
+// `crates/whatfast-ui/src/app`).
+//
+// El visor del video a pantalla completa y el visor de estados viven en
+// `wf.app.video` (`render_video_viewer`, `render_status_video`,
+// `viewer_limits`). Este modulo coordina el estado de las capas del visor
+// (avatar, foto, reacciones, info, menu, visualizacion unica, confirmar
+// borrado de estado y video a pantalla completa) y conserva la prioridad de
+// escape del oracle.
+//
+// Adaptaciones documentadas de `ui` 0.0.23:
+// - No hay posicion absoluta ni eventos de mouse con coordenadas en
+//   `on_click`: el menu de la foto se abre con `ViewerMsg.OpenMenu { x, y }`
+//   (el boton de tres puntos usa `more_button_menu_anchor`), se dibuja con
+//   `render_image_menu` en una pila de pantalla completa y el clic secundario
+//   (aux click) sobre la foto queda expuesto como mensaje para el host.
+// - No hay carga/error asincronico de `img`: el visor recibe
+//   `Map<str, ui.ImageId>` ya resuelto. Si la foto no tiene id, se dibuja la
+//   etiqueta de "Opening…" con `viewer_opening_label`; la etiqueta de error
+//   ("This photo couldn't be decoded…") se conserva en
+//   `viewer_fallback_label`.
+// - No hay `object_fit`: la foto se encaja con el mismo calculo del oracle
+//   (`viewer_picture_layout` + `viewer_fit_size`); los stickers conservan su
+//   tamano calculado.
+// - No hay `hover_border` por grupo ni tooltip: los botones usan `hover_bg`.
+// - Iconos que faltan en `wf.app.icons.Icon`: zoom-out se dibuja con el
+//   signo menos ("−"); la estrella llena usa `.Star` con color de acento;
+//   ellipsis vertical usa `.Dots`; sonrisa usa `.Emoji`; "Open with" usa
+//   `.Document` en lugar de ExternalLink; los ticks de estado reutilizan
+//   `wf.app.message_view.status_icon` y `wf.app.message_view.status_color`.
+// - No hay rotacion/pan en el oracle de `viewers.rs` (solo en el editor de
+//   medios), asi que no se inventan.
+
+// ---------------------------------------------------------------------------
+// Constantes del oracle
+// ---------------------------------------------------------------------------
+
+/// Factor del lado de la foto de perfil ampliada: min(ancho, alto) * 0.72.
+pub const AVATAR_VIEWER_SIZE_FACTOR: f32 = 0.72
+/// Fondo del visor de avatar: rgba(0x000000f2).
+pub const AVATAR_VIEWER_BACKDROP_RGBA: u32 = 0x000000f2u32
+/// Negro neutro del visor de fotos.
+pub const VIEWER_BACKGROUND_RGB: u32 = 0x0c0c0cu32
+/// Las barras apenas mas claras del visor.
+pub const VIEWER_BAR_RGB: u32 = 0x1c1c1cu32
+/// El gris claro de la fecha y de la posicion en el visor.
+pub const VIEWER_MUTED_RGB: u32 = 0xa8a8a8u32
+/// El verde de WhatsApp con el que el carrusel marca la foto activa.
+pub const VIEWER_ACCENT_RGB: u32 = 0x00a884u32
+pub const VIEWER_HEADER_HEIGHT: f32 = 64.0
+pub const VIEWER_FOOTER_HEIGHT: f32 = 112.0
+pub const VIEWER_REACTIONS_HEIGHT: f32 = 48.0
+pub const VIEWER_CAPTION_HEIGHT: f32 = 56.0
+/// Lo que descuenta el ancho disponible: los dos lados de 72 mas aire.
+pub const VIEWER_SIDE_GUTTER: f32 = 160.0
+pub const VIEWER_MIN_AVAILABLE: f32 = 120.0
+/// El aire vertical que descuenta la altura disponible.
+pub const VIEWER_VERTICAL_MARGIN: f32 = 48.0
+pub const VIEWER_HEADER_PAD_X: f32 = 16.0
+pub const VIEWER_AVATAR_SIZE: f32 = 40.0
+pub const VIEWER_ICON_BUTTON_SIZE: f32 = 34.0
+pub const VIEWER_ICON_SIZE: f32 = 19.0
+pub const VIEWER_ARROW_SLOT: f32 = 72.0
+pub const VIEWER_ARROW_SIZE: f32 = 40.0
+pub const VIEWER_ARROW_ICON: f32 = 22.0
+pub const VIEWER_REACTION_BUTTON: f32 = 34.0
+pub const VIEWER_CAPTION_MAX_WIDTH: f32 = 640.0
+pub const VIEWER_THUMB_SIZE: f32 = 56.0
+pub const VIEWER_THUMB_BORDER: f32 = 2.0
+/// Con hasta 10 fotos la tira de miniaturas se centra; con mas se desplaza.
+pub const VIEWER_THUMB_CENTER_LIMIT: u64 = 10u64
+pub const VIEWER_ZOOM_OUT_FACTOR: f32 = 0.8
+pub const VIEWER_ZOOM_IN_FACTOR: f32 = 1.25
+pub const VIEWER_ZOOM_MIN: f32 = 0.5
+pub const VIEWER_ZOOM_MAX: f32 = 4.0
+pub const VIEWER_DEFAULT_ZOOM: f32 = 1.0
+pub const VIEWER_QUICK_REACTION_COUNT: u64 = 6u64
+pub const VIEWER_BODY_GAP: f32 = 12.0
+
+/// La tarjeta de info del mensaje.
+pub const VIEWER_INFO_CARD_WIDTH: f32 = 340.0
+pub const VIEWER_INFO_CARD_PAD: f32 = 20.0
+pub const VIEWER_INFO_CARD_GAP: f32 = 12.0
+pub const VIEWER_INFO_CARD_RGB: u32 = 0x1f2c33u32
+pub const VIEWER_INFO_BACKDROP_ALPHA_BYTE: u32 = 0xb8u32
+pub const VIEWER_INFO_CLOSE_RGB: u32 = 0xd1d7dbu32
+pub const VIEWER_INFO_CLOSE_ICON: f32 = 18.0
+
+/// El menu de tres puntos del visor (248 x (filas*36 + 16)).
+pub const IMAGE_MENU_WIDTH: f32 = 248.0
+pub const IMAGE_MENU_ROW_HEIGHT: f32 = 36.0
+pub const IMAGE_MENU_PAD_Y: f32 = 8.0
+pub const IMAGE_MENU_ROW_PAD_X: f32 = 14.0
+pub const IMAGE_MENU_ROW_GAP: f32 = 12.0
+pub const IMAGE_MENU_ICON_SIZE: f32 = 18.0
+pub const IMAGE_MENU_FONT_SIZE: f32 = 12.5
+pub const IMAGE_MENU_MARGIN: f32 = 8.0
+pub const IMAGE_MENU_ROWS_BASE: u64 = 7u64
+pub const IMAGE_MENU_ROWS_ALBUM: u64 = 8u64
+pub const IMAGE_MENU_ALBUM_MIN: u64 = 3u64
+pub const IMAGE_MENU_BG_RGB: u32 = 0x1c1c1cu32
+pub const IMAGE_MENU_BORDER_RGB: u32 = 0x2f2f2fu32
+pub const IMAGE_MENU_ICON_RGB: u32 = 0xe9edefu32
+pub const IMAGE_MENU_TEXT_RGB: u32 = 0xffffffu32
+pub const IMAGE_MENU_HOVER_RGBA: u32 = 0xffffff1fu32
+pub const VIEWER_THUMB_IDLE_RGBA: u32 = 0xffffff14u32
+pub const VIEWER_THUMB_HOVER_RGB: u32 = 0x8696a0u32
+pub const VIEWER_ICON_RGB: u32 = 0xe9edefu32
+pub const VIEWER_CAPTION_RGB: u32 = 0xe9edefu32
+
+/// La tarjeta de visualizacion unica.
+pub const VIEW_ONCE_CARD_WIDTH: f32 = 400.0
+pub const VIEW_ONCE_PAD: f32 = 22.0
+pub const VIEW_ONCE_GAP: f32 = 12.0
+pub const VIEW_ONCE_BACKDROP_ALPHA_BYTE: u32 = 0xa6u32
+pub const VIEW_ONCE_BADGE_SIZE: f32 = 34.0
+pub const VIEW_ONCE_TITLE: str = "View once messages"
+pub const VIEW_ONCE_BODY: str = "For added privacy, view once photos and videos can only be opened on your phone. As a linked device, Whatfast receives only this notice."
+pub const VIEW_ONCE_BUTTON: str = "Got it"
+
+/// El dialogo de confirmar el borrado de un estado.
+pub const CONFIRM_DELETE_STATUS_WIDTH: f32 = 380.0
+pub const CONFIRM_DELETE_STATUS_MAX_RATIO: f32 = 0.92
+pub const CONFIRM_DELETE_STATUS_PAD: f32 = 16.0
+pub const CONFIRM_DELETE_STATUS_GAP: f32 = 12.0
+pub const CONFIRM_DELETE_STATUS_BACKDROP_RGBA: u32 = 0x00000088u32
+pub const CONFIRM_DELETE_STATUS_TITLE: str = "Delete status?"
+pub const CONFIRM_DELETE_STATUS_BODY: str = "This status update will be deleted for you and your contacts."
+
+/// Radio estandar de las tarjetas del visor (rounded_lg de GPUI).
+pub const VIEWER_CARD_RADIUS: f32 = 12.0
+
+// ---------------------------------------------------------------------------
+// Colores (helpers puros)
+// ---------------------------------------------------------------------------
+
+pub fn rgb_hex(rgb: u32) -> ui.Color {
+    let r = ((rgb >> 16u32) & 255u32).to_u8()
+    let g = ((rgb >> 8u32) & 255u32).to_u8()
+    let b = (rgb & 255u32).to_u8()
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+pub fn rgba_byte(rgb: u32, alpha_byte: u32) -> ui.Color {
+    let r = ((rgb >> 16u32) & 255u32).to_u8()
+    let g = ((rgb >> 8u32) & 255u32).to_u8()
+    let b = (rgb & 255u32).to_u8()
+    ui.Color.srgb(r, g, b, alpha_byte.to_f32() / 255.0)
+}
+
+pub fn viewer_background_color() -> ui.Color { rgb_hex(VIEWER_BACKGROUND_RGB) }
+pub fn viewer_bar_color() -> ui.Color { rgb_hex(VIEWER_BAR_RGB) }
+pub fn viewer_muted_color() -> ui.Color { rgb_hex(VIEWER_MUTED_RGB) }
+pub fn viewer_accent_color() -> ui.Color { rgb_hex(VIEWER_ACCENT_RGB) }
+pub fn viewer_icon_color() -> ui.Color { rgb_hex(VIEWER_ICON_RGB) }
+pub fn viewer_caption_color() -> ui.Color { rgb_hex(VIEWER_CAPTION_RGB) }
+pub fn avatar_backdrop_color() -> ui.Color { rgba_byte(0x000000u32, 0xf2u32) }
+pub fn viewer_info_backdrop_color() -> ui.Color { rgba_byte(0x000000u32, VIEWER_INFO_BACKDROP_ALPHA_BYTE) }
+pub fn image_menu_bg_color() -> ui.Color { rgb_hex(IMAGE_MENU_BG_RGB) }
+pub fn image_menu_border_color() -> ui.Color { rgb_hex(IMAGE_MENU_BORDER_RGB) }
+pub fn image_menu_hover_color() -> ui.Color { rgba_byte(0xffffffu32, 0x1fu32) }
+pub fn thumb_idle_color() -> ui.Color { rgba_byte(0xffffffu32, 0x14u32) }
+pub fn thumb_hover_color() -> ui.Color { rgb_hex(VIEWER_THUMB_HOVER_RGB) }
+pub fn arrow_bg_color() -> ui.Color { rgba_byte(0xffffffu32, 0x14u32) }
+pub fn arrow_hover_color() -> ui.Color { rgba_byte(0xffffffu32, 0x2bu32) }
+pub fn view_once_backdrop_color() -> ui.Color { rgba_byte(0x000000u32, VIEW_ONCE_BACKDROP_ALPHA_BYTE) }
+pub fn confirm_delete_status_backdrop_color() -> ui.Color {
+    ui.Color.srgb(0u8, 0u8, 0u8, 0x88u32.to_f32() / 255.0)
+}
+
+// ---------------------------------------------------------------------------
+// Textos y etiquetas (i18n + oracle)
+// ---------------------------------------------------------------------------
+
+/// Las reacciones rapidas del visor, en el orden de WhatsApp.
+pub fn quick_reactions() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("👍")
+    out.push("❤️")
+    out.push("😂")
+    out.push("😮")
+    out.push("😢")
+    out.push("🙏")
+    out
+}
+
+/// El nombre visible del remitente: vacio o solo espacios es "Unknown contact".
+pub fn viewer_sender_name(name: str, catalog: wf.i18n.Catalog) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        catalog.t("Unknown contact")
+    } else {
+        trimmed.clone()
+    }
+}
+
+/// La fecha del encabezado: "{day} at {time}" con dia dd/mm/yyyy y hora 24h.
+pub fn viewer_date_label(
+    timestamp_ms: i64,
+    utc_offset_minutes: i32,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    let day = wf.app.helpers.format_epoch_date_numeric_at_offset(
+        timestamp_ms,
+        utc_offset_minutes,
+    )
+    let time = wf.core.message_format.bubble_time_label(timestamp_ms, utc_offset_minutes)
+    catalog.t_args("{day} at {time}", [("day", day), ("time", time)])
+}
+
+pub fn viewer_opening_label(sticker: bool, catalog: wf.i18n.Catalog) -> str {
+    if sticker {
+        catalog.t("Opening the sticker…")
+    } else {
+        catalog.t("Opening the photo…")
+    }
+}
+
+pub fn viewer_fallback_label(sticker: bool, catalog: wf.i18n.Catalog) -> str {
+    if sticker {
+        catalog.t("This sticker couldn't be decoded. Try Reload.")
+    } else {
+        catalog.t("This photo couldn't be decoded. Try Reload.")
+    }
+}
+
+/// El estado del mensaje escrito como WhatsApp.
+pub fn viewer_status_label(
+    status: wf.protocol.MessageStatus,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    match status {
+        .Pending => catalog.t("Pending"),
+        .Sent => catalog.t("Sent"),
+        .Delivered => catalog.t("Delivered"),
+        .Read => catalog.t("Read"),
+        .Failed => catalog.t("Failed"),
+        _ => catalog.t("Unknown"),
+    }
+}
+
+/// La etiqueta del boton de guardar todo un album, con `{n}` = cantidad.
+pub fn download_album_label(count: u64, catalog: wf.i18n.Catalog) -> str {
+    let n = "${count}"
+    catalog.t_args("Download all ({n})", [("n", n)])
+}
+
+// ---------------------------------------------------------------------------
+// Calculos puros de layout
+// ---------------------------------------------------------------------------
+
+/// El lado de la foto de perfil ampliada.
+pub fn avatar_viewer_side(viewport_w: f32, viewport_h: f32) -> f32 {
+    let smallest = std.f32.min(viewport_w, viewport_h)
+    smallest * AVATAR_VIEWER_SIZE_FACTOR
+}
+
+/// El zoom del visor siempre dentro de 0.5..4.0.
+pub fn clamp_viewer_zoom(zoom: f32) -> f32 {
+    std.f32.clamp(zoom, VIEWER_ZOOM_MIN, VIEWER_ZOOM_MAX)
+}
+
+/// Las barras y la caja disponible para la foto (mismo calculo del oracle).
+pub struct ViewerLayout {
+    pub header_h: f32 = 0.0
+    pub footer_h: f32 = 0.0
+    pub reactions_h: f32 = 0.0
+    pub caption_h: f32 = 0.0
+    pub available_w: f32 = 0.0
+    pub available_h: f32 = 0.0
+    pub show_footer: bool = false
+    pub show_reactions: bool = false
+    pub show_caption: bool = false
+}
+
+pub fn viewer_picture_layout(
+    viewport_w: f32,
+    viewport_h: f32,
+    scale: f32,
+    reactions_open: bool,
+    caption: str,
+    total: u64,
+) -> ViewerLayout {
+    let header_h = VIEWER_HEADER_HEIGHT * scale
+    let show_footer = total > 1u64
+    let footer_h = if show_footer { VIEWER_FOOTER_HEIGHT * scale } else { 0.0 }
+    let show_reactions = reactions_open
+    let reactions_h = if show_reactions { VIEWER_REACTIONS_HEIGHT * scale } else { 0.0 }
+    let show_caption = !caption.trim().is_empty()
+    let caption_h = if show_caption { VIEWER_CAPTION_HEIGHT * scale } else { 0.0 }
+    let available_w = std.f32.max(viewport_w - VIEWER_SIDE_GUTTER * scale, VIEWER_MIN_AVAILABLE)
+    let raw_h = viewport_h
+        - header_h
+        - footer_h
+        - reactions_h
+        - caption_h
+        - VIEWER_VERTICAL_MARGIN * scale
+    let available_h = std.f32.max(raw_h, VIEWER_MIN_AVAILABLE)
+    ViewerLayout {
+        header_h: header_h
+        footer_h: footer_h
+        reactions_h: reactions_h
+        caption_h: caption_h
+        available_w: available_w
+        available_h: available_h
+        show_footer: show_footer
+        show_reactions: show_reactions
+        show_caption: show_caption
+    }
+}
+
+/// El encaje de la foto en la caja disponible. Con dimensiones conocidas usa
+/// la misma regla que `helpers.viewer_picture_size_of`; sin dimensiones
+/// (el header del archivo lo lee el host con `viewer_fit_size`) cae al
+/// cuadrado que llena la caja, como el ultimo recurso del oracle.
+pub fn viewer_picture_fit(
+    layout: ViewerLayout,
+    width: u32,
+    height: u32,
+) -> (f32, f32) {
+    if width > 0u32 && height > 0u32 {
+        wf.app.helpers.viewer_picture_size_of(width, height, layout.available_w, layout.available_h)
+    } else {
+        let side = std.f32.min(layout.available_w, layout.available_h)
+        (side, side)
+    }
+}
+
+/// El encaje leyendo el header del archivo cuando el mensaje no trae medidas.
+pub fn viewer_fit_size(
+    width: u32,
+    height: u32,
+    path: str,
+    available_w: f32,
+    available_h: f32,
+) -> (f32, f32) needs { std.sys.Fs } {
+    wf.app.helpers.viewer_picture_size(width, height, path, available_w, available_h)
+}
+
+/// El tamano dibujado de la foto: el encaje por el zoom.
+pub fn zoomed_picture_size(fit_w: f32, fit_h: f32, zoom: f32) -> (f32, f32) {
+    (fit_w * zoom, fit_h * zoom)
+}
+
+/// Cuantas filas tiene el menu de la foto: 8 con album de 3 o mas fotos.
+pub fn image_menu_rows(album_count: u64) -> u64 {
+    if album_count >= IMAGE_MENU_ALBUM_MIN {
+        IMAGE_MENU_ROWS_ALBUM
+    } else {
+        IMAGE_MENU_ROWS_BASE
+    }
+}
+
+/// El alto del menu: (filas * 36 + 16) * escala.
+pub fn image_menu_height(rows: u64, scale: f32) -> f32 {
+    (rows.to_f32() * IMAGE_MENU_ROW_HEIGHT + IMAGE_MENU_PAD_Y * 2.0) * scale
+}
+
+/// La esquina del menu: donde se pidio, corrida para que entre en la ventana.
+pub fn image_menu_origin(
+    x: f32,
+    y: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    rows: u64,
+    scale: f32,
+) -> (f32, f32) {
+    let width = IMAGE_MENU_WIDTH * scale
+    let height = image_menu_height(rows, scale)
+    let left = std.f32.max(
+        std.f32.min(x, viewport_w - width - IMAGE_MENU_MARGIN),
+        IMAGE_MENU_MARGIN,
+    )
+    let top = std.f32.max(
+        std.f32.min(y, viewport_h - height - IMAGE_MENU_MARGIN),
+        IMAGE_MENU_MARGIN,
+    )
+    (left, top)
+}
+
+/// Donde abre el menu el boton de tres puntos cuando `ui` no entrega la
+/// posicion del puntero: debajo del extremo derecho del encabezado.
+pub fn more_button_menu_anchor(viewport_w: f32, scale: f32) -> (f32, f32) {
+    let x = std.f32.max(viewport_w - 16.0 * scale, 0.0)
+    let y = (VIEWER_HEADER_HEIGHT + 8.0) * scale
+    (x, y)
+}
+
+/// El ancho de la tarjeta de confirmar borrado de estado, con tope del 92%
+/// del ancho de la ventana.
+pub fn confirm_delete_status_width(viewport_w: f32, scale: f32) -> f32 {
+    std.f32.min(CONFIRM_DELETE_STATUS_WIDTH * scale, viewport_w * CONFIRM_DELETE_STATUS_MAX_RATIO)
+}
+
+// ---------------------------------------------------------------------------
+// Estado de los visores
+// ---------------------------------------------------------------------------
+
+/// La foto de un mensaje, con lo que el visor necesita para el encabezado y
+/// el carrusel (port de `ViewerItem` de app/mod.rs).
+pub struct ViewerItem {
+    pub message_id: str = ""
+    pub path: str = ""
+    pub caption: str = ""
+    pub sticker: bool = false
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub from_me: bool = false
+    pub sender_name: str = ""
+    pub sender_avatar: str = ""
+    pub timestamp_ms: i64 = 0i64
+}
+
+/// La imagen que el usuario esta mirando, a tamano completo (port de
+/// `ImageViewer` de app/mod.rs).
+pub struct ImageViewer {
+    pub chat_id: str = ""
+    pub message_id: str = ""
+    pub path: str = ""
+    pub caption: str = ""
+    pub sticker: bool = false
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    /// Todas las fotos de la conversacion, en el orden de los mensajes.
+    pub gallery: Vec<ViewerItem> = []
+    /// La posicion de la foto en pantalla dentro de `gallery`.
+    pub index: u64 = 0u64
+    /// El zoom sobre el encaje natural.
+    pub zoom: f32 = VIEWER_DEFAULT_ZOOM
+    /// Los ids de las fotos del album de la foto abierta; con 3 o mas el
+    /// menu ofrece guardarlas todas de una vez.
+    pub album_ids: Vec<str> = []
+}
+
+pub fn ImageViewer.current(viewer: ImageViewer) -> Option<ViewerItem> {
+    viewer.gallery.get_cloned(viewer.index)
+}
+
+/// Muestra otra foto de la galeria, copia sus datos planos y vuelve el zoom a 1.
+pub fn ImageViewer.show(mut viewer: ImageViewer, index: u64) {
+    let item: ViewerItem = match viewer.gallery.get_cloned(index) {
+        .Some(value) => value,
+        .None => return,
+    }
+    viewer.index = index
+    viewer.message_id = item.message_id.clone()
+    viewer.path = item.path.clone()
+    viewer.caption = item.caption.clone()
+    viewer.sticker = item.sticker
+    viewer.width = item.width
+    viewer.height = item.height
+    viewer.zoom = VIEWER_DEFAULT_ZOOM
+}
+
+pub fn ImageViewer.has_previous(viewer: ImageViewer) -> bool {
+    viewer.index > 0u64
+}
+
+pub fn ImageViewer.has_next(viewer: ImageViewer) -> bool {
+    viewer.index + 1u64 < viewer.gallery.len()
+}
+
+/// Avanza o retrocede una foto; en los extremos `show` no hace nada.
+pub fn ImageViewer.step(mut viewer: ImageViewer, forward: bool) {
+    if forward {
+        if viewer.has_next() {
+            viewer.show(viewer.index + 1u64)
+        }
+    } else if viewer.has_previous() {
+        viewer.show(viewer.index - 1u64)
+    }
+}
+
+/// Aplica un factor de zoom con el tope 0.5..4.0 del oracle.
+pub fn ImageViewer.zoom_by(mut viewer: ImageViewer, factor: f32) {
+    viewer.zoom = clamp_viewer_zoom(viewer.zoom * factor)
+}
+
+/// La foto de perfil que el usuario amplio: el archivo y el nombre.
+pub struct AvatarViewer {
+    pub path: str = ""
+    pub name: str = ""
+}
+
+/// La posicion donde se pidio el menu de la foto.
+pub struct ImageContextMenu {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+/// Todas las capas del visor que coordina este modulo (el resto del estado
+/// de la aplicacion vive en el host).
+pub struct ViewerState {
+    pub avatar_viewer: Option<AvatarViewer> = .None
+    pub image_viewer: Option<ImageViewer> = .None
+    pub viewer_reactions_open: bool = false
+    pub viewer_info_open: bool = false
+    pub image_context_menu: Option<ImageContextMenu> = .None
+    pub view_once_info_open: bool = false
+    pub confirm_delete_status: Option<str> = .None
+    pub video_fullscreen: bool = false
+}
+
+pub fn ViewerState.new() -> ViewerState {
+    ViewerState {}
+}
+
+/// Abre el visor de avatar: un path vacio se ignora, como el oracle.
+pub fn ViewerState.open_avatar(mut state: ViewerState, path: str, name: str) {
+    if path.is_empty() {
+        return
+    }
+    state.avatar_viewer = .Some(AvatarViewer { path: path.clone(), name: name.clone() })
+}
+
+/// Abre el visor de una foto con la galeria ya armada y limpia las capas
+/// flotantes (open_image_viewer del oracle).
+pub fn ViewerState.open_image(mut state: ViewerState, viewer: ImageViewer) {
+    state.image_viewer = Option.Some(viewer.clone())
+    state.image_context_menu = Option.None
+    state.viewer_reactions_open = false
+    state.viewer_info_open = false
+}
+
+/// Cierra el visor de la foto y todas sus capas flotantes.
+pub fn ViewerState.close_image(mut state: ViewerState) {
+    state.image_viewer = Option.None
+    state.image_context_menu = Option.None
+    state.viewer_info_open = false
+    state.viewer_reactions_open = false
+}
+
+// ---------------------------------------------------------------------------
+// Mensajes, acciones y update
+// ---------------------------------------------------------------------------
+
+/// Las acciones del visor de foto y de sus capas.
+pub enum ViewerMsg {
+    /// No hace nada: corta la propagacion de un clic sobre una tarjeta.
+    Noop
+    OpenAvatar { path: str, name: str }
+    CloseAvatar
+    OpenImage { viewer: ImageViewer }
+    CloseImage
+    Step { forward: bool }
+    Show { index: u64 }
+    ZoomIn
+    ZoomOut
+    ToggleReactions
+    React { emoji: str }
+    ToggleStar { starred: bool }
+    TogglePin { pinned: bool }
+    Reply
+    DeleteImage
+    Forward
+    Download
+    OpenMenu { x: f32, y: f32 }
+    CloseMenu
+    MenuCopy
+    MenuShare
+    MenuOpenWith
+    MenuShowInfo
+    CloseInfo
+    MenuGoToMessage
+    MenuSaveAs
+    MenuDownloadAlbum
+    MenuSearchWeb
+    OpenViewOnceInfo
+    CloseViewOnceInfo
+    RequestDeleteStatus { message_id: str }
+    ConfirmDeleteStatus
+    CancelDeleteStatus
+    Escape
+}
+
+/// Lo que el visor le pide al dueno del estado de la aplicacion.
+pub enum ViewerAction {
+    None
+    ImageOpened
+    ImageClosed
+    ImageStepped { forward: bool }
+    ImageShown { index: u64 }
+    Zoomed { zoom: f32 }
+    React { chat_id: str, message_id: str, emoji: str }
+    Star { chat_id: str, message_id: str, starred: bool }
+    Pin { message_id: str, pinned: bool }
+    Reply { message_id: str }
+    Delete { message_id: str }
+    Forward { chat_id: str, message_id: str }
+    Download { chat_id: str, message_id: str }
+    Copy { path: str }
+    OpenWith { path: str }
+    SaveViewedAs { path: str, caption: str }
+    DownloadAlbum { chat_id: str, ids: Vec<str> }
+    GoToMessage { message_id: str }
+    SearchWeb { caption: str }
+    DeleteStatus { message_id: str }
+    CloseVideoFullscreen
+    EscapeHandled
+    EscapeUnhandled
+}
+
+/// Aplica un mensaje del visor al estado y devuelve lo que el host debe hacer.
+pub fn update(mut state: ViewerState, move msg: ViewerMsg) -> ViewerAction {
+    match move msg {
+        .Noop => ViewerAction.None,
+        .OpenAvatar { path, name } => {
+            if path.is_empty() {
+                return ViewerAction.None
+            }
+            state.avatar_viewer = .Some(AvatarViewer { path: path, name: name })
+            ViewerAction.None
+        },
+        .CloseAvatar => {
+            state.avatar_viewer = Option.None
+            ViewerAction.None
+        },
+        .OpenImage { viewer } => {
+            state.open_image(viewer)
+            ViewerAction.ImageOpened
+        },
+        .CloseImage => {
+            state.close_image()
+            ViewerAction.ImageClosed
+        },
+        .Step { forward } => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            let before = viewer.index
+            viewer.step(forward)
+            let after = viewer.index
+            state.image_viewer = Option.Some(viewer)
+            if after == before {
+                return ViewerAction.None
+            }
+            ViewerAction.ImageStepped { forward: forward }
+        },
+        .Show { index } => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            if index >= viewer.gallery.len() {
+                return ViewerAction.None
+            }
+            viewer.show(index)
+            state.image_viewer = Option.Some(viewer)
+            ViewerAction.ImageShown { index: index }
+        },
+        .ZoomIn => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            viewer.zoom_by(VIEWER_ZOOM_IN_FACTOR)
+            let zoom = viewer.zoom
+            state.image_viewer = Option.Some(viewer)
+            ViewerAction.Zoomed { zoom: zoom }
+        },
+        .ZoomOut => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            viewer.zoom_by(VIEWER_ZOOM_OUT_FACTOR)
+            let zoom = viewer.zoom
+            state.image_viewer = Option.Some(viewer)
+            ViewerAction.Zoomed { zoom: zoom }
+        },
+        .ToggleReactions => {
+            state.viewer_reactions_open = !state.viewer_reactions_open
+            ViewerAction.None
+        },
+        .React { emoji } => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            state.viewer_reactions_open = false
+            ViewerAction.React {
+                chat_id: viewer.chat_id.clone()
+                message_id: viewer.message_id.clone()
+                emoji: emoji
+            }
+        },
+        .ToggleStar { starred } => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            ViewerAction.Star {
+                chat_id: viewer.chat_id.clone()
+                message_id: viewer.message_id.clone()
+                starred: starred
+            }
+        },
+        .TogglePin { pinned } => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            ViewerAction.Pin { message_id: viewer.message_id.clone(), pinned: pinned }
+        },
+        .Reply => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            state.close_image()
+            ViewerAction.Reply { message_id: viewer.message_id.clone() }
+        },
+        .DeleteImage => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            ViewerAction.Delete { message_id: viewer.message_id.clone() }
+        },
+        .Forward => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            ViewerAction.Forward {
+                chat_id: viewer.chat_id.clone()
+                message_id: viewer.message_id.clone()
+            }
+        },
+        .Download => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            ViewerAction.Download {
+                chat_id: viewer.chat_id.clone()
+                message_id: viewer.message_id.clone()
+            }
+        },
+        .OpenMenu { x, y } => {
+            if state.image_viewer is .None {
+                return ViewerAction.None
+            }
+            state.image_context_menu = .Some(ImageContextMenu { x: x, y: y })
+            ViewerAction.None
+        },
+        .CloseMenu => {
+            state.image_context_menu = Option.None
+            ViewerAction.None
+        },
+        .MenuCopy => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            state.image_context_menu = Option.None
+            ViewerAction.Copy { path: viewer.path.clone() }
+        },
+        .MenuShare => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            state.image_context_menu = Option.None
+            ViewerAction.Forward {
+                chat_id: viewer.chat_id.clone()
+                message_id: viewer.message_id.clone()
+            }
+        },
+        .MenuOpenWith => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            state.image_context_menu = Option.None
+            ViewerAction.OpenWith { path: viewer.path.clone() }
+        },
+        .MenuShowInfo => {
+            if state.image_viewer is .None {
+                return ViewerAction.None
+            }
+            state.viewer_info_open = true
+            state.image_context_menu = Option.None
+            ViewerAction.None
+        },
+        .CloseInfo => {
+            state.viewer_info_open = false
+            ViewerAction.None
+        },
+        .MenuGoToMessage => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            state.close_image()
+            ViewerAction.GoToMessage { message_id: viewer.message_id.clone() }
+        },
+        .MenuSaveAs => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            state.image_context_menu = Option.None
+            ViewerAction.SaveViewedAs {
+                path: viewer.path.clone()
+                caption: viewer.caption.clone()
+            }
+        },
+        .MenuDownloadAlbum => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            state.image_context_menu = Option.None
+            if viewer.album_ids.len() < IMAGE_MENU_ALBUM_MIN {
+                return ViewerAction.None
+            }
+            ViewerAction.DownloadAlbum {
+                chat_id: viewer.chat_id.clone()
+                ids: viewer.album_ids.clone()
+            }
+        },
+        .MenuSearchWeb => {
+            let viewer: ImageViewer = match state.image_viewer.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            state.image_context_menu = Option.None
+            ViewerAction.SearchWeb { caption: viewer.caption.trim().clone() }
+        },
+        .OpenViewOnceInfo => {
+            state.view_once_info_open = true
+            ViewerAction.None
+        },
+        .CloseViewOnceInfo => {
+            state.view_once_info_open = false
+            ViewerAction.None
+        },
+        .RequestDeleteStatus { message_id } => {
+            state.confirm_delete_status = Option.Some(message_id)
+            ViewerAction.None
+        },
+        .ConfirmDeleteStatus => {
+            let message_id: str = match state.confirm_delete_status.clone() {
+                .Some(value) => value,
+                .None => return ViewerAction.None,
+            }
+            state.confirm_delete_status = Option.None
+            ViewerAction.DeleteStatus { message_id: message_id }
+        },
+        .CancelDeleteStatus => {
+            state.confirm_delete_status = Option.None
+            ViewerAction.None
+        },
+        .Escape => update_escape(mut state),
+    }
+}
+
+/// La cadena de escape del oracle, en su orden: avatar, confirmar borrado de
+/// estado, video a pantalla completa y el visor (menu, info, reacciones,
+/// cerrar). Las demas capas de la aplicacion las resuelve el host.
+pub fn update_escape(mut state: ViewerState) -> ViewerAction {
+    if state.avatar_viewer is .Some(_) {
+        state.avatar_viewer = Option.None
+        return ViewerAction.EscapeHandled
+    }
+    if state.confirm_delete_status is .Some(_) {
+        state.confirm_delete_status = Option.None
+        return ViewerAction.EscapeHandled
+    }
+    if state.video_fullscreen {
+        state.video_fullscreen = false
+        return ViewerAction.CloseVideoFullscreen
+    }
+    if state.image_viewer is .Some(_) {
+        if state.image_context_menu is .Some(_) {
+            state.image_context_menu = Option.None
+            return ViewerAction.EscapeHandled
+        }
+        if state.viewer_info_open {
+            state.viewer_info_open = false
+            return ViewerAction.EscapeHandled
+        }
+        if state.viewer_reactions_open {
+            state.viewer_reactions_open = false
+            return ViewerAction.EscapeHandled
+        }
+        state.close_image()
+        return ViewerAction.ImageClosed
+    }
+    ViewerAction.EscapeUnhandled
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo
+// ---------------------------------------------------------------------------
+
+/// Boton circular de la barra del visor (34*scale, icono claro, hover tenue).
+priv fn viewer_icon_button(
+    mut v: ui.View<ViewerMsg>,
+    key: str,
+    icon: wf.app.icons.Icon,
+    color: ui.Color,
+    scale: f32,
+    move msg: ViewerMsg,
+) {
+    wf.app.uix.icon_btn(
+        mut v,
+        key,
+        VIEWER_ICON_BUTTON_SIZE * scale,
+        VIEWER_ICON_SIZE * scale,
+        icon,
+        color,
+        Option.None,
+        rgba_byte(0xffffffu32, 0x1fu32),
+        999.0 * scale,
+        move msg,
+    )
+}
+
+/// El boton de zoom-out: un signo menos, porque `Icons` no tiene Minus.
+priv fn viewer_minus_button(
+    mut v: ui.View<ViewerMsg>,
+    key: str,
+    color: ui.Color,
+    scale: f32,
+    move msg: ViewerMsg,
+) {
+    let side = VIEWER_ICON_BUTTON_SIZE * scale
+    let st = v.style(ui.Style {
+        hover_bg: .Some(rgba_byte(0xffffffu32, 0x1fu32))
+        pressed_bg: .Some(rgba_byte(0xffffffu32, 0x1fu32))
+        radius: 999.0 * scale
+    })
+    let txt = v.style(wf.app.theme.semi_style(22.0 * scale, color))
+    v.row(key, ui.Box {
+        w: .Fixed { pt: side }
+        h: .Fixed { pt: side }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        v.on_click(move msg)
+        v.text("minus", "−", txt)
+    })
+}
+
+/// La flecha circular que pasa a la foto anterior o siguiente.
+priv fn viewer_arrow_button(
+    mut v: ui.View<ViewerMsg>,
+    key: str,
+    back: bool,
+    scale: f32,
+    move msg: ViewerMsg,
+) {
+    let side = VIEWER_ARROW_SIZE * scale
+    let st = v.style(ui.Style {
+        bg: .Some(arrow_bg_color())
+        hover_bg: .Some(arrow_hover_color())
+        pressed_bg: .Some(arrow_hover_color())
+        radius: 999.0
+    })
+    let color = rgb_hex(0xffffffu32)
+    v.row(key, ui.Box {
+        w: .Fixed { pt: side }
+        h: .Fixed { pt: side }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        v.on_click(move msg)
+        if back {
+            wf.app.uix.icon_view(mut v, "ic", VIEWER_ARROW_ICON * scale, .ChevronLeft, color, 1.7)
+        } else {
+            wf.app.uix.icon_view(mut v, "ic", VIEWER_ARROW_ICON * scale, .ChevronRight, color, 1.7)
+        }
+    })
+}
+
+/// Una fila del menu de la foto: icono, texto y hover.
+priv fn viewer_menu_row(
+    mut v: ui.View<ViewerMsg>,
+    key: str,
+    icon: wf.app.icons.Icon,
+    label: str,
+    scale: f32,
+    move msg: ViewerMsg,
+) {
+    let row_h = IMAGE_MENU_ROW_HEIGHT * scale
+    let st = v.style(ui.Style {
+        hover_bg: .Some(image_menu_hover_color())
+        pressed_bg: .Some(image_menu_hover_color())
+        pad: ui.Insets.xy(IMAGE_MENU_ROW_PAD_X * scale, 0.0)
+    })
+    let txt = v.style(wf.app.theme.text_style(IMAGE_MENU_FONT_SIZE * scale, rgb_hex(IMAGE_MENU_TEXT_RGB)))
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: row_h }
+        gap: IMAGE_MENU_ROW_GAP * scale
+        align: .Center
+        style: st
+    }, { mut v =>
+        v.on_click(move msg)
+        wf.app.uix.icon_view(mut v, "ic", IMAGE_MENU_ICON_SIZE * scale, icon, rgb_hex(IMAGE_MENU_ICON_RGB), 1.7)
+        v.text("label", label, txt)
+    })
+}
+
+/// El visor de la foto de perfil, a pantalla completa: un clic en cualquier
+/// parte o escape lo cierran.
+pub fn render_avatar_viewer(
+    mut v: ui.View<ViewerMsg>,
+    viewer: AvatarViewer,
+    avatar_image: ui.ImageId,
+    viewport_w: f32,
+    viewport_h: f32,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let side = avatar_viewer_side(viewport_w, viewport_h)
+    let name = viewer.name.trim().clone()
+    let root_st = v.style(ui.Style { bg: .Some(avatar_backdrop_color()) })
+    let img_st = v.style(ui.Style { radius: VIEWER_CARD_RADIUS * scale })
+    let empty_st = v.style(ui.Style {
+        bg: .Some(rgba_byte(0xffffffu32, 0x14u32))
+        radius: VIEWER_CARD_RADIUS * scale
+    })
+    let name_st = v.style(wf.app.theme.semi_style(16.0 * scale, rgb_hex(0xffffffu32)))
+    v.col("avatar-viewer", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        gap: 16.0 * scale
+        style: root_st
+    }, { mut v =>
+        v.on_click(ViewerMsg.CloseAvatar)
+        if !avatar_image.is_none() {
+            v.row("avatar-viewer-image", ui.Box {
+                w: .Fixed { pt: side }
+                h: .Fixed { pt: side }
+                align: .Center
+                justify: .Center
+                style: img_st
+            }, { mut v =>
+                v.image("img", ui.Size { w: side, h: side }, avatar_image)
+            })
+        } else {
+            let placeholder = catalog.t("Photo")
+            let empty_txt = v.style(wf.app.theme.text_style(13.0 * scale, viewer_muted_color()))
+            v.row("avatar-viewer-image-empty", ui.Box {
+                w: .Fixed { pt: side }
+                h: .Fixed { pt: side }
+                align: .Center
+                justify: .Center
+                style: empty_st
+            }, { mut v =>
+                v.text("placeholder", placeholder, empty_txt)
+            })
+        }
+        if !name.is_empty() {
+            v.text("avatar-viewer-name", name.clone(), name_st)
+        }
+    })
+}
+
+/// La fila de un dato de la tarjeta de info: rotulo arriba, valor abajo.
+priv fn viewer_info_row(
+    mut v: ui.View<ViewerMsg>,
+    key: str,
+    label: str,
+    value: str,
+    scale: f32,
+) {
+    let label_st = v.style(wf.app.theme.text_style(11.0 * scale, viewer_muted_color()))
+    let value_st = v.style(wf.app.theme.text_style(13.5 * scale, rgb_hex(0xffffffu32)))
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 * scale }, { mut v =>
+        v.text("label", label, label_st)
+        v.text("value", value, value_st)
+    })
+}
+
+/// La tarjeta de info del mensaje sobre el visor: remitente, fecha y estado.
+pub fn render_viewer_info_card(
+    mut v: ui.View<ViewerMsg>,
+    sender_name: str,
+    date_label: str,
+    status_label: str,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let backdrop_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(viewer_info_backdrop_color())
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(rgb_hex(VIEWER_INFO_CARD_RGB))
+        radius: VIEWER_CARD_RADIUS * scale
+        pad: ui.Insets.all(VIEWER_INFO_CARD_PAD * scale)
+    })
+    let title_st = v.style(wf.app.theme.semi_style(15.0 * scale, rgb_hex(0xffffffu32)))
+    let close_color = rgb_hex(VIEWER_INFO_CLOSE_RGB)
+    let close_st = v.style(ui.Style {
+        hover_bg: .Some(rgba_byte(0xffffffu32, 0x14u32))
+        radius: 999.0
+    })
+    v.row("viewer-info-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        style: backdrop_st
+    }, { mut v =>
+        v.on_click(ViewerMsg.CloseInfo)
+        v.col("viewer-info-card", ui.Box {
+            w: .Fixed { pt: VIEWER_INFO_CARD_WIDTH * scale }
+            h: .Hug
+            gap: VIEWER_INFO_CARD_GAP * scale
+            style: card_st
+        }, { mut v =>
+            v.on_click(ViewerMsg.Noop)
+            v.row("viewer-info-head", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .SpaceBetween
+            }, { mut v =>
+                v.text("title", catalog.t("Message info"), title_st)
+                v.row("viewer-info-close", ui.Box {
+                    w: .Fixed { pt: 28.0 * scale }
+                    h: .Fixed { pt: 28.0 * scale }
+                    align: .Center
+                    justify: .Center
+                    style: close_st
+                }, { mut v =>
+                    v.on_click(ViewerMsg.CloseInfo)
+                    wf.app.uix.icon_view(mut v, "ic", VIEWER_INFO_CLOSE_ICON * scale, .Close, close_color, 1.7)
+                })
+            })
+            viewer_info_row(mut v, "viewer-info-sender", catalog.t("Sender"), sender_name, scale)
+            viewer_info_row(mut v, "viewer-info-date", catalog.t("Date"), date_label, scale)
+            viewer_info_row(mut v, "viewer-info-status", catalog.t("Status"), status_label, scale)
+        })
+    })
+}
+
+/// La foto a pantalla completa, como la abre WhatsApp: encabezado con quien
+/// la mando y la fecha, barra de iconos, reacciones rapidas, flechas,
+/// leyenda, tira de miniaturas al pie y la tarjeta de info encima.
+pub fn render_image_viewer(
+    mut v: ui.View<ViewerMsg>,
+    state: ViewerState,
+    status: wf.protocol.MessageStatus,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+    scale: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    tz_offset_min: i32,
+    starred: bool,
+    pinned: bool,
+    images: Map<str, ui.ImageId>,
+    fit_override: Option<(f32, f32)>,
+) {
+    let viewer: ImageViewer = match state.image_viewer.clone() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let item: ViewerItem = match viewer.current() {
+        .Some(value) => value,
+        .None => ViewerItem {}
+    }
+    let sender_raw = item.sender_name.trim().clone()
+    let sender_name = viewer_sender_name(sender_raw.clone(), catalog.clone())
+    let date_label = viewer_date_label(item.timestamp_ms, tz_offset_min, catalog.clone())
+    let caption = viewer.caption.trim().clone()
+    let caption_visible = !caption.is_empty()
+    let total = viewer.gallery.len()
+    let index = viewer.index
+    let zoom = viewer.zoom
+    let layout = viewer_picture_layout(
+        viewport_w,
+        viewport_h,
+        scale,
+        state.viewer_reactions_open,
+        caption.clone(),
+        total,
+    )
+    let fit = match fit_override {
+        .Some(value) => value,
+        .None => viewer_picture_fit(layout.clone(), viewer.width, viewer.height),
+    }
+    let picture_size = zoomed_picture_size(fit.0, fit.1, zoom)
+    let picture_w = picture_size.0
+    let picture_h = picture_size.1
+    let opening_label = viewer_opening_label(viewer.sticker, catalog.clone())
+    let white = rgb_hex(0xffffffu32)
+    let icon_color = viewer_icon_color()
+    let muted = viewer_muted_color()
+    let bar_color = viewer_bar_color()
+    let picture_image: ui.ImageId = match images.lookup(viewer.path.clone()) {
+        .Some(id) => id,
+        .None => ui.ImageId.none()
+    }
+    let avatar_image: ui.ImageId = if item.sender_avatar.is_empty() {
+        ui.ImageId.none()
+    } else {
+        match images.lookup(item.sender_avatar.clone()) {
+            .Some(id) => id,
+            .None => ui.ImageId.none()
+        }
+    }
+
+    let root_st = v.style(ui.Style {
+        bg: .Some(viewer_background_color())
+        color: .Some(white)
+    })
+    let header_st = v.style(ui.Style {
+        bg: .Some(bar_color)
+        pad: ui.Insets.xy(VIEWER_HEADER_PAD_X * scale, 0.0)
+    })
+    let name_st = v.style(wf.app.theme.semi_style(13.5 * scale, white))
+    let date_st = v.style(wf.app.theme.text_style(11.0 * scale, muted))
+    let reactions_st = v.style(ui.Style { bg: .Some(bar_color) })
+    let reaction_btn_st = v.style(ui.Style {
+        hover_bg: .Some(rgba_byte(0xffffffu32, 0x1fu32))
+        pressed_bg: .Some(rgba_byte(0xffffffu32, 0x1fu32))
+        radius: 999.0
+    })
+    let reaction_txt = v.style(wf.app.theme.text_style(16.0 * scale, white))
+    let body_st = v.style(ui.Style { bg: .Some(viewer_background_color()) })
+    let picture_col_st = v.style(ui.Style { bg: .Some(viewer_background_color()) })
+    let picture_box_st = v.style(ui.Style {
+        bg: .Some(rgb_hex(0x000000u32))
+        radius: 8.0 * scale
+        clip_children: true
+    })
+    let opening_st = v.style(wf.app.theme.text_style(13.0 * scale, muted))
+    let caption_box_st = v.style(ui.Style { pad: ui.Insets.xy(24.0 * scale, 0.0) })
+    let caption_txt = v.style(wf.app.theme.text_style(13.5 * scale, rgb_hex(VIEWER_CAPTION_RGB)))
+    let arrow_slot_st = v.style(ui.Style { bg: .None })
+    let footer_st = v.style(ui.Style {
+        bg: .Some(bar_color)
+        pad: ui.Insets { left: 0.0, top: 8.0 * scale, right: 0.0, bottom: 12.0 * scale }
+    })
+    let footer_label_st = v.style(wf.app.theme.text_style(12.5 * scale, muted))
+    let strip_st = v.style(ui.Style { pad: ui.Insets.xy(16.0 * scale, 0.0) })
+
+    let info_open = state.viewer_info_open
+    v.stack("image-viewer-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: root_st
+    }, { mut v =>
+        v.col("image-viewer-content", ui.Box {
+            w: .Fill
+            h: .Fill
+            style: root_st
+        }, { mut v =>
+            // Encabezado.
+            v.row("viewer-header", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: layout.header_h }
+                gap: 12.0 * scale
+                align: .Center
+                justify: .SpaceBetween
+                style: header_st
+            }, { mut v =>
+                v.row("viewer-header-sender", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    gap: 12.0 * scale
+                    align: .Center
+                }, { mut v =>
+                    let shown_name = if sender_raw.is_empty() { sender_name.clone() } else { sender_raw.clone() }
+                    wf.app.helpers.avatar_element(
+                        mut v,
+                        "viewer-sender-avatar",
+                        shown_name.clone(),
+                        avatar_image,
+                        VIEWER_AVATAR_SIZE * scale,
+                        pal,
+                    )
+                    v.col("viewer-header-text", ui.Box { w: .Hug, h: .Hug, gap: 2.0 * scale }, { mut v =>
+                        let short_name = wf.app.uix.ellipsize_chars(sender_name.clone(), 30u64)
+                        v.text("sender", short_name, name_st)
+                        v.text("date", date_label.clone(), date_st)
+                    })
+                })
+                v.row("viewer-header-actions", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    gap: 4.0 * scale
+                    align: .Center
+                }, { mut v =>
+                    viewer_minus_button(mut v, "viewer-zoom-out", icon_color, scale, ViewerMsg.ZoomOut)
+                    viewer_icon_button(mut v, "viewer-zoom-in", .Plus, icon_color, scale, ViewerMsg.ZoomIn)
+                    viewer_icon_button(mut v, "viewer-download", .Download, icon_color, scale, ViewerMsg.Download)
+                    viewer_icon_button(mut v, "viewer-reply", .Reply, icon_color, scale, ViewerMsg.Reply)
+                    let star_color = if starred { viewer_accent_color() } else { icon_color }
+                    viewer_icon_button(
+                        mut v,
+                        "viewer-star",
+                        .Star,
+                        star_color,
+                        scale,
+                        ViewerMsg.ToggleStar { starred: !starred },
+                    )
+                    let pin_color = if pinned { viewer_accent_color() } else { icon_color }
+                    viewer_icon_button(
+                        mut v,
+                        "viewer-pin",
+                        .Pin,
+                        pin_color,
+                        scale,
+                        ViewerMsg.TogglePin { pinned: !pinned },
+                    )
+                    viewer_icon_button(mut v, "viewer-react", .Emoji, icon_color, scale, ViewerMsg.ToggleReactions)
+                    viewer_icon_button(mut v, "viewer-delete", .Trash, icon_color, scale, ViewerMsg.DeleteImage)
+                    viewer_icon_button(mut v, "viewer-forward", .Forward, icon_color, scale, ViewerMsg.Forward)
+                    let anchor = more_button_menu_anchor(viewport_w, scale)
+                    viewer_icon_button(
+                        mut v,
+                        "viewer-more",
+                        .Dots,
+                        icon_color,
+                        scale,
+                        ViewerMsg.OpenMenu { x: anchor.0, y: anchor.1 },
+                    )
+                    viewer_icon_button(mut v, "viewer-close", .Close, icon_color, scale, ViewerMsg.CloseImage)
+                })
+            })
+            // Reacciones rapidas.
+            if layout.show_reactions {
+                let quick = quick_reactions()
+                v.row("viewer-reactions", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: layout.reactions_h }
+                    gap: 4.0 * scale
+                    align: .Center
+                    justify: .Center
+                    style: reactions_st
+                }, { mut v =>
+                    for r in 0..quick.len() {
+                        let emoji = quick[r].clone()
+                        let btn_key = "viewer-reaction-${r}"
+                        v.row(btn_key, ui.Box {
+                            w: .Fixed { pt: VIEWER_REACTION_BUTTON * scale }
+                            h: .Fixed { pt: VIEWER_REACTION_BUTTON * scale }
+                            align: .Center
+                            justify: .Center
+                            style: reaction_btn_st
+                        }, { mut v =>
+                            v.on_click(ViewerMsg.React { emoji: emoji.clone() })
+                            v.text("emoji", emoji.clone(), reaction_txt)
+                        })
+                    }
+                })
+            }
+            // Cuerpo: flechas a los lados y la foto al centro.
+            v.row("viewer-body", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+                style: body_st
+            }, { mut v =>
+                v.on_click(ViewerMsg.CloseImage)
+                v.row("viewer-left-slot", ui.Box {
+                    w: .Fixed { pt: VIEWER_ARROW_SLOT * scale }
+                    h: .Fill
+                    align: .Center
+                    justify: .Center
+                    style: arrow_slot_st
+                }, { mut v =>
+                    if viewer.has_previous() {
+                        viewer_arrow_button(mut v, "viewer-previous", true, scale, ViewerMsg.Step { forward: false })
+                    }
+                })
+                v.col("viewer-picture-column", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .Center
+                    justify: .Center
+                    gap: VIEWER_BODY_GAP * scale
+                    style: picture_col_st
+                }, { mut v =>
+                    v.on_click(ViewerMsg.Noop)
+                    v.row("viewer-image", ui.Box {
+                        w: .Fixed { pt: picture_w }
+                        h: .Fixed { pt: picture_h }
+                        align: .Center
+                        justify: .Center
+                        style: picture_box_st
+                    }, { mut v =>
+                        v.on_click(ViewerMsg.Noop)
+                        if !picture_image.is_none() {
+                            v.image("img", ui.Size { w: picture_w, h: picture_h }, picture_image)
+                        } else {
+                            v.text("opening", opening_label.clone(), opening_st)
+                        }
+                    })
+                    if caption_visible {
+                        let short = wf.app.uix.ellipsize_chars(caption.clone(), 600u64)
+                        v.col("viewer-caption-box", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            max_w: VIEWER_CAPTION_MAX_WIDTH * scale
+                            style: caption_box_st
+                        }, { mut v =>
+                            v.text_box("viewer-caption", short, ui.Sizing.Fill, ui.Sizing.Hug, caption_txt)
+                        })
+                    }
+                })
+                v.row("viewer-right-slot", ui.Box {
+                    w: .Fixed { pt: VIEWER_ARROW_SLOT * scale }
+                    h: .Fill
+                    align: .Center
+                    justify: .Center
+                    style: arrow_slot_st
+                }, { mut v =>
+                    if viewer.has_next() {
+                        viewer_arrow_button(mut v, "viewer-next", false, scale, ViewerMsg.Step { forward: true })
+                    }
+                })
+            })
+            // Pie: posicion y tira de miniaturas.
+            if layout.show_footer {
+                let current_label = "${index + 1u64}"
+                let total_label = "${total}"
+                let position_label = catalog.t_args(
+                    "{current} of {total}",
+                    [("current", current_label), ("total", total_label)],
+                )
+                v.col("viewer-footer", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    gap: 8.0 * scale
+                    style: footer_st
+                }, { mut v =>
+                    v.text("position", position_label.clone(), footer_label_st)
+                    let centered = total <= VIEWER_THUMB_CENTER_LIMIT
+                    v.row("viewer-thumbs-strip", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        align: .Center
+                        justify: if centered { .Center } else { .Start }
+                        style: strip_st
+                    }, { mut v =>
+                        v.row("viewer-thumbs", ui.Box {
+                            w: .Hug
+                            h: .Hug
+                            gap: 8.0 * scale
+                            align: .Center
+                        }, { mut v =>
+                            for position in 0..total {
+                                let entry: ViewerItem = match viewer.gallery.get_cloned(position) {
+                                    .Some(value) => value,
+                                    .None => ViewerItem {}
+                                }
+                                let active = position == index
+                                let border_color = if active { viewer_accent_color() } else { thumb_idle_color() }
+                                let thumb_st = v.style(ui.Style {
+                                    border: .Some(border_color)
+                                    border_w: VIEWER_THUMB_BORDER * scale
+                                    hover_border: .Some(thumb_hover_color())
+                                    radius: 6.0 * scale
+                                    clip_children: true
+                                })
+                                let thumb_side = VIEWER_THUMB_SIZE * scale
+                                let thumb_key = "viewer-thumb-${position}"
+                                v.row(thumb_key, ui.Box {
+                                    w: .Fixed { pt: thumb_side }
+                                    h: .Fixed { pt: thumb_side }
+                                    align: .Center
+                                    justify: .Center
+                                    style: thumb_st
+                                }, { mut v =>
+                                    v.on_click(ViewerMsg.Show { index: position })
+                                    let thumb_image: ui.ImageId = match images.lookup(entry.path.clone()) {
+                                        .Some(id) => id,
+                                        .None => ui.ImageId.none()
+                                    }
+                                    if !thumb_image.is_none() {
+                                        v.image("img", ui.Size { w: thumb_side, h: thumb_side }, thumb_image)
+                                    } else {
+                                        v.rect("empty", ui.Box { w: .Fill, h: .Fill, style: reaction_btn_st })
+                                    }
+                                })
+                            }
+                        })
+                    })
+                })
+            }
+        })
+        if info_open {
+            let status_label = viewer_status_label(status.clone(), catalog.clone())
+            render_viewer_info_card(
+                mut v,
+                sender_name.clone(),
+                date_label.clone(),
+                status_label.clone(),
+                scale,
+                catalog.clone(),
+            )
+        }
+    })
+}
+
+/// El menu de tres puntos del visor, con las mismas acciones que ofrece
+/// WhatsApp sobre la foto: copiar, compartir, abrir con, info del mensaje, ir
+/// al mensaje, guardar como, descargar todo el album y buscar en la web.
+///
+/// Se monta en una pila de pantalla completa: el fondo cierra el menu y la
+/// tarjeta se ubica en `image_menu_origin`. Sin clic secundario en `ui`,
+/// el host abre el menu llamando `update` con `ViewerMsg.OpenMenu { x, y }`.
+pub fn render_image_menu(
+    mut v: ui.View<ViewerMsg>,
+    state: ViewerState,
+    scale: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let menu: ImageContextMenu = match state.image_context_menu.clone() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let viewer: ImageViewer = match state.image_viewer.clone() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let album_count = viewer.album_ids.len()
+    let rows = image_menu_rows(album_count)
+    let height = image_menu_height(rows, scale)
+    let width = IMAGE_MENU_WIDTH * scale
+    let origin = image_menu_origin(menu.x, menu.y, viewport_w, viewport_h, rows, scale)
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        bg: .None
+    })
+    let hit_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .None
+    })
+    let menu_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(image_menu_bg_color())
+        border: .Some(image_menu_border_color())
+        border_w: 1.0
+        radius: VIEWER_CARD_RADIUS * scale
+        pad: ui.Insets.xy(0.0, IMAGE_MENU_PAD_Y * scale)
+        clip_children: true
+        shadow_blur: 24.0 * scale
+        shadow_dy: 8.0 * scale
+        shadow_alpha: 0.28
+        color: .Some(rgb_hex(IMAGE_MENU_TEXT_RGB))
+    })
+    v.stack("image-menu-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: layer_st
+    }, { mut v =>
+        v.col("image-menu-backdrop", ui.Box {
+            w: .Fill
+            h: .Fill
+            style: hit_st
+        }, { mut v =>
+            v.on_click(ViewerMsg.CloseMenu)
+        })
+        v.col("image-menu-origin", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Start
+            justify: .Start
+            pad: ui.Insets { left: origin.0, top: origin.1, right: 0.0, bottom: 0.0 }
+        }, { mut v =>
+            v.col("image-context-menu", ui.Box {
+                w: .Fixed { pt: width }
+                h: .Fixed { pt: height }
+                style: menu_st
+            }, { mut v =>
+                v.on_click(ViewerMsg.Noop)
+                viewer_menu_row(mut v, "image-menu-copy", .Copy, catalog.t("Copy"), scale, ViewerMsg.MenuCopy)
+                viewer_menu_row(mut v, "image-menu-share", .Forward, catalog.t("Share"), scale, ViewerMsg.MenuShare)
+                viewer_menu_row(mut v, "image-menu-open-with", .Document, catalog.t("Open with"), scale, ViewerMsg.MenuOpenWith)
+                viewer_menu_row(mut v, "image-menu-info", .Info, catalog.t("Message info"), scale, ViewerMsg.MenuShowInfo)
+                viewer_menu_row(mut v, "image-menu-go", .Chats, catalog.t("Go to message"), scale, ViewerMsg.MenuGoToMessage)
+                viewer_menu_row(mut v, "image-menu-save", .Download, catalog.t("Save as…"), scale, ViewerMsg.MenuSaveAs)
+                if album_count >= IMAGE_MENU_ALBUM_MIN {
+                    let label = download_album_label(album_count, catalog.clone())
+                    viewer_menu_row(
+                        mut v,
+                        "image-menu-download-group",
+                        .Download,
+                        label,
+                        scale,
+                        ViewerMsg.MenuDownloadAlbum,
+                    )
+                }
+                viewer_menu_row(mut v, "image-menu-search", .Search, catalog.t("Search the web"), scale, ViewerMsg.MenuSearchWeb)
+            })
+        })
+    })
+}
+
+/// La tarjeta que explica los mensajes de visualizacion unica.
+pub fn render_view_once_info(
+    mut v: ui.View<ViewerMsg>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let backdrop_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(view_once_backdrop_color())
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        radius: VIEWER_CARD_RADIUS * scale
+        pad: ui.Insets.all(VIEW_ONCE_PAD * scale)
+    })
+    let badge_st = v.style(ui.Style {
+        border: .Some(pal.fg_muted)
+        border_w: 1.0 * scale
+        radius: 999.0
+    })
+    let badge_txt = v.style(wf.app.theme.text_style(12.5 * scale, pal.fg_muted))
+    let title_st = v.style(wf.app.theme.semi_style(15.0 * scale, pal.fg))
+    let body_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.fg_muted))
+    let badge_side = VIEW_ONCE_BADGE_SIZE * scale
+    let title_text = catalog.t(VIEW_ONCE_TITLE)
+    let body_text = catalog.t(VIEW_ONCE_BODY)
+    let button_text = catalog.t(VIEW_ONCE_BUTTON)
+    v.row("view-once-info-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        style: backdrop_st
+    }, { mut v =>
+        v.on_click(ViewerMsg.CloseViewOnceInfo)
+        v.col("view-once-info", ui.Box {
+            w: .Fixed { pt: VIEW_ONCE_CARD_WIDTH * scale }
+            h: .Hug
+            gap: VIEW_ONCE_GAP * scale
+            style: card_st
+        }, { mut v =>
+            v.on_click(ViewerMsg.Noop)
+            v.row("view-once-info-head", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 12.0 * scale
+                align: .Center
+            }, { mut v =>
+                v.row("view-once-badge", ui.Box {
+                    w: .Fixed { pt: badge_side }
+                    h: .Fixed { pt: badge_side }
+                    align: .Center
+                    justify: .Center
+                    style: badge_st
+                }, { mut v =>
+                    v.text("one", "1", badge_txt)
+                })
+                v.text("title", title_text.clone(), title_st)
+            })
+            v.text_box("body", body_text.clone(), ui.Sizing.Fill, ui.Sizing.Hug, body_st)
+            v.row("view-once-info-actions", ui.Box {
+                w: .Fill
+                h: .Hug
+                justify: .End
+            }, { mut v =>
+                wf.app.uix.action_btn(
+                    mut v,
+                    "view-once-info-confirm",
+                    button_text.clone(),
+                    true,
+                    false,
+                    pal,
+                    scale,
+                    ViewerMsg.CloseViewOnceInfo,
+                )
+            })
+        })
+    })
+}
+
+/// El dialogo que confirma que un estado se borra para todos.
+pub fn render_confirm_delete_status(
+    mut v: ui.View<ViewerMsg>,
+    message_id: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    viewport_w: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    if message_id.is_empty() {
+        return
+    }
+    let width = confirm_delete_status_width(viewport_w, scale)
+    let backdrop_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(confirm_delete_status_backdrop_color())
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_app)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: VIEWER_CARD_RADIUS * scale
+        pad: ui.Insets.all(CONFIRM_DELETE_STATUS_PAD * scale)
+    })
+    let title_st = v.style(wf.app.theme.bold_style(15.0 * scale, pal.fg))
+    let body_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.fg_muted))
+    let title_text = catalog.t(CONFIRM_DELETE_STATUS_TITLE)
+    let body_text = catalog.t(CONFIRM_DELETE_STATUS_BODY)
+    let cancel_text = catalog.t("Cancel")
+    let delete_text = catalog.t("Delete")
+    v.row("confirm-delete-status-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        style: backdrop_st
+    }, { mut v =>
+        v.on_click(ViewerMsg.CancelDeleteStatus)
+        v.col("confirm-delete-status-card", ui.Box {
+            w: .Fixed { pt: width }
+            h: .Hug
+            gap: CONFIRM_DELETE_STATUS_GAP * scale
+            style: card_st
+        }, { mut v =>
+            v.on_click(ViewerMsg.Noop)
+            v.text("title", title_text.clone(), title_st)
+            v.text_box("body", body_text.clone(), ui.Sizing.Fill, ui.Sizing.Hug, body_st)
+            v.row("confirm-delete-status-actions", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 8.0 * scale
+                justify: .End
+            }, { mut v =>
+                wf.app.uix.action_btn(
+                    mut v,
+                    "delete-status-cancel",
+                    cancel_text.clone(),
+                    false,
+                    false,
+                    pal,
+                    scale,
+                    ViewerMsg.CancelDeleteStatus,
+                )
+                wf.app.uix.action_btn(
+                    mut v,
+                    "delete-status-confirm",
+                    delete_text.clone(),
+                    false,
+                    true,
+                    pal,
+                    scale,
+                    ViewerMsg.ConfirmDeleteStatus,
+                )
+            })
+        })
+    })
+}

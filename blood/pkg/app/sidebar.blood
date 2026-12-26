@@ -1,0 +1,3574 @@
+// La columna de chats, sus filtros, menus, seleccion multiple, vista de
+// archivados y cambiador de chats (port 1:1 de
+// crates/whatfast-ui/src/render/sidebar.rs, mas las reglas de
+// crates/whatfast-ui/src/app/navigation.rs para el ancho y visibilidad).
+//
+// Adaptaciones documentadas a ui 0.0.23 / pkg/app:
+// - No hay Context/GPUI ni handlers de accion: SidebarState guarda el estado
+//   puro (filtro, busqueda, favoritos, seleccion, menus abiertos, switcher,
+//   sincronizacion) y update() muta el estado + wf.model.Store y devuelve la
+//   SidebarAction que la aplicacion debe ejecutar (abrir chat, dialogos, RPC).
+// - wf.model.ChatFilter no tiene Mentions y su lista incluye Archived: aca
+//   SidebarFilter replica los seis filtros del oraculo (los cinco chips de la
+//   fila y los seis del menu) y delega All/Unread/Favorites/Groups/Archived a
+//   wf.model.Store.filtered_chats; Mentions se filtra sobre la lista de All.
+// - Las estrellas de favoritos viven en wf.model.Store en el oraculo; en el
+//   port de Blood viven en SidebarState.favorites (wf.model.toggle_favorite).
+// - No hay clic derecho en ui.View: OpenContextMenu es un mensaje publico que
+//   el huesped puede emitir (el render del menu, sus entradas y acciones si
+//   estan portados 1:1).
+// - No hay tooltip flotante ni animaciones pop/enter: la etiqueta accesible
+//   sale por v.describe y los badges/contadores son estaticos.
+// - El anillo de estados no vistos del avatar depende del modulo de estados
+//   del cliente (no portado en pkg/app): el avatar usa avatar_element_of.
+// - render_search_results (conversacion/busqueda RPC de mensajes) vive en
+//   conversation.rs, fuera de sidebar.rs: con la busqueda activa se muestran
+//   las conversaciones filtradas por la consulta y los textos de estado vacio
+//   del oraculo; la busqueda de mensajes/contactos por RPC queda pendiente.
+// - La banda de borradores de agentes (wf.app.chat_drafts) se dibuja sobre el
+//   compositor en conversation.rs, no en sidebar.rs; no se duplica aca.
+// - wf.app.icons no trae los glifos Sidebar/Bell/StarFill/Shield/Inbox/
+//   CheckDouble/CircleCheck/CircleX/User: se usan los mas cercanos
+//   (Chats/Mute/Star/Lock/Close/Check/DoubleCheck/Users).
+// - No hay border de un solo lado: la columna cierra con divider_v y el foco
+//   de la lista pinta una linea superior y el divisor con el color del anillo.
+
+namespace wf.app.sidebar
+
+// ---------------------------------------------------------------------------
+// Constantes exactas del oraculo
+// ---------------------------------------------------------------------------
+
+/// El ancho minimo guardado de la columna (MIN_SIDEBAR_WIDTH).
+pub const MIN_WIDTH: f32 = 260.0
+/// El ancho maximo guardado de la columna (MAX_SIDEBAR_WIDTH).
+pub const MAX_WIDTH: f32 = 560.0
+/// El ancho por defecto de la columna (tokens CHAT_LIST_WIDTH).
+pub const DEFAULT_WIDTH: f32 = 312.0
+
+/// La altura de una linea de texto como multiplo de su fuente (LINE_HEIGHT).
+pub const LINE_HEIGHT: f32 = 1.53
+/// El tamano del preview como multiplo de la fuente de la interfaz.
+pub const PREVIEW_FONT_RATIO: f32 = 0.875
+
+/// El tamano del titulo de la columna (text_size 24).
+pub const TITLE_FONT_SIZE: f32 = 24.0
+/// El lado del avatar de una fila de chat (px(49.)).
+pub const ROW_AVATAR_SIZE: f32 = 49.0
+/// El alto de la fila de carga en densidad comoda.
+pub const ROW_HEIGHT: f32 = 72.0
+/// El alto de la fila de carga en densidad compacta.
+pub const COMPACT_ROW_HEIGHT: f32 = 64.0
+/// El aire horizontal de una fila (px_3).
+pub const ROW_PAD_X: f32 = 12.0
+/// El aire vertical de una fila comoda (py_2).
+pub const ROW_PAD_Y: f32 = 8.0
+/// El aire vertical de una fila compacta (py_1).
+pub const COMPACT_ROW_PAD_Y: f32 = 4.0
+/// La separacion entre avatar, textos y columna derecha (gap_3).
+pub const ROW_GAP: f32 = 12.0
+/// El radio de una fila (rounded_md).
+pub const ROW_RADIUS: f32 = 8.0
+/// El espacio entre lineas de la columna de texto (gap_1).
+pub const ROW_LINE_GAP: f32 = 4.0
+/// El tamano del circulo de seleccion (px(22.)).
+pub const SELECTION_CHECK_SIZE: f32 = 22.0
+/// El tamano del visto de la seleccion (px(13.)).
+pub const SELECTION_CHECK_ICON: f32 = 13.0
+/// El minimo del badge de no leidos (min_w px(18.)).
+pub const UNREAD_MIN_W: f32 = 18.0
+/// El alto del badge de no leidos (px(18.)).
+pub const UNREAD_HEIGHT: f32 = 18.0
+/// El aire horizontal del badge (px_1p5).
+pub const UNREAD_PAD_X: f32 = 6.0
+/// El tamano de fuente del badge (text_xs).
+pub const UNREAD_FONT_SIZE: f32 = 12.0
+/// El tamano del icono de silencio/fijado en la fila (px(14.)).
+pub const ROW_FLAG_ICON: f32 = 14.0
+/// El tamano de la estrella de favorito en la fila (px(13.)).
+pub const ROW_STAR_ICON: f32 = 13.0
+
+/// El alto del buscador (px(38.)).
+pub const SEARCH_HEIGHT: f32 = 38.0
+/// El aire superior de la fila de filtros (pt px(8.)).
+pub const FILTER_PAD_TOP: f32 = 8.0
+/// El aire inferior de la fila de filtros (pb px(8.)).
+pub const FILTER_PAD_BOTTOM: f32 = 8.0
+/// El aire derecho de la fila de filtros (pr px(4.)).
+pub const FILTER_PAD_RIGHT: f32 = 4.0
+/// La separacion entre chips (gap px(4.)).
+pub const FILTER_GAP: f32 = 4.0
+/// El aire horizontal de un chip (px(9.)).
+pub const FILTER_CHIP_PAD_X: f32 = 9.0
+/// El aire vertical de un chip (py(px(5.))).
+pub const FILTER_CHIP_PAD_Y: f32 = 5.0
+/// El aire horizontal de un chip de carpeta (px(11.)).
+pub const FILTER_FOLDER_PAD_X: f32 = 11.0
+/// El lado del boton de la flecha de filtros (px(30.)).
+pub const FILTER_ARROW_SIZE: f32 = 30.0
+/// El icono de la flecha de filtros (px(14.)).
+pub const FILTER_ARROW_ICON: f32 = 14.0
+/// El ancho del menu de filtros (px(210.)).
+pub const FILTER_MENU_WIDTH: f32 = 210.0
+/// El alto de cada fila del menu de filtros (px(34.)).
+pub const FILTER_MENU_ITEM_HEIGHT: f32 = 34.0
+/// El aire vertical total del panel del menu de filtros (px(12.)).
+pub const FILTER_MENU_PAD: f32 = 12.0
+/// El aire del menu de filtros (py(px(4.))).
+pub const FILTER_MENU_PAD_Y: f32 = 4.0
+/// El margen del menu contra el borde de la ventana (px(8.)).
+pub const FILTER_MENU_MARGIN: f32 = 8.0
+/// El ancho de la columna del visto en el menu de filtros (px(16.)).
+pub const FILTER_MENU_CHECK_SLOT: f32 = 16.0
+/// El tamano del visto del menu de filtros (px(14.)).
+pub const FILTER_MENU_CHECK_ICON: f32 = 14.0
+
+/// El ancho de los menus de chat/contexto/sonido (px(240.)).
+pub const MENU_WIDTH: f32 = 240.0
+/// El alto de una fila del menu de opciones (px(38.)).
+pub const MENU_ITEM_HEIGHT: f32 = 38.0
+/// El aire horizontal de una fila de menu (px_3).
+pub const MENU_ITEM_PAD_X: f32 = 12.0
+/// El aire vertical de una fila del menu de opciones (py(px(8.))).
+pub const MENU_ITEM_PAD_Y: f32 = 8.0
+/// El aire vertical de una fila del menu contextual (py(px(6.))).
+pub const CONTEXT_ITEM_PAD_Y: f32 = 6.0
+/// La separacion icono/texto de los menus (gap_3).
+pub const MENU_ITEM_GAP: f32 = 12.0
+/// El margen de los menus contra la ventana (px(8.)).
+pub const MENU_MARGIN: f32 = 8.0
+/// El tamano del icono de los menus (px(16.)).
+pub const MENU_ICON_SIZE: f32 = 16.0
+/// El aire vertical del panel de menu (py(px(4.))).
+pub const MENU_PAD_Y: f32 = 4.0
+/// El alto base de un menu de opciones (px(12.)).
+pub const CHAT_MENU_HEIGHT_BASE: f32 = 12.0
+/// El alto base de un menu contextual (px(24.)).
+pub const CONTEXT_MENU_HEIGHT_BASE: f32 = 24.0
+/// El alto base del menu de tres puntos (px(16.)).
+pub const LIST_MENU_HEIGHT_BASE: f32 = 16.0
+
+/// El ancho del menu de tres puntos (px(248.)).
+pub const LIST_MENU_WIDTH: f32 = 248.0
+/// El alto de una fila del menu de tres puntos (px(38.)).
+pub const LIST_MENU_ITEM_HEIGHT: f32 = 38.0
+/// El alto total del menu de tres puntos (6 filas).
+pub const LIST_MENU_HEIGHT: f32 = 6.0 * 38.0 + 16.0
+/// La distancia al borde superior del menu de tres puntos (px(54.)).
+pub const LIST_MENU_TOP: f32 = 54.0
+/// La distancia al borde derecho del menu de tres puntos (px(10.)).
+pub const LIST_MENU_RIGHT: f32 = 10.0
+/// El aire horizontal de una fila del menu de tres puntos (px(14.)).
+pub const LIST_MENU_PAD_X: f32 = 14.0
+/// El aire vertical del panel del menu de tres puntos (px(8.)).
+pub const LIST_MENU_PAD_Y: f32 = 8.0
+/// La separacion icono/texto del menu de tres puntos (px(12.)).
+pub const LIST_MENU_GAP: f32 = 12.0
+/// El tamano del icono del menu de tres puntos (px(17.)).
+pub const LIST_MENU_ICON_SIZE: f32 = 17.0
+/// La opacidad de las filas que todavia no tienen accion (0.45).
+pub const LIST_MENU_DISABLED_OPACITY: f32 = 0.45
+/// El aire vertical del divisor del menu de tres puntos (my(px(6.))).
+pub const LIST_MENU_DIVIDER_MY: f32 = 6.0
+/// El aire horizontal del divisor del menu de tres puntos (mx(px(12.))).
+pub const LIST_MENU_DIVIDER_MX: f32 = 12.0
+/// El grosor del divisor del menu (px(1.)).
+pub const LIST_MENU_DIVIDER_H: f32 = 1.0
+
+/// El ancho de un boton pequeno de la cabecera (px(32.)).
+pub const HEADER_BUTTON_SIZE: f32 = 32.0
+/// El aire vertical de la cabecera (py_2).
+pub const HEADER_PAD_Y: f32 = 8.0
+/// El aire horizontal de la cabecera (px_3).
+pub const HEADER_PAD_X: f32 = 12.0
+/// El aire entre lineas de la cabecera (gap_1).
+pub const HEADER_GAP: f32 = 4.0
+
+/// El tamano del icono del estado vacio (px(28.)).
+pub const EMPTY_ICON_SIZE: f32 = 28.0
+/// La opacidad del icono del estado vacio (0.6).
+pub const EMPTY_ICON_OPACITY: f32 = 0.6
+/// El aire del estado vacio (px_4).
+pub const EMPTY_PAD: f32 = 16.0
+/// La separacion del estado vacio (gap_2).
+pub const EMPTY_GAP: f32 = 8.0
+
+/// El alto de la barra de sincronizacion (px(3.)).
+pub const SYNC_BAR_HEIGHT: f32 = 3.0
+/// El ancho del indicador de sincronizacion activa (px(72.)).
+pub const SYNC_INDICATOR_WIDTH: f32 = 72.0
+/// El aire superior del pie de sincronizacion (pt_2).
+pub const SYNC_FOOTER_PAD_TOP: f32 = 8.0
+
+/// El ancho del panel del cambiador de chats (px(500.)).
+pub const SWITCHER_WIDTH: f32 = 500.0
+/// El alto de la cabecera del cambiador (px(56.)).
+pub const SWITCHER_HEAD_HEIGHT: f32 = 56.0
+/// El alto de una fila del cambiador (px(64.)). 
+pub const SWITCHER_ROW_HEIGHT: f32 = 64.0
+/// El lado del avatar del cambiador (px(40.)).
+pub const SWITCHER_AVATAR_SIZE: f32 = 40.0
+/// El aire del panel del cambiador (px_4).
+pub const SWITCHER_PAD: f32 = 16.0
+/// El fondo de la fila resaltada del cambiador en oscuro.
+pub const SWITCHER_SELECTED_DARK: u32 = 0x173f35
+/// El fondo de la fila resaltada del cambiador en claro.
+pub const SWITCHER_SELECTED_LIGHT: u32 = 0xd9fdd3
+/// El fondo hover del cambiador en oscuro.
+pub const SWITCHER_HOVER_DARK: u32 = 0x202c33
+/// El fondo hover del cambiador en claro.
+pub const SWITCHER_HOVER_LIGHT: u32 = 0xf0f2f5
+/// El velo del cambiador (rgba(0x00000088)).
+pub const SWITCHER_SCRIM_ALPHA: f32 = 0x88u32.to_f32() / 255.0
+
+/// El verde de WhatsApp del badge de no leidos y del texto de escribiendo.
+pub const GREEN: u32 = 0x25d366
+/// El texto oscuro del badge (rgb(0x0b141a)).
+pub const BADGE_TEXT: u32 = 0x0b141a
+/// El verde oscuro del texto de escribiendo en tema claro (DARK_GREEN).
+pub const DARK_GREEN: u32 = 0x075e54
+
+/// El limite de caracteres de la consulta para activar la busqueda.
+pub const MIN_SEARCH_CHARS: u64 = 2
+/// El limite de caracteres para incluir mensajes en la busqueda.
+pub const SEARCH_MESSAGES_CHARS: u64 = 3
+/// La altura de la etiqueta de seccion de resultados de busqueda.
+pub const SEARCH_HEADER_HEIGHT: f32 = 42.0
+/// La altura de un resultado de conversacion o mensaje.
+pub const SEARCH_RESULT_HEIGHT: f32 = 76.0
+/// La altura de un contacto del buscador.
+pub const SEARCH_CONTACT_HEIGHT: f32 = 68.0
+/// El margen maximo superior del menu de sonido (px(80.)).
+pub const SOUND_MENU_TOP_MARGIN: f32 = 80.0
+/// El limite de tope del menu de sonido contra la ventana (px(24.)).
+pub const MENU_VIEWPORT_PAD: f32 = 24.0
+
+/// El mute sin vencimiento del oraculo (MUTE_UNTIL_INDEFINITE).
+pub const MUTE_UNTIL_INDEFINITE: i64 = 253_402_300_799_000i64
+
+/// El texto de las etiquetas que no dependen del estado.
+pub const LABEL_CHATS: str = "Chats"
+pub const LABEL_SEARCH_CHATS: str = "Search chats"
+pub const LABEL_HIDE: str = "Hide chat list"
+pub const LABEL_MENU: str = "Menu"
+pub const LABEL_SETTINGS: str = "Settings"
+pub const LABEL_ALL: str = "All"
+pub const LABEL_UNREAD: str = "Unread"
+pub const LABEL_FAVORITES: str = "Favorites"
+pub const LABEL_GROUPS: str = "Groups"
+pub const LABEL_MENTIONS: str = "Mentions"
+pub const LABEL_ARCHIVED: str = "Archived"
+
+/// La lista de filtros de los chips (los cinco del oraculo, sin Archived).
+pub const CHIPS: [SidebarFilter; 5] = [
+    SidebarFilter.All,
+    SidebarFilter.Unread,
+    SidebarFilter.Favorites,
+    SidebarFilter.Groups,
+    SidebarFilter.Mentions,
+]
+
+/// La lista de filtros del menu (los seis, con Archived).
+pub const MENU_FILTERS: [SidebarFilter; 6] = [
+    SidebarFilter.All,
+    SidebarFilter.Unread,
+    SidebarFilter.Favorites,
+    SidebarFilter.Groups,
+    SidebarFilter.Mentions,
+    SidebarFilter.Archived,
+]
+
+// ---------------------------------------------------------------------------
+// Colores y filtros
+// ---------------------------------------------------------------------------
+
+/// Color sRGB a partir de un hex 0xRRGGBB y un alfa.
+pub fn color_hex(hex: u32, alpha: f32) -> ui.Color {
+    let r = ((hex >> 16u32) & 255u32).to_u8()
+    let g = ((hex >> 8u32) & 255u32).to_u8()
+    let b = (hex & 255u32).to_u8()
+    ui.Color.srgb(r, g, b, alpha)
+}
+
+/// El filtro de la columna de chats, con los seis del oraculo.
+@derive(Copy, Eq)
+pub enum SidebarFilter {
+    All
+    Unread
+    Favorites
+    Groups
+    Mentions
+    Archived
+}
+
+/// La clave de i18n de la etiqueta del filtro.
+pub fn SidebarFilter.label_key(f: SidebarFilter) -> str {
+    match f {
+        .All => LABEL_ALL
+        .Unread => LABEL_UNREAD
+        .Favorites => LABEL_FAVORITES
+        .Groups => LABEL_GROUPS
+        .Mentions => LABEL_MENTIONS
+        .Archived => LABEL_ARCHIVED
+    }
+}
+
+/// La etiqueta traducida del filtro.
+pub fn filter_label(f: SidebarFilter, catalog: wf.i18n.Catalog) -> str {
+    catalog.t(f.label_key())
+}
+
+/// El filtro equivalente de wf.model (Mentions se resuelve sobre All).
+pub fn to_model_filter(f: SidebarFilter) -> wf.model.ChatFilter {
+    match f {
+        .All => wf.model.ChatFilter.All
+        .Unread => wf.model.ChatFilter.Unread
+        .Favorites => wf.model.ChatFilter.Favorites
+        .Groups => wf.model.ChatFilter.Groups
+        .Archived => wf.model.ChatFilter.Archived
+        .Mentions => wf.model.ChatFilter.All
+    }
+}
+
+/// Si el filtro deja pasar una conversacion (port de ChatFilter::includes).
+///
+/// Favorites y Mentions los resuelve el estado (set de favoritos/mensajes):
+/// incluye responde false, como el oraculo.
+pub fn filter_includes(f: SidebarFilter, chat: wf.protocol.Chat) -> bool {
+    if wf.model.is_hidden_conversation(chat.clone()) {
+        return false
+    }
+    match f {
+        .Archived => chat.archived
+        .All => !chat.archived
+        .Unread => !chat.archived && chat.unread_count > 0u32
+        .Groups => !chat.archived && chat_is_group(chat.clone())
+        .Mentions => false
+        .Favorites => false
+    }
+}
+
+/// Si la conversacion es un grupo.
+pub fn chat_is_group(chat: wf.protocol.Chat) -> bool {
+    match chat.kind {
+        .Group => true
+        _ => false
+    }
+}
+
+/// El texto del estado vacio de cada filtro (port de empty_label).
+pub fn empty_label(f: SidebarFilter, catalog: wf.i18n.Catalog) -> str {
+    match f {
+        .All => catalog.t("No conversations yet")
+        .Unread => catalog.t("No unread conversations")
+        .Favorites => catalog.t("No favorite chats yet")
+        .Groups => catalog.t("No groups")
+        .Mentions => catalog.t("No mentions")
+        .Archived => catalog.t("No archived conversations")
+    }
+}
+
+/// La locale de fechas segun el idioma del catalogo.
+pub fn date_locale(catalog: wf.i18n.Catalog) -> wf.core.message_format.DateLocale {
+    match wf.i18n.locale(catalog) {
+        .Es => wf.core.message_format.DateLocale.EsEs
+        .Zh => wf.core.message_format.DateLocale.ZhCn
+        _ => wf.core.message_format.DateLocale.EnUs
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Textos de fila
+// ---------------------------------------------------------------------------
+
+/// Normaliza el preview guardado de la columna (port de chat_preview).
+pub fn chat_preview(preview: str, catalog: wf.i18n.Catalog) -> str {
+    if preview == "Message deleted" || preview == "This message was deleted" {
+        return catalog.t("This message was deleted")
+    }
+    if preview == "One-time message" {
+        return catalog.t("One-time message")
+    }
+    if preview == "Voice message" {
+        return catalog.t("Voice message")
+    }
+    if preview == "🎤 Voice message" {
+        return "🎤 ${catalog.t("Voice message")}"
+    }
+    preview.clone()
+}
+
+/// La linea bajo el titulo de una conversacion (port de chat_subtitle).
+pub fn chat_subtitle(chat: wf.protocol.Chat, catalog: wf.i18n.Catalog) -> str {
+    let number = wf.core.phone.format(chat.phone_number.clone())
+    let preview = if !chat.last_message_preview.is_empty() {
+        chat_preview(chat.last_message_preview.clone(), catalog.clone())
+    } else if !number.is_empty() && number != chat.title {
+        number
+    } else {
+        catalog.t("No messages yet")
+    }
+    if !chat.last_message_from_me || chat.last_message_preview.is_empty() {
+        return preview
+    }
+    catalog.t_args("You: {preview}", [("preview", preview)])
+}
+
+/// La hora del ultimo mensaje, como la columna (port de chat_time_label).
+///
+/// El oraculo usa el offset local de cada instante; el port recibe el offset
+/// de la zona del perfil (tz_offset_min) como el resto de pkg/app.
+pub fn chat_time_label(
+    timestamp_ms: i64,
+    now_ms: i64,
+    tz_offset_min: i32,
+    locale: wf.core.message_format.DateLocale,
+) -> str {
+    if timestamp_ms <= 0i64 {
+        return ""
+    }
+    wf.core.message_format.chat_time_label(
+        timestamp_ms,
+        now_ms,
+        tz_offset_min,
+        tz_offset_min,
+        locale,
+    )
+}
+
+/// El nombre legible de un remitente que esta escribiendo.
+priv fn typing_sender_name(indicator: wf.app.text.TypingIndicator) -> str {
+    let raw = indicator.sender_name.trim()
+    if raw.is_empty() || raw.contains("@") {
+        ""
+    } else {
+        raw.clone()
+    }
+}
+
+/// La linea "escribiendo…" de un chat, o None cuando nadie escribe.
+///
+/// port de Whatfast::typing_label sobre Store.typing_by_chat (un indicador
+/// vigente por chat en el protocolo de Blood).
+pub fn typing_label(
+    store: wf.model.Store,
+    chat_id: str,
+    group: bool,
+    now_ms: i64,
+) -> Option<str> {
+    match store.typing_for(chat_id) {
+        .Some(changed) => {
+            if !changed.typing && !changed.recording {
+                return Option<str>.None
+            }
+            let indicators: Map<str, wf.app.text.TypingIndicator> = Map.new()
+            let sender_key = if changed.sender_id.is_empty() { "sender".clone() } else { changed.sender_id.clone() }
+            indicators.insert(sender_key, wf.app.text.TypingIndicator {
+                sender_name: changed.sender_name.clone()
+                recording: changed.recording
+                expires_at_ms: now_ms + 60_000i64
+            })
+            wf.app.text.format_typing_label(indicators, group, now_ms, { _sender, ind => typing_sender_name(ind) })
+        },
+        .None => Option<str>.None
+    }
+}
+
+/// Si la conversacion tiene una mencion en su ultimo preview o en un mensaje
+/// de texto ajeno cargado (port de Store::chat_has_mention).
+pub fn chat_has_mention(store: wf.model.Store, chat_id: str) -> bool {
+    let messages = store.messages_for(chat_id.clone())
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if message.chat_id == chat_id && !message.from_me {
+            match message.content.clone() {
+                .Some(.Text(text)) => {
+                    if text.text.contains("@") {
+                        return true
+                    }
+                },
+                _ => ()
+            }
+        }
+    }
+    match store.chat_by_id(chat_id) {
+        .Some(chat) => chat.last_message_preview.contains("@"),
+        .None => false
+    }
+}
+
+/// Una fila de la columna de chats ya resuelta para pintar.
+pub struct SidebarRow {
+    pub id: str = ""
+    pub title: str = ""
+    pub preview: str = ""
+    pub time: str = ""
+    pub unread: u32 = 0u32
+    pub unread_label: str = ""
+    pub selected: bool = false
+    pub muted: bool = false
+    pub pinned: bool = false
+    pub archived: bool = false
+    pub favorite: bool = false
+    pub typing: bool = false
+    pub is_group: bool = false
+}
+
+/// Arma la fila de una conversacion (nombre, preview con formato, hora,
+/// badges y marcas) como la dibuja la columna.
+pub fn build_row(
+    state: SidebarState,
+    chat: wf.protocol.Chat,
+    store: wf.model.Store,
+    catalog: wf.i18n.Catalog,
+) -> SidebarRow {
+    let is_group = chat_is_group(chat.clone())
+    let typing_opt = typing_label(store.clone(), chat.id.clone(), is_group, state.now_ms)
+    let row_typing = typing_opt.is_some()
+    let preview_raw = match typing_opt {
+        .Some(label) => label,
+        .None => chat_subtitle(chat.clone(), catalog.clone())
+    }
+    let title = wf.app.helpers.one_line(chat.title.clone())
+    let preview = wf.app.helpers.one_line(preview_raw)
+    let time = chat_time_label(
+        chat.last_message_timestamp_ms,
+        state.now_ms,
+        state.tz_offset_min,
+        date_locale(catalog.clone()),
+    )
+    let selected = match store.selected_chat_id.clone() {
+        .Some(id) => id == chat.id,
+        .None => false
+    }
+    let favorite = state.favorites.contains_str(chat.id.clone())
+    SidebarRow {
+        id: chat.id.clone()
+        title: title
+        preview: preview
+        time: time
+        unread: chat.unread_count
+        unread_label: "${chat.unread_count}"
+        selected: selected
+        muted: chat.muted
+        pinned: chat.pinned
+        archived: chat.archived
+        favorite: favorite
+        typing: row_typing
+        is_group: is_group
+    }
+}
+
+/// La consulta activa la busqueda cuando tiene al menos 2 caracteres.
+pub fn search_active(query: str) -> bool {
+    std.text.char_count(query.trim()) >= MIN_SEARCH_CHARS
+}
+
+/// Los ids visibles de la columna para el filtro, la consulta y la carpeta.
+pub fn visible_chat_ids(state: SidebarState, store: wf.model.Store) -> Vec<str> {
+    let ids: Vec<str> = []
+    let model_filter = to_model_filter(state.filter)
+    let folder: Option<wf.model.ChatFolder> = Option<wf.model.ChatFolder>.None
+    // La consulta solo filtra cuando la busqueda esta activa (2+ caracteres):
+    // con menos, la columna muestra la lista del filtro como el oraculo.
+    let effective_query = if search_active(state.query.clone()) {
+        state.query.clone()
+    } else {
+        ""
+    }
+    let chats = wf.model.Store.filtered_chats(
+        store.clone(),
+        effective_query,
+        model_filter,
+        state.favorites.clone(),
+        folder,
+    )
+    if state.filter == SidebarFilter.Mentions {
+        for i in 0..chats.len() {
+            let chat = chats[i].clone()
+            if chat_has_mention(store.clone(), chat.id.clone()) {
+                ids.push(chat.id.clone())
+            }
+        }
+    } else {
+        for i in 0..chats.len() {
+            ids.push(chats[i].id.clone())
+        }
+    }
+    match state.active_folder.clone() {
+        .Some(name) => {
+            let out: Vec<str> = []
+            for f in 0..state.folders.len() {
+                let folder_item = state.folders[f].clone()
+                if folder_item.name == name {
+                    for i in 0..ids.len() {
+                        let id = ids[i].clone()
+                        for j in 0..folder_item.chat_ids.len() {
+                            if folder_item.chat_ids[j] == id {
+                                out.push(id.clone())
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+            out
+        },
+        .None => ids
+    }
+}
+
+/// Los ids de las conversaciones archivadas (vista Archived).
+pub fn archived_chat_ids(store: wf.model.Store) -> Vec<str> {
+    store.chat_ids(wf.model.ChatFilter.Archived)
+}
+
+/// Las filas visibles de la columna, en orden.
+pub fn visible_rows(
+    state: SidebarState,
+    store: wf.model.Store,
+    catalog: wf.i18n.Catalog,
+) -> Vec<SidebarRow> {
+    let ids = visible_chat_ids(state.clone(), store.clone())
+    let rows: Vec<SidebarRow> = []
+    for i in 0..ids.len() {
+        match store.chat_by_id(ids[i].clone()) {
+            .Some(chat) => rows.push(build_row(state.clone(), chat, store.clone(), catalog.clone())),
+            .None => ()
+        }
+    }
+    rows
+}
+
+/// Cuantos chats hay en el filtro actual.
+pub fn visible_count(state: SidebarState, store: wf.model.Store) -> u64 {
+    visible_chat_ids(state, store).len()
+}
+
+/// Si queda otra pagina de chats por pedir.
+pub fn has_more(state: SidebarState) -> bool {
+    !state.next_chat_cursor.is_empty()
+}
+
+/// La cantidad de conversaciones con mensajes sin leer (sin canales ocultos).
+pub fn unread_chat_count(store: wf.model.Store) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..store.chats.len() {
+        let chat = store.chats[i].clone()
+        if chat.unread_count > 0u32 && !wf.model.is_hidden_conversation(chat) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// La suma de mensajes sin leer de las conversaciones visibles.
+pub fn unread_message_count(store: wf.model.Store) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..store.chats.len() {
+        let chat = store.chats[i].clone()
+        if !wf.model.is_hidden_conversation(chat) {
+            total += chat.unread_count.to_u64()
+        }
+    }
+    total
+}
+
+/// El texto del pie de sincronizacion (port de local_status).
+pub fn local_status(state: SidebarState) -> str {
+    if state.sync_active {
+        "${state.total_chats} chats · scanned ${state.sync_chats} chats · ${state.sync_messages} messages"
+    } else {
+        "${state.total_chats} chats"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reglas de visibilidad y ancho (navigation.rs)
+// ---------------------------------------------------------------------------
+
+/// La regla de la columna: oculta por su boton o por ventana angosta con una
+/// conversacion abierta; sin conversacion siempre se ve.
+pub fn sidebar_shows(hidden: bool, compact: bool, selected: bool) -> bool {
+    (!hidden && !compact) || !selected
+}
+
+/// Si la columna se esta viendo.
+pub fn sidebar_visible(state: SidebarState, compact: bool, selected: bool) -> bool {
+    sidebar_shows(state.sidebar_hidden, compact, selected)
+}
+
+/// El ancho de la columna que entra en la ventana: el guardado se achica para
+/// dejar a la conversacion al menos la mitad del espacio libre.
+pub fn clamp_sidebar_width(saved: f32, viewport_width: f32, scale: f32) -> f32 {
+    let norm = wf.app.navrail.normalized_scale(scale)
+    let rail = wf.app.navrail.RAIL_WIDTH * norm
+    let max_ratio = ((viewport_width - rail) * 0.45) / norm
+    let max_allowed = std.f32.min(MAX_WIDTH, std.f32.max(max_ratio, MIN_WIDTH))
+    std.f32.clamp(saved, MIN_WIDTH, max_allowed)
+}
+
+/// El ancho de la columna para esta ventana.
+pub fn sidebar_width_for(state: SidebarState, viewport_width: f32) -> f32 {
+    clamp_sidebar_width(state.sidebar_width, viewport_width, state.scale)
+}
+
+/// El ancho de la columna con la escala aplicada (sin viewport).
+pub fn column_width(state: SidebarState) -> f32 {
+    let saved = std.f32.clamp(state.sidebar_width, MIN_WIDTH, MAX_WIDTH)
+    saved * wf.app.navrail.normalized_scale(state.scale)
+}
+
+// ---------------------------------------------------------------------------
+// Metricas
+// ---------------------------------------------------------------------------
+
+/// La escala normalizada de la interfaz.
+pub fn normalized_scale(scale: f32) -> f32 {
+    wf.app.text.normalized_ui_scale(scale)
+}
+
+/// El tamano base de fuente de la interfaz para la escala.
+pub fn font_size(scale: f32) -> f32 {
+    wf.app.theme.BASE_UI_FONT_SIZE * normalized_scale(scale)
+}
+
+/// La altura de la linea del titulo de una fila.
+pub fn title_line_height(scale: f32) -> f32 {
+    font_size(scale) * LINE_HEIGHT
+}
+
+/// La altura de la linea del preview de una fila.
+pub fn preview_line_height(scale: f32) -> f32 {
+    font_size(scale) * PREVIEW_FONT_RATIO * LINE_HEIGHT
+}
+
+/// El alto de la fila de carga segun la densidad.
+pub fn row_height(density: wf.model.Density) -> f32 {
+    match density {
+        .Compact => COMPACT_ROW_HEIGHT
+        _ => ROW_HEIGHT
+    }
+}
+
+/// El alto total del menu de tres puntos (seis filas y su aire).
+pub fn list_menu_height(scale: f32) -> f32 {
+    LIST_MENU_HEIGHT * normalized_scale(scale)
+}
+
+/// El alto del menu de filtros (seis filas mas el aire del panel).
+pub fn filter_menu_height(scale: f32) -> f32 {
+    (FILTER_MENU_ITEM_HEIGHT * 6.0 + FILTER_MENU_PAD) * normalized_scale(scale)
+}
+
+// ---------------------------------------------------------------------------
+// Estado
+// ---------------------------------------------------------------------------
+
+/// La seleccion multiple de la lista de chats.
+pub struct ChatSelection {
+    pub ids: Set<str> = Set.new()
+}
+
+/// El cambiador que recorre las conversaciones recientes.
+pub struct ChatSwitcher {
+    pub chat_ids: Vec<str> = []
+    pub highlighted: u64 = 0u64
+}
+
+/// El menu contextual de una fila de la lista.
+pub struct ChatContextMenu {
+    pub chat_id: str = ""
+    pub position_x: f32 = 0.0
+    pub position_y: f32 = 0.0
+}
+
+/// El menu de opciones de una conversacion.
+pub struct ChatMenu {
+    pub chat_id: str = ""
+    pub position_x: f32 = 0.0
+    pub position_y: f32 = 0.0
+}
+
+/// El selector del sonido de una conversacion.
+pub struct ChatSoundMenu {
+    pub chat_id: str = ""
+    pub position_x: f32 = 0.0
+    pub position_y: f32 = 0.0
+}
+
+/// Las acciones del menu contextual de una fila.
+@derive(Copy, Eq)
+pub enum ChatContextAction {
+    Pin
+    Mute
+    Archive
+    Favorite
+    MarkRead
+    MarkUnread
+    Block
+    Clear
+    Delete
+}
+
+/// Las acciones del menu de opciones de una conversacion.
+@derive(Copy, Eq)
+pub enum ChatMenuAction {
+    Info
+    Search
+    Mute
+    Sound
+    Favorite
+    Block
+    Clear
+    Delete
+}
+
+/// Una entrada del menu contextual: accion o separador.
+pub struct ContextEntry {
+    pub separator: bool = false
+    pub action: ChatContextAction = ChatContextAction.Pin
+    pub label: str = ""
+    pub icon: wf.app.icons.Icon = wf.app.icons.Icon.Pin
+}
+
+/// Una fila del menu de opciones de la conversacion.
+pub struct MenuEntry {
+    pub action: ChatMenuAction = ChatMenuAction.Info
+    pub label: str = ""
+    pub icon: wf.app.icons.Icon = wf.app.icons.Icon.Info
+}
+
+/// Una fila del selector de sonido.
+pub struct SoundChoiceRow {
+    pub label: str = ""
+    pub key: str = ""
+    pub value: Option<str> = Option<str>.None
+    pub active: bool = false
+}
+
+/// El estado de la columna de chats.
+pub struct SidebarState {
+    pub query: str = ""
+    pub filter: SidebarFilter = SidebarFilter.All
+    pub active_folder: Option<str> = Option<str>.None
+    pub folders: Vec<wf.model.ChatFolder> = []
+    pub favorites: Set<str> = Set.new()
+    pub view: wf.app.navrail.SidebarView = wf.app.navrail.SidebarView.Chats
+    pub density: wf.model.Density = wf.model.Density.Comfortable
+    pub scale: f32 = 1.0
+    pub selection: Option<ChatSelection> = Option<ChatSelection>.None
+    pub list_menu_open: bool = false
+    pub filter_menu_open: bool = false
+    pub filter_menu_x: f32 = 0.0
+    pub filter_menu_y: f32 = 0.0
+    pub context_menu: Option<ChatContextMenu> = Option<ChatContextMenu>.None
+    pub chat_menu: Option<ChatMenu> = Option<ChatMenu>.None
+    pub sound_menu: Option<ChatSoundMenu> = Option<ChatSoundMenu>.None
+    pub chat_sounds: Map<str, str> = Map.new()
+    pub switcher: Option<ChatSwitcher> = Option<ChatSwitcher>.None
+    pub sidebar_hidden: bool = false
+    pub sidebar_width: f32 = 312.0
+    pub chat_list_focused: bool = false
+    pub total_chats: u64 = 0u64
+    pub next_chat_cursor: str = ""
+    pub sync_active: bool = false
+    pub sync_complete: bool = false
+    pub sync_chats: u64 = 0u64
+    pub sync_messages: u64 = 0u64
+    pub profile_badge: Option<str> = Option<str>.None
+    pub now_ms: i64 = 0i64
+    pub tz_offset_min: i32 = 0i32
+    pub focus_search: bool = false
+}
+
+/// Una columna de chats recien creada.
+pub fn SidebarState.new() -> SidebarState {
+    SidebarState {}
+}
+
+/// Aplica progreso de sincronizacion como Store::apply_sync_progress.
+pub fn SidebarState.apply_sync_progress(
+    mut state: SidebarState,
+    chats: u64,
+    messages: u64,
+    complete: bool,
+) {
+    state.sync_chats = state.sync_chats.saturating_add(chats)
+    state.sync_messages = state.sync_messages.saturating_add(messages)
+    if complete {
+        state.sync_active = false
+        state.sync_complete = true
+    } else if !state.sync_complete {
+        state.sync_active = true
+    }
+}
+
+/// Marca la sincronizacion lista.
+pub fn SidebarState.mark_sync_ready(mut state: SidebarState) {
+    state.sync_active = false
+    state.sync_complete = true
+}
+
+/// Anota la lista de carpetas personalizadas.
+pub fn SidebarState.set_folders(mut state: SidebarState, folders: Vec<wf.model.ChatFolder>) {
+    state.folders = folders.clone()
+}
+
+/// Anota los favoritos cargados del perfil.
+pub fn SidebarState.set_favorites(mut state: SidebarState, favorites: Set<str>) {
+    state.favorites = favorites.clone()
+}
+
+/// Anota el mapa de sonidos por chat.
+pub fn SidebarState.set_chat_sounds(mut state: SidebarState, sounds: Map<str, str>) {
+    state.chat_sounds = sounds.clone()
+}
+
+/// Anota la escala, normalizada.
+pub fn SidebarState.set_scale(mut state: SidebarState, scale: f32) {
+    state.scale = normalized_scale(scale)
+}
+
+/// Anota la densidad.
+pub fn SidebarState.set_density(mut state: SidebarState, density: wf.model.Density) {
+    state.density = density
+}
+
+/// Anota el reloj de la columna.
+pub fn SidebarState.set_now(mut state: SidebarState, now_ms: i64) {
+    state.now_ms = now_ms
+}
+
+/// Anota la zona horaria del perfil.
+pub fn SidebarState.set_tz(mut state: SidebarState, tz_offset_min: i32) {
+    state.tz_offset_min = tz_offset_min
+}
+
+/// Anota la vista de la columna (Chats/States/Channels/Agents/Archived/Settings).
+pub fn SidebarState.set_view(mut state: SidebarState, view: wf.app.navrail.SidebarView) {
+    state.view = view
+}
+
+/// Cuantos chats estan marcados en la seleccion multiple.
+pub fn selection_count(state: SidebarState) -> u64 {
+    match state.selection.clone() {
+        .Some(selection) => selection.ids.len(),
+        .None => 0u64
+    }
+}
+
+/// Si un chat esta marcado en la seleccion multiple.
+pub fn selection_has(state: SidebarState, chat_id: str) -> bool {
+    match state.selection.clone() {
+        .Some(selection) => selection.ids.contains_str(chat_id),
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entradas de menus y sonidos
+// ---------------------------------------------------------------------------
+
+/// Si la accion del menu contextual es destructiva (color de peligro).
+pub fn context_is_danger(action: ChatContextAction) -> bool {
+    match action {
+        .Block => true
+        .Delete => true
+        _ => false
+    }
+}
+
+/// Si la accion del menu de opciones es destructiva.
+pub fn chat_menu_is_danger(action: ChatMenuAction) -> bool {
+    match action {
+        .Block => true
+        .Delete => true
+        _ => false
+    }
+}
+
+/// Las entradas del menu contextual de una fila (port exacto del orden).
+pub fn context_entries(
+    chat: wf.protocol.Chat,
+    is_favorite: bool,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ContextEntry> {
+    let entries: Vec<ContextEntry> = []
+    let pin_label = if chat.pinned { catalog.t("Unpin chat") } else { catalog.t("Pin chat") }
+    entries.push(ContextEntry {
+        separator: false
+        action: ChatContextAction.Pin
+        label: pin_label
+        icon: wf.app.icons.Icon.Pin
+    })
+    let mute_label = if chat.muted { catalog.t("Unmute notifications") } else { catalog.t("Mute notifications") }
+    entries.push(ContextEntry {
+        separator: false
+        action: ChatContextAction.Mute
+        label: mute_label
+        icon: wf.app.icons.Icon.Mute
+    })
+    let archive_label = if chat.archived { catalog.t("Unarchive chat") } else { catalog.t("Archive chat") }
+    entries.push(ContextEntry {
+        separator: false
+        action: ChatContextAction.Archive
+        label: archive_label
+        icon: wf.app.icons.Icon.Archive
+    })
+    let favorite_label = if is_favorite { catalog.t("Remove from favorites") } else { catalog.t("Add to favorites") }
+    entries.push(ContextEntry {
+        separator: false
+        action: ChatContextAction.Favorite
+        label: favorite_label
+        icon: wf.app.icons.Icon.Star
+    })
+    if chat.unread_count > 0u32 {
+        entries.push(ContextEntry {
+            separator: false
+            action: ChatContextAction.MarkRead
+            label: catalog.t("Mark as read")
+            icon: wf.app.icons.Icon.DoubleCheck
+        })
+    } else {
+        entries.push(ContextEntry {
+            separator: false
+            action: ChatContextAction.MarkUnread
+            label: catalog.t("Mark as unread")
+            icon: wf.app.icons.Icon.DoubleCheck
+        })
+    }
+    if !chat_is_group(chat.clone()) {
+        entries.push(ContextEntry { separator: true })
+        let block_label = if chat.blocked { catalog.t("Unblock contact") } else { catalog.t("Block contact") }
+        entries.push(ContextEntry {
+            separator: false
+            action: ChatContextAction.Block
+            label: block_label
+            icon: wf.app.icons.Icon.Lock
+        })
+    }
+    entries.push(ContextEntry { separator: true })
+    entries.push(ContextEntry {
+        separator: false
+        action: ChatContextAction.Clear
+        label: catalog.t("Clear chat")
+        icon: wf.app.icons.Icon.Close
+    })
+    entries.push(ContextEntry {
+        separator: false
+        action: ChatContextAction.Delete
+        label: catalog.t("Delete chat")
+        icon: wf.app.icons.Icon.Trash
+    })
+    entries
+}
+
+/// El alto del panel del menu contextual.
+pub fn context_menu_height(entries_len: u64, scale: f32) -> f32 {
+    (34.0 * entries_len.to_f32() + CONTEXT_MENU_HEIGHT_BASE) * normalized_scale(scale)
+}
+
+/// Las entradas del menu de opciones de una conversacion.
+pub fn chat_menu_entries(
+    chat: wf.protocol.Chat,
+    is_favorite: bool,
+    catalog: wf.i18n.Catalog,
+) -> Vec<MenuEntry> {
+    let entries: Vec<MenuEntry> = []
+    let info_label = if chat_is_group(chat.clone()) { catalog.t("Group info") } else { catalog.t("Contact info") }
+    entries.push(MenuEntry {
+        action: ChatMenuAction.Info
+        label: info_label
+        icon: wf.app.icons.Icon.Info
+    })
+    entries.push(MenuEntry {
+        action: ChatMenuAction.Search
+        label: catalog.t("Search")
+        icon: wf.app.icons.Icon.Search
+    })
+    let mute_label = if chat.muted { catalog.t("Unmute notifications") } else { catalog.t("Mute notifications") }
+    entries.push(MenuEntry {
+        action: ChatMenuAction.Mute
+        label: mute_label
+        icon: wf.app.icons.Icon.Mute
+    })
+    entries.push(MenuEntry {
+        action: ChatMenuAction.Sound
+        label: catalog.t("Sound of this chat")
+        icon: wf.app.icons.Icon.Volume
+    })
+    let favorite_label = if is_favorite { catalog.t("Remove from favorites") } else { catalog.t("Add to favorites") }
+    entries.push(MenuEntry {
+        action: ChatMenuAction.Favorite
+        label: favorite_label
+        icon: wf.app.icons.Icon.Star
+    })
+    if !chat_is_group(chat.clone()) {
+        let block_label = if chat.blocked { catalog.t("Unblock contact") } else { catalog.t("Block contact") }
+        entries.push(MenuEntry {
+            action: ChatMenuAction.Block
+            label: block_label
+            icon: wf.app.icons.Icon.Lock
+        })
+    }
+    entries.push(MenuEntry {
+        action: ChatMenuAction.Clear
+        label: catalog.t("Clear chat")
+        icon: wf.app.icons.Icon.Close
+    })
+    entries.push(MenuEntry {
+        action: ChatMenuAction.Delete
+        label: catalog.t("Delete chat")
+        icon: wf.app.icons.Icon.Trash
+    })
+    entries
+}
+
+/// El alto del panel del menu de opciones.
+pub fn chat_menu_height(entries_len: u64, scale: f32) -> f32 {
+    (MENU_ITEM_HEIGHT * entries_len.to_f32() + CHAT_MENU_HEIGHT_BASE) * normalized_scale(scale)
+}
+
+/// La clave i18n del nombre de un sonido integrado.
+pub fn builtin_label(builtin: wf.app.sounds.Builtin) -> str {
+    match builtin {
+        .Pop => "Pop"
+        .Ding => "Ding"
+        .Ping => "Ping"
+        .Chime => "Chime"
+        .Marimba => "Marimba"
+        .Bubble => "Bubble"
+        .Bell => "Bell"
+        .Wood => "Wood"
+        .Pulse => "Pulse"
+        .Sparkle => "Sparkle"
+        .Trash => "Trash"
+    }
+}
+
+/// Parsea el valor guardado de un sonido de chat.
+pub fn parse_sound_choice(stored: Option<str>) -> Option<wf.app.sounds.Choice> {
+    match stored {
+        .Some(value) => wf.app.sounds.Choice.parse(value),
+        .None => Option<wf.app.sounds.Choice>.None
+    }
+}
+
+/// Si la eleccion es ese sonido integrado.
+pub fn choice_is_builtin(
+    chosen: Option<wf.app.sounds.Choice>,
+    builtin: wf.app.sounds.Builtin,
+) -> bool {
+    match chosen {
+        .Some(choice) => match choice {
+            .Builtin(value) => value == builtin,
+            _ => false
+        },
+        .None => false
+    }
+}
+
+/// Si la eleccion es silencio.
+pub fn choice_is_none(chosen: Option<wf.app.sounds.Choice>) -> bool {
+    match chosen {
+        .Some(choice) => match choice {
+            wf.app.sounds.Choice.None => true,
+            _ => false
+        },
+        .None => false
+    }
+}
+
+/// El nombre del archivo elegido, cuando el sonido es un archivo.
+pub fn choice_file_name(chosen: Option<wf.app.sounds.Choice>) -> Option<str> {
+    match chosen {
+        .Some(choice) => wf.app.sounds.Choice.file_name(choice),
+        .None => Option<str>.None
+    }
+}
+
+/// Las filas del selector de sonido del chat.
+pub fn sound_choices(stored: Option<str>, catalog: wf.i18n.Catalog) -> Vec<SoundChoiceRow> {
+    let chosen = parse_sound_choice(stored.clone())
+    let rows: Vec<SoundChoiceRow> = []
+    let follow_active = match stored {
+        .Some(_value) => false,
+        .None => true
+    }
+    rows.push(SoundChoiceRow {
+        label: catalog.t("Follow the profile")
+        key: "default".clone()
+        value: Option<str>.None
+        active: follow_active
+    })
+    for builtin in wf.app.sounds.BUILTIN_ALL {
+        let encoded = wf.app.sounds.Choice.encode(wf.app.sounds.Choice.Builtin(builtin))
+        let key = "builtin-${wf.app.sounds.Builtin.id(builtin)}"
+        rows.push(SoundChoiceRow {
+            label: catalog.t(builtin_label(builtin))
+            key: key
+            value: Option<str>.Some(encoded)
+            active: choice_is_builtin(chosen.clone(), builtin)
+        })
+    }
+    rows.push(SoundChoiceRow {
+        label: catalog.t("No sound")
+        key: "none".clone()
+        value: Option<str>.Some("none".clone())
+        active: choice_is_none(chosen)
+    })
+    rows
+}
+
+/// La etiqueta de la fila del archivo propio del selector de sonido.
+pub fn sound_file_label(chosen: Option<wf.app.sounds.Choice>, catalog: wf.i18n.Catalog) -> str {
+    match choice_file_name(chosen) {
+        .Some(name) => name,
+        .None => catalog.t("Choose a file…")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mensajes, acciones y update
+// ---------------------------------------------------------------------------
+
+/// Los eventos de la columna de chats.
+pub enum SidebarMsg {
+    SearchChanged { text: str }
+    FocusSearch
+    SetFilter { filter: SidebarFilter }
+    ChooseFilter { filter: SidebarFilter }
+    SetFolder { folder: Option<str> }
+    RowClicked { chat_id: str }
+    ToggleSelection { chat_id: str }
+    StartSelection
+    CancelSelection
+    SelectionMarkRead
+    SelectionMute
+    SelectionArchive
+    SelectionPin
+    ToggleListMenu
+    CloseListMenu
+    ListMenuNewGroup
+    ListMenuStarred
+    ListMenuSelectChats
+    ListMenuMarkAllRead
+    ListMenuAppLock
+    ListMenuLogout
+    ToggleFilterMenu { x: f32, y: f32 }
+    CloseFilterMenu
+    OpenContextMenu { chat_id: str, x: f32, y: f32 }
+    CloseContextMenu
+    ContextAction { action: ChatContextAction, chat_id: str }
+    OpenChatMenu { chat_id: str, x: f32, y: f32 }
+    CloseChatMenu
+    ChatMenuAction { action: ChatMenuAction, chat_id: str }
+    OpenSoundMenu { chat_id: str, x: f32, y: f32 }
+    CloseSoundMenu
+    ChooseChatSound { chat_id: str, value: Option<str> }
+    ChooseChatSoundFile { chat_id: str }
+    SetHidden { hidden: bool }
+    SetWidth { width: f32 }
+    SetView { view: wf.app.navrail.SidebarView }
+    ToggleSettingsView
+    SetDensity { density: wf.model.Density }
+    SetTotalChats { total: u64 }
+    SetNextCursor { cursor: str }
+    SyncProgress { chats: u64, messages: u64, complete: bool }
+    MarkSyncReady
+    SetFolders { folders: Vec<wf.model.ChatFolder> }
+    SetFavorites { favorites: Set<str> }
+    SetChatSounds { sounds: Map<str, str> }
+    SetNow { now_ms: i64 }
+    SetTz { tz_offset_min: i32 }
+    SetScale { scale: f32 }
+    SetProfileBadge { badge: Option<str> }
+    SetFocused { focused: bool }
+    SetSwitcher { chat_ids: Vec<str>, highlighted: u64 }
+    ChooseSwitcher { chat_id: str }
+    CloseSwitcher
+    LoadMore
+}
+
+/// Lo que la columna le pide a la aplicacion.
+pub enum SidebarAction {
+    None
+    OpenChat { chat_id: str }
+    OpenCreateGroup
+    OpenPinDialog
+    AskLogout
+    MarkAllRead
+    OpenInfo { chat_id: str }
+    FocusSearch
+    ToggleFavorite { chat_id: str, favorite: bool }
+    ClearChat { chat_id: str }
+    DeleteChat { chat_id: str }
+    SaveChatSound { chat_id: str, value: Option<str> }
+    PickChatSoundFile { chat_id: str }
+    Toast { message: str }
+    LoadChats { cursor: str }
+    OpenArchived
+}
+
+/// Toma los ids marcados y apaga la seleccion multiple.
+priv fn take_selected(mut state: SidebarState) -> Vec<str> {
+    let ids: Vec<str> = []
+    match state.selection.clone() {
+        .Some(selection) => {
+            let items = selection.ids.items_view()
+            for i in 0..items.len() {
+                ids.push(items[i].clone())
+            }
+        },
+        .None => ()
+    }
+    state.selection = Option<ChatSelection>.None
+    ids
+}
+
+/// Aplica un mensaje a la columna: muta el estado y el store, y devuelve la
+/// accion externa que la aplicacion debe ejecutar.
+pub fn update(
+    mut state: SidebarState,
+    mut store: wf.model.Store,
+    move msg: SidebarMsg,
+    catalog: wf.i18n.Catalog,
+) -> SidebarAction {
+    match move msg {
+        .SearchChanged { text } => {
+            state.query = text
+            SidebarAction.None
+        },
+        .FocusSearch => {
+            state.focus_search = true
+            SidebarAction.FocusSearch
+        },
+        .SetFilter { filter } => {
+            state.active_folder = Option<str>.None
+            state.filter = filter
+            state.filter_menu_open = false
+            if filter == SidebarFilter.Archived {
+                state.view = wf.app.navrail.SidebarView.Archived
+            }
+            SidebarAction.None
+        },
+        .ChooseFilter { filter } => {
+            state.filter = filter
+            state.filter_menu_open = false
+            if filter == SidebarFilter.Archived {
+                state.view = wf.app.navrail.SidebarView.Archived
+            }
+            SidebarAction.None
+        },
+        .SetFolder { folder } => {
+            state.active_folder = folder
+            state.filter = SidebarFilter.All
+            state.filter_menu_open = false
+            SidebarAction.None
+        },
+        .RowClicked { chat_id } => {
+            if store.chat_by_id(chat_id.clone()) is .None {
+                return SidebarAction.None
+            }
+            if state.selection is .Some(selection) {
+                let ids = selection.ids.clone()
+                if !ids.contains_str(chat_id.clone()) {
+                    ids.insert(chat_id.clone())
+                }
+                state.selection = Option<ChatSelection>.Some(ChatSelection { ids: ids })
+                return SidebarAction.None
+            }
+            store.select_chat(chat_id.clone())
+            let _ = store.mark_chat_read(chat_id.clone())
+            SidebarAction.OpenChat { chat_id: chat_id }
+        },
+        .ToggleSelection { chat_id } => {
+            match state.selection.clone() {
+                .Some(selection) => {
+                    let ids = selection.ids.clone()
+                    if ids.contains_str(chat_id.clone()) {
+                        let _ = ids.remove(chat_id.clone())
+                    } else {
+                        ids.insert(chat_id.clone())
+                    }
+                    state.selection = Option<ChatSelection>.Some(ChatSelection { ids: ids })
+                },
+                .None => ()
+            }
+            SidebarAction.None
+        },
+        .StartSelection => {
+            state.list_menu_open = false
+            state.selection = Option<ChatSelection>.Some(ChatSelection { ids: Set.new() })
+            SidebarAction.None
+        },
+        .CancelSelection => {
+            state.selection = Option<ChatSelection>.None
+            SidebarAction.None
+        },
+        .SelectionMarkRead => {
+            let ids = take_selected(mut state)
+            for i in 0..ids.len() {
+                let _ = store.mark_chat_read(ids[i].clone())
+            }
+            SidebarAction.None
+        },
+        .SelectionMute => {
+            let ids = take_selected(mut state)
+            for i in 0..ids.len() {
+                let _ = store.set_chat_muted(ids[i].clone(), true, MUTE_UNTIL_INDEFINITE)
+            }
+            SidebarAction.None
+        },
+        .SelectionArchive => {
+            let ids = take_selected(mut state)
+            for i in 0..ids.len() {
+                let _ = store.set_chat_archived(ids[i].clone(), true)
+            }
+            SidebarAction.None
+        },
+        .SelectionPin => {
+            let ids = take_selected(mut state)
+            for i in 0..ids.len() {
+                let _ = store.set_chat_pinned(ids[i].clone(), true)
+            }
+            SidebarAction.None
+        },
+        .ToggleListMenu => {
+            state.list_menu_open = !state.list_menu_open
+            SidebarAction.None
+        },
+        .CloseListMenu => {
+            state.list_menu_open = false
+            SidebarAction.None
+        },
+        .ListMenuNewGroup => {
+            state.list_menu_open = false
+            SidebarAction.OpenCreateGroup
+        },
+        .ListMenuStarred => {
+            state.list_menu_open = false
+            SidebarAction.Toast { message: catalog.t("Not available yet") }
+        },
+        .ListMenuSelectChats => {
+            state.list_menu_open = false
+            state.selection = Option<ChatSelection>.Some(ChatSelection { ids: Set.new() })
+            SidebarAction.None
+        },
+        .ListMenuMarkAllRead => {
+            state.list_menu_open = false
+            if unread_chat_count(store.clone()) == 0u64 {
+                return SidebarAction.Toast { message: catalog.t("All chats are read") }
+            }
+            store.mark_all_read()
+            SidebarAction.MarkAllRead
+        },
+        .ListMenuAppLock => {
+            state.list_menu_open = false
+            SidebarAction.OpenPinDialog
+        },
+        .ListMenuLogout => {
+            state.list_menu_open = false
+            SidebarAction.AskLogout
+        },
+        .ToggleFilterMenu { x, y } => {
+            state.filter_menu_open = !state.filter_menu_open
+            if state.filter_menu_open {
+                if x <= 0.0 && y <= 0.0 {
+                    let s = normalized_scale(state.scale)
+                    state.filter_menu_x = state.sidebar_width * s - FILTER_MENU_WIDTH * s - FILTER_MENU_MARGIN
+                    state.filter_menu_y = 150.0 * s
+                } else {
+                    state.filter_menu_x = x
+                    state.filter_menu_y = y
+                }
+            }
+            SidebarAction.None
+        },
+        .CloseFilterMenu => {
+            state.filter_menu_open = false
+            SidebarAction.None
+        },
+        .OpenContextMenu { chat_id, x, y } => {
+            if store.chat_by_id(chat_id.clone()) is .Some(_chat) {
+                state.context_menu = Option<ChatContextMenu>.Some(ChatContextMenu {
+                    chat_id: chat_id
+                    position_x: x
+                    position_y: y
+                })
+                state.chat_menu = Option<ChatMenu>.None
+                state.sound_menu = Option<ChatSoundMenu>.None
+                state.filter_menu_open = false
+                state.list_menu_open = false
+            }
+            SidebarAction.None
+        },
+        .CloseContextMenu => {
+            state.context_menu = Option<ChatContextMenu>.None
+            SidebarAction.None
+        },
+        .ContextAction { action, chat_id } => {
+            state.context_menu = Option<ChatContextMenu>.None
+            match action {
+                .Pin => {
+                    match store.chat_by_id(chat_id.clone()) {
+                        .Some(chat) => {
+                            let _ = store.set_chat_pinned(chat_id.clone(), !chat.pinned)
+                        },
+                        .None => ()
+                    }
+                    SidebarAction.None
+                },
+                .Mute => {
+                    match store.chat_by_id(chat_id.clone()) {
+                        .Some(chat) => {
+                            let muted = !chat.muted
+                            let until = if muted { MUTE_UNTIL_INDEFINITE } else { 0i64 }
+                            let _ = store.set_chat_muted(chat_id.clone(), muted, until)
+                        },
+                        .None => ()
+                    }
+                    SidebarAction.None
+                },
+                .Archive => {
+                    match store.chat_by_id(chat_id.clone()) {
+                        .Some(chat) => {
+                            let _ = store.set_chat_archived(chat_id.clone(), !chat.archived)
+                        },
+                        .None => ()
+                    }
+                    SidebarAction.None
+                },
+                .Favorite => toggle_favorite(mut state, chat_id),
+                .MarkRead => {
+                    let _ = store.mark_chat_read(chat_id.clone())
+                    SidebarAction.None
+                },
+                .MarkUnread => {
+                    store.mark_chat_unread(chat_id.clone())
+                    SidebarAction.None
+                },
+                .Block => {
+                    match store.chat_by_id(chat_id.clone()) {
+                        .Some(chat) => {
+                            let _ = store.set_chat_blocked(chat_id.clone(), !chat.blocked)
+                        },
+                        .None => ()
+                    }
+                    SidebarAction.None
+                },
+                .Clear => SidebarAction.ClearChat { chat_id: chat_id },
+                .Delete => SidebarAction.DeleteChat { chat_id: chat_id }
+            }
+        },
+        .OpenChatMenu { chat_id, x, y } => {
+            if store.chat_by_id(chat_id.clone()) is .Some(_chat) {
+                state.chat_menu = Option<ChatMenu>.Some(ChatMenu {
+                    chat_id: chat_id
+                    position_x: x
+                    position_y: y
+                })
+                state.context_menu = Option<ChatContextMenu>.None
+                state.sound_menu = Option<ChatSoundMenu>.None
+                state.filter_menu_open = false
+                state.list_menu_open = false
+            }
+            SidebarAction.None
+        },
+        .CloseChatMenu => {
+            state.chat_menu = Option<ChatMenu>.None
+            SidebarAction.None
+        },
+        .ChatMenuAction { action, chat_id } => {
+            let menu = state.chat_menu.clone()
+            state.chat_menu = Option<ChatMenu>.None
+            match action {
+                .Info => SidebarAction.OpenInfo { chat_id: chat_id },
+                .Search => SidebarAction.FocusSearch,
+                .Mute => {
+                    match store.chat_by_id(chat_id.clone()) {
+                        .Some(chat) => {
+                            let muted = !chat.muted
+                            let until = if muted { MUTE_UNTIL_INDEFINITE } else { 0i64 }
+                            let _ = store.set_chat_muted(chat_id.clone(), muted, until)
+                        },
+                        .None => ()
+                    }
+                    SidebarAction.None
+                },
+                .Sound => {
+                    let mut_x = 0.0
+                    let mut_y = 0.0
+                    match menu {
+                        .Some(m) => {
+                            mut_x = m.position_x
+                            mut_y = m.position_y
+                        },
+                        .None => ()
+                    }
+                    state.sound_menu = Option<ChatSoundMenu>.Some(ChatSoundMenu {
+                        chat_id: chat_id
+                        position_x: mut_x
+                        position_y: mut_y
+                    })
+                    SidebarAction.None
+                },
+                .Favorite => toggle_favorite(mut state, chat_id),
+                .Block => {
+                    match store.chat_by_id(chat_id.clone()) {
+                        .Some(chat) => {
+                            let _ = store.set_chat_blocked(chat_id.clone(), !chat.blocked)
+                        },
+                        .None => ()
+                    }
+                    SidebarAction.None
+                },
+                .Clear => SidebarAction.ClearChat { chat_id: chat_id },
+                .Delete => SidebarAction.DeleteChat { chat_id: chat_id }
+            }
+        },
+        .OpenSoundMenu { chat_id, x, y } => {
+            if store.chat_by_id(chat_id.clone()) is .Some(_chat) {
+                state.sound_menu = Option<ChatSoundMenu>.Some(ChatSoundMenu {
+                    chat_id: chat_id
+                    position_x: x
+                    position_y: y
+                })
+                state.chat_menu = Option<ChatMenu>.None
+                state.context_menu = Option<ChatContextMenu>.None
+            }
+            SidebarAction.None
+        },
+        .CloseSoundMenu => {
+            state.sound_menu = Option<ChatSoundMenu>.None
+            SidebarAction.None
+        },
+        .ChooseChatSound { chat_id, value } => {
+            let sounds = state.chat_sounds.clone()
+            match value.clone() {
+                .Some(encoded) => {
+                    sounds.insert(chat_id.clone(), encoded)
+                },
+                .None => {
+                    let _ = sounds.remove(chat_id.clone())
+                }
+            }
+            state.chat_sounds = sounds
+            SidebarAction.SaveChatSound { chat_id: chat_id, value: value }
+        },
+        .ChooseChatSoundFile { chat_id } => {
+            state.sound_menu = Option<ChatSoundMenu>.None
+            SidebarAction.PickChatSoundFile { chat_id: chat_id }
+        },
+        .SetHidden { hidden } => {
+            state.sidebar_hidden = hidden
+            SidebarAction.None
+        },
+        .SetWidth { width } => {
+            state.sidebar_width = std.f32.clamp(width, MIN_WIDTH, MAX_WIDTH)
+            SidebarAction.None
+        },
+        .SetView { view } => {
+            state.view = view
+            SidebarAction.None
+        },
+        .ToggleSettingsView => {
+            if state.view == wf.app.navrail.SidebarView.Settings {
+                state.view = wf.app.navrail.SidebarView.Chats
+            } else {
+                state.view = wf.app.navrail.SidebarView.Settings
+            }
+            SidebarAction.None
+        },
+        .SetDensity { density } => {
+            state.density = density
+            SidebarAction.None
+        },
+        .SetTotalChats { total } => {
+            state.total_chats = total
+            SidebarAction.None
+        },
+        .SetNextCursor { cursor } => {
+            state.next_chat_cursor = cursor
+            SidebarAction.None
+        },
+        .SyncProgress { chats, messages, complete } => {
+            state.apply_sync_progress(chats, messages, complete)
+            SidebarAction.None
+        },
+        .MarkSyncReady => {
+            state.mark_sync_ready()
+            SidebarAction.None
+        },
+        .SetFolders { folders } => {
+            state.folders = folders
+            SidebarAction.None
+        },
+        .SetFavorites { favorites } => {
+            state.favorites = favorites
+            SidebarAction.None
+        },
+        .SetChatSounds { sounds } => {
+            state.chat_sounds = sounds
+            SidebarAction.None
+        },
+        .SetNow { now_ms } => {
+            state.now_ms = now_ms
+            SidebarAction.None
+        },
+        .SetTz { tz_offset_min } => {
+            state.tz_offset_min = tz_offset_min
+            SidebarAction.None
+        },
+        .SetScale { scale } => {
+            state.scale = normalized_scale(scale)
+            SidebarAction.None
+        },
+        .SetProfileBadge { badge } => {
+            state.profile_badge = badge
+            SidebarAction.None
+        },
+        .SetFocused { focused } => {
+            state.chat_list_focused = focused
+            SidebarAction.None
+        },
+        .SetSwitcher { chat_ids, highlighted } => {
+            let last = if chat_ids.is_empty() { 0u64 } else { chat_ids.len() - 1u64 }
+            let chosen = if highlighted > last { last } else { highlighted }
+            state.switcher = Option<ChatSwitcher>.Some(ChatSwitcher {
+                chat_ids: chat_ids
+                highlighted: chosen
+            })
+            SidebarAction.None
+        },
+        .ChooseSwitcher { chat_id } => {
+            state.switcher = Option<ChatSwitcher>.None
+            if store.chat_by_id(chat_id.clone()) is .None {
+                return SidebarAction.None
+            }
+            store.select_chat(chat_id.clone())
+            let _ = store.mark_chat_read(chat_id.clone())
+            SidebarAction.OpenChat { chat_id: chat_id }
+        },
+        .CloseSwitcher => {
+            state.switcher = Option<ChatSwitcher>.None
+            SidebarAction.None
+        },
+        .LoadMore => {
+            if state.next_chat_cursor.is_empty() {
+                SidebarAction.None
+            } else {
+                SidebarAction.LoadChats { cursor: state.next_chat_cursor.clone() }
+            }
+        }
+    }
+}
+
+/// Marca o desmarca un favorito y devuelve la accion para persistirlo.
+priv fn toggle_favorite(mut state: SidebarState, chat_id: str) -> SidebarAction {
+    let favorites = state.favorites.clone()
+    let favorite = wf.model.toggle_favorite(mut favorites, chat_id.clone())
+    state.favorites = favorites
+    SidebarAction.ToggleFavorite { chat_id: chat_id.clone(), favorite: favorite }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo: piezas compartidas
+// ---------------------------------------------------------------------------
+
+priv fn draw_divider(
+    mut v: ui.View<SidebarMsg>,
+    key: str,
+    height: f32,
+    my: f32,
+    mx: f32,
+    color: ui.Color,
+) {
+    let st = v.style(ui.Style { bg: .Some(color) })
+    v.col(key, ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets { left: mx, top: my, right: mx, bottom: my }
+    }) { mut v =>
+        v.rect("line", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: height }
+            style: st
+        })
+    }
+}
+
+priv fn draw_icon_button(
+    mut v: ui.View<SidebarMsg>,
+    key: str,
+    size: f32,
+    icon_size: f32,
+    icon: wf.app.icons.Icon,
+    fg: ui.Color,
+    hover: ui.Color,
+    enabled: bool,
+    label: str,
+    move msg: SidebarMsg,
+) {
+    let st = v.style(ui.Style {
+        bg: .None
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(hover)
+        radius: 999.0
+        opacity: if enabled { 1.0 } else { 0.4 }
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: size }
+        h: .Fixed { pt: size }
+        align: .Center
+        justify: .Center
+        style: st
+    }) { mut v =>
+        if enabled {
+            v.on_click(msg)
+        }
+        v.describe(if enabled { 0u8 } else { ui.DISABLED }, label.clone())
+        wf.app.uix.icon_view(mut v, "ic", icon_size, icon, fg, 1.7)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo: cabecera, filtros, lista y filas
+// ---------------------------------------------------------------------------
+
+priv fn draw_header(
+    mut v: ui.View<SidebarMsg>,
+    state: SidebarState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let title_st = v.style(wf.app.theme.bold_style(TITLE_FONT_SIZE * scale, pal.fg))
+    let badge_st = v.style(ui.Style {
+        bg: .Some(pal.accent.with_alpha(0.16))
+        radius: 999.0
+    })
+    let badge_txt = v.style(wf.app.theme.text_style(11.0 * scale, pal.accent))
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        radius: 999.0
+        color: .Some(pal.fg)
+        font: ui.Font.sized(13.5 * scale, ui.FACE_REGULAR)
+        pad: ui.Insets.xy(14.0 * scale, 0.0)
+    })
+    let search_spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: SEARCH_HEIGHT * scale }
+        font: .Some(ui.Font.sized(13.5 * scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+    let new_chat_st = v.style(ui.Style {
+        bg: .Some(pal.accent)
+        hover_bg: .Some(pal.accent_hover)
+        pressed_bg: .Some(pal.accent_hover)
+        radius: 999.0
+    })
+    v.col("sidebar-header", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: HEADER_GAP * scale
+        pad: ui.Insets.xy(HEADER_PAD_X * scale, HEADER_PAD_Y * scale)
+    }) { mut v =>
+        v.row("sidebar-title-row", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            justify: .SpaceBetween
+            gap: 8.0 * scale
+        }) { mut v =>
+            v.row("sidebar-title-group", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                gap: 8.0 * scale
+            }) { mut v =>
+                v.text("sidebar-title", catalog.t(LABEL_CHATS), title_st)
+                match state.profile_badge.clone() {
+                    .Some(badge) => {
+                        let shown = wf.app.uix.ellipsize_chars(badge, 14u64)
+                        v.row("sidebar-profile-badge", ui.Box {
+                            w: .Hug
+                            h: .Hug
+                            align: .Center
+                            pad: ui.Insets.xy(8.0 * scale, 2.0 * scale)
+                            style: badge_st
+                        }) { mut v =>
+                            v.text("badge-label", shown.clone(), badge_txt)
+                        }
+                    },
+                    .None => ()
+                }
+            }
+            v.row("sidebar-actions", ui.Box {
+                w: .Hug
+                h: .Hug
+                align: .Center
+                gap: 4.0 * scale
+            }) { mut v =>
+                draw_icon_button(
+                    mut v,
+                    "hide-sidebar",
+                    HEADER_BUTTON_SIZE * scale,
+                    17.0 * scale,
+                    wf.app.icons.Icon.Chats,
+                    pal.fg_muted,
+                    pal.bg_hover,
+                    true,
+                    catalog.t(LABEL_HIDE),
+                    SidebarMsg.SetHidden { hidden: true },
+                )
+                draw_icon_button(
+                    mut v,
+                    "sidebar-settings",
+                    HEADER_BUTTON_SIZE * scale,
+                    17.0 * scale,
+                    wf.app.icons.Icon.Settings,
+                    pal.fg_muted,
+                    pal.bg_hover,
+                    true,
+                    catalog.t(LABEL_SETTINGS),
+                    SidebarMsg.ToggleSettingsView,
+                )
+                draw_icon_button(
+                    mut v,
+                    "chat-list-menu-button",
+                    HEADER_BUTTON_SIZE * scale,
+                    17.0 * scale,
+                    wf.app.icons.Icon.Dots,
+                    pal.fg_muted,
+                    pal.bg_hover,
+                    true,
+                    catalog.t(LABEL_MENU),
+                    SidebarMsg.ToggleListMenu,
+                )
+                v.row("new-chat", ui.Box {
+                    w: .Fixed { pt: HEADER_BUTTON_SIZE * scale }
+                    h: .Fixed { pt: HEADER_BUTTON_SIZE * scale }
+                    align: .Center
+                    justify: .Center
+                    style: new_chat_st
+                }) { mut v =>
+                    v.on_click(SidebarMsg.FocusSearch)
+                    v.describe(0u8, catalog.t("Search or start a new chat"))
+                    wf.app.uix.icon_view(mut v, "ic", 18.0 * scale, wf.app.icons.Icon.Plus, pal.accent_fg, 1.7)
+                }
+            }
+        }
+        if state.selection is .Some(_selection) {
+            draw_selection_bar(mut v, state.clone(), pal, scale, catalog.clone())
+        }
+        v.field(
+            "sidebar-search",
+            catalog.t(LABEL_SEARCH_CHATS),
+            state.query.clone(),
+            search_spec,
+        ) { move value => SidebarMsg.SearchChanged { text: move value } }
+    }
+}
+
+priv fn draw_selection_bar(
+    mut v: ui.View<SidebarMsg>,
+    state: SidebarState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let count = selection_count(state.clone())
+    let enabled = count > 0u64
+    let count_st = v.style(wf.app.theme.semi_style(13.0 * scale, pal.fg))
+    let count_label = catalog.t_args("{count} selected", [("count", "${count}")])
+    v.row("chat-selection-bar", ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Center
+        gap: 4.0 * scale
+        pad: ui.Insets { left: 0.0, top: 4.0 * scale, right: 0.0, bottom: 4.0 * scale }
+    }) { mut v =>
+        draw_icon_button(
+            mut v,
+            "cancel-chat-selection",
+            26.0 * scale,
+            15.0 * scale,
+            wf.app.icons.Icon.Close,
+            pal.fg_muted,
+            pal.bg_hover,
+            true,
+            catalog.t("Cancel"),
+            SidebarMsg.CancelSelection,
+        )
+        v.text("selection-count", count_label.clone(), count_st)
+        v.spacer("selection-spacer", .Fill, .Hug)
+        draw_icon_button(
+            mut v,
+            "selection-mark-read",
+            26.0 * scale,
+            15.0 * scale,
+            wf.app.icons.Icon.Check,
+            pal.fg_muted,
+            pal.bg_hover,
+            enabled,
+            catalog.t("Mark as read"),
+            SidebarMsg.SelectionMarkRead,
+        )
+        draw_icon_button(
+            mut v,
+            "selection-mute",
+            26.0 * scale,
+            15.0 * scale,
+            wf.app.icons.Icon.Mute,
+            pal.fg_muted,
+            pal.bg_hover,
+            enabled,
+            catalog.t("Mute"),
+            SidebarMsg.SelectionMute,
+        )
+        draw_icon_button(
+            mut v,
+            "selection-archive",
+            26.0 * scale,
+            15.0 * scale,
+            wf.app.icons.Icon.Archive,
+            pal.fg_muted,
+            pal.bg_hover,
+            enabled,
+            catalog.t("Archive"),
+            SidebarMsg.SelectionArchive,
+        )
+        draw_icon_button(
+            mut v,
+            "selection-pin",
+            26.0 * scale,
+            15.0 * scale,
+            wf.app.icons.Icon.Pin,
+            pal.fg_muted,
+            pal.bg_hover,
+            enabled,
+            catalog.t("Pin"),
+            SidebarMsg.SelectionPin,
+        )
+    }
+}
+
+priv fn draw_filter_chip(
+    mut v: ui.View<SidebarMsg>,
+    key: str,
+    label: str,
+    selected: bool,
+    pad_x: f32,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    move msg: SidebarMsg,
+) {
+    let bg: Option<ui.Color> = if selected { .Some(pal.accent_soft) } else { .None }
+    let fg = if selected { pal.accent } else { pal.fg }
+    let border = if selected { pal.accent } else { pal.border }
+    let st = v.style(ui.Style {
+        bg: bg
+        hover_bg: .Some(pal.bg_hover)
+        pressed_bg: .Some(pal.bg_hover)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 999.0
+        pad: ui.Insets.xy(pad_x * scale, FILTER_CHIP_PAD_Y * scale)
+    })
+    let txt = v.style(wf.app.theme.text_style(12.0 * scale, fg))
+    v.row(key, ui.Box {
+        w: .Hug
+        h: .Hug
+        align: .Center
+        justify: .Center
+        style: st
+    }) { mut v =>
+        v.on_click(move msg)
+        v.text("chip-label", label.clone(), txt)
+    }
+}
+
+priv fn draw_filters(
+    mut v: ui.View<SidebarMsg>,
+    state: SidebarState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let menu_btn_st = v.style(ui.Style {
+        bg: .None
+        hover_bg: .Some(pal.bg_hover)
+        pressed_bg: .Some(pal.bg_hover)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 999.0
+    })
+    v.row("chat-filters", ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Center
+        gap: FILTER_GAP * scale
+        pad: ui.Insets {
+            left: 0.0
+            top: FILTER_PAD_TOP * scale
+            right: FILTER_PAD_RIGHT * scale
+            bottom: FILTER_PAD_BOTTOM * scale
+        }
+    }) { mut v =>
+        for f in CHIPS {
+            let active = f == state.filter && state.active_folder.is_none()
+            draw_filter_chip(
+                mut v,
+                "chat-filter-${f.label_key()}",
+                catalog.t(f.label_key()),
+                active,
+                FILTER_CHIP_PAD_X,
+                pal,
+                scale,
+                SidebarMsg.SetFilter { filter: f },
+            )
+        }
+        for i in 0..state.folders.len() {
+            let folder_name = state.folders[i].name.clone()
+            let active = match state.active_folder.clone() {
+                .Some(active) => active == folder_name,
+                .None => false
+            }
+            draw_filter_chip(
+                mut v,
+                "chat-folder-${folder_name}",
+                folder_name.clone(),
+                active,
+                FILTER_FOLDER_PAD_X,
+                pal,
+                scale,
+                SidebarMsg.SetFolder { folder: Option<str>.Some(folder_name.clone()) },
+            )
+        }
+        v.spacer("filters-spacer", .Fill, .Hug)
+        v.row("chat-filter-menu-button", ui.Box {
+            w: .Fixed { pt: FILTER_ARROW_SIZE * scale }
+            h: .Fixed { pt: FILTER_ARROW_SIZE * scale }
+            align: .Center
+            justify: .Center
+            style: menu_btn_st
+        }) { mut v =>
+            v.on_click(SidebarMsg.ToggleFilterMenu { x: 0.0, y: 0.0 })
+            v.describe(0u8, catalog.t(LABEL_MENU))
+            wf.app.uix.icon_view(mut v, "ic", FILTER_ARROW_ICON * scale, wf.app.icons.Icon.ChevronDown, pal.fg_muted, 1.7)
+        }
+    }
+}
+
+/// Dibuja una fila de la lista de chats.
+pub fn draw_row(
+    mut v: ui.View<SidebarMsg>,
+    index: u64,
+    row: SidebarRow,
+    selecting: bool,
+    checked: bool,
+    image_id: ui.ImageId,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let highlighted = checked || (row.selected && !selecting)
+    let row_bg: Option<ui.Color> = if highlighted { .Some(pal.bg_active) } else { .None }
+    let row_st = v.style(ui.Style {
+        bg: row_bg
+        hover_bg: .Some(pal.bg_hover)
+        pressed_bg: .Some(pal.bg_hover)
+        radius: ROW_RADIUS * scale
+    })
+    let title_st = v.style(wf.app.theme.semi_style(font_size(scale), pal.fg))
+    let preview_color = if row.typing {
+        if pal.is_dark { color_hex(GREEN, 1.0) } else { color_hex(DARK_GREEN, 1.0) }
+    } else {
+        pal.fg_muted
+    }
+    let preview_st = v.style(wf.app.theme.text_style(font_size(scale) * PREVIEW_FONT_RATIO, preview_color))
+    let time_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let check_border = if checked { pal.accent } else { pal.fg_muted }
+    let check_bg: Option<ui.Color> = if checked { .Some(pal.accent) } else { .None }
+    let check_st = v.style(ui.Style {
+        bg: check_bg
+        border: .Some(check_border)
+        border_w: 1.0
+        radius: SELECTION_CHECK_SIZE * scale * 0.5
+    })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(color_hex(GREEN, 1.0))
+        radius: 999.0
+    })
+    let badge_txt = v.style(wf.app.theme.semi_style(UNREAD_FONT_SIZE * scale, color_hex(BADGE_TEXT, 1.0)))
+    let pad_y = ROW_PAD_Y * scale
+    let title_line = title_line_height(scale)
+    let preview_line = preview_line_height(scale)
+    let title_text = wf.app.uix.ellipsize_chars(row.title.clone(), 30u64)
+    let preview_text = wf.app.uix.ellipsize_chars(row.preview.clone(), 52u64)
+    v.row("chat-row-${index}", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: ROW_GAP * scale
+        align: .Center
+        pad: ui.Insets.xy(ROW_PAD_X * scale, pad_y)
+        style: row_st
+    }) { mut v =>
+        let chat_id = row.id.clone()
+        v.on_click(SidebarMsg.RowClicked { chat_id: chat_id })
+        v.describe_heading()
+        if selecting {
+            v.row("sel", ui.Box {
+                w: .Fixed { pt: SELECTION_CHECK_SIZE * scale }
+                h: .Fixed { pt: SELECTION_CHECK_SIZE * scale }
+                align: .Center
+                justify: .Center
+                style: check_st
+            }) { mut v =>
+                if checked {
+                    wf.app.uix.icon_view(mut v, "chk", SELECTION_CHECK_ICON * scale, wf.app.icons.Icon.Check, ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 1.0), 1.8)
+                }
+            }
+        }
+        wf.app.helpers.avatar_element_of(
+            mut v,
+            "av",
+            row.title.clone(),
+            image_id,
+            ROW_AVATAR_SIZE * scale,
+            row.is_group,
+            pal,
+        )
+        v.col("texts", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: ROW_LINE_GAP * scale
+        }) { mut v =>
+            v.row("title-line", ui.Box { w: .Fill, h: .Fixed { pt: title_line }, align: .Center }) { mut v =>
+                v.text("name", title_text.clone(), title_st)
+            }
+            v.row("preview-line", ui.Box { w: .Fill, h: .Fixed { pt: preview_line }, align: .Center }) { mut v =>
+                v.text("preview", preview_text.clone(), preview_st)
+            }
+        }
+        v.col("meta", ui.Box {
+            w: .Hug
+            h: .Hug
+            align: .End
+            gap: ROW_LINE_GAP * scale
+        }) { mut v =>
+            v.row("time-line", ui.Box { w: .Hug, h: .Fixed { pt: title_line }, align: .Center }) { mut v =>
+                v.text("time", row.time.clone(), time_st)
+            }
+            v.row("flags-line", ui.Box {
+                w: .Hug
+                h: .Fixed { pt: preview_line }
+                align: .Center
+                gap: 4.0 * scale
+            }) { mut v =>
+                if row.muted {
+                    wf.app.uix.icon_view(mut v, "flag-mute", ROW_FLAG_ICON * scale, wf.app.icons.Icon.Mute, pal.fg_muted, 1.7)
+                }
+                if row.favorite {
+                    wf.app.uix.icon_view(mut v, "flag-fav", ROW_STAR_ICON * scale, wf.app.icons.Icon.Star, pal.fg_muted, 1.7)
+                }
+                if row.pinned {
+                    wf.app.uix.icon_view(mut v, "flag-pin", ROW_FLAG_ICON * scale, wf.app.icons.Icon.Pin, pal.fg_muted, 1.7)
+                }
+                if row.unread > 0u32 {
+                    let label = row.unread_label.clone()
+                    v.row("unread-badge", ui.Box {
+                        w: .Hug
+                        h: .Fixed { pt: UNREAD_HEIGHT * scale }
+                        min_w: UNREAD_MIN_W * scale
+                        align: .Center
+                        justify: .Center
+                        pad: ui.Insets.xy(UNREAD_PAD_X * scale, 0.0)
+                        style: badge_st
+                    }) { mut v =>
+                        v.text("unread-count", label.clone(), badge_txt)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_empty_state(
+    mut v: ui.View<SidebarMsg>,
+    label: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let txt_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.fg_muted))
+    let icon_tint = pal.fg_muted.with_alpha(EMPTY_ICON_OPACITY)
+    v.col("sidebar-empty", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        gap: EMPTY_GAP * scale
+        pad: ui.Insets.all(EMPTY_PAD * scale)
+    }) { mut v =>
+        wf.app.uix.icon_view(mut v, "empty-icon", EMPTY_ICON_SIZE * scale, wf.app.icons.Icon.Chats, icon_tint, 1.6)
+        v.text("empty-label", label.clone(), txt_st)
+    }
+}
+
+priv fn draw_loading_row(
+    mut v: ui.View<SidebarMsg>,
+    state: SidebarState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let txt_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.fg_muted))
+    v.row("loading-more-row", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: row_height(state.density) * scale }
+        align: .Center
+        pad: ui.Insets.xy(16.0 * scale, 0.0)
+    }) { mut v =>
+        v.text("loading-label", catalog.t("Loading more chats…"), txt_st)
+    }
+}
+
+priv fn draw_footer(
+    mut v: ui.View<SidebarMsg>,
+    state: SidebarState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let status_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let track_st = v.style(ui.Style {
+        bg: .Some(pal.bg_active)
+        radius: 999.0
+        clip_children: true
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(pal.accent)
+        radius: 999.0
+    })
+    wf.app.uix.divider_h(mut v, "sidebar-footer-div", pal.border)
+    v.col("sidebar-footer", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 4.0 * scale
+        pad: ui.Insets { left: 12.0 * scale, top: SYNC_FOOTER_PAD_TOP * scale, right: 12.0 * scale, bottom: 4.0 * scale }
+    }) { mut v =>
+        v.text("sync-status", local_status(state.clone()), status_st)
+        v.row("sync-track", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: SYNC_BAR_HEIGHT * scale }
+            align: .Center
+            justify: .Center
+            style: track_st
+        }) { mut v =>
+            if state.sync_active {
+                v.rect("sync-indicator", ui.Box {
+                    w: .Fixed { pt: SYNC_INDICATOR_WIDTH * scale }
+                    h: .Fill
+                    style: fill_st
+                })
+            }
+            if state.sync_complete {
+                v.rect("sync-complete", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    style: fill_st
+                })
+            }
+        }
+    }
+}
+
+priv fn draw_list(
+    mut v: ui.View<SidebarMsg>,
+    state: SidebarState,
+    store: wf.model.Store,
+    avatars: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let search_active_now = search_active(state.query.clone())
+    let ids = visible_chat_ids(state.clone(), store.clone())
+    let selecting = state.selection.is_some()
+    if search_active_now {
+        let query_len = std.text.char_count(state.query.trim())
+        let empty_text = if query_len < SEARCH_MESSAGES_CHARS {
+            catalog.t("No contacts or chats found")
+        } else {
+            catalog.t("No local results")
+        }
+        v.col("sidebar-search-results", ui.Box {
+            w: .Fill
+            h: .Fill
+        }) { mut v =>
+            if ids.is_empty() {
+                draw_empty_state(mut v, empty_text.clone(), pal, scale)
+            } else {
+                v.scroll("search-result-list", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    gap: 2.0
+                }) { mut v =>
+                    for i in 0..ids.len() {
+                        draw_chat_id_row(
+                            mut v,
+                            i,
+                            ids[i].clone(),
+                            state.clone(),
+                            store.clone(),
+                            avatars.clone(),
+                            selecting,
+                            pal,
+                            scale,
+                            catalog.clone(),
+                        )
+                    }
+                }
+            }
+            if query_len < SEARCH_MESSAGES_CHARS {
+                wf.app.uix.divider_h(mut v, "search-hint-div", pal.border)
+                let hint_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+                v.row("search-hint", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    pad: ui.Insets.xy(12.0 * scale, 8.0 * scale)
+                }) { mut v =>
+                    v.text("hint", catalog.t("Type 3 characters to include messages"), hint_st)
+                }
+            }
+        }
+        return
+    }
+    let has_more_now = has_more(state.clone())
+    let empty = ids.is_empty() && !has_more_now
+    if empty {
+        v.col("sidebar-list-empty", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            draw_empty_state(mut v, empty_label(state.filter, catalog.clone()), pal, scale)
+        }
+    } else {
+        v.scroll("chat-list-scroll", ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: 2.0
+            pad: ui.Insets.xy(4.0 * scale, 4.0 * scale)
+        }) { mut v =>
+            for i in 0..ids.len() {
+                draw_chat_id_row(
+                    mut v,
+                    i,
+                    ids[i].clone(),
+                    state.clone(),
+                    store.clone(),
+                    avatars.clone(),
+                    selecting,
+                    pal,
+                    scale,
+                    catalog.clone(),
+                )
+            }
+            if has_more_now {
+                draw_loading_row(mut v, state.clone(), pal, scale, catalog.clone())
+            }
+        }
+    }
+    draw_footer(mut v, state, pal, scale)
+}
+
+priv fn draw_chat_id_row(
+    mut v: ui.View<SidebarMsg>,
+    index: u64,
+    chat_id: str,
+    state: SidebarState,
+    store: wf.model.Store,
+    avatars: Map<str, ui.ImageId>,
+    selecting: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    match store.chat_by_id(chat_id) {
+        .Some(chat) => {
+            let row = build_row(state.clone(), chat, store, catalog)
+            let checked = selection_has(state, row.id.clone())
+            let image_id = match avatars.lookup_str(row.id.clone()) {
+                .Some(value) => value,
+                .None => ui.ImageId.none()
+            }
+            draw_row(mut v, index, row, selecting, checked, image_id, pal, scale)
+        },
+        .None => ()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo: vista de archivados y panel de canales
+// ---------------------------------------------------------------------------
+
+/// Dibuja la vista de conversaciones archivadas (render_archived).
+pub fn draw_archived(
+    mut v: ui.View<SidebarMsg>,
+    state: SidebarState,
+    store: wf.model.Store,
+    avatars: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+) {
+    let scale = normalized_scale(state.scale)
+    let title_st = v.style(wf.app.theme.bold_style(TITLE_FONT_SIZE * scale, pal.fg))
+    let desc_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.fg_muted))
+    let ids = archived_chat_ids(store.clone())
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_panel) })
+    v.row("archived-column", ui.Box {
+        w: .Fixed { pt: column_width(state.clone()) }
+        h: .Fill
+        style: root_st
+    }) { mut v =>
+        v.col("archived-main", ui.Box {
+            w: .Fill
+            h: .Fill
+        }) { mut v =>
+            v.col("archived-header", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: EMPTY_GAP * scale
+                pad: ui.Insets.xy(12.0 * scale, 8.0 * scale)
+            }) { mut v =>
+                v.text("archived-title", catalog.t(LABEL_ARCHIVED), title_st)
+                v.text(
+                    "archived-desc",
+                    catalog.t("When they receive new messages, these chats stay archived."),
+                    desc_st,
+                )
+            }
+            if ids.is_empty() {
+                draw_empty_state(mut v, empty_label(SidebarFilter.Archived, catalog.clone()), pal, scale)
+            } else {
+                let selecting = state.selection.is_some()
+                v.scroll("archived-chat-list", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    gap: 2.0
+                    pad: ui.Insets.xy(4.0 * scale, 4.0 * scale)
+                }) { mut v =>
+                    for i in 0..ids.len() {
+                        draw_chat_id_row(
+                            mut v,
+                            i,
+                            ids[i].clone(),
+                            state.clone(),
+                            store.clone(),
+                            avatars.clone(),
+                            selecting,
+                            pal,
+                            scale,
+                            catalog.clone(),
+                        )
+                    }
+                }
+            }
+        }
+        wf.app.uix.divider_v(mut v, "archived-border", pal.border)
+    }
+}
+
+/// Dibuja la burbuja de la referencia del panel de canales.
+pub fn draw_channels_bubble(
+    mut v: ui.View<SidebarMsg>,
+    key: str,
+    diameter: f32,
+    pal: wf.app.theme.Palette,
+) {
+    let body = pal.fg_muted.with_alpha(0.33)
+    let hole = pal.bg_panel
+    v.canvas_static(key, ui.Size { w: diameter, h: diameter }, |mut c| {
+        let side = diameter
+        let cx = side * 0.56
+        let cy = side * 0.44
+        let radius = side * 0.42
+        let body_st = ui.canvas.StrokeStyle {
+            width: radius,
+            ink: body
+            caps: 0u32
+            ..ui.canvas.StrokeStyle.plain(body)
+        }
+        c.arc(ui.canvas.Pt.new(cx, cy), radius * 0.5, 0.0, 6.2831855, body_st)
+        let tail_st = ui.canvas.StrokeStyle {
+            width: radius * 0.16,
+            ink: body
+            caps: ui.CAP_ROUND
+            ..ui.canvas.StrokeStyle.plain(body)
+        }
+        c.line(ui.canvas.Pt.new(cx - radius * 0.72, cy + radius * 0.68), ui.canvas.Pt.new(cx - radius * 0.92, cy + radius * 1.02), tail_st)
+        let eye_st = ui.canvas.StrokeStyle {
+            width: radius * 0.17,
+            ink: hole
+            caps: ui.CAP_ROUND
+            ..ui.canvas.StrokeStyle.plain(hole)
+        }
+        c.arc(ui.canvas.Pt.new(cx - radius * 0.53, cy), radius * 0.38, -1.3, 1.3, eye_st)
+        c.arc(ui.canvas.Pt.new(cx + radius * 0.53, cy), radius * 0.38, -1.3 + 3.1415927, 1.3 + 3.1415927, eye_st)
+        let dot_st = ui.canvas.StrokeStyle {
+            width: radius * 0.30,
+            ink: hole
+            caps: 0u32
+            ..ui.canvas.StrokeStyle.plain(hole)
+        }
+        c.arc(ui.canvas.Pt.new(cx, cy), radius * 0.15, 0.0, 6.2831855, dot_st)
+    })
+}
+
+/// Dibuja el panel de descubrimiento de canales (render_channels_panel).
+pub fn draw_channels_panel(
+    mut v: ui.View<SidebarMsg>,
+    pal: wf.app.theme.Palette,
+    scale_in: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let scale = normalized_scale(scale_in)
+    let title_st = v.style(wf.app.theme.text_style(30.0 * scale, pal.fg))
+    let body_st = v.style(wf.app.theme.text_style(15.0 * scale, pal.fg_muted))
+    v.col("channels-panel", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.all(16.0 * scale)
+    }) { mut v =>
+        v.col("channels-bubble-wrap", ui.Box {
+            w: .Hug
+            h: .Hug
+            pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 26.0 * scale }
+        }) { mut v =>
+            draw_channels_bubble(mut v, "channels-bubble", 64.0 * scale, pal)
+        }
+        v.col("channels-title-wrap", ui.Box {
+            w: .Hug
+            h: .Hug
+            pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 * scale }
+        }) { mut v =>
+            v.text("channels-title", catalog.t("Discover channels"), title_st)
+        }
+        v.col("channels-copy", ui.Box {
+            w: .Hug
+            h: .Hug
+            align: .Center
+            gap: 2.0 * scale
+        }) { mut v =>
+            v.text(
+                "channels-line-1",
+                catalog.t("Entertainment, news, sports, lifestyle, people and much more."),
+                body_st,
+            )
+            v.text("channels-line-2", catalog.t("Follow the channels you like."), body_st)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo: menus y selector de sonido
+// ---------------------------------------------------------------------------
+
+priv fn draw_filter_menu(
+    mut v: ui.View<SidebarMsg>,
+    state: SidebarState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .None })
+    let hit_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .None })
+    let menu_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.fg_muted.with_alpha(0.22))
+        border_w: 1.0
+        radius: ROW_RADIUS * scale
+        pad: ui.Insets { left: 0.0, top: FILTER_MENU_PAD_Y * scale, right: 0.0, bottom: FILTER_MENU_PAD_Y * scale }
+        shadow_blur: 18.0 * scale
+        shadow_dy: 6.0 * scale
+        shadow_alpha: 0.28
+    })
+    let width = FILTER_MENU_WIDTH * scale
+    let height = filter_menu_height(scale)
+    let margin = FILTER_MENU_MARGIN * scale
+    let view_w = v.width()
+    let view_h = v.height()
+    let mut_left = std.f32.min(state.filter_menu_x, view_w - width - margin)
+    if mut_left < margin {
+        mut_left = margin
+    }
+    let mut_top = std.f32.min(state.filter_menu_y, view_h - height - margin)
+    if mut_top < margin {
+        mut_top = margin
+    }
+    v.stack("chat-filter-menu-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: layer_st
+    }) { mut v =>
+        v.col("chat-filter-menu-backdrop", ui.Box {
+            w: .Fill
+            h: .Fill
+            style: hit_st
+        }) { mut v =>
+            v.on_click(SidebarMsg.CloseFilterMenu)
+        }
+        v.col("chat-filter-menu-origin", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Start
+            justify: .Start
+            pad: ui.Insets { left: mut_left, top: mut_top, right: 0.0, bottom: 0.0 }
+        }) { mut v =>
+            v.col("chat-filter-menu-panel", ui.Box {
+                w: .Fixed { pt: width }
+                h: .Hug
+                style: menu_st
+            }) { mut v =>
+                for i in 0..MENU_FILTERS.len() {
+                    let filter = MENU_FILTERS[i]
+                    let selected = filter == state.filter
+                    let color = if selected { pal.accent } else { pal.fg }
+                    let row_st = v.style(ui.Style {
+                        bg: .None
+                        hover_bg: .Some(pal.bg_hover)
+                        pressed_bg: .Some(pal.bg_hover)
+                        radius: 6.0 * scale
+                    })
+                    let row_box = ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: FILTER_MENU_ITEM_HEIGHT * scale }
+                        align: .Center
+                        gap: 12.0 * scale
+                        pad: ui.Insets.xy(12.0 * scale, 0.0)
+                        style: row_st
+                    }
+                    let lbl_st = v.style(wf.app.theme.text_style(13.0 * scale, color))
+                    let slot_st = v.style(ui.Style { bg: .None })
+                    v.row("filter-menu-item-${i}", row_box) { mut v =>
+                        v.on_click(SidebarMsg.ChooseFilter { filter: filter })
+                        v.row("check-slot", ui.Box {
+                            w: .Fixed { pt: FILTER_MENU_CHECK_SLOT * scale }
+                            h: .Hug
+                            align: .Center
+                            justify: .Center
+                            style: slot_st
+                        }) { mut v =>
+                            if selected {
+                                wf.app.uix.icon_view(mut v, "check", FILTER_MENU_CHECK_ICON * scale, wf.app.icons.Icon.Check, pal.accent, 1.8)
+                            }
+                        }
+                        v.text("filter-label", catalog.t(filter.label_key()), lbl_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_list_menu(
+    mut v: ui.View<SidebarMsg>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .None })
+    let hit_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .None })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.fg_muted.with_alpha(0.22))
+        border_w: 1.0
+        radius: 12.0 * scale
+        pad: ui.Insets { left: 0.0, top: LIST_MENU_PAD_Y * scale, right: 0.0, bottom: LIST_MENU_PAD_Y * scale }
+        shadow_blur: 22.0 * scale
+        shadow_dy: 8.0 * scale
+        shadow_alpha: 0.30
+    })
+    v.stack("chat-list-menu-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: layer_st
+    }) { mut v =>
+        v.col("chat-list-menu-backdrop", ui.Box {
+            w: .Fill
+            h: .Fill
+            style: hit_st
+        }) { mut v =>
+            v.on_click(SidebarMsg.CloseListMenu)
+        }
+        v.row("chat-list-menu-origin", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Start
+            justify: .End
+            pad: ui.Insets {
+                left: 0.0
+                top: LIST_MENU_TOP * scale
+                right: LIST_MENU_RIGHT * scale
+                bottom: 0.0
+            }
+        }) { mut v =>
+            v.col("chat-list-menu-panel", ui.Box {
+                w: .Fixed { pt: LIST_MENU_WIDTH * scale }
+                max_h: list_menu_height(scale)
+                style: panel_st
+            }) { mut v =>
+                draw_list_menu_item(
+                    mut v,
+                    "chat-list-new-group",
+                    wf.app.icons.Icon.Users,
+                    catalog.t("New group"),
+                    pal.fg,
+                    true,
+                    pal,
+                    scale,
+                    SidebarMsg.ListMenuNewGroup,
+                )
+                draw_list_menu_item(
+                    mut v,
+                    "chat-list-starred",
+                    wf.app.icons.Icon.Star,
+                    catalog.t("Starred messages"),
+                    pal.fg,
+                    false,
+                    pal,
+                    scale,
+                    SidebarMsg.ListMenuStarred,
+                )
+                draw_list_menu_item(
+                    mut v,
+                    "chat-list-select",
+                    wf.app.icons.Icon.Check,
+                    catalog.t("Select chats"),
+                    pal.fg,
+                    true,
+                    pal,
+                    scale,
+                    SidebarMsg.ListMenuSelectChats,
+                )
+                draw_list_menu_item(
+                    mut v,
+                    "chat-list-read",
+                    wf.app.icons.Icon.Check,
+                    catalog.t("Mark all as read"),
+                    pal.fg,
+                    true,
+                    pal,
+                    scale,
+                    SidebarMsg.ListMenuMarkAllRead,
+                )
+                draw_list_menu_item(
+                    mut v,
+                    "chat-list-lock",
+                    wf.app.icons.Icon.Lock,
+                    catalog.t("App lock"),
+                    pal.fg,
+                    true,
+                    pal,
+                    scale,
+                    SidebarMsg.ListMenuAppLock,
+                )
+                draw_divider(
+                    mut v,
+                    "chat-list-menu-divider",
+                    LIST_MENU_DIVIDER_H,
+                    LIST_MENU_DIVIDER_MY * scale,
+                    LIST_MENU_DIVIDER_MX * scale,
+                    pal.fg_muted.with_alpha(0.22),
+                )
+                draw_list_menu_item(
+                    mut v,
+                    "chat-list-logout",
+                    wf.app.icons.Icon.Close,
+                    catalog.t("Log out"),
+                    pal.danger,
+                    true,
+                    pal,
+                    scale,
+                    SidebarMsg.ListMenuLogout,
+                )
+            }
+        }
+    }
+}
+
+priv fn draw_list_menu_item(
+    mut v: ui.View<SidebarMsg>,
+    key: str,
+    icon: wf.app.icons.Icon,
+    label: str,
+    color: ui.Color,
+    enabled: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    move msg: SidebarMsg,
+) {
+    let st = v.style(ui.Style {
+        bg: .None
+        hover_bg: .Some(pal.bg_hover)
+        pressed_bg: .Some(pal.bg_hover)
+        opacity: if enabled { 1.0 } else { LIST_MENU_DISABLED_OPACITY }
+    })
+    let txt = v.style(wf.app.theme.text_style(13.0 * scale, color))
+    let shown = wf.app.uix.ellipsize_chars(label.clone(), 34u64)
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: LIST_MENU_ITEM_HEIGHT * scale }
+        align: .Center
+        gap: LIST_MENU_GAP * scale
+        pad: ui.Insets.xy(LIST_MENU_PAD_X * scale, 0.0)
+        style: st
+    }) { mut v =>
+        v.on_click(msg)
+        wf.app.uix.icon_view(mut v, "ic", LIST_MENU_ICON_SIZE * scale, icon, color, 1.7)
+        v.text("label", shown.clone(), txt)
+    }
+}
+
+priv fn draw_context_menu(
+    mut v: ui.View<SidebarMsg>,
+    menu: ChatContextMenu,
+    state: SidebarState,
+    store: wf.model.Store,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let chat = match store.chat_by_id(menu.chat_id.clone()) {
+        .Some(value) => value,
+        .None => return
+    }
+    let is_favorite = state.favorites.contains_str(chat.id.clone())
+    let entries = context_entries(chat, is_favorite, catalog)
+    let entries_len = entries.len()
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .None })
+    let hit_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .None })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.fg_muted.with_alpha(0.22))
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets { left: 0.0, top: MENU_PAD_Y * scale, right: 0.0, bottom: MENU_PAD_Y * scale }
+        shadow_blur: 18.0 * scale
+        shadow_dy: 6.0 * scale
+        shadow_alpha: 0.28
+    })
+    let width = MENU_WIDTH * scale
+    let height = context_menu_height(entries_len, scale)
+    let margin = MENU_MARGIN * scale
+    let view_w = v.width()
+    let view_h = v.height()
+    let mut_left = std.f32.min(menu.position_x, view_w - width - margin)
+    if mut_left < margin {
+        mut_left = margin
+    }
+    let mut_top = std.f32.min(menu.position_y, view_h - height - margin)
+    if mut_top < margin {
+        mut_top = margin
+    }
+    let chat_id = chat.id.clone()
+    v.stack("chat-context-menu-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: layer_st
+    }) { mut v =>
+        v.col("chat-context-backdrop", ui.Box {
+            w: .Fill
+            h: .Fill
+            style: hit_st
+        }) { mut v =>
+            v.on_click(SidebarMsg.CloseContextMenu)
+        }
+        v.col("chat-context-origin", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Start
+            justify: .Start
+            pad: ui.Insets { left: mut_left, top: mut_top, right: 0.0, bottom: 0.0 }
+        }) { mut v =>
+            v.col("chat-context-menu-panel", ui.Box {
+                w: .Fixed { pt: width }
+                h: .Hug
+                style: panel_st
+            }) { mut v =>
+                for i in 0..entries.len() {
+                    let entry = entries[i].clone()
+                    if entry.separator {
+                        draw_divider(
+                            mut v,
+                            "context-sep-${i}",
+                            1.0,
+                            4.0 * scale,
+                            8.0 * scale,
+                            pal.fg_muted.with_alpha(0.22),
+                        )
+                    } else {
+                        let action = entry.action
+                        let color = if context_is_danger(action) { pal.danger } else { pal.fg }
+                        let shown = wf.app.uix.ellipsize_chars(entry.label.clone(), 34u64)
+                        let row_st = v.style(ui.Style {
+                            bg: .None
+                            hover_bg: .Some(pal.bg_hover)
+                            pressed_bg: .Some(pal.bg_hover)
+                        })
+                        let lbl_st = v.style(wf.app.theme.text_style(13.0 * scale, color))
+                        let click_id = chat_id.clone()
+                        v.row("chat-context-item-${i}", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            align: .Center
+                            gap: MENU_ITEM_GAP * scale
+                            pad: ui.Insets.xy(MENU_ITEM_PAD_X * scale, CONTEXT_ITEM_PAD_Y * scale)
+                            style: row_st
+                        }) { mut v =>
+                            v.on_click(SidebarMsg.ContextAction { action: action, chat_id: click_id.clone() })
+                            wf.app.uix.icon_view(mut v, "ic", MENU_ICON_SIZE * scale, entry.icon, color, 1.7)
+                            v.text("label", shown.clone(), lbl_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_chat_menu(
+    mut v: ui.View<SidebarMsg>,
+    menu: ChatMenu,
+    state: SidebarState,
+    store: wf.model.Store,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let chat = match store.chat_by_id(menu.chat_id.clone()) {
+        .Some(value) => value,
+        .None => return
+    }
+    let is_favorite = state.favorites.contains_str(chat.id.clone())
+    let entries = chat_menu_entries(chat, is_favorite, catalog)
+    let entries_len = entries.len()
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .None })
+    let hit_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .None })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.fg_muted.with_alpha(0.22))
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets { left: 0.0, top: MENU_PAD_Y * scale, right: 0.0, bottom: MENU_PAD_Y * scale }
+        shadow_blur: 18.0 * scale
+        shadow_dy: 6.0 * scale
+        shadow_alpha: 0.28
+    })
+    let width = MENU_WIDTH * scale
+    let height = chat_menu_height(entries_len, scale)
+    let margin = MENU_MARGIN * scale
+    let view_w = v.width()
+    let view_h = v.height()
+    let mut_left = std.f32.min(menu.position_x, view_w - width - margin)
+    if mut_left < margin {
+        mut_left = margin
+    }
+    let mut_top = std.f32.min(menu.position_y, view_h - height - margin)
+    if mut_top < margin {
+        mut_top = margin
+    }
+    let chat_id = chat.id.clone()
+    v.stack("chat-menu-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: layer_st
+    }) { mut v =>
+        v.col("chat-menu-backdrop", ui.Box {
+            w: .Fill
+            h: .Fill
+            style: hit_st
+        }) { mut v =>
+            v.on_click(SidebarMsg.CloseChatMenu)
+        }
+        v.col("chat-menu-origin", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Start
+            justify: .Start
+            pad: ui.Insets { left: mut_left, top: mut_top, right: 0.0, bottom: 0.0 }
+        }) { mut v =>
+            v.col("chat-menu-panel", ui.Box {
+                w: .Fixed { pt: width }
+                h: .Hug
+                style: panel_st
+            }) { mut v =>
+                for i in 0..entries.len() {
+                    let entry = entries[i].clone()
+                    let action = entry.action
+                    let color = if chat_menu_is_danger(action) { pal.danger } else { pal.fg }
+                    let shown = wf.app.uix.ellipsize_chars(entry.label.clone(), 34u64)
+                    let row_st = v.style(ui.Style {
+                        bg: .None
+                        hover_bg: .Some(pal.bg_hover)
+                        pressed_bg: .Some(pal.bg_hover)
+                    })
+                    let lbl_st = v.style(wf.app.theme.text_style(13.0 * scale, color))
+                    let click_id = chat_id.clone()
+                    v.row("chat-menu-item-${i}", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        align: .Center
+                        gap: MENU_ITEM_GAP * scale
+                        pad: ui.Insets.xy(MENU_ITEM_PAD_X * scale, MENU_ITEM_PAD_Y * scale)
+                        style: row_st
+                    }) { mut v =>
+                        v.on_click(SidebarMsg.ChatMenuAction { action: action, chat_id: click_id.clone() })
+                        wf.app.uix.icon_view(mut v, "ic", MENU_ICON_SIZE * scale, entry.icon, color, 1.7)
+                        v.text("label", shown.clone(), lbl_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_sound_menu(
+    mut v: ui.View<SidebarMsg>,
+    menu: ChatSoundMenu,
+    state: SidebarState,
+    store: wf.model.Store,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let chat = match store.chat_by_id(menu.chat_id.clone()) {
+        .Some(value) => value,
+        .None => return
+    }
+    let stored = state.chat_sounds.lookup_str(chat.id.clone())
+    let chosen = parse_sound_choice(stored.clone())
+    let rows = sound_choices(stored, catalog.clone())
+    let file_label = sound_file_label(chosen.clone(), catalog.clone())
+    let file_active = match choice_file_name(chosen) {
+        .Some(_name) => true,
+        .None => false
+    }
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .None })
+    let hit_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .None })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.fg_muted.with_alpha(0.22))
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets { left: 0.0, top: MENU_PAD_Y * scale, right: 0.0, bottom: MENU_PAD_Y * scale }
+        shadow_blur: 18.0 * scale
+        shadow_dy: 6.0 * scale
+        shadow_alpha: 0.28
+    })
+    let width = MENU_WIDTH * scale
+    let margin = MENU_MARGIN * scale
+    let view_w = v.width()
+    let view_h = v.height()
+    let mut_left = std.f32.min(menu.position_x, view_w - width - margin)
+    if mut_left < margin {
+        mut_left = margin
+    }
+    let mut_top = std.f32.min(menu.position_y, view_h - SOUND_MENU_TOP_MARGIN * scale)
+    if mut_top < margin {
+        mut_top = margin
+    }
+    let chat_id = chat.id.clone()
+    v.stack("chat-sound-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: layer_st
+    }) { mut v =>
+        v.col("chat-sound-backdrop", ui.Box {
+            w: .Fill
+            h: .Fill
+            style: hit_st
+        }) { mut v =>
+            v.on_click(SidebarMsg.CloseSoundMenu)
+        }
+        v.col("chat-sound-origin", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Start
+            justify: .Start
+            pad: ui.Insets { left: mut_left, top: mut_top, right: 0.0, bottom: 0.0 }
+        }) { mut v =>
+            v.scroll("chat-sound-rows", ui.Box {
+                w: .Fixed { pt: width }
+                max_h: view_h - MENU_VIEWPORT_PAD * scale
+                style: panel_st
+            }) { mut v =>
+                for i in 0..rows.len() {
+                    let row = rows[i].clone()
+                    let active = row.active
+                    let color = if active { pal.accent } else { pal.fg }
+                    let row_st = v.style(ui.Style {
+                        bg: .None
+                        hover_bg: .Some(pal.bg_hover)
+                        pressed_bg: .Some(pal.bg_hover)
+                    })
+                    let lbl_st = v.style(wf.app.theme.semi_style(13.0 * scale, color))
+                    let hint_st = v.style(wf.app.theme.text_style(11.0 * scale, if active { pal.accent } else { pal.fg_muted }))
+                    let value = row.value.clone()
+                    let click_id = chat_id.clone()
+                    v.row("chat-sound-${row.key}", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        align: .Center
+                        gap: MENU_ITEM_GAP * scale
+                        pad: ui.Insets.xy(MENU_ITEM_PAD_X * scale, MENU_ITEM_PAD_Y * scale)
+                        style: row_st
+                    }) { mut v =>
+                        v.on_click(SidebarMsg.ChooseChatSound { chat_id: click_id.clone(), value: value.clone() })
+                        v.row("check-slot", ui.Box {
+                            w: .Fixed { pt: 16.0 * scale }
+                            h: .Hug
+                            align: .Center
+                        }) { mut v =>
+                            if active {
+                                wf.app.uix.icon_view(mut v, "check", 14.0 * scale, wf.app.icons.Icon.Check, color, 1.8)
+                            }
+                        }
+                        v.text("sound-label", row.label.clone(), lbl_st)
+                        if active {
+                            v.text("sound-current", catalog.t("Current"), hint_st)
+                        }
+                    }
+                }
+                let file_color = if file_active { pal.accent } else { pal.fg }
+                let file_st = v.style(ui.Style {
+                    bg: .None
+                    hover_bg: .Some(pal.bg_hover)
+                    pressed_bg: .Some(pal.bg_hover)
+                })
+                let file_txt = v.style(wf.app.theme.semi_style(13.0 * scale, file_color))
+                let file_shown = wf.app.uix.ellipsize_chars(file_label.clone(), 30u64)
+                let file_chat = chat_id.clone()
+                v.row("chat-sound-file", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    gap: MENU_ITEM_GAP * scale
+                    pad: ui.Insets.xy(MENU_ITEM_PAD_X * scale, MENU_ITEM_PAD_Y * scale)
+                    style: file_st
+                }) { mut v =>
+                    v.on_click(SidebarMsg.ChooseChatSoundFile { chat_id: file_chat.clone() })
+                    v.row("check-slot", ui.Box {
+                        w: .Fixed { pt: 16.0 * scale }
+                        h: .Hug
+                    }) { mut v => () }
+                    v.text("file-label", file_shown.clone(), file_txt)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo: cambiador de chats
+// ---------------------------------------------------------------------------
+
+/// Dibuja el cambiador de chats recientes (render_chat_switcher).
+pub fn draw_chat_switcher(
+    mut v: ui.View<SidebarMsg>,
+    state: SidebarState,
+    store: wf.model.Store,
+    avatars: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+) {
+    let switcher = match state.switcher.clone() {
+        .Some(value) => value,
+        .None => return
+    }
+    let scale = normalized_scale(state.scale)
+    let highlighted = switcher.highlighted
+    let selected_bg = if pal.is_dark {
+        color_hex(SWITCHER_SELECTED_DARK, 1.0)
+    } else {
+        color_hex(SWITCHER_SELECTED_LIGHT, 1.0)
+    }
+    let hover_bg = if pal.is_dark {
+        color_hex(SWITCHER_HOVER_DARK, 1.0)
+    } else {
+        color_hex(SWITCHER_HOVER_LIGHT, 1.0)
+    }
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, SWITCHER_SCRIM_ALPHA))
+    })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_app)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 12.0 * scale
+        clip_children: true
+        shadow_blur: 24.0 * scale
+        shadow_dy: 8.0 * scale
+        shadow_alpha: 0.25
+    })
+    let head_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    let title_st = v.style(wf.app.theme.semi_style(14.0 * scale, pal.fg))
+    let counter_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let footer_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let valid_ids: Vec<str> = []
+    for i in 0..switcher.chat_ids.len() {
+        if store.chat_by_id(switcher.chat_ids[i].clone()) is .Some(_chat) {
+            valid_ids.push(switcher.chat_ids[i].clone())
+        }
+    }
+    let total = valid_ids.len()
+    let counter = catalog.t_args("{current} of {total}", [
+        ("current", "${highlighted + 1u64}"),
+        ("total", "${total}"),
+    ])
+    v.stack("chat-switcher-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.all(SWITCHER_PAD * scale)
+        style: scrim_st
+    }) { mut v =>
+        v.col("chat-switcher-panel", ui.Box {
+            w: .Fixed { pt: SWITCHER_WIDTH * scale }
+            h: .Hug
+            style: panel_st
+        }) { mut v =>
+            v.row("chat-switcher-head", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: SWITCHER_HEAD_HEIGHT * scale }
+                align: .Center
+                justify: .SpaceBetween
+                pad: ui.Insets.xy(SWITCHER_PAD * scale, 0.0)
+                style: head_st
+            }) { mut v =>
+                v.text("switcher-title", catalog.t("Recent chats"), title_st)
+                v.text("switcher-counter", counter.clone(), counter_st)
+            }
+            wf.app.uix.divider_h(mut v, "switcher-top-div", pal.border)
+            for i in 0..valid_ids.len() {
+                draw_switcher_row(
+                    mut v,
+                    i,
+                    valid_ids[i].clone(),
+                    highlighted,
+                    selected_bg,
+                    hover_bg,
+                    store.clone(),
+                    avatars.clone(),
+                    pal,
+                    scale,
+                    catalog.clone(),
+                )
+            }
+            wf.app.uix.divider_h(mut v, "switcher-footer-div", pal.border)
+            v.row("chat-switcher-footer", ui.Box {
+                w: .Fill
+                h: .Hug
+                pad: ui.Insets.xy(SWITCHER_PAD * scale, 12.0 * scale)
+            }) { mut v =>
+                v.text("switcher-hint", catalog.t("Release Ctrl to switch · Esc to cancel"), footer_st)
+            }
+        }
+    }
+}
+
+priv fn draw_switcher_row(
+    mut v: ui.View<SidebarMsg>,
+    index: u64,
+    chat_id: str,
+    highlighted: u64,
+    selected_bg: ui.Color,
+    hover_bg: ui.Color,
+    store: wf.model.Store,
+    avatars: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let chat = match store.chat_by_id(chat_id) {
+        .Some(value) => value,
+        .None => return
+    }
+    let selected = index == highlighted
+    let row_bg: Option<ui.Color> = if selected { .Some(selected_bg) } else { .None }
+    let row_st = v.style(ui.Style {
+        bg: row_bg
+        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(hover_bg)
+    })
+    let title_st = v.style(wf.app.theme.semi_style(14.0 * scale, pal.fg))
+    let preview_st = v.style(wf.app.theme.text_style(12.25 * scale, pal.fg_muted))
+    let tag_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let preview_raw = if chat.last_message_preview.trim().is_empty() {
+        if chat.phone_number.trim().is_empty() {
+            catalog.t("No messages yet")
+        } else {
+            wf.core.phone.format(chat.phone_number.clone())
+        }
+    } else {
+        chat_preview(chat.last_message_preview.clone(), catalog.clone())
+    }
+    let preview = wf.app.helpers.one_line(preview_raw)
+    let title_text = wf.app.uix.ellipsize_chars(wf.app.helpers.one_line(chat.title.clone()), 34u64)
+    let preview_text = wf.app.uix.ellipsize_chars(preview, 46u64)
+    let image_id = match avatars.lookup_str(chat.id.clone()) {
+        .Some(value) => value,
+        .None => ui.ImageId.none()
+    }
+    let click_id = chat.id.clone()
+    v.row("recent-chat-${index}", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: SWITCHER_ROW_HEIGHT * scale }
+        gap: ROW_GAP * scale
+        align: .Center
+        pad: ui.Insets.xy(SWITCHER_PAD * scale, 0.0)
+        style: row_st
+    }) { mut v =>
+        v.on_click(SidebarMsg.ChooseSwitcher { chat_id: click_id.clone() })
+        wf.app.helpers.avatar_element_of(
+            mut v,
+            "av",
+            chat.title.clone(),
+            image_id,
+            SWITCHER_AVATAR_SIZE * scale,
+            chat_is_group(chat.clone()),
+            pal,
+        )
+        v.col("recent-chat-texts", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 2.0 * scale
+        }) { mut v =>
+            v.text("recent-chat-title", title_text.clone(), title_st)
+            v.text("recent-chat-preview", preview_text.clone(), preview_st)
+        }
+        if chat.archived {
+            v.text("recent-chat-archived", catalog.t(LABEL_ARCHIVED), tag_st)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo raiz de la columna de chats
+// ---------------------------------------------------------------------------
+
+/// Dibuja la columna completa de chats: cabecera, buscador, filtros, lista,
+/// vacio/cargando, pie de sincronizacion y menus superpuestos.
+pub fn draw(
+    mut v: ui.View<SidebarMsg>,
+    state: SidebarState,
+    store: wf.model.Store,
+    avatars: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+) {
+    let scale = normalized_scale(state.scale)
+    let width = column_width(state.clone())
+    let border_color = if state.chat_list_focused { pal.border_focus } else { pal.border }
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_panel) })
+    let focus_st = v.style(ui.Style { bg: .Some(pal.border_focus) })
+    v.stack("sidebar-root", ui.Box {
+        w: .Fixed { pt: width }
+        h: .Fill
+        style: root_st
+    }) { mut v =>
+        v.row("sidebar-frame", ui.Box {
+            w: .Fill
+            h: .Fill
+        }) { mut v =>
+            v.col("sidebar-column", ui.Box {
+                w: .Fill
+                h: .Fill
+            }) { mut v =>
+                if state.chat_list_focused {
+                    v.rect("sidebar-focus-top", ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: 2.0 * scale }
+                        style: focus_st
+                    })
+                }
+                draw_header(mut v, state.clone(), pal, scale, catalog.clone())
+                draw_filters(mut v, state.clone(), pal, scale, catalog.clone())
+                draw_list(
+                    mut v,
+                    state.clone(),
+                    store.clone(),
+                    avatars.clone(),
+                    pal,
+                    scale,
+                    catalog.clone(),
+                )
+            }
+            wf.app.uix.divider_v(mut v, "sidebar-border", border_color)
+        }
+        if state.filter_menu_open {
+            draw_filter_menu(mut v, state.clone(), pal, scale, catalog.clone())
+        }
+        if state.list_menu_open {
+            draw_list_menu(mut v, pal, scale, catalog.clone())
+        }
+        match state.context_menu.clone() {
+            .Some(menu) => draw_context_menu(
+                mut v,
+                menu,
+                state.clone(),
+                store.clone(),
+                pal,
+                scale,
+                catalog.clone(),
+            ),
+            .None => ()
+        }
+        match state.chat_menu.clone() {
+            .Some(menu) => draw_chat_menu(
+                mut v,
+                menu,
+                state.clone(),
+                store.clone(),
+                pal,
+                scale,
+                catalog.clone(),
+            ),
+            .None => ()
+        }
+        match state.sound_menu.clone() {
+            .Some(menu) => draw_sound_menu(
+                mut v,
+                menu,
+                state.clone(),
+                store.clone(),
+                pal,
+                scale,
+                catalog.clone(),
+            ),
+            .None => ()
+        }
+        if state.switcher is .Some(_sw) {
+            draw_chat_switcher(mut v, state, store, avatars, pal, catalog)
+        }
+    }
+}

@@ -1,0 +1,1284 @@
+namespace wf.app.overlays_tests
+
+// Tests of wf.app.overlays: constants, colors, sizes, i18n keys and labels,
+// QR helpers, confirmations, pairing/lock/PIN/create-group transitions and
+// smoke renders in dark, light and scaled views.
+
+priv fn approx(a: f32, b: f32) -> bool {
+    let diff = a - b
+    if diff < 0.0 {
+        diff = -diff
+    }
+    diff < 0.001
+}
+
+priv fn en_catalog() -> wf.i18n.Catalog needs { std.sys.Fs } {
+    wf.i18n.load_from_dir("pkg/i18n/locales")
+}
+
+priv fn msg(id: str, from_me: bool, revoked: bool) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "chat-1"
+        from_me: from_me
+        revoked: revoked
+    }
+}
+
+priv fn direct_chat(id: str, title: str, jid: str) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone()
+        kind: wf.protocol.ChatKind.Direct
+        title: title.clone()
+        transport_jid: jid.clone()
+    }
+}
+
+priv fn is_none_action(action: wf.app.overlays.OverlaysAction) -> bool {
+    match action {
+        .None => true,
+        _ => false,
+    }
+}
+
+priv fn is_lock_key(action: wf.app.overlays.OverlaysAction) -> (bool, bool) {
+    match action {
+        .LockKeyHandled { handled } => (true, handled),
+        _ => (false, false),
+    }
+}
+
+test "overlays: constants, colors and dialog sizes match the oracle" {
+    assert wf.app.overlays.PANEL == 0xf7faf9u32
+    assert wf.app.overlays.panel_color() == ui.Color.srgb(0xf7u8, 0xfau8, 0xf9u8, 1.0)
+    assert wf.app.overlays.BACKDROP_ALPHA == 0.6509804
+    assert wf.app.overlays.backdrop_color() == ui.Color.srgb(0u8, 0u8, 0u8, 0.6509804)
+    assert wf.app.overlays.white_color() == ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 1.0)
+    assert wf.app.overlays.rgb(0x112233u32) == ui.Color.srgb(0x11u8, 0x22u8, 0x33u8, 1.0)
+
+    assert wf.app.overlays.PAIRING_QR_SIZE == 240.0
+    assert wf.app.overlays.PAIRING_GAP == 16.0
+    assert wf.app.overlays.PAIRING_TITLE_SIZE == 24.0
+    assert wf.app.overlays.PAIRING_SUBTITLE_SIZE == 16.0
+    assert wf.app.overlays.PAIRING_NOTE_SIZE == 14.0
+    assert wf.app.overlays.CENTER_GAP == 12.0
+    assert wf.app.overlays.CENTER_TITLE_SIZE == 20.0
+    assert wf.app.overlays.CENTER_DETAIL_SIZE == 14.0
+    assert wf.app.overlays.RECOVERY_GAP == 12.0
+    assert wf.app.overlays.RECOVERY_PADDING_X == 24.0
+    assert wf.app.overlays.RECOVERY_BADGE_SIZE == 56.0
+    assert wf.app.overlays.RECOVERY_BADGE_ALPHA == 0.14
+    assert wf.app.overlays.RECOVERY_ICON_SIZE == 26.0
+    assert wf.app.overlays.RECOVERY_TITLE_SIZE == 20.0
+    assert wf.app.overlays.RECOVERY_DETAIL_MAX_WIDTH == 420.0
+    assert wf.app.overlays.RECOVERY_DETAIL_SIZE == 14.0
+    assert wf.app.overlays.RECOVERY_HINT_SIZE == 12.0
+    assert wf.app.overlays.RECOVERY_HINT_PADDING_TOP == 8.0
+    assert wf.app.overlays.RECOVERY_BUTTON_PADDING_TOP == 4.0
+    assert wf.app.overlays.DIALOG_WIDTH == 380.0
+    assert wf.app.overlays.DIALOG_MAX_WIDTH_FRACTION == 0.92
+    assert wf.app.overlays.DIALOG_PADDING == 22.0
+    assert wf.app.overlays.DIALOG_GAP == 12.0
+    assert wf.app.overlays.DIALOG_RADIUS == 8.0
+    assert wf.app.overlays.DIALOG_TITLE_SIZE == 16.0
+    assert wf.app.overlays.DIALOG_DESCRIPTION_SIZE == 14.0
+    assert wf.app.overlays.DIALOG_ACTIONS_GAP == 8.0
+    assert wf.app.overlays.BUTTON_RADIUS == 6.0
+    assert wf.app.overlays.INPUT_RADIUS == 6.0
+    assert wf.app.overlays.LOCK_BADGE_SIZE == 64.0
+    assert wf.app.overlays.LOCK_ICON_SIZE == 30.0
+    assert wf.app.overlays.LOCK_TITLE_SIZE == 18.0
+    assert wf.app.overlays.LOCK_SUBTITLE_SIZE == 14.0
+    assert wf.app.overlays.LOCK_DOTS_HEIGHT == 40.0
+    assert wf.app.overlays.LOCK_DOTS_GAP == 12.0
+    assert wf.app.overlays.LOCK_DOT_SIZE == 12.0
+    assert wf.app.overlays.LOCK_NOTE_SIZE == 12.0
+    assert wf.app.overlays.CREATE_GROUP_WIDTH == 440.0
+    assert wf.app.overlays.CREATE_GROUP_MAX_HEIGHT == 560.0
+    assert wf.app.overlays.CREATE_GROUP_PADDING == 20.0
+    assert wf.app.overlays.CREATE_GROUP_GAP == 12.0
+    assert wf.app.overlays.GROUP_NAME_HEIGHT == 40.0
+    assert wf.app.overlays.GROUP_FILTER_HEIGHT == 36.0
+    assert wf.app.overlays.GROUP_LIST_MAX_HEIGHT == 300.0
+    assert wf.app.overlays.GROUP_LIST_PADDING_BOTTOM == 8.0
+    assert wf.app.overlays.GROUP_LIST_GAP == 2.0
+    assert wf.app.overlays.GROUP_ROW_HEIGHT == 44.0
+    assert wf.app.overlays.GROUP_ROW_PADDING_X == 6.0
+    assert wf.app.overlays.GROUP_ROW_GAP == 12.0
+    assert wf.app.overlays.GROUP_ROW_RADIUS == 6.0
+    assert wf.app.overlays.GROUP_AVATAR_SIZE == 30.0
+    assert wf.app.overlays.GROUP_CHECK_SIZE == 20.0
+    assert wf.app.overlays.GROUP_CHECK_ICON_SIZE == 12.0
+    assert wf.app.overlays.GROUP_MAX_CANDIDATES == 200u64
+    assert wf.app.overlays.QR_MATRIX_SIZE == 25u64
+
+    assert wf.app.overlays.normalized_scale(1.0) == 1.0
+    assert wf.app.overlays.normalized_scale(1.26) == 1.3
+    assert wf.app.overlays.normalized_scale(0.5) == 1.0
+    assert wf.app.overlays.normalized_scale(2.0) == 1.5
+
+    assert wf.app.overlays.dialog_width(1.0, 1000.0) == 380.0
+    assert approx(wf.app.overlays.dialog_width(1.0, 300.0), 276.0)
+    assert wf.app.overlays.dialog_width(1.25, 1000.0) == 475.0
+    assert approx(wf.app.overlays.dialog_width(1.25, 400.0), 368.0)
+    assert wf.app.overlays.dialog_width(1.0, 0.0) == 380.0
+    assert wf.app.overlays.create_group_width(1.0, 1000.0) == 440.0
+    assert approx(wf.app.overlays.create_group_width(1.0, 300.0), 276.0)
+    assert wf.app.overlays.create_group_width(1.5, 1000.0) == 660.0
+    assert wf.app.overlays.create_group_max_height(1.0) == 560.0
+    assert wf.app.overlays.create_group_max_height(1.25) == 700.0
+
+    assert wf.app.overlays.recovery_icon(true) == wf.app.icons.Icon.Info
+    assert wf.app.overlays.recovery_icon(false) == wf.app.icons.Icon.Chats
+    assert wf.app.overlays.recovery_button_kind(true) == wf.app.overlays.OverlayButtonKind.Primary
+    assert wf.app.overlays.recovery_button_kind(false) == wf.app.overlays.OverlayButtonKind.Outline
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    assert wf.app.overlays.recovery_badge_color(dark.clone(), true) == dark.danger.with_alpha(0.14)
+    assert wf.app.overlays.recovery_badge_color(dark.clone(), false) == dark.accent.with_alpha(0.14)
+    assert wf.app.overlays.recovery_icon_color(dark.clone(), true) == dark.danger
+    assert wf.app.overlays.recovery_icon_color(dark.clone(), false) == dark.accent
+
+    assert wf.app.overlays.lock_dot_count(0u64) == 4u64
+    assert wf.app.overlays.lock_dot_count(3u64) == 4u64
+    assert wf.app.overlays.lock_dot_count(4u64) == 4u64
+    assert wf.app.overlays.lock_dot_count(6u64) == 6u64
+    assert wf.app.overlays.lock_dot_filled(0u64, 3u64)
+    assert wf.app.overlays.lock_dot_filled(2u64, 3u64)
+    assert !wf.app.overlays.lock_dot_filled(3u64, 3u64)
+    assert wf.app.overlays.pin_dialog_mode_for(false) == wf.app.overlays.PinDialogMode.Enable
+    assert wf.app.overlays.pin_dialog_mode_for(true) == wf.app.overlays.PinDialogMode.Disable
+}
+
+test "overlays: i18n keys exist in en, es and zh and translate labels" {
+    provide { std.sys.SystemFs } {
+        let en = wf.i18n.load_from_dir("pkg/i18n/locales")
+        assert en.t(wf.app.overlays.TEXT_LINK_WHATFAST) == "Link Whatfast"
+        assert en.t(wf.app.overlays.TEXT_LINK_DEVICES) == "WhatsApp → Linked devices → Link a device"
+        assert en.t(wf.app.overlays.TEXT_WAITING_FOR_QR) == "Waiting for QR…"
+        assert en.t(wf.app.overlays.TEXT_CODE_REFRESHES) == "The code refreshes automatically."
+        assert en.t(wf.app.overlays.TEXT_REFRESH_PAIRING) == "Refresh pairing code"
+        assert en.t(wf.app.overlays.TEXT_STARTING_WHATFAST) == "Starting Whatfast"
+        assert en.t(wf.app.overlays.TEXT_CONNECTING_BACKEND) == "Connecting to the local WhatsApp backend"
+        assert en.t(wf.app.overlays.TEXT_SYNCING_CHATS) == "Syncing your chats"
+        assert en.t(wf.app.overlays.TEXT_SYNC_COUNTS) == "{chats} chats · {messages} messages"
+        assert en.t(wf.app.overlays.TEXT_NEEDS_ATTENTION) == "Whatfast needs attention"
+        assert en.t(wf.app.overlays.TEXT_UNKNOWN_BACKEND_ERROR) == "Unknown backend error"
+        assert en.t(wf.app.overlays.TEXT_RESTARTING_BACKEND) == "Restarting backend…"
+        assert en.t(wf.app.overlays.TEXT_KILL_ALL_RESTART) == "Kill all & restart"
+        assert en.t(wf.app.overlays.TEXT_RECOVERY_HINT) == "Taking too long? Reset the local backend to reconnect."
+        assert en.t(wf.app.overlays.TEXT_DELETE_EVERYONE_QUESTION) == "Delete message for everyone?"
+        assert en.t(wf.app.overlays.TEXT_DELETE_COUNT_QUESTION) == "Delete {count} messages?"
+        assert en.t(wf.app.overlays.TEXT_DELETE_MESSAGE_QUESTION) == "Delete message?"
+        assert en.t(wf.app.overlays.TEXT_DELETE_EVERYONE_DESC) == "Are you sure you want to delete this message for everyone in this chat?"
+        assert en.t(wf.app.overlays.TEXT_DELETE_MULTI_EVERYONE_DESC) == "You can delete these messages from this device only, or for everyone in this chat."
+        assert en.t(wf.app.overlays.TEXT_DELETE_MULTI_ME_DESC) == "Are you sure you want to delete these messages? They will only be removed from this device."
+        assert en.t(wf.app.overlays.TEXT_DELETE_SINGLE_ME_DESC) == "Are you sure you want to delete this message? It will only be removed from this device."
+        assert en.t(wf.app.overlays.TEXT_DELETE_FOR_EVERYONE) == "Delete for everyone"
+        assert en.t(wf.app.overlays.TEXT_DELETE_FOR_ME) == "Delete for me"
+        assert en.t(wf.app.overlays.TEXT_CANCEL) == "Cancel"
+        assert en.t(wf.app.overlays.TEXT_DELETE_CHAT_QUESTION) == "Delete this chat?"
+        assert en.t(wf.app.overlays.TEXT_CLEAR_CHAT_QUESTION) == "Clear this chat?"
+        assert en.t(wf.app.overlays.TEXT_DELETE_CHAT_DESC) == "This will permanently remove {chat} and its messages from your chat list."
+        assert en.t(wf.app.overlays.TEXT_CLEAR_CHAT_DESC) == "All messages in {chat} will be removed. The chat will stay in your list."
+        assert en.t(wf.app.overlays.TEXT_DELETE_CHAT) == "Delete chat"
+        assert en.t(wf.app.overlays.TEXT_CLEAR_CHAT) == "Clear chat"
+        assert en.t(wf.app.overlays.TEXT_LOGOUT_QUESTION) == "Log out of WhatsApp?"
+        assert en.t(wf.app.overlays.TEXT_LOGOUT_DESC) == "The messages of this device stay here. To use Whatfast again you have to link the device with the QR code."
+        assert en.t(wf.app.overlays.TEXT_LOGOUT) == "Log out"
+        assert en.t(wf.app.overlays.TEXT_APP_LOCK) == "App lock"
+        assert en.t(wf.app.overlays.TEXT_ENTER_PIN) == "Enter your PIN to open WhatsApp"
+        assert en.t(wf.app.overlays.TEXT_UNLOCK) == "Unlock"
+        assert en.t(wf.app.overlays.TEXT_PIN_LOCAL_NOTE) == "The PIN is local to this device. It is not the PIN of your WhatsApp account."
+        assert en.t(wf.app.overlays.TEXT_TURN_ON_APP_LOCK) == "Turn on the app lock"
+        assert en.t(wf.app.overlays.TEXT_TURN_OFF_APP_LOCK) == "Turn off the app lock"
+        assert en.t(wf.app.overlays.TEXT_TURN_ON_DESC) == "Ask for a PIN of 4 to 8 digits when the app starts."
+        assert en.t(wf.app.overlays.TEXT_TURN_OFF_DESC) == "Write the PIN you already have to remove the lock."
+        assert en.t(wf.app.overlays.TEXT_TURN_ON) == "Turn on"
+        assert en.t(wf.app.overlays.TEXT_TURN_OFF) == "Turn off"
+        assert en.t(wf.app.overlays.TEXT_PIN_LABEL) == "PIN"
+        assert en.t(wf.app.overlays.TEXT_REPEAT_PIN_LABEL) == "Repeat the PIN"
+        assert en.t(wf.app.overlays.TEXT_PIN_LENGTH_ERROR) == "The PIN needs 4 to 8 digits"
+        assert en.t(wf.app.overlays.TEXT_PIN_MISMATCH_ERROR) == "The two PINs are not the same"
+        assert en.t(wf.app.overlays.TEXT_WRONG_PIN_ERROR) == "Wrong PIN. Try again."
+        assert en.t(wf.app.overlays.TEXT_CONVERSATION) == "Conversation"
+        assert en.t(wf.app.overlays.TEXT_NEW_GROUP) == "New group"
+        assert en.t(wf.app.overlays.TEXT_PARTICIPANTS) == "Participants"
+        assert en.t(wf.app.overlays.TEXT_NO_DIRECT_CHAT) == "There is no direct chat to add yet"
+        assert en.t(wf.app.overlays.TEXT_CREATING_GROUP) == "Creating the group…"
+        assert en.t(wf.app.overlays.TEXT_CREATE_GROUP) == "Create group"
+        assert en.t(wf.app.overlays.TEXT_GROUP_NAME) == "Group name"
+        assert en.t(wf.app.overlays.TEXT_SEARCH_PARTICIPANTS) == "Search participants"
+        assert en.t(wf.app.overlays.TEXT_GROUP_CREATE_FAILED) == "The group could not be created"
+    
+        let es = en.clone()
+        wf.i18n.set_locale(mut es, .Es)
+        assert es.t(wf.app.overlays.TEXT_LINK_WHATFAST) == "Vincular Whatfast"
+        assert es.t(wf.app.overlays.TEXT_WAITING_FOR_QR) == "Esperando el QR…"
+        assert es.t(wf.app.overlays.TEXT_LINK_DEVICES) == "WhatsApp → Dispositivos vinculados → Vincular un dispositivo"
+        assert es.t(wf.app.overlays.TEXT_DELETE_FOR_EVERYONE) == "Eliminar para todos"
+        assert es.t(wf.app.overlays.TEXT_CANCEL) == "Cancelar"
+        assert es.t(wf.app.overlays.TEXT_UNLOCK) == "Desbloquear"
+        assert es.t(wf.app.overlays.TEXT_CREATE_GROUP) == "Crear grupo"
+        assert es.t(wf.app.overlays.TEXT_WRONG_PIN_ERROR) == "PIN incorrecto. Probá de nuevo."
+        assert es.t_args(wf.app.overlays.TEXT_DELETE_COUNT_QUESTION, [("count", "3")]) == "¿Eliminar 3 mensajes?"
+        assert es.t_args(wf.app.overlays.TEXT_SYNC_COUNTS, [("chats", "12"), ("messages", "345")]) == "12 chats · 345 mensajes"
+    
+        let zh = en.clone()
+        wf.i18n.set_locale(mut zh, .Zh)
+        assert zh.t(wf.app.overlays.TEXT_LINK_WHATFAST) == "关联 Whatfast"
+        assert zh.t(wf.app.overlays.TEXT_APP_LOCK) == "应用锁"
+        assert zh.t(wf.app.overlays.TEXT_NEW_GROUP) == "新建群组"
+        assert zh.t(wf.app.overlays.TEXT_DELETE_FOR_ME) == "仅为我删除"
+    }
+}
+
+test "overlays: screen, recovery, logout, pin dialog and confirmation texts" {
+    provide { std.sys.SystemFs } {
+        let cat = en_catalog()
+        let start = wf.app.overlays.starting_texts(cat.clone())
+        assert start.title == "Starting Whatfast"
+        assert start.detail == "Connecting to the local WhatsApp backend"
+    
+        let syncing = wf.app.overlays.syncing_texts(12u64, 345u64, cat.clone())
+        assert syncing.title == "Syncing your chats"
+        assert syncing.detail == "12 chats · 345 messages"
+    
+        let fatal = wf.app.overlays.fatal_texts(Option.None, cat.clone())
+        assert fatal.title == "Whatfast needs attention"
+        assert fatal.detail == "Unknown backend error"
+        let fatal_detail = wf.app.overlays.fatal_texts(Option.Some("boom"), cat.clone())
+        assert fatal_detail.detail == "boom"
+    
+        assert wf.app.overlays.recovery_label(false, cat.clone()) == "Kill all & restart"
+        assert wf.app.overlays.recovery_label(true, cat.clone()) == "Restarting backend…"
+    
+        let logout = wf.app.overlays.logout_texts(cat.clone())
+        assert logout.title == "Log out of WhatsApp?"
+        assert logout.description == "The messages of this device stay here. To use Whatfast again you have to link the device with the QR code."
+        assert logout.confirm_label == "Log out"
+    
+        let pin_on = wf.app.overlays.pin_dialog_texts(wf.app.overlays.PinDialogMode.Enable, cat.clone())
+        assert pin_on.title == "Turn on the app lock"
+        assert pin_on.description == "Ask for a PIN of 4 to 8 digits when the app starts."
+        assert pin_on.submit_label == "Turn on"
+        let pin_off = wf.app.overlays.pin_dialog_texts(wf.app.overlays.PinDialogMode.Disable, cat.clone())
+        assert pin_off.title == "Turn off the app lock"
+        assert pin_off.description == "Write the PIN you already have to remove the lock."
+        assert pin_off.submit_label == "Turn off"
+    
+        let messages: Vec<wf.protocol.Message> = []
+        messages.push(msg("m1", true, false))
+        messages.push(msg("m2", true, false))
+        messages.push(msg("m3", false, false))
+        messages.push(msg("m4", true, true))
+    
+        // Single message: only "Delete for me".
+        let single = wf.app.overlays.ConfirmDeleteMessageState.single("m1", false)
+        assert !wf.app.overlays.offer_for_everyone(single.clone(), messages.clone())
+        let single_texts = wf.app.overlays.confirm_delete_texts(single.clone(), messages.clone(), cat.clone())
+        assert single_texts.title == "Delete message?"
+        assert single_texts.description == "Are you sure you want to delete this message? It will only be removed from this device."
+        assert single_texts.confirm_label == "Delete for me"
+        assert !wf.app.overlays.delete_confirm_for_everyone(single.clone(), false)
+    
+        // Multiple messages all mine and alive: both options.
+        let mine_ids: Vec<str> = Vec.new<str>()
+        mine_ids.push("m1")
+        mine_ids.push("m2")
+        let mine = wf.app.overlays.ConfirmDeleteMessageState { message_ids: mine_ids.clone(), delete_for_everyone: false }
+        assert wf.app.overlays.offer_for_everyone(mine.clone(), messages.clone())
+        let mine_texts = wf.app.overlays.confirm_delete_texts(mine.clone(), messages.clone(), cat.clone())
+        assert mine_texts.title == "Delete 2 messages?"
+        assert mine_texts.description == "You can delete these messages from this device only, or for everyone in this chat."
+        assert mine_texts.confirm_label == "Delete for everyone"
+        assert wf.app.overlays.delete_confirm_for_everyone(mine.clone(), true)
+        assert !wf.app.overlays.delete_confirm_for_everyone(mine.clone(), false)
+    
+        // One message from the other side: no "Delete for everyone" offer.
+        let other_ids: Vec<str> = Vec.new<str>()
+        other_ids.push("m1")
+        other_ids.push("m3")
+        let other = wf.app.overlays.ConfirmDeleteMessageState { message_ids: other_ids.clone(), delete_for_everyone: false }
+        assert !wf.app.overlays.offer_for_everyone(other.clone(), messages.clone())
+        let other_texts = wf.app.overlays.confirm_delete_texts(other.clone(), messages.clone(), cat.clone())
+        assert other_texts.title == "Delete 2 messages?"
+        assert other_texts.description == "Are you sure you want to delete these messages? They will only be removed from this device."
+        assert other_texts.confirm_label == "Delete for me"
+    
+        // Missing or revoked messages reject the offer too.
+        let revoked_ids: Vec<str> = Vec.new<str>()
+        revoked_ids.push("m1")
+        revoked_ids.push("m4")
+        let revoked = wf.app.overlays.ConfirmDeleteMessageState { message_ids: revoked_ids.clone(), delete_for_everyone: false }
+        assert !wf.app.overlays.offer_for_everyone(revoked.clone(), messages.clone())
+        let missing_ids: Vec<str> = Vec.new<str>()
+        missing_ids.push("m1")
+        missing_ids.push("missing")
+        let missing = wf.app.overlays.ConfirmDeleteMessageState { message_ids: missing_ids.clone(), delete_for_everyone: false }
+        assert !wf.app.overlays.offer_for_everyone(missing.clone(), messages.clone())
+    
+        // Already deleting for everyone keeps its own texts and label.
+        let everyone = wf.app.overlays.ConfirmDeleteMessageState.single("m1", true)
+        assert !wf.app.overlays.offer_for_everyone(everyone.clone(), messages.clone())
+        let everyone_texts = wf.app.overlays.confirm_delete_texts(everyone.clone(), messages.clone(), cat.clone())
+        assert everyone_texts.title == "Delete message for everyone?"
+        assert everyone_texts.description == "Are you sure you want to delete this message for everyone in this chat?"
+        assert everyone_texts.confirm_label == "Delete for everyone"
+        assert wf.app.overlays.delete_confirm_for_everyone(everyone.clone(), false)
+    
+        // Multi delete-for-everyone never offers the second path.
+        let multi_everyone = wf.app.overlays.ConfirmDeleteMessageState { message_ids: mine_ids.clone(), delete_for_everyone: true }
+        assert !wf.app.overlays.offer_for_everyone(multi_everyone.clone(), messages.clone())
+    
+        // Chat delete / clear confirmations with the chat title substituted.
+        let delete_chat = wf.app.overlays.ConfirmChatActionState { chat_id: "c1", title: "Familia", delete: true }
+        let delete_texts = wf.app.overlays.confirm_chat_texts(delete_chat.clone(), cat.clone())
+        assert delete_texts.title == "Delete this chat?"
+        assert delete_texts.description == "This will permanently remove Familia and its messages from your chat list."
+        assert delete_texts.confirm_label == "Delete chat"
+        let clear_chat = wf.app.overlays.ConfirmChatActionState { chat_id: "c1", title: "Familia", delete: false }
+        let clear_texts = wf.app.overlays.confirm_chat_texts(clear_chat.clone(), cat.clone())
+        assert clear_texts.title == "Clear this chat?"
+        assert clear_texts.description == "All messages in Familia will be removed. The chat will stay in your list."
+        assert clear_texts.confirm_label == "Clear chat"
+
+        // Blank chat titles fall back to the Conversation label.
+        assert wf.app.overlays.resolved_chat_title("Familia", cat.clone()) == "Familia"
+        assert wf.app.overlays.resolved_chat_title("   ", cat.clone()) == "Conversation"
+        let blank_chat = wf.app.overlays.ConfirmChatActionState { chat_id: "c9", title: "   ", delete: true }
+        let blank_texts = wf.app.overlays.confirm_chat_texts(blank_chat, cat.clone())
+        assert blank_texts.description == "This will permanently remove Conversation and its messages from your chat list."
+        let es_cat = cat.clone()
+        wf.i18n.set_locale(mut es_cat, .Es)
+        assert wf.app.overlays.resolved_chat_title("", es_cat.clone()) == "Conversación"
+    }
+}
+
+test "overlays: pairing transitions and deterministic QR helpers" {
+    provide { std.sys.SystemFs } {
+        let cat = en_catalog()
+        let state = wf.app.overlays.OverlaysState.new()
+        assert state.pairing.status == wf.app.overlays.PairingStatus.Waiting
+        assert state.pairing.qr_code.is_empty()
+        assert state.pairing.error.is_empty()
+        assert !state.backend_restarting
+        match wf.app.overlays.qr_payload(state.pairing.clone()) {
+            .Some(_) => assert false,
+            .None => ()
+        }
+        assert wf.app.overlays.qr_code(state.pairing.clone()).is_empty()
+        assert !wf.app.overlays.qr_expired(state.pairing.clone(), 1000i64)
+        assert wf.app.overlays.qr_state_at(state.pairing.clone(), 1000i64) == wf.app.overlays.PairingStatus.Waiting
+        let fresh = wf.app.overlays.PairingState.new()
+        assert fresh.status == wf.app.overlays.PairingStatus.Waiting
+    
+        let a1 = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PairingQr { code: "qr-1", expires_at_ms: 1000i64 }, cat.clone())
+        assert is_none_action(a1)
+        assert state.pairing.status == wf.app.overlays.PairingStatus.Qr
+        assert state.pairing.qr_code == "qr-1"
+        assert state.pairing.qr_expires_at_ms == 1000i64
+        assert wf.app.overlays.qr_code(state.pairing.clone()) == "qr-1"
+        match wf.app.overlays.qr_payload(state.pairing.clone()) {
+            .Some(code) => assert code == "qr-1",
+            .None => assert false,
+        }
+        assert !wf.app.overlays.qr_expired(state.pairing.clone(), 999i64)
+        assert wf.app.overlays.qr_expired(state.pairing.clone(), 1000i64)
+        assert wf.app.overlays.qr_expired(state.pairing.clone(), 2000i64)
+        assert wf.app.overlays.qr_state_at(state.pairing.clone(), 999i64) == wf.app.overlays.PairingStatus.Qr
+        assert wf.app.overlays.qr_state_at(state.pairing.clone(), 1000i64) == wf.app.overlays.PairingStatus.Expired
+    
+        let a2 = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PairingRefresh, cat.clone())
+        match a2 {
+            .RefreshPairing => (),
+            _ => assert false,
+        }
+        assert state.pairing.status == wf.app.overlays.PairingStatus.Waiting
+        assert state.pairing.qr_code.is_empty()
+        assert state.pairing.qr_expires_at_ms == 0i64
+        assert wf.app.overlays.qr_payload(state.pairing.clone()) == Option.None
+    
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PairingQr { code: "qr-2", expires_at_ms: 500i64 }, cat.clone())
+        let a3 = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PairingLinked, cat.clone())
+        assert is_none_action(a3)
+        assert state.pairing.status == wf.app.overlays.PairingStatus.Linked
+        assert state.pairing.qr_code.is_empty()
+        assert state.pairing.qr_expires_at_ms == 0i64
+        assert wf.app.overlays.qr_payload(state.pairing.clone()) == Option.None
+    
+        let a4 = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PairingFailed { detail: "network down" }, cat.clone())
+        assert is_none_action(a4)
+        assert state.pairing.status == wf.app.overlays.PairingStatus.Error
+        assert state.pairing.error == "network down"
+        assert state.pairing.qr_code.is_empty()
+        assert wf.app.overlays.qr_payload(state.pairing.clone()) == Option.None
+    
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PairingQr { code: "qr-3", expires_at_ms: 400i64 }, cat.clone())
+        let a5 = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PairingExpired, cat.clone())
+        assert is_none_action(a5)
+        assert state.pairing.status == wf.app.overlays.PairingStatus.Expired
+        assert state.pairing.qr_code.is_empty()
+        assert state.pairing.qr_expires_at_ms == 0i64
+        assert wf.app.overlays.qr_payload(state.pairing.clone()) == Option.None
+    
+        // A QR with an empty code keeps the placeholder (no payload).
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PairingQr { code: "", expires_at_ms: 0i64 }, cat.clone())
+        assert state.pairing.status == wf.app.overlays.PairingStatus.Qr
+        assert wf.app.overlays.qr_payload(state.pairing.clone()) == Option.None
+    
+        // Deterministic 25x25 matrix, finder squares and payload sensitivity.
+        assert wf.app.overlays.qr_seed("") == 0xcbf2_9ce4_8422_2325u64
+        let matrix = wf.app.overlays.qr_matrix("payload")
+        assert matrix.len() == 625u64
+        assert wf.app.overlays.qr_cell_on("payload", 0u64, 0u64)
+        assert wf.app.overlays.qr_cell_on("payload", 0u64, 6u64)
+        assert !wf.app.overlays.qr_cell_on("payload", 1u64, 1u64)
+        assert wf.app.overlays.qr_cell_on("payload", 3u64, 3u64)
+        assert wf.app.overlays.qr_cell_on("payload", 6u64, 6u64)
+        assert wf.app.overlays.qr_cell_on("payload", 24u64, 0u64)
+        assert wf.app.overlays.qr_cell_on("payload", 0u64, 24u64)
+        let matrix2 = wf.app.overlays.qr_matrix("payload")
+        assert matrix.len() == matrix2.len()
+        let matching = true
+        for i in 0..matrix.len() {
+            let row = i / 25u64
+            let col = i % 25u64
+            if matrix[i] != matrix2[i] || matrix[i] != wf.app.overlays.qr_cell_on("payload", row, col) {
+                matching = false
+            }
+        }
+        assert matching
+        let other = wf.app.overlays.qr_matrix("another payload")
+        let differences = 0u64
+        for i in 0..matrix.len() {
+            if matrix[i] != other[i] {
+                differences += 1u64
+            }
+        }
+        assert differences > 0u64
+    }
+}
+
+test "overlays: delete, chat action, logout and backend restart transitions" {
+    provide { std.sys.SystemFs } {
+        let cat = en_catalog()
+        let state = wf.app.overlays.OverlaysState.new()
+        assert state.confirm_delete_message.is_none()
+        assert state.confirm_chat_action.is_none()
+        assert !state.confirm_logout_open
+    
+        // Delete message prompt, cancel and confirm.
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ConfirmDeleteMessage { for_everyone: true }, cat.clone())
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ConfirmDeleteMessage { for_everyone: true }, cat.clone()))
+        let target = wf.app.overlays.ConfirmDeleteMessageState.single("m1", false)
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PromptDeleteMessage { target: target.clone() }, cat.clone()))
+        assert state.confirm_delete_message.is_some()
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.CancelDeleteMessage, cat.clone()))
+        assert state.confirm_delete_message.is_none()
+    
+        let ids: Vec<str> = Vec.new<str>()
+        ids.push("m1")
+        ids.push("m2")
+        let multi = wf.app.overlays.ConfirmDeleteMessageState { message_ids: ids.clone(), delete_for_everyone: false }
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PromptDeleteMessage { target: multi.clone() }, cat.clone())
+        let a = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ConfirmDeleteMessage { for_everyone: false }, cat.clone())
+        assert state.confirm_delete_message.is_none()
+        match a {
+            .DeleteMessages { message_ids, for_everyone } => {
+                assert message_ids.len() == 2u64
+                assert message_ids[0u64].clone() == "m1"
+                assert message_ids[1u64].clone() == "m2"
+                assert !for_everyone
+            }
+            _ => assert false,
+        }
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PromptDeleteMessage { target: multi.clone() }, cat.clone())
+        let a2 = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ConfirmDeleteMessage { for_everyone: true }, cat.clone())
+        match a2 {
+            .DeleteMessages { message_ids, for_everyone } => {
+                assert message_ids.len() == 2u64
+                assert for_everyone
+            }
+            _ => assert false,
+        }
+        assert state.confirm_delete_message.is_none()
+    
+        // Chat action prompt, cancel and confirm (delete and clear).
+        let delete_target = wf.app.overlays.ConfirmChatActionState { chat_id: "c1", title: "Familia", delete: true }
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PromptChatAction { target: delete_target.clone() }, cat.clone()))
+        assert state.confirm_chat_action.is_some()
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.CancelChatAction, cat.clone()))
+        assert state.confirm_chat_action.is_none()
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PromptChatAction { target: delete_target.clone() }, cat.clone())
+        let a3 = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ConfirmChatAction, cat.clone())
+        assert state.confirm_chat_action.is_none()
+        match a3 {
+            .ChatAction { chat_id, delete } => {
+                assert chat_id == "c1"
+                assert delete
+            }
+            _ => assert false,
+        }
+        let clear_target = wf.app.overlays.ConfirmChatActionState { chat_id: "c2", title: "Equipo", delete: false }
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PromptChatAction { target: clear_target.clone() }, cat.clone())
+        let a4 = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ConfirmChatAction, cat.clone())
+        match a4 {
+            .ChatAction { chat_id, delete } => {
+                assert chat_id == "c2"
+                assert !delete
+            }
+            _ => assert false,
+        }
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ConfirmChatAction, cat.clone()))
+    
+        // Logout prompt, cancel and confirm.
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ConfirmLogout, cat.clone()))
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PromptLogout, cat.clone()))
+        assert state.confirm_logout_open
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.CancelLogout, cat.clone()))
+        assert !state.confirm_logout_open
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PromptLogout, cat.clone())
+        let a5 = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ConfirmLogout, cat.clone())
+        assert !state.confirm_logout_open
+        match a5 {
+            .Logout => (),
+            _ => assert false,
+        }
+    
+        // Backend restart is guarded while pending and cleared by BackendRestarted.
+        assert !state.backend_restarting
+        let a6 = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.BackendRestart, cat.clone())
+        assert state.backend_restarting
+        match a6 {
+            .HardRestartBackend => (),
+            _ => assert false,
+        }
+        let a7 = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.BackendRestart, cat.clone())
+        assert state.backend_restarting
+        assert is_none_action(a7)
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.BackendRestarted, cat.clone()))
+        assert !state.backend_restarting
+    }
+}
+
+test "overlays: app lock key handling, digits, backspace, escape and unlock" {
+    provide { std.sys.SystemFs } {
+        let cat = en_catalog()
+        let state = wf.app.overlays.OverlaysState.new()
+        assert !state.locked
+        let not_locked = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.LockKey { key: "1" }, cat.clone())
+        let (is_key, handled) = is_lock_key(not_locked)
+        assert is_key
+        assert !handled
+        assert state.pin_buffer.is_empty()
+    
+        wf.app.overlays.OverlaysState.configure_lock(mut state, "salt", "hash")
+        assert state.lock_salt == "salt"
+        assert state.lock_hash == "hash"
+        assert state.locked
+        assert state.pin_buffer.is_empty()
+        assert state.lock_error.is_none()
+    
+        // Lock resets the buffer and error.
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.Lock, cat.clone())
+        assert state.locked
+        assert state.pin_buffer.is_empty()
+        assert state.lock_error.is_none()
+    
+        // Digits append while below MAX_PIN_LENGTH (8).
+        for key in ["1", "2", "3", "4"] {
+            let action = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.LockKey { key: key.clone() }, cat.clone())
+            let (is_key2, handled2) = is_lock_key(action)
+            assert is_key2
+            assert handled2
+        }
+        assert state.pin_buffer == "1234"
+        for key in ["5", "6", "7", "8"] {
+            let action = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.LockKey { key: key.clone() }, cat.clone())
+            let (_, handled3) = is_lock_key(action)
+            assert handled3
+        }
+        assert state.pin_buffer == "12345678"
+        let overflow = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.LockKey { key: "9" }, cat.clone())
+        let (_, overflow_handled) = is_lock_key(overflow)
+        assert !overflow_handled
+        assert state.pin_buffer == "12345678"
+    
+        // Non single-character or non-digit keys are not handled.
+        for key in ["a", "12", "", "enter "] {
+            let action = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.LockKey { key: key.clone() }, cat.clone())
+            let (is_key3, handled3) = is_lock_key(action)
+            assert is_key3
+            assert !handled3
+        }
+        assert state.pin_buffer == "12345678"
+    
+        // Backspace removes the last digit and clears the error.
+        state.lock_error = Option.Some("old error")
+        let back = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.LockKey { key: "backspace" }, cat.clone())
+        let (_, back_handled) = is_lock_key(back)
+        assert back_handled
+        assert state.pin_buffer == "1234567"
+        assert state.lock_error.is_none()
+    
+        // Escape is handled silently.
+        let esc = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.LockKey { key: "escape" }, cat.clone())
+        let (_, esc_handled) = is_lock_key(esc)
+        assert esc_handled
+        assert state.pin_buffer == "1234567"
+    
+        // Wrong PIN: no credentials match -> error, buffer cleared, still locked.
+        let wrong = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.LockKey { key: "enter" }, cat.clone())
+        let (_, wrong_handled) = is_lock_key(wrong)
+        assert wrong_handled
+        assert state.locked
+        assert state.pin_buffer.is_empty()
+        match state.lock_error.clone() {
+            .Some(message) => assert message == "Wrong PIN. Try again.",
+            .None => assert false,
+        }
+    
+        // Unlock button with an invalid buffer keeps the lock and clears it.
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.LockKey { key: "9" }, cat.clone())
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.LockKey { key: "9" }, cat.clone())
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.Unlock, cat.clone())
+        assert state.locked
+        assert state.pin_buffer.is_empty()
+        assert state.lock_error.is_some()
+    
+        // Correct PIN: enter unlocks and clears the error.
+        let hash = wf.platform.app_lock.hash_pin("1234", "salt")
+        wf.app.overlays.OverlaysState.configure_lock(mut state, "salt", hash.clone())
+        assert state.locked
+        for key in ["1", "2", "3", "4"] {
+            let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.LockKey { key: key.clone() }, cat.clone())
+        }
+        assert state.pin_buffer == "1234"
+        let open = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.LockKey { key: "enter" }, cat.clone())
+        let (_, open_handled) = is_lock_key(open)
+        assert open_handled
+        assert !state.locked
+        assert state.pin_buffer.is_empty()
+        assert state.lock_error.is_none()
+    
+        // Unlock button with the right PIN also works.
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.Lock, cat.clone())
+        assert state.locked
+        for key in ["1", "2", "3", "4"] {
+            let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.LockKey { key: key.clone() }, cat.clone())
+        }
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.Unlock, cat.clone()))
+        assert !state.locked
+        assert state.lock_error.is_none()
+        assert state.pin_buffer.is_empty()
+    
+        // configure_lock with an empty hash leaves the app unlocked.
+        let empty = wf.app.overlays.OverlaysState.new()
+        wf.app.overlays.OverlaysState.configure_lock(mut empty, "", "")
+        assert !empty.locked
+        assert empty.lock_salt.is_empty()
+        assert empty.lock_hash.is_empty()
+    }
+}
+
+test "overlays: pin dialog validation, enable and disable" {
+    provide { std.sys.SystemFs } {
+        let cat = en_catalog()
+        let state = wf.app.overlays.OverlaysState.new()
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ChangePin { text: "1" }, cat.clone()))
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.SubmitPinDialog, cat.clone()))
+        assert state.pin_dialog.is_none()
+    
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.OpenPinDialog { mode: wf.app.overlays.PinDialogMode.Enable }, cat.clone())
+        match state.pin_dialog.clone() {
+            .Some(dialog) => {
+                assert dialog.mode == wf.app.overlays.PinDialogMode.Enable
+                assert dialog.pin.is_empty()
+                assert dialog.repeat.is_empty()
+                assert dialog.error.is_none()
+            }
+            .None => assert false,
+        }
+    
+        // Too short -> length error, dialog stays open.
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ChangePin { text: "123" }, cat.clone())
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.SubmitPinDialog, cat.clone()))
+        match state.pin_dialog.clone() {
+            .Some(dialog) => {
+                assert dialog.pin == "123"
+                match dialog.error.clone() {
+                    .Some(message) => assert message == "The PIN needs 4 to 8 digits",
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+    
+        // Valid PINs that differ -> mismatch error, dialog stays open.
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ChangePin { text: " 1234 " }, cat.clone())
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ChangePinRepeat { text: "1235" }, cat.clone())
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.SubmitPinDialog, cat.clone()))
+        match state.pin_dialog.clone() {
+            .Some(dialog) => {
+                assert dialog.pin == " 1234 "
+                assert dialog.repeat == "1235"
+                match dialog.error.clone() {
+                    .Some(message) => assert message == "The two PINs are not the same",
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+    
+        // Matching trimmed PINs -> EnableAppLock with the trimmed PIN.
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ChangePinRepeat { text: " 1234 " }, cat.clone())
+        let enabled = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.SubmitPinDialog, cat.clone())
+        assert state.pin_dialog.is_none()
+        match enabled {
+            .EnableAppLock { pin } => assert pin == "1234",
+            _ => assert false,
+        }
+    
+        // Cancel closes the dialog.
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.OpenPinDialog { mode: wf.app.overlays.PinDialogMode.Enable }, cat.clone())
+        assert state.pin_dialog.is_some()
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.CancelPinDialog, cat.clone()))
+        assert state.pin_dialog.is_none()
+    
+        // Disable with wrong PIN -> error, lock credentials remain.
+        let hash = wf.platform.app_lock.hash_pin("1234", "salt")
+        wf.app.overlays.OverlaysState.configure_lock(mut state, "salt", hash.clone())
+        assert state.locked
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.OpenPinDialog { mode: wf.app.overlays.PinDialogMode.Disable }, cat.clone())
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ChangePin { text: "0000" }, cat.clone())
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.SubmitPinDialog, cat.clone()))
+        match state.pin_dialog.clone() {
+            .Some(dialog) => {
+                assert dialog.mode == wf.app.overlays.PinDialogMode.Disable
+                match dialog.error.clone() {
+                    .Some(message) => assert message == "Wrong PIN. Try again.",
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+        assert state.lock_hash == hash
+        assert state.locked
+    
+        // Right PIN -> DisableAppLock, credentials cleared and unlocked.
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ChangePin { text: "1234" }, cat.clone())
+        let disabled = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.SubmitPinDialog, cat.clone())
+        assert state.pin_dialog.is_none()
+        match disabled {
+            .DisableAppLock => (),
+            _ => assert false,
+        }
+        assert state.lock_salt.is_empty()
+        assert state.lock_hash.is_empty()
+        assert !state.locked
+    }
+}
+
+test "overlays: create group dialog, submit, response and failure" {
+    provide { std.sys.SystemFs } {
+        let cat = en_catalog()
+        let state = wf.app.overlays.OverlaysState.new()
+        assert state.create_group.is_none()
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ChangeGroupName { text: "x" }, cat.clone()))
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.SubmitCreateGroup, cat.clone()))
+        assert state.create_group.is_none()
+    
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.OpenCreateGroup, cat.clone())
+        match state.create_group.clone() {
+            .Some(group) => {
+                assert group.name.is_empty()
+                assert group.filter.is_empty()
+                assert group.selected.len() == 0u64
+                assert !group.pending
+            }
+            .None => assert false,
+        }
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ChangeGroupName { text: " Team " }, cat.clone())
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ChangeGroupFilter { text: "an" }, cat.clone())
+        match state.create_group.clone() {
+            .Some(group) => {
+                assert group.name == " Team "
+                assert group.filter == "an"
+            }
+            .None => assert false,
+        }
+    
+        // No participants: submit does nothing.
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.SubmitCreateGroup, cat.clone()))
+        match state.create_group.clone() {
+            .Some(group) => assert !group.pending,
+            .None => assert false,
+        }
+    
+        // Toggle participants on and off.
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ToggleGroupParticipant { jid: "a@s" }, cat.clone())
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ToggleGroupParticipant { jid: "b@s" }, cat.clone())
+        match state.create_group.clone() {
+            .Some(group) => {
+                assert group.selected.len() == 2u64
+                assert group.selected[0u64].clone() == "a@s"
+                assert group.selected[1u64].clone() == "b@s"
+            }
+            .None => assert false,
+        }
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ToggleGroupParticipant { jid: "a@s" }, cat.clone())
+        match state.create_group.clone() {
+            .Some(group) => {
+                assert group.selected.len() == 1u64
+                assert group.selected[0u64].clone() == "b@s"
+            }
+            .None => assert false,
+        }
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ToggleGroupParticipant { jid: "a@s" }, cat.clone())
+    
+        // Valid submit trims the name, marks pending and emits the request.
+        let submitted = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.SubmitCreateGroup, cat.clone())
+        match submitted {
+            .CreateGroup { subject, participant_jids } => {
+                assert subject == "Team"
+                assert participant_jids.len() == 2u64
+                assert participant_jids[0u64].clone() == "b@s"
+                assert participant_jids[1u64].clone() == "a@s"
+            }
+            _ => assert false,
+        }
+        match state.create_group.clone() {
+            .Some(group) => assert group.pending,
+            .None => assert false,
+        }
+        // While pending, a second submit is ignored.
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.SubmitCreateGroup, cat.clone()))
+    
+        // A failed response clears pending, keeps the dialog and reports toast text.
+        let failed = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.CreateGroupResponse { chat: Option.None }, cat.clone())
+        match failed {
+            .CreateGroupFailed { message } => assert message == "The group could not be created",
+            _ => assert false,
+        }
+        match state.create_group.clone() {
+            .Some(group) => assert !group.pending,
+            .None => assert false,
+        }
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.SubmitCreateGroup, cat.clone())
+        let transport_failed = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.CreateGroupFailed, cat.clone())
+        match transport_failed {
+            .CreateGroupFailed { message } => assert message == "The group could not be created",
+            _ => assert false,
+        }
+        match state.create_group.clone() {
+            .Some(group) => assert !group.pending,
+            .None => assert false,
+        }
+    
+        // A successful response closes the dialog and returns the created chat.
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.SubmitCreateGroup, cat.clone())
+        let created = wf.protocol.Chat { id: "g1", title: "Team", kind: wf.protocol.ChatKind.Group }
+        let ok = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.CreateGroupResponse { chat: Option.Some(created.clone()) }, cat.clone())
+        assert state.create_group.is_none()
+        match ok {
+            .CreateGroupCreated { chat } => {
+                assert chat.id == "g1"
+                assert chat.title == "Team"
+            }
+            _ => assert false,
+        }
+    
+        // Whitespace-only name never submits even with participants.
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.OpenCreateGroup, cat.clone())
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ChangeGroupName { text: "   " }, cat.clone())
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ToggleGroupParticipant { jid: "a@s" }, cat.clone())
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.SubmitCreateGroup, cat.clone()))
+        match state.create_group.clone() {
+            .Some(group) => assert !group.pending,
+            .None => assert false,
+        }
+        assert is_none_action(wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.CloseCreateGroup, cat.clone()))
+        assert state.create_group.is_none()
+    }
+}
+
+test "overlays: create group candidates, filter, selection and can_create_group" {
+    let chats: Vec<wf.protocol.Chat> = []
+    chats.push(direct_chat("c1", "Ana", "a@s"))
+    chats.push(direct_chat("c2", "Beto", "b@s"))
+    chats.push(direct_chat("c3", "   ", "empty@s"))
+    chats.push(direct_chat("c4", "Dani", ""))
+    chats.push(wf.protocol.Chat {
+        id: "g1"
+        kind: wf.protocol.ChatKind.Group
+        title: "Grupo"
+        transport_jid: "g@s"
+    })
+    chats.push(direct_chat("c5", "CARLOS", "e@s"))
+
+    let none: Vec<str> = Vec.new<str>()
+    let all = wf.app.overlays.group_candidates(chats.clone(), "", none.clone())
+    assert all.len() == 3u64
+    assert all[0u64].jid == "a@s"
+    assert all[0u64].title == "Ana"
+    assert !all[0u64].selected
+    assert all[1u64].jid == "b@s"
+    assert all[1u64].title == "Beto"
+    assert all[2u64].jid == "e@s"
+    assert all[2u64].title == "CARLOS"
+
+    let by_title = wf.app.overlays.group_candidates(chats.clone(), "an", none.clone())
+    assert by_title.len() == 1u64
+    assert by_title[0u64].title == "Ana"
+    let by_upper = wf.app.overlays.group_candidates(chats.clone(), "  BET ", none.clone())
+    assert by_upper.len() == 1u64
+    assert by_upper[0u64].title == "Beto"
+    let by_jid = wf.app.overlays.group_candidates(chats.clone(), "e@s", none.clone())
+    assert by_jid.len() == 1u64
+    assert by_jid[0u64].title == "CARLOS"
+    let by_lower_jid = wf.app.overlays.group_candidates(chats.clone(), "A@S", none.clone())
+    assert by_lower_jid.len() == 1u64
+    assert by_lower_jid[0u64].title == "Ana"
+    assert wf.app.overlays.group_candidates(chats.clone(), "zzz", none.clone()).is_empty()
+
+    let selected: Vec<str> = Vec.new<str>()
+    selected.push("b@s")
+    let with_selection = wf.app.overlays.group_candidates(chats.clone(), "", selected.clone())
+    assert with_selection.len() == 3u64
+    assert !with_selection[0u64].selected
+    assert with_selection[1u64].selected
+    assert !with_selection[2u64].selected
+
+    assert wf.app.overlays.group_is_selected(selected.clone(), "b@s")
+    assert !wf.app.overlays.group_is_selected(selected.clone(), "a@s")
+    let added = wf.app.overlays.group_toggle_selected(selected.clone(), "c@s")
+    assert added.len() == 2u64
+    assert added[0u64].clone() == "b@s"
+    assert added[1u64].clone() == "c@s"
+    let removed = wf.app.overlays.group_toggle_selected(added.clone(), "b@s")
+    assert removed.len() == 1u64
+    assert removed[0u64].clone() == "c@s"
+    let from_empty = wf.app.overlays.group_toggle_selected(none.clone(), "x@s")
+    assert from_empty.len() == 1u64
+    assert from_empty[0u64].clone() == "x@s"
+
+    // At most 200 candidates, in chat order.
+    let many: Vec<wf.protocol.Chat> = []
+    for i in 0..250u64 {
+        many.push(direct_chat("id-${i}", "Chat ${i}", "j${i}@s"))
+    }
+    let capped = wf.app.overlays.group_candidates(many.clone(), "", none.clone())
+    assert capped.len() == 200u64
+    assert capped[0u64].title == "Chat 0"
+    assert capped[199u64].title == "Chat 199"
+
+    // can_create_group rules: name, selected participant and connection.
+    let group = wf.app.overlays.CreateGroupState {}
+    assert !wf.app.overlays.can_create_group(group.clone(), true)
+    group.name = "Team"
+    assert !wf.app.overlays.can_create_group(group.clone(), true)
+    assert !wf.app.overlays.can_create_group(group.clone(), false)
+    let picked: Vec<str> = Vec.new<str>()
+    picked.push("a@s")
+    group.selected = picked.clone()
+    assert wf.app.overlays.can_create_group(group.clone(), true)
+    assert !wf.app.overlays.can_create_group(group.clone(), false)
+    group.name = "   "
+    assert !wf.app.overlays.can_create_group(group.clone(), true)
+    group.name = "Team"
+    group.pending = true
+    assert !wf.app.overlays.can_create_group(group.clone(), true)
+    group.pending = false
+    group.selected = none.clone()
+    assert !wf.app.overlays.can_create_group(group.clone(), true)
+}
+
+test "overlays: pairing and center screens render in dark, light and with QR present or absent" {
+    provide { std.sys.SystemFs } {
+        let cat = en_catalog()
+        let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+        let light = wf.app.theme.palette_for_id("whatsapp-light")
+    
+        let waiting = wf.app.overlays.PairingState.new()
+        let v1 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_pairing(waiting.clone(), dark.clone(), cat.clone(), mut v1)
+        let waiting_dark = v1.node_count()
+        assert waiting_dark > 5u64
+    
+        let v2 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 800.0, 600.0)
+        wf.app.overlays.draw_pairing(waiting.clone(), light.clone(), cat.clone(), mut v2)
+        let waiting_light = v2.node_count()
+        assert waiting_light == waiting_dark
+    
+        let qr = wf.app.overlays.PairingState {
+            status: wf.app.overlays.PairingStatus.Qr
+            qr_code: "2@abc,secret"
+            qr_expires_at_ms: 5000i64
+            error: ""
+        }
+        let v3 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_pairing(qr.clone(), dark.clone(), cat.clone(), mut v3)
+        let qr_dark = v3.node_count()
+        assert qr_dark > 5u64
+    
+        let v4 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_pairing(qr.clone(), light.clone(), cat.clone(), mut v4)
+        let qr_light = v4.node_count()
+        assert qr_light == qr_dark
+    
+        // Expired status clears the payload: the placeholder is drawn instead.
+        let expired = wf.app.overlays.PairingState {
+            status: wf.app.overlays.PairingStatus.Expired
+            qr_code: "2@abc,secret"
+            qr_expires_at_ms: 5000i64
+            error: ""
+        }
+        assert wf.app.overlays.qr_payload(expired.clone()) == Option.None
+        let v5 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_pairing(expired, dark.clone(), cat.clone(), mut v5)
+        assert v5.node_count() == waiting_dark
+    
+        let syncing = wf.app.overlays.syncing_texts(12u64, 345u64, cat.clone())
+        let v6 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_center(syncing.title.clone(), syncing.detail.clone(), dark.clone(), mut v6)
+        let center_dark = v6.node_count()
+        assert center_dark == 3u64
+        let v7 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 800.0, 600.0)
+        wf.app.overlays.draw_center(syncing.title.clone(), syncing.detail.clone(), light.clone(), mut v7)
+        assert v7.node_count() == center_dark
+    
+        // Recovery screen: fatal and non fatal, dark/light, restarting and scaled.
+        let state = wf.app.overlays.OverlaysState.new()
+        let start = wf.app.overlays.starting_texts(cat.clone())
+        let v8 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_center_with_recovery(state.clone(), start.title.clone(), start.detail.clone(), false, 1.0, dark.clone(), cat.clone(), mut v8)
+        let nonfatal_nodes = v8.node_count()
+        assert nonfatal_nodes > 10u64
+    
+        let v9 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_center_with_recovery(state.clone(), start.title.clone(), start.detail.clone(), false, 1.25, light.clone(), cat.clone(), mut v9)
+        assert v9.node_count() == nonfatal_nodes
+    
+        let fatal = wf.app.overlays.fatal_texts(Option.Some("backend failed"), cat.clone())
+        let v10 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_center_with_recovery(state.clone(), fatal.title.clone(), fatal.detail.clone(), true, 1.0, dark.clone(), cat.clone(), mut v10)
+        let fatal_nodes = v10.node_count()
+        assert fatal_nodes > 8u64
+        assert fatal_nodes < nonfatal_nodes
+    
+        let v11 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_center_with_recovery(state.clone(), fatal.title.clone(), fatal.detail.clone(), true, 1.5, light.clone(), cat.clone(), mut v11)
+        assert v11.node_count() == fatal_nodes
+    
+        // Restarting disables the button and changes its label; same node count.
+        let restarting = state.clone()
+        restarting.backend_restarting = true
+        let v12 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_center_with_recovery(restarting, fatal.title.clone(), fatal.detail.clone(), true, 1.0, dark.clone(), cat.clone(), mut v12)
+        assert v12.node_count() == fatal_nodes
+    }
+}
+
+test "overlays: confirmations, logout and app lock render in dark, light and scaled" {
+    provide { std.sys.SystemFs } {
+        let cat = en_catalog()
+        let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+        let light = wf.app.theme.palette_for_id("whatsapp-light")
+    
+        let messages: Vec<wf.protocol.Message> = []
+        messages.push(msg("m1", true, false))
+        messages.push(msg("m2", true, false))
+    
+        // Delete confirmation: offered path (two buttons) vs single path.
+        let state = wf.app.overlays.OverlaysState.new()
+        let both_ids: Vec<str> = Vec.new<str>()
+        both_ids.push("m1")
+        both_ids.push("m2")
+        let both = wf.app.overlays.ConfirmDeleteMessageState { message_ids: both_ids.clone(), delete_for_everyone: false }
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.PromptDeleteMessage { target: both.clone() }, cat.clone())
+        let v1 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_confirm_delete_message(state.clone(), messages.clone(), 1.0, dark.clone(), cat.clone(), mut v1)
+        let both_nodes = v1.node_count()
+        assert both_nodes > 10u64
+    
+        let v2 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 500.0, 400.0)
+        wf.app.overlays.draw_confirm_delete_message(state.clone(), messages.clone(), 1.25, light.clone(), cat.clone(), mut v2)
+        assert v2.node_count() == both_nodes
+    
+        let state_single = wf.app.overlays.OverlaysState.new()
+        let single = wf.app.overlays.ConfirmDeleteMessageState.single("m1", false)
+        let _ = wf.app.overlays.update(mut state_single, wf.app.overlays.OverlaysMsg.PromptDeleteMessage { target: single.clone() }, cat.clone())
+        let v3 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_confirm_delete_message(state_single, messages.clone(), 1.0, dark.clone(), cat.clone(), mut v3)
+        let single_nodes = v3.node_count()
+        assert single_nodes > 7u64
+        assert both_nodes > single_nodes
+    
+        let state_empty = wf.app.overlays.OverlaysState.new()
+        let v4 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_confirm_delete_message(state_empty, messages.clone(), 1.0, dark.clone(), cat.clone(), mut v4)
+        assert v4.node_count() == 0u64
+    
+        // Chat action confirmation (delete and clear).
+        let chat_state = wf.app.overlays.OverlaysState.new()
+        let delete_target = wf.app.overlays.ConfirmChatActionState { chat_id: "c1", title: "Familia", delete: true }
+        let _ = wf.app.overlays.update(mut chat_state, wf.app.overlays.OverlaysMsg.PromptChatAction { target: delete_target.clone() }, cat.clone())
+        let v5 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_confirm_chat_action(chat_state.clone(), 1.0, dark.clone(), cat.clone(), mut v5)
+        let delete_nodes = v5.node_count()
+        assert delete_nodes > 8u64
+        let v6 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 500.0, 400.0)
+        wf.app.overlays.draw_confirm_chat_action(chat_state.clone(), 1.25, light.clone(), cat.clone(), mut v6)
+        assert v6.node_count() == delete_nodes
+        let clear_target = wf.app.overlays.ConfirmChatActionState { chat_id: "c2", title: "Equipo", delete: false }
+        let _ = wf.app.overlays.update(mut chat_state, wf.app.overlays.OverlaysMsg.PromptChatAction { target: clear_target.clone() }, cat.clone())
+        let v7 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_confirm_chat_action(chat_state.clone(), 1.0, light.clone(), cat.clone(), mut v7)
+        assert v7.node_count() == delete_nodes
+    
+        // Logout confirmation.
+        let v8 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_logout_confirm(1.0, dark.clone(), cat.clone(), mut v8)
+        let logout_nodes = v8.node_count()
+        assert logout_nodes > 8u64
+        let v9 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 500.0, 400.0)
+        wf.app.overlays.draw_logout_confirm(1.25, light.clone(), cat.clone(), mut v9)
+        assert v9.node_count() == logout_nodes
+    
+        // App lock: badge, dots (4 minimum), error and footer.
+        let lock_state = wf.app.overlays.OverlaysState.new()
+        lock_state.locked = true
+        lock_state.pin_buffer = "123"
+        let v10 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_app_lock(lock_state.clone(), 1.0, dark.clone(), cat.clone(), mut v10)
+        let lock_nodes = v10.node_count()
+        assert lock_nodes > 10u64
+        let v11 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 500.0, 400.0)
+        wf.app.overlays.draw_app_lock(lock_state.clone(), 1.5, light.clone(), cat.clone(), mut v11)
+        assert v11.node_count() == lock_nodes
+    
+        let lock_error = lock_state.clone()
+        lock_error.lock_error = Option.Some("Wrong PIN. Try again.")
+        let v12 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_app_lock(lock_error.clone(), 1.0, light.clone(), cat.clone(), mut v12)
+        assert v12.node_count() == lock_nodes + 1u64
+    
+        let lock_many = lock_state.clone()
+        lock_many.pin_buffer = "123456"
+        let v13 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_app_lock(lock_many, 1.0, dark.clone(), cat.clone(), mut v13)
+        assert v13.node_count() == lock_nodes + 2u64
+    }
+}
+
+test "overlays: pin dialog, create group and combined overlay renders" {
+    provide { std.sys.SystemFs } {
+        let cat = en_catalog()
+        let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+        let light = wf.app.theme.palette_for_id("whatsapp-light")
+    
+        // PIN dialog: enabling shows two fields; disabling shows one.
+        let state = wf.app.overlays.OverlaysState.new()
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.OpenPinDialog { mode: wf.app.overlays.PinDialogMode.Enable }, cat.clone())
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ChangePin { text: "12" }, cat.clone())
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.ChangePinRepeat { text: "12" }, cat.clone())
+        let _ = wf.app.overlays.update(mut state, wf.app.overlays.OverlaysMsg.SubmitPinDialog, cat.clone())
+        let v1 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_pin_dialog(state.clone(), 1.0, dark.clone(), cat.clone(), mut v1)
+        let enable_nodes = v1.node_count()
+        assert enable_nodes > 10u64
+        let v2 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 500.0, 400.0)
+        wf.app.overlays.draw_pin_dialog(state.clone(), 1.25, light.clone(), cat.clone(), mut v2)
+        assert v2.node_count() == enable_nodes
+    
+        let disable_state = wf.app.overlays.OverlaysState.new()
+        let _ = wf.app.overlays.update(mut disable_state, wf.app.overlays.OverlaysMsg.OpenPinDialog { mode: wf.app.overlays.PinDialogMode.Disable }, cat.clone())
+        let v3 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_pin_dialog(disable_state, 1.0, dark.clone(), cat.clone(), mut v3)
+        let disable_nodes = v3.node_count()
+        assert disable_nodes > 8u64
+        assert enable_nodes > disable_nodes
+    
+        let no_pin = wf.app.overlays.OverlaysState.new()
+        let v4 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_pin_dialog(no_pin, 1.0, dark.clone(), cat.clone(), mut v4)
+        assert v4.node_count() == 0u64
+    
+        // Create group dialog with two direct chats and one group filtered out.
+        let chats: Vec<wf.protocol.Chat> = []
+        chats.push(direct_chat("c1", "Ana", "a@s"))
+        chats.push(direct_chat("c2", "Beto", "b@s"))
+        chats.push(wf.protocol.Chat {
+            id: "g1"
+            kind: wf.protocol.ChatKind.Group
+            title: "Equipo"
+            transport_jid: "g@s"
+        })
+        let group_state = wf.app.overlays.OverlaysState.new()
+        let _ = wf.app.overlays.update(mut group_state, wf.app.overlays.OverlaysMsg.OpenCreateGroup, cat.clone())
+        let _ = wf.app.overlays.update(mut group_state, wf.app.overlays.OverlaysMsg.ChangeGroupName { text: "Team" }, cat.clone())
+        let _ = wf.app.overlays.update(mut group_state, wf.app.overlays.OverlaysMsg.ToggleGroupParticipant { jid: "a@s" }, cat.clone())
+        let v5 = ui.View.new<wf.app.overlays.OverlaysMsg>(8192u64, 1000.0, 760.0)
+        wf.app.overlays.draw_create_group(group_state.clone(), chats.clone(), true, 1.0, dark.clone(), cat.clone(), mut v5)
+        let group_nodes = v5.node_count()
+        assert group_nodes > 20u64
+    
+        let v6 = ui.View.new<wf.app.overlays.OverlaysMsg>(8192u64, 700.0, 500.0)
+        wf.app.overlays.draw_create_group(group_state.clone(), chats.clone(), false, 1.25, light.clone(), cat.clone(), mut v6)
+        assert v6.node_count() == group_nodes
+    
+        // Pending switches the fields to disabled boxes and updates labels.
+        let pending_state = group_state.clone()
+        match pending_state.create_group.clone() {
+            .Some(group) => {
+                group.pending = true
+                pending_state.create_group = Option.Some(group)
+            }
+            .None => assert false,
+        }
+        let v7 = ui.View.new<wf.app.overlays.OverlaysMsg>(8192u64, 1000.0, 760.0)
+        wf.app.overlays.draw_create_group(pending_state, chats.clone(), true, 1.0, dark.clone(), cat.clone(), mut v7)
+        assert v7.node_count() > 20u64
+    
+        // Empty candidate list draws the empty message and fewer nodes.
+        let empty_state = wf.app.overlays.OverlaysState.new()
+        let _ = wf.app.overlays.update(mut empty_state, wf.app.overlays.OverlaysMsg.OpenCreateGroup, cat.clone())
+        let v8 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_create_group(empty_state.clone(), chats.clone(), true, 1.0, dark.clone(), cat.clone(), mut v8)
+        let empty_nodes = v8.node_count()
+        assert empty_nodes > 10u64
+        assert empty_nodes < group_nodes
+    
+        let no_group = wf.app.overlays.OverlaysState.new()
+        let v9 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_create_group(no_group, chats.clone(), true, 1.0, dark.clone(), cat.clone(), mut v9)
+        assert v9.node_count() == 0u64
+    
+        // Combined overlay stack: every modal plus lock draws in the same view.
+        let messages: Vec<wf.protocol.Message> = []
+        messages.push(msg("m1", true, false))
+        messages.push(msg("m2", true, false))
+        let all_state = wf.app.overlays.OverlaysState.new()
+        let _ = wf.app.overlays.update(mut all_state, wf.app.overlays.OverlaysMsg.PromptLogout, cat.clone())
+        let both_ids: Vec<str> = Vec.new<str>()
+        both_ids.push("m1")
+        both_ids.push("m2")
+        let _ = wf.app.overlays.update(mut all_state, wf.app.overlays.OverlaysMsg.PromptDeleteMessage { target: wf.app.overlays.ConfirmDeleteMessageState { message_ids: both_ids.clone(), delete_for_everyone: false } }, cat.clone())
+        let _ = wf.app.overlays.update(mut all_state, wf.app.overlays.OverlaysMsg.PromptChatAction { target: wf.app.overlays.ConfirmChatActionState { chat_id: "c1", title: "Ana", delete: true } }, cat.clone())
+        let _ = wf.app.overlays.update(mut all_state, wf.app.overlays.OverlaysMsg.OpenCreateGroup, cat.clone())
+        let _ = wf.app.overlays.update(mut all_state, wf.app.overlays.OverlaysMsg.OpenPinDialog { mode: wf.app.overlays.PinDialogMode.Enable }, cat.clone())
+        all_state.locked = true
+        all_state.pin_buffer = "12"
+        let v10 = ui.View.new<wf.app.overlays.OverlaysMsg>(16384u64, 1000.0, 760.0)
+        wf.app.overlays.draw_overlays(all_state.clone(), messages.clone(), chats.clone(), true, 1.0, dark.clone(), cat.clone(), mut v10)
+        let all_nodes = v10.node_count()
+        assert all_nodes > 50u64
+    
+        let only_lock = wf.app.overlays.OverlaysState.new()
+        only_lock.locked = true
+        let v11 = ui.View.new<wf.app.overlays.OverlaysMsg>(4096u64, 1000.0, 760.0)
+        wf.app.overlays.draw_overlays(only_lock, messages.clone(), chats.clone(), true, 1.0, light.clone(), cat.clone(), mut v11)
+        assert v11.node_count() > 10u64
+        assert v11.node_count() < all_nodes
+    }
+}

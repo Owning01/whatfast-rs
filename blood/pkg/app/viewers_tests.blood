@@ -1,0 +1,1243 @@
+namespace wf.app.viewers_tests
+
+// Tests de wf.app.viewers: constantes y colores del oracle, etiquetas e
+// i18n, geometria del visor, estado + update (avatar, foto, zoom, paso,
+// reacciones, menu, info, visualizacion unica, confirmar borrado y escape) y
+// smoke render de cada capa en un ui.View.
+
+priv fn approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001
+}
+
+priv fn pal_dark() -> wf.app.theme.Palette {
+    wf.app.theme.palette_for_id("whatsapp-dark")
+}
+
+priv fn pal_light() -> wf.app.theme.Palette {
+    wf.app.theme.palette_for_id("whatsapp-light")
+}
+
+priv fn make_viewer(count: u64) -> wf.app.viewers.ImageViewer {
+    let gallery: Vec<wf.app.viewers.ViewerItem> = []
+    for i in 0..count {
+        let caption = if i == 0u64 { "  sun set  " } else { "" }
+        gallery.push(wf.app.viewers.ViewerItem {
+            message_id: "m${i}"
+            path: "C:/img/${i}.jpg"
+            caption: caption
+            sticker: i == 2u64
+            width: 640u32
+            height: 480u32
+            from_me: false
+            sender_name: " Ana "
+            sender_avatar: "C:/avatars/ana.jpg"
+            timestamp_ms: 1_700_000_000_000i64 + i.to_i64() * 1000i64
+        })
+    }
+    let viewer = wf.app.viewers.ImageViewer {
+        chat_id: "c1"
+        gallery: gallery.clone()
+    }
+    if count > 0u64 {
+        viewer.show(0u64)
+    }
+    viewer
+}
+
+priv fn state_with_image(count: u64) -> wf.app.viewers.ViewerState {
+    let state = wf.app.viewers.ViewerState.new()
+    state.open_image(make_viewer(count))
+    state
+}
+
+priv fn set_album_ids(mut state: wf.app.viewers.ViewerState, ids: Vec<str>) {
+    match state.image_viewer.clone() {
+        .Some(viewer) => {
+            viewer.album_ids = ids.clone()
+            state.image_viewer = Option.Some(viewer)
+        },
+        .None => (),
+    }
+}
+
+priv fn set_viewer_path(mut state: wf.app.viewers.ViewerState, path: str) {
+    match state.image_viewer.clone() {
+        .Some(viewer) => {
+            viewer.path = path.clone()
+            state.image_viewer = Option.Some(viewer)
+        },
+        .None => (),
+    }
+}
+
+priv fn set_viewer_caption(mut state: wf.app.viewers.ViewerState, caption: str) {
+    match state.image_viewer.clone() {
+        .Some(viewer) => {
+            viewer.caption = caption.clone()
+            state.image_viewer = Option.Some(viewer)
+        },
+        .None => (),
+    }
+}
+
+priv fn set_viewer_index(mut state: wf.app.viewers.ViewerState, index: u64, message_id: str) {
+    match state.image_viewer.clone() {
+        .Some(viewer) => {
+            viewer.index = index
+            viewer.message_id = message_id.clone()
+            state.image_viewer = Option.Some(viewer)
+        },
+        .None => (),
+    }
+}
+
+priv fn set_viewer_sticker(mut state: wf.app.viewers.ViewerState, sticker: bool) {
+    match state.image_viewer.clone() {
+        .Some(viewer) => {
+            viewer.sticker = sticker
+            state.image_viewer = Option.Some(viewer)
+        },
+        .None => (),
+    }
+}
+
+priv fn show_in_viewer(mut state: wf.app.viewers.ViewerState, index: u64) {
+    match state.image_viewer.clone() {
+        .Some(viewer) => {
+            viewer.show(index)
+            state.image_viewer = Option.Some(viewer)
+        },
+        .None => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constantes, colores y etiquetas
+// ---------------------------------------------------------------------------
+
+test "viewers: constants and colors match the oracle" {
+    assert wf.app.viewers.AVATAR_VIEWER_SIZE_FACTOR == 0.72
+    assert wf.app.viewers.AVATAR_VIEWER_BACKDROP_RGBA == 0x000000f2u32
+    assert wf.app.viewers.VIEWER_BACKGROUND_RGB == 0x0c0c0cu32
+    assert wf.app.viewers.VIEWER_BAR_RGB == 0x1c1c1cu32
+    assert wf.app.viewers.VIEWER_MUTED_RGB == 0xa8a8a8u32
+    assert wf.app.viewers.VIEWER_ACCENT_RGB == 0x00a884u32
+    assert wf.app.viewers.VIEWER_HEADER_HEIGHT == 64.0
+    assert wf.app.viewers.VIEWER_FOOTER_HEIGHT == 112.0
+    assert wf.app.viewers.VIEWER_REACTIONS_HEIGHT == 48.0
+    assert wf.app.viewers.VIEWER_CAPTION_HEIGHT == 56.0
+    assert wf.app.viewers.VIEWER_SIDE_GUTTER == 160.0
+    assert wf.app.viewers.VIEWER_MIN_AVAILABLE == 120.0
+    assert wf.app.viewers.VIEWER_VERTICAL_MARGIN == 48.0
+    assert wf.app.viewers.VIEWER_HEADER_PAD_X == 16.0
+    assert wf.app.viewers.VIEWER_AVATAR_SIZE == 40.0
+    assert wf.app.viewers.VIEWER_ICON_BUTTON_SIZE == 34.0
+    assert wf.app.viewers.VIEWER_ICON_SIZE == 19.0
+    assert wf.app.viewers.VIEWER_ARROW_SLOT == 72.0
+    assert wf.app.viewers.VIEWER_ARROW_SIZE == 40.0
+    assert wf.app.viewers.VIEWER_ARROW_ICON == 22.0
+    assert wf.app.viewers.VIEWER_REACTION_BUTTON == 34.0
+    assert wf.app.viewers.VIEWER_CAPTION_MAX_WIDTH == 640.0
+    assert wf.app.viewers.VIEWER_THUMB_SIZE == 56.0
+    assert wf.app.viewers.VIEWER_THUMB_BORDER == 2.0
+    assert wf.app.viewers.VIEWER_THUMB_CENTER_LIMIT == 10u64
+    assert wf.app.viewers.VIEWER_ZOOM_OUT_FACTOR == 0.8
+    assert wf.app.viewers.VIEWER_ZOOM_IN_FACTOR == 1.25
+    assert wf.app.viewers.VIEWER_ZOOM_MIN == 0.5
+    assert wf.app.viewers.VIEWER_ZOOM_MAX == 4.0
+    assert wf.app.viewers.VIEWER_DEFAULT_ZOOM == 1.0
+    assert wf.app.viewers.VIEWER_QUICK_REACTION_COUNT == 6u64
+    assert wf.app.viewers.VIEWER_BODY_GAP == 12.0
+    assert wf.app.viewers.VIEWER_INFO_CARD_WIDTH == 340.0
+    assert wf.app.viewers.VIEWER_INFO_CARD_PAD == 20.0
+    assert wf.app.viewers.VIEWER_INFO_CARD_GAP == 12.0
+    assert wf.app.viewers.VIEWER_INFO_CARD_RGB == 0x1f2c33u32
+    assert wf.app.viewers.VIEWER_INFO_BACKDROP_ALPHA_BYTE == 0xb8u32
+    assert wf.app.viewers.VIEWER_INFO_CLOSE_RGB == 0xd1d7dbu32
+    assert wf.app.viewers.VIEWER_INFO_CLOSE_ICON == 18.0
+    assert wf.app.viewers.IMAGE_MENU_WIDTH == 248.0
+    assert wf.app.viewers.IMAGE_MENU_ROW_HEIGHT == 36.0
+    assert wf.app.viewers.IMAGE_MENU_PAD_Y == 8.0
+    assert wf.app.viewers.IMAGE_MENU_ROW_PAD_X == 14.0
+    assert wf.app.viewers.IMAGE_MENU_ROW_GAP == 12.0
+    assert wf.app.viewers.IMAGE_MENU_ICON_SIZE == 18.0
+    assert wf.app.viewers.IMAGE_MENU_FONT_SIZE == 12.5
+    assert wf.app.viewers.IMAGE_MENU_MARGIN == 8.0
+    assert wf.app.viewers.IMAGE_MENU_ROWS_BASE == 7u64
+    assert wf.app.viewers.IMAGE_MENU_ROWS_ALBUM == 8u64
+    assert wf.app.viewers.IMAGE_MENU_ALBUM_MIN == 3u64
+    assert wf.app.viewers.IMAGE_MENU_BG_RGB == 0x1c1c1cu32
+    assert wf.app.viewers.IMAGE_MENU_BORDER_RGB == 0x2f2f2fu32
+    assert wf.app.viewers.VIEW_ONCE_CARD_WIDTH == 400.0
+    assert wf.app.viewers.VIEW_ONCE_PAD == 22.0
+    assert wf.app.viewers.VIEW_ONCE_GAP == 12.0
+    assert wf.app.viewers.VIEW_ONCE_BACKDROP_ALPHA_BYTE == 0xa6u32
+    assert wf.app.viewers.VIEW_ONCE_BADGE_SIZE == 34.0
+    assert wf.app.viewers.CONFIRM_DELETE_STATUS_WIDTH == 380.0
+    assert wf.app.viewers.CONFIRM_DELETE_STATUS_MAX_RATIO == 0.92
+    assert wf.app.viewers.CONFIRM_DELETE_STATUS_PAD == 16.0
+    assert wf.app.viewers.CONFIRM_DELETE_STATUS_GAP == 12.0
+    assert wf.app.viewers.CONFIRM_DELETE_STATUS_BACKDROP_RGBA == 0x00000088u32
+    assert wf.app.viewers.VIEWER_CARD_RADIUS == 12.0
+
+    assert wf.app.viewers.rgb_hex(0x0c0c0c) == ui.Color.srgb(0x0cu8, 0x0cu8, 0x0cu8, 1.0)
+    assert wf.app.viewers.rgb_hex(0x00a884) == ui.Color.srgb(0x00u8, 0xa8u8, 0x84u8, 1.0)
+    assert wf.app.viewers.rgba_byte(0x000000u32, 0xf2u32) == ui.Color.srgb(0u8, 0u8, 0u8, 0xf2u32.to_f32() / 255.0)
+    assert wf.app.viewers.viewer_background_color() == wf.app.viewers.rgb_hex(0x0c0c0c)
+    assert wf.app.viewers.viewer_bar_color() == wf.app.viewers.rgb_hex(0x1c1c1c)
+    assert wf.app.viewers.viewer_muted_color() == wf.app.viewers.rgb_hex(0xa8a8a8)
+    assert wf.app.viewers.viewer_accent_color() == wf.app.viewers.rgb_hex(0x00a884)
+    assert wf.app.viewers.viewer_icon_color() == wf.app.viewers.rgb_hex(0xe9edef)
+    assert wf.app.viewers.viewer_caption_color() == wf.app.viewers.rgb_hex(0xe9edef)
+    assert wf.app.viewers.avatar_backdrop_color() == wf.app.viewers.rgba_byte(0x000000, 0xf2)
+    assert wf.app.viewers.viewer_info_backdrop_color() == wf.app.viewers.rgba_byte(0x000000, 0xb8)
+    assert wf.app.viewers.image_menu_bg_color() == wf.app.viewers.rgb_hex(0x1c1c1c)
+    assert wf.app.viewers.image_menu_border_color() == wf.app.viewers.rgb_hex(0x2f2f2f)
+    assert wf.app.viewers.image_menu_hover_color() == wf.app.viewers.rgba_byte(0xffffff, 0x1f)
+    assert wf.app.viewers.thumb_idle_color() == wf.app.viewers.rgba_byte(0xffffff, 0x14)
+    assert wf.app.viewers.thumb_hover_color() == wf.app.viewers.rgb_hex(0x8696a0)
+    assert wf.app.viewers.arrow_bg_color() == wf.app.viewers.rgba_byte(0xffffff, 0x14)
+    assert wf.app.viewers.arrow_hover_color() == wf.app.viewers.rgba_byte(0xffffff, 0x2b)
+    assert wf.app.viewers.view_once_backdrop_color() == wf.app.viewers.rgba_byte(0x000000, 0xa6)
+    assert wf.app.viewers.confirm_delete_status_backdrop_color() == wf.app.viewers.rgba_byte(0x000000, 0x88)
+}
+
+test "viewers: labels, quick reactions, date format and status names" {
+    let cat = wf.i18n.Catalog.fallback()
+
+    let quick = wf.app.viewers.quick_reactions()
+    assert quick.len() == 6u64
+    assert quick[0u64] == "👍"
+    assert quick[1u64] == "❤️"
+    assert quick[2u64] == "😂"
+    assert quick[3u64] == "😮"
+    assert quick[4u64] == "😢"
+    assert quick[5u64] == "🙏"
+
+    assert wf.app.viewers.viewer_sender_name("   ", cat.clone()) == cat.t("Unknown contact")
+    assert wf.app.viewers.viewer_sender_name("", cat.clone()) == cat.t("Unknown contact")
+    assert wf.app.viewers.viewer_sender_name("  Ana Pérez  ", cat.clone()) == "Ana Pérez"
+
+    let ts = 1_700_000_000_000i64
+    let day = wf.app.helpers.format_epoch_date_numeric_at_offset(ts, 0)
+    let time = wf.core.message_format.bubble_time_label(ts, 0)
+    let expected = cat.t_args("{day} at {time}", [("day", day), ("time", time)])
+    let label = wf.app.viewers.viewer_date_label(ts, 0, cat.clone())
+    assert label == expected
+    assert !label.contains("{")
+    assert !label.is_empty()
+    let shifted_day = wf.app.helpers.format_epoch_date_numeric_at_offset(ts, -180)
+    let shifted_time = wf.core.message_format.bubble_time_label(ts, -180)
+    assert wf.app.viewers.viewer_date_label(ts, -180, cat.clone())
+        == cat.t_args("{day} at {time}", [("day", shifted_day), ("time", shifted_time)])
+
+    assert wf.app.viewers.viewer_opening_label(false, cat.clone()) == cat.t("Opening the photo…")
+    assert wf.app.viewers.viewer_opening_label(true, cat.clone()) == cat.t("Opening the sticker…")
+    assert wf.app.viewers.viewer_fallback_label(false, cat.clone()) == cat.t("This photo couldn't be decoded. Try Reload.")
+    assert wf.app.viewers.viewer_fallback_label(true, cat.clone()) == cat.t("This sticker couldn't be decoded. Try Reload.")
+
+    assert wf.app.viewers.viewer_status_label(wf.protocol.MessageStatus.Pending, cat.clone()) == cat.t("Pending")
+    assert wf.app.viewers.viewer_status_label(wf.protocol.MessageStatus.Sent, cat.clone()) == cat.t("Sent")
+    assert wf.app.viewers.viewer_status_label(wf.protocol.MessageStatus.Delivered, cat.clone()) == cat.t("Delivered")
+    assert wf.app.viewers.viewer_status_label(wf.protocol.MessageStatus.Read, cat.clone()) == cat.t("Read")
+    assert wf.app.viewers.viewer_status_label(wf.protocol.MessageStatus.Failed, cat.clone()) == cat.t("Failed")
+    assert wf.app.viewers.viewer_status_label(wf.protocol.MessageStatus.Unspecified, cat.clone()) == cat.t("Unknown")
+
+    assert wf.app.viewers.download_album_label(5u64, cat.clone())
+        == cat.t_args("Download all ({n})", [("n", "5")])
+    assert wf.app.viewers.download_album_label(0u64, cat.clone())
+        == cat.t_args("Download all ({n})", [("n", "0")])
+    assert wf.app.viewers.VIEW_ONCE_TITLE == "View once messages"
+    assert wf.app.viewers.VIEW_ONCE_BUTTON == "Got it"
+    assert wf.app.viewers.CONFIRM_DELETE_STATUS_TITLE == "Delete status?"
+}
+
+// ---------------------------------------------------------------------------
+// Geometria
+// ---------------------------------------------------------------------------
+
+test "viewers: avatar side, zoom clamp and picture layout" {
+    assert approx(wf.app.viewers.avatar_viewer_side(1000.0, 600.0), 432.0)
+    assert approx(wf.app.viewers.avatar_viewer_side(400.0, 900.0), 288.0)
+    assert approx(wf.app.viewers.avatar_viewer_side(100.0, 100.0), 72.0)
+    assert approx(wf.app.viewers.avatar_viewer_side(0.0, 500.0), 0.0)
+
+    assert approx(wf.app.viewers.clamp_viewer_zoom(0.1), 0.5)
+    assert approx(wf.app.viewers.clamp_viewer_zoom(10.0), 4.0)
+    assert approx(wf.app.viewers.clamp_viewer_zoom(1.0), 1.0)
+    assert approx(wf.app.viewers.clamp_viewer_zoom(0.5), 0.5)
+    assert approx(wf.app.viewers.clamp_viewer_zoom(4.0), 4.0)
+
+    let solo = wf.app.viewers.viewer_picture_layout(1200.0, 800.0, 1.0, false, "", 1u64)
+    assert approx(solo.header_h, 64.0)
+    assert approx(solo.footer_h, 0.0)
+    assert approx(solo.reactions_h, 0.0)
+    assert approx(solo.caption_h, 0.0)
+    assert approx(solo.available_w, 1040.0)
+    assert approx(solo.available_h, 688.0)
+    assert !solo.show_footer
+    assert !solo.show_reactions
+    assert !solo.show_caption
+
+    let full = wf.app.viewers.viewer_picture_layout(1200.0, 800.0, 1.0, true, "  hola  ", 3u64)
+    assert approx(full.header_h, 64.0)
+    assert approx(full.footer_h, 112.0)
+    assert approx(full.reactions_h, 48.0)
+    assert approx(full.caption_h, 56.0)
+    assert approx(full.available_w, 1040.0)
+    assert approx(full.available_h, 472.0)
+    assert full.show_footer
+    assert full.show_reactions
+    assert full.show_caption
+
+    let blank_caption = wf.app.viewers.viewer_picture_layout(1200.0, 800.0, 1.0, false, "   ", 2u64)
+    assert !blank_caption.show_caption
+    assert approx(blank_caption.caption_h, 0.0)
+    assert approx(blank_caption.footer_h, 112.0)
+
+    let tiny = wf.app.viewers.viewer_picture_layout(200.0, 140.0, 1.0, false, "", 1u64)
+    assert approx(tiny.available_w, 120.0)
+    assert approx(tiny.available_h, 120.0)
+
+    let scaled = wf.app.viewers.viewer_picture_layout(1200.0, 800.0, 1.25, false, "", 2u64)
+    assert approx(scaled.header_h, 80.0)
+    assert approx(scaled.footer_h, 140.0)
+    assert approx(scaled.available_w, 1000.0)
+    assert approx(scaled.available_h, 800.0 - 80.0 - 140.0 - 60.0)
+    let narrow_scaled = wf.app.viewers.viewer_picture_layout(200.0, 300.0, 1.25, false, "", 1u64)
+    assert approx(narrow_scaled.available_w, 120.0)
+    assert approx(narrow_scaled.available_h, 160.0)
+
+    let fit = wf.app.viewers.viewer_picture_fit(solo.clone(), 100u32, 50u32)
+    assert approx(fit.0, 1040.0)
+    assert approx(fit.1, 520.0)
+    let tall = wf.app.viewers.viewer_picture_fit(solo.clone(), 50u32, 100u32)
+    assert approx(tall.0, 344.0)
+    assert approx(tall.1, 688.0)
+    let square = wf.app.viewers.viewer_picture_fit(solo.clone(), 0u32, 0u32)
+    assert approx(square.0, 688.0)
+    assert approx(square.1, 688.0)
+    let square_tiny = wf.app.viewers.viewer_picture_fit(tiny.clone(), 0u32, 10u32)
+    assert approx(square_tiny.0, 120.0)
+    assert approx(square_tiny.1, 120.0)
+
+    let zoomed = wf.app.viewers.zoomed_picture_size(400.0, 200.0, 1.25)
+    assert approx(zoomed.0, 500.0)
+    assert approx(zoomed.1, 250.0)
+    let shrunk = wf.app.viewers.zoomed_picture_size(400.0, 200.0, 0.8)
+    assert approx(shrunk.0, 320.0)
+    assert approx(shrunk.1, 160.0)
+}
+
+test "viewers: image menu dimensions, origin clamping and dialog widths" {
+    assert wf.app.viewers.image_menu_rows(0u64) == 7u64
+    assert wf.app.viewers.image_menu_rows(2u64) == 7u64
+    assert wf.app.viewers.image_menu_rows(3u64) == 8u64
+    assert wf.app.viewers.image_menu_rows(9u64) == 8u64
+
+    assert approx(wf.app.viewers.image_menu_height(7u64, 1.0), 268.0)
+    assert approx(wf.app.viewers.image_menu_height(8u64, 1.0), 304.0)
+    assert approx(wf.app.viewers.image_menu_height(7u64, 1.25), 335.0)
+    assert approx(wf.app.viewers.image_menu_height(8u64, 1.25), 380.0)
+
+    let natural = wf.app.viewers.image_menu_origin(100.0, 100.0, 1200.0, 800.0, 7u64, 1.0)
+    assert approx(natural.0, 100.0)
+    assert approx(natural.1, 100.0)
+
+    let clamped = wf.app.viewers.image_menu_origin(1150.0, 780.0, 1200.0, 800.0, 8u64, 1.0)
+    assert approx(clamped.0, 944.0)
+    assert approx(clamped.1, 488.0)
+
+    let negative = wf.app.viewers.image_menu_origin(-50.0, -20.0, 1200.0, 800.0, 8u64, 1.0)
+    assert approx(negative.0, 8.0)
+    assert approx(negative.1, 8.0)
+
+    let tiny = wf.app.viewers.image_menu_origin(100.0, 100.0, 200.0, 200.0, 8u64, 1.0)
+    assert approx(tiny.0, 8.0)
+    assert approx(tiny.1, 8.0)
+
+    let anchor = wf.app.viewers.more_button_menu_anchor(1200.0, 1.0)
+    assert approx(anchor.0, 1184.0)
+    assert approx(anchor.1, 72.0)
+    let anchor_left = wf.app.viewers.more_button_menu_anchor(0.0, 1.0)
+    assert approx(anchor_left.0, 0.0)
+    assert approx(anchor_left.1, 72.0)
+    let anchor_scaled = wf.app.viewers.more_button_menu_anchor(1200.0, 1.25)
+    assert approx(anchor_scaled.0, 1180.0)
+    assert approx(anchor_scaled.1, 90.0)
+
+    assert approx(wf.app.viewers.confirm_delete_status_width(1200.0, 1.0), 380.0)
+    assert approx(wf.app.viewers.confirm_delete_status_width(400.0, 1.0), 368.0)
+    assert approx(wf.app.viewers.confirm_delete_status_width(1500.0, 1.25), 475.0)
+    assert approx(wf.app.viewers.confirm_delete_status_width(400.0, 1.25), 368.0)
+}
+
+// ---------------------------------------------------------------------------
+// ImageViewer: navegacion y zoom
+// ---------------------------------------------------------------------------
+
+test "viewers: ImageViewer navigation, show resets zoom and zoom clamps" {
+    let viewer = make_viewer(3u64)
+    assert viewer.chat_id == "c1"
+    assert viewer.index == 0u64
+    assert viewer.message_id == "m0"
+    assert viewer.path == "C:/img/0.jpg"
+    assert viewer.caption == "  sun set  "
+    assert viewer.width == 640u32
+    assert viewer.height == 480u32
+    assert !viewer.sticker
+    assert approx(viewer.zoom, 1.0)
+    assert viewer.album_ids.is_empty()
+    assert !viewer.has_previous()
+    assert viewer.has_next()
+    match viewer.current() {
+        .Some(item) => {
+            assert item.message_id == "m0"
+            assert item.sender_name == " Ana "
+        },
+        .None => assert false,
+    }
+
+    viewer.zoom = 2.5
+    viewer.show(1u64)
+    assert viewer.index == 1u64
+    assert viewer.message_id == "m1"
+    assert viewer.path == "C:/img/1.jpg"
+    assert viewer.caption.is_empty()
+    assert approx(viewer.zoom, 1.0)
+    assert viewer.has_previous()
+    assert viewer.has_next()
+
+    viewer.show(2u64)
+    assert viewer.index == 2u64
+    assert viewer.sticker
+    assert viewer.has_previous()
+    assert !viewer.has_next()
+    viewer.show(99u64)
+    assert viewer.index == 2u64
+    assert viewer.path == "C:/img/2.jpg"
+
+    viewer.zoom = 3.0
+    viewer.step(true)
+    assert viewer.index == 2u64
+    assert approx(viewer.zoom, 3.0)
+    viewer.step(false)
+    assert viewer.index == 1u64
+    assert approx(viewer.zoom, 1.0)
+    viewer.step(false)
+    assert viewer.index == 0u64
+    viewer.step(false)
+    assert viewer.index == 0u64
+
+    viewer.zoom_by(1.25)
+    assert approx(viewer.zoom, 1.25)
+    viewer.zoom_by(1.25)
+    assert approx(viewer.zoom, 1.5625)
+    viewer.zoom_by(100.0)
+    assert approx(viewer.zoom, 4.0)
+    viewer.zoom_by(100.0)
+    assert approx(viewer.zoom, 4.0)
+    viewer.zoom_by(0.001)
+    assert approx(viewer.zoom, 0.5)
+    viewer.zoom_by(0.001)
+    assert approx(viewer.zoom, 0.5)
+    viewer.show(1u64)
+    assert approx(viewer.zoom, 1.0)
+
+    let empty = wf.app.viewers.ImageViewer { chat_id: "c2" }
+    assert empty.current() is .None
+    assert !empty.has_previous()
+    assert !empty.has_next()
+}
+
+// ---------------------------------------------------------------------------
+// update: capas, acciones y escape
+// ---------------------------------------------------------------------------
+
+test "viewers: update avatar, image, zoom, step, reactions and toggles" {
+    let state = wf.app.viewers.ViewerState.new()
+    assert state.avatar_viewer is .None
+    assert state.image_viewer is .None
+    assert !state.viewer_reactions_open
+    assert !state.viewer_info_open
+    assert state.image_context_menu is .None
+    assert !state.view_once_info_open
+    assert state.confirm_delete_status is .None
+    assert !state.video_fullscreen
+
+    // Avatar: un path vacio se ignora; el clic o escape lo cierran.
+    let ign = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.OpenAvatar { path: "", name: "Ana" })
+    match ign {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.avatar_viewer is .None
+    let opened_avatar = wf.app.viewers.update(
+        mut state,
+        wf.app.viewers.ViewerMsg.OpenAvatar { path: "C:/a.png", name: " Ana " },
+    )
+    match opened_avatar {
+        .None => (),
+        _ => assert false,
+    }
+    match state.avatar_viewer.clone() {
+        .Some(v) => {
+            assert v.path == "C:/a.png"
+            assert v.name == " Ana "
+        },
+        .None => assert false,
+    }
+    let closed_avatar = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.CloseAvatar)
+    match closed_avatar {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.avatar_viewer is .None
+
+    // Sin foto abierta, las acciones de la foto no hacen nada.
+    let no_react = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.React { emoji: "👍" })
+    match no_react {
+        .None => (),
+        _ => assert false,
+    }
+    let no_zoom = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.ZoomIn)
+    match no_zoom {
+        .None => (),
+        _ => assert false,
+    }
+    let no_star = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.ToggleStar { starred: true })
+    match no_star {
+        .None => (),
+        _ => assert false,
+    }
+    let no_pin = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.TogglePin { pinned: true })
+    match no_pin {
+        .None => (),
+        _ => assert false,
+    }
+    let no_step = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Step { forward: true })
+    match no_step {
+        .None => (),
+        _ => assert false,
+    }
+    let no_show = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Show { index: 0u64 })
+    match no_show {
+        .None => (),
+        _ => assert false,
+    }
+
+    // Abrir la foto limpia reacciones, info y menu.
+    state.viewer_reactions_open = true
+    state.viewer_info_open = true
+    state.image_context_menu = Option.Some(wf.app.viewers.ImageContextMenu { x: 1.0, y: 2.0 })
+    let viewer = make_viewer(3u64)
+    viewer.step(true)
+    let opened = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.OpenImage { viewer: viewer.clone() })
+    match opened {
+        .ImageOpened => (),
+        _ => assert false,
+    }
+    assert !state.viewer_reactions_open
+    assert !state.viewer_info_open
+    assert state.image_context_menu is .None
+    match state.image_viewer.clone() {
+        .Some(v) => {
+            assert v.index == 1u64
+            assert v.message_id == "m1"
+        },
+        .None => assert false,
+    }
+
+    // Zoom con tope 0.5..4.0 y escritura en el estado.
+    let z1 = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.ZoomIn)
+    match z1 {
+        .Zoomed { zoom } => assert approx(zoom, 1.25),
+        _ => assert false,
+    }
+    let z2 = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.ZoomIn)
+    match z2 {
+        .Zoomed { zoom } => assert approx(zoom, 1.5625),
+        _ => assert false,
+    }
+    let z3 = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.ZoomOut)
+    match z3 {
+        .Zoomed { zoom } => assert approx(zoom, 1.25),
+        _ => assert false,
+    }
+    let i = 0u64
+    while i < 20u64 {
+        wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.ZoomIn)
+        i += 1u64
+    }
+    match state.image_viewer.clone() {
+        .Some(v) => assert approx(v.zoom, 4.0),
+        .None => assert false,
+    }
+    let j = 0u64
+    while j < 30u64 {
+        wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.ZoomOut)
+        j += 1u64
+    }
+    match state.image_viewer.clone() {
+        .Some(v) => assert approx(v.zoom, 0.5),
+        .None => assert false,
+    }
+
+    // Paso y seleccion de miniatura.
+    let shown = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Show { index: 2u64 })
+    match shown {
+        .ImageShown { index } => assert index == 2u64,
+        _ => assert false,
+    }
+    match state.image_viewer.clone() {
+        .Some(v) => {
+            assert v.index == 2u64
+            assert approx(v.zoom, 1.0)
+            assert v.message_id == "m2"
+        },
+        .None => assert false,
+    }
+    let shown_bad = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Show { index: 99u64 })
+    match shown_bad {
+        .None => (),
+        _ => assert false,
+    }
+    let step_back = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Step { forward: false })
+    match step_back {
+        .ImageStepped { forward } => assert !forward,
+        _ => assert false,
+    }
+    match state.image_viewer.clone() {
+        .Some(v) => assert v.index == 1u64,
+        .None => assert false,
+    }
+    let step_fwd = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Step { forward: true })
+    match step_fwd {
+        .ImageStepped { forward } => assert forward,
+        _ => assert false,
+    }
+    match state.image_viewer.clone() {
+        .Some(v) => assert v.index == 2u64,
+        .None => assert false,
+    }
+    let step_end = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Step { forward: true })
+    match step_end {
+        .None => (),
+        _ => assert false,
+    }
+    match state.image_viewer.clone() {
+        .Some(v) => assert v.index == 2u64,
+        .None => assert false,
+    }
+
+    // Reacciones rapidas: abren/cierran y emiten con la foto actual.
+    let rx_open = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.ToggleReactions)
+    match rx_open {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.viewer_reactions_open
+    let react = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.React { emoji: "❤️" })
+    match react {
+        .React { chat_id, message_id, emoji } => {
+            assert chat_id == "c1"
+            assert message_id == "m2"
+            assert emoji == "❤️"
+        },
+        _ => assert false,
+    }
+    assert !state.viewer_reactions_open
+    wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.ToggleReactions)
+    assert state.viewer_reactions_open
+    wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.ToggleReactions)
+    assert !state.viewer_reactions_open
+
+    // Estrella, pin, reenviar, descargar, borrar.
+    let star = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.ToggleStar { starred: true })
+    match star {
+        .Star { chat_id, message_id, starred } => {
+            assert chat_id == "c1"
+            assert message_id == "m2"
+            assert starred
+        },
+        _ => assert false,
+    }
+    let pin = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.TogglePin { pinned: true })
+    match pin {
+        .Pin { message_id, pinned } => {
+            assert message_id == "m2"
+            assert pinned
+        },
+        _ => assert false,
+    }
+    let fwd = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Forward)
+    match fwd {
+        .Forward { chat_id, message_id } => {
+            assert chat_id == "c1"
+            assert message_id == "m2"
+        },
+        _ => assert false,
+    }
+    let dl = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Download)
+    match dl {
+        .Download { chat_id, message_id } => {
+            assert chat_id == "c1"
+            assert message_id == "m2"
+        },
+        _ => assert false,
+    }
+    let del = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.DeleteImage)
+    match del {
+        .Delete { message_id } => assert message_id == "m2",
+        _ => assert false,
+    }
+    assert state.image_viewer is .Some(_)
+
+    // Responder cierra el visor y devuelve el id.
+    let reply = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Reply)
+    match reply {
+        .Reply { message_id } => assert message_id == "m2",
+        _ => assert false,
+    }
+    assert state.image_viewer is .None
+    assert state.image_context_menu is .None
+    assert !state.viewer_info_open
+    assert !state.viewer_reactions_open
+
+    // Noop y cerrar sin foto.
+    let noop = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Noop)
+    match noop {
+        .None => (),
+        _ => assert false,
+    }
+    let close_empty = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.CloseImage)
+    match close_empty {
+        .ImageClosed => (),
+        _ => assert false,
+    }
+}
+
+test "viewers: image menu state, menu actions and info card" {
+    let state = state_with_image(3u64)
+    set_album_ids(mut state, ["m0", "m1", "m2"])
+
+    let opened = wf.app.viewers.update(
+        mut state,
+        wf.app.viewers.ViewerMsg.OpenMenu { x: 120.0, y: 80.0 },
+    )
+    match opened {
+        .None => (),
+        _ => assert false,
+    }
+    match state.image_context_menu.clone() {
+        .Some(menu) => {
+            assert approx(menu.x, 120.0)
+            assert approx(menu.y, 80.0)
+        },
+        .None => assert false,
+    }
+
+    // Mostrar info cierra el menu y abre la tarjeta.
+    wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.MenuShowInfo)
+    assert state.image_context_menu is .None
+    assert state.viewer_info_open
+    wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.CloseInfo)
+    assert !state.viewer_info_open
+
+    // Copiar.
+    let copy_state = state_with_image(3u64)
+    set_viewer_path(mut copy_state, "C:/img/foto.jpg")
+    wf.app.viewers.update(mut copy_state, wf.app.viewers.ViewerMsg.OpenMenu { x: 10.0, y: 10.0 })
+    let copy = wf.app.viewers.update(mut copy_state, wf.app.viewers.ViewerMsg.MenuCopy)
+    match copy {
+        .Copy { path } => assert path == "C:/img/foto.jpg",
+        _ => assert false,
+    }
+    assert copy_state.image_context_menu is .None
+
+    // Compartir = reenviar.
+    let share_state = state_with_image(2u64)
+    wf.app.viewers.update(mut share_state, wf.app.viewers.ViewerMsg.OpenMenu { x: 10.0, y: 10.0 })
+    let share = wf.app.viewers.update(mut share_state, wf.app.viewers.ViewerMsg.MenuShare)
+    match share {
+        .Forward { chat_id, message_id } => {
+            assert chat_id == "c1"
+            assert message_id == "m0"
+        },
+        _ => assert false,
+    }
+    assert share_state.image_context_menu is .None
+
+    // Abrir con.
+    let open_state = state_with_image(2u64)
+    set_viewer_path(mut open_state, "C:/img/abrir.png")
+    wf.app.viewers.update(mut open_state, wf.app.viewers.ViewerMsg.OpenMenu { x: 10.0, y: 10.0 })
+    let open_with = wf.app.viewers.update(mut open_state, wf.app.viewers.ViewerMsg.MenuOpenWith)
+    match open_with {
+        .OpenWith { path } => assert path == "C:/img/abrir.png",
+        _ => assert false,
+    }
+    assert open_state.image_context_menu is .None
+
+    // Ir al mensaje cierra el visor.
+    let go_state = state_with_image(2u64)
+    set_viewer_index(mut go_state, 1u64, "m1")
+    wf.app.viewers.update(mut go_state, wf.app.viewers.ViewerMsg.OpenMenu { x: 10.0, y: 10.0 })
+    let go = wf.app.viewers.update(mut go_state, wf.app.viewers.ViewerMsg.MenuGoToMessage)
+    match go {
+        .GoToMessage { message_id } => assert message_id == "m1",
+        _ => assert false,
+    }
+    assert go_state.image_viewer is .None
+    assert go_state.image_context_menu is .None
+
+    // Guardar como.
+    let save_state = state_with_image(2u64)
+    set_viewer_caption(mut save_state, "mis vacaciones")
+    wf.app.viewers.update(mut save_state, wf.app.viewers.ViewerMsg.OpenMenu { x: 10.0, y: 10.0 })
+    let save = wf.app.viewers.update(mut save_state, wf.app.viewers.ViewerMsg.MenuSaveAs)
+    match save {
+        .SaveViewedAs { path, caption } => {
+            assert path == "C:/img/0.jpg"
+            assert caption == "mis vacaciones"
+        },
+        _ => assert false,
+    }
+    assert save_state.image_context_menu is .None
+
+    // Descargar todo el album: solo con 3 o mas fotos.
+    let album_state = state_with_image(3u64)
+    set_album_ids(mut album_state, ["m0", "m1", "m2"])
+    wf.app.viewers.update(mut album_state, wf.app.viewers.ViewerMsg.OpenMenu { x: 10.0, y: 10.0 })
+    let album_dl = wf.app.viewers.update(mut album_state, wf.app.viewers.ViewerMsg.MenuDownloadAlbum)
+    match album_dl {
+        .DownloadAlbum { chat_id, ids } => {
+            assert chat_id == "c1"
+            assert ids.len() == 3u64
+            assert ids[0u64] == "m0"
+            assert ids[1u64] == "m1"
+            assert ids[2u64] == "m2"
+        },
+        _ => assert false,
+    }
+    assert album_state.image_context_menu is .None
+    let small_state = state_with_image(2u64)
+    set_album_ids(mut small_state, ["m0", "m1"])
+    wf.app.viewers.update(mut small_state, wf.app.viewers.ViewerMsg.OpenMenu { x: 10.0, y: 10.0 })
+    let small_dl = wf.app.viewers.update(mut small_state, wf.app.viewers.ViewerMsg.MenuDownloadAlbum)
+    match small_dl {
+        .None => (),
+        _ => assert false,
+    }
+    assert small_state.image_context_menu is .None
+
+    // Buscar en la web con la leyenda recortada.
+    let web_state = state_with_image(2u64)
+    set_viewer_caption(mut web_state, "  atardecer en la playa  ")
+    wf.app.viewers.update(mut web_state, wf.app.viewers.ViewerMsg.OpenMenu { x: 10.0, y: 10.0 })
+    let web = wf.app.viewers.update(mut web_state, wf.app.viewers.ViewerMsg.MenuSearchWeb)
+    match web {
+        .SearchWeb { caption } => assert caption == "atardecer en la playa",
+        _ => assert false,
+    }
+    assert web_state.image_context_menu is .None
+
+    // Cerrar menu.
+    let close_state = state_with_image(2u64)
+    wf.app.viewers.update(mut close_state, wf.app.viewers.ViewerMsg.OpenMenu { x: 10.0, y: 10.0 })
+    wf.app.viewers.update(mut close_state, wf.app.viewers.ViewerMsg.CloseMenu)
+    assert close_state.image_context_menu is .None
+
+    // Sin visor nada de esto abre menu ni info.
+    let empty = wf.app.viewers.ViewerState.new()
+    let no_menu = wf.app.viewers.update(mut empty, wf.app.viewers.ViewerMsg.OpenMenu { x: 1.0, y: 1.0 })
+    match no_menu {
+        .None => (),
+        _ => assert false,
+    }
+    assert empty.image_context_menu is .None
+    empty.image_context_menu = Option.Some(wf.app.viewers.ImageContextMenu { x: 1.0, y: 1.0 })
+    let no_info = wf.app.viewers.update(mut empty, wf.app.viewers.ViewerMsg.MenuShowInfo)
+    match no_info {
+        .None => (),
+        _ => assert false,
+    }
+    assert !empty.viewer_info_open
+    assert empty.image_context_menu is .Some(_)
+}
+
+test "viewers: view once, confirm delete status and escape priority" {
+    let state = wf.app.viewers.ViewerState.new()
+
+    // Visualizacion unica: se abre, se cierra con Got it / backdrop; escape
+    // no la cierra (el oracle solo la cierra con el boton o el fondo).
+    let vo = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.OpenViewOnceInfo)
+    match vo {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.view_once_info_open
+    let vo_esc = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Escape)
+    match vo_esc {
+        .EscapeUnhandled => (),
+        _ => assert false,
+    }
+    assert state.view_once_info_open
+    wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.CloseViewOnceInfo)
+    assert !state.view_once_info_open
+
+    // Confirmar borrado de estado.
+    let req = wf.app.viewers.update(
+        mut state,
+        wf.app.viewers.ViewerMsg.RequestDeleteStatus { message_id: "s1" },
+    )
+    match req {
+        .None => (),
+        _ => assert false,
+    }
+    match state.confirm_delete_status.clone() {
+        .Some(id) => assert id == "s1",
+        .None => assert false,
+    }
+    let cancel = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.CancelDeleteStatus)
+    match cancel {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.confirm_delete_status is .None
+    let confirm_none = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.ConfirmDeleteStatus)
+    match confirm_none {
+        .None => (),
+        _ => assert false,
+    }
+    wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.RequestDeleteStatus { message_id: "s2" })
+    let confirm = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.ConfirmDeleteStatus)
+    match confirm {
+        .DeleteStatus { message_id } => assert message_id == "s2",
+        _ => assert false,
+    }
+    assert state.confirm_delete_status is .None
+
+    // Escape en orden: avatar, confirmar borrado, video, menu, info,
+    // reacciones, cerrar foto, y recien despues sin manejar.
+    state.open_avatar("C:/a.png", "Ana")
+    state.confirm_delete_status = Option.Some("s1".clone())
+    state.video_fullscreen = true
+    let viewer = make_viewer(2u64)
+    state.open_image(viewer)
+    state.viewer_reactions_open = true
+    state.viewer_info_open = true
+    state.image_context_menu = Option.Some(wf.app.viewers.ImageContextMenu { x: 5.0, y: 5.0 })
+
+    let e1 = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Escape)
+    match e1 {
+        .EscapeHandled => (),
+        _ => assert false,
+    }
+    assert state.avatar_viewer is .None
+    assert state.confirm_delete_status is .Some(_)
+    assert state.video_fullscreen
+    assert state.image_viewer is .Some(_)
+    assert state.image_context_menu is .Some(_)
+    assert state.viewer_info_open
+    assert state.viewer_reactions_open
+
+    let e2 = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Escape)
+    match e2 {
+        .EscapeHandled => (),
+        _ => assert false,
+    }
+    assert state.confirm_delete_status is .None
+    assert state.video_fullscreen
+
+    let e3 = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Escape)
+    match e3 {
+        .CloseVideoFullscreen => (),
+        _ => assert false,
+    }
+    assert !state.video_fullscreen
+    assert state.image_viewer is .Some(_)
+    assert state.image_context_menu is .Some(_)
+
+    let e4 = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Escape)
+    match e4 {
+        .EscapeHandled => (),
+        _ => assert false,
+    }
+    assert state.image_context_menu is .None
+    assert state.viewer_info_open
+    assert state.viewer_reactions_open
+
+    let e5 = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Escape)
+    match e5 {
+        .EscapeHandled => (),
+        _ => assert false,
+    }
+    assert !state.viewer_info_open
+    assert state.viewer_reactions_open
+    assert state.image_viewer is .Some(_)
+
+    let e6 = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Escape)
+    match e6 {
+        .EscapeHandled => (),
+        _ => assert false,
+    }
+    assert !state.viewer_reactions_open
+    assert state.image_viewer is .Some(_)
+
+    let e7 = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Escape)
+    match e7 {
+        .ImageClosed => (),
+        _ => assert false,
+    }
+    assert state.image_viewer is .None
+
+    let e8 = wf.app.viewers.update(mut state, wf.app.viewers.ViewerMsg.Escape)
+    match e8 {
+        .EscapeUnhandled => (),
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Render
+// ---------------------------------------------------------------------------
+
+test "viewers: render avatar viewer, info card, view once and confirm delete" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = pal_dark()
+    let light = pal_light()
+
+    // Avatar con nombre y sin foto resuelta: fondo, placeholder y nombre.
+    let v = ui.View.new<wf.app.viewers.ViewerMsg>(512u64, 1000.0, 700.0)
+    wf.app.viewers.render_avatar_viewer(
+        mut v,
+        wf.app.viewers.AvatarViewer { path: "C:/a.png", name: "  Ana  " },
+        ui.ImageId.none(),
+        1000.0,
+        700.0,
+        1.0,
+        cat.clone(),
+    )
+    assert v.node_count() > 2u64
+
+    // Avatar sin nombre y con imagen resuelta.
+    let v2 = ui.View.new<wf.app.viewers.ViewerMsg>(512u64, 800.0, 600.0)
+    wf.app.viewers.render_avatar_viewer(
+        mut v2,
+        wf.app.viewers.AvatarViewer { path: "C:/a.png", name: "   " },
+        ui.ImageId { raw: 7u32 },
+        800.0,
+        600.0,
+        1.25,
+        cat.clone(),
+    )
+    assert v2.node_count() > 1u64
+
+    // Tarjeta de info del mensaje.
+    let v3 = ui.View.new<wf.app.viewers.ViewerMsg>(512u64, 800.0, 600.0)
+    wf.app.viewers.render_viewer_info_card(
+        mut v3,
+        "Ana Pérez",
+        "25/12/2026 at 10:30",
+        "Read",
+        1.0,
+        cat.clone(),
+    )
+    assert v3.node_count() > 10u64
+
+    // Visualizacion unica en tema claro.
+    let v4 = ui.View.new<wf.app.viewers.ViewerMsg>(512u64, 800.0, 600.0)
+    wf.app.viewers.render_view_once_info(mut v4, light.clone(), 1.0, cat.clone())
+    assert v4.node_count() > 8u64
+
+    // Confirmar borrado de estado.
+    let v5 = ui.View.new<wf.app.viewers.ViewerMsg>(512u64, 1200.0, 800.0)
+    wf.app.viewers.render_confirm_delete_status(mut v5, "s1", dark.clone(), 1.0, 1200.0, cat.clone())
+    assert v5.node_count() > 8u64
+    let v6 = ui.View.new<wf.app.viewers.ViewerMsg>(512u64, 300.0, 400.0)
+    wf.app.viewers.render_confirm_delete_status(mut v6, "s1", dark.clone(), 1.0, 300.0, cat.clone())
+    assert v6.node_count() > 8u64
+    let v7 = ui.View.new<wf.app.viewers.ViewerMsg>(512u64, 1200.0, 800.0)
+    wf.app.viewers.render_confirm_delete_status(mut v7, "", dark.clone(), 1.0, 1200.0, cat.clone())
+    assert v7.node_count() == 0u64
+}
+
+test "viewers: render image viewer layers in ui views" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = pal_dark()
+    let light = pal_light()
+    let images: Map<str, ui.ImageId> = Map.new()
+
+    // Foto 1 de 2, abierta al frente: encabezado, acciones, cuerpo con
+    // "Opening the photo…", leyenda, flecha derecha y pie con miniaturas.
+    let state = state_with_image(2u64)
+    let v = ui.View.new<wf.app.viewers.ViewerMsg>(1024u64, 1200.0, 800.0)
+    wf.app.viewers.render_image_viewer(
+        mut v,
+        state.clone(),
+        wf.protocol.MessageStatus.Delivered,
+        dark.clone(),
+        cat.clone(),
+        1.0,
+        1200.0,
+        800.0,
+        0,
+        true,
+        false,
+        images.clone(),
+        Option<(f32, f32)>.Some((400.0, 300.0)),
+    )
+    let base = v.node_count()
+    assert base > 35u64
+
+    // Reacciones abiertas: agrega la fila con las 6 rapidas.
+    let with_rx = state.clone()
+    with_rx.viewer_reactions_open = true
+    let v2 = ui.View.new<wf.app.viewers.ViewerMsg>(1024u64, 1200.0, 800.0)
+    wf.app.viewers.render_image_viewer(
+        mut v2,
+        with_rx,
+        wf.protocol.MessageStatus.Delivered,
+        dark.clone(),
+        cat.clone(),
+        1.0,
+        1200.0,
+        800.0,
+        0,
+        true,
+        false,
+        images.clone(),
+        Option<(f32, f32)>.Some((400.0, 300.0)),
+    )
+    assert v2.node_count() > base
+
+    // Info abierta: agrega la tarjeta flotante.
+    let with_info = state.clone()
+    with_info.viewer_info_open = true
+    let v3 = ui.View.new<wf.app.viewers.ViewerMsg>(1024u64, 1200.0, 800.0)
+    wf.app.viewers.render_image_viewer(
+        mut v3,
+        with_info,
+        wf.protocol.MessageStatus.Read,
+        light.clone(),
+        cat.clone(),
+        1.25,
+        1200.0,
+        800.0,
+        -180,
+        false,
+        true,
+        images.clone(),
+        Option<(f32, f32)>.None,
+    )
+    assert v3.node_count() > base
+
+    // Sticker sin leyenda (la primera foto tiene leyenda; mostramos la
+    // tercera, que es sticker y no tiene caption) y una sola foto: sin pie.
+    let single = state_with_image(1u64)
+    set_viewer_sticker(mut single, true)
+    set_viewer_caption(mut single, "   ")
+    let v4 = ui.View.new<wf.app.viewers.ViewerMsg>(1024u64, 800.0, 600.0)
+    wf.app.viewers.render_image_viewer(
+        mut v4,
+        single,
+        wf.protocol.MessageStatus.Sent,
+        dark.clone(),
+        cat.clone(),
+        1.0,
+        800.0,
+        600.0,
+        0,
+        false,
+        false,
+        images.clone(),
+        Option<(f32, f32)>.Some((160.0, 160.0)),
+    )
+    assert v4.node_count() > 15u64
+    assert v4.node_count() < base
+
+    // Galeria larga (12 fotos, indice 5): flechas a ambos lados y 10+
+    // miniaturas en la tira.
+    let many = state_with_image(12u64)
+    show_in_viewer(mut many, 5u64)
+    let v5 = ui.View.new<wf.app.viewers.ViewerMsg>(2048u64, 1600.0, 900.0)
+    wf.app.viewers.render_image_viewer(
+        mut v5,
+        many,
+        wf.protocol.MessageStatus.Unspecified,
+        dark.clone(),
+        cat.clone(),
+        1.0,
+        1600.0,
+        900.0,
+        0,
+        false,
+        false,
+        images.clone(),
+        Option<(f32, f32)>.Some((500.0, 400.0)),
+    )
+    assert v5.node_count() > base
+
+    // Sin foto abierta no dibuja nada.
+    let empty = wf.app.viewers.ViewerState.new()
+    let v6 = ui.View.new<wf.app.viewers.ViewerMsg>(1024u64, 1200.0, 800.0)
+    wf.app.viewers.render_image_viewer(
+        mut v6,
+        empty,
+        wf.protocol.MessageStatus.Sent,
+        dark.clone(),
+        cat.clone(),
+        1.0,
+        1200.0,
+        800.0,
+        0,
+        false,
+        false,
+        images.clone(),
+        Option<(f32, f32)>.None,
+    )
+    assert v6.node_count() == 0u64
+}
+
+test "viewers: render image menu rows in ui views" {
+    let cat = wf.i18n.Catalog.fallback()
+
+    // Con album de 3 fotos: 8 filas (incluye "Download all (3)").
+    let album_state = state_with_image(3u64)
+    set_album_ids(mut album_state, ["m0", "m1", "m2"])
+    album_state.image_context_menu = Option.Some(wf.app.viewers.ImageContextMenu { x: 1150.0, y: 780.0 })
+    let v = ui.View.new<wf.app.viewers.ViewerMsg>(1024u64, 1200.0, 800.0)
+    wf.app.viewers.render_image_menu(mut v, album_state.clone(), 1.0, 1200.0, 800.0, cat.clone())
+    let with_album = v.node_count()
+    assert with_album > 20u64
+
+    // Sin album: 7 filas.
+    let plain_state = state_with_image(2u64)
+    plain_state.image_context_menu = Option.Some(wf.app.viewers.ImageContextMenu { x: 40.0, y: 40.0 })
+    let v2 = ui.View.new<wf.app.viewers.ViewerMsg>(1024u64, 1200.0, 800.0)
+    wf.app.viewers.render_image_menu(mut v2, plain_state, 1.0, 1200.0, 800.0, cat.clone())
+    let without_album = v2.node_count()
+    assert without_album > 15u64
+    assert with_album > without_album
+
+    // Escala 1.25 y origen fuera de pantalla: no falla.
+    let scaled_state = state_with_image(3u64)
+    set_album_ids(mut scaled_state, ["m0", "m1", "m2"])
+    scaled_state.image_context_menu = Option.Some(wf.app.viewers.ImageContextMenu { x: -20.0, y: 900.0 })
+    let v3 = ui.View.new<wf.app.viewers.ViewerMsg>(1024u64, 1000.0, 700.0)
+    wf.app.viewers.render_image_menu(mut v3, scaled_state, 1.25, 1000.0, 700.0, cat.clone())
+    assert v3.node_count() > 20u64
+
+    // Sin menu abierto o sin foto: no dibuja.
+    let closed = state_with_image(2u64)
+    let v4 = ui.View.new<wf.app.viewers.ViewerMsg>(1024u64, 1200.0, 800.0)
+    wf.app.viewers.render_image_menu(mut v4, closed, 1.0, 1200.0, 800.0, cat.clone())
+    assert v4.node_count() == 0u64
+
+    let orphan = wf.app.viewers.ViewerState.new()
+    orphan.image_context_menu = Option.Some(wf.app.viewers.ImageContextMenu { x: 10.0, y: 10.0 })
+    let v5 = ui.View.new<wf.app.viewers.ViewerMsg>(1024u64, 1200.0, 800.0)
+    wf.app.viewers.render_image_menu(mut v5, orphan, 1.0, 1200.0, 800.0, cat.clone())
+    assert v5.node_count() == 0u64
+}

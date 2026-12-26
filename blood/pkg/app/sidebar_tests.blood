@@ -1,0 +1,946 @@
+// Tests of wf.app.sidebar: constantes, filtros, contadores, previews,
+// update (busqueda, seleccion, pin/mute/archive/block/favoritos, menus,
+// sonidos, switcher) y smoke de dibujo en ui.View con tema oscuro/claro,
+// con y sin chats, y con cada menu abierto.
+
+namespace wf.app.sidebar_tests
+
+priv const BASE_MS: i64 = 1_700_000_000_000i64
+
+priv fn near(a: f32, b: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= 0.0005
+}
+
+priv fn seed_store() -> wf.model.Store {
+    let store = wf.model.Store.new()
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c1"
+        kind: .Direct
+        title: "Ana"
+        last_message_preview: "Hola"
+        last_message_timestamp_ms: BASE_MS + 300_000i64
+        unread_count: 2u32
+    })
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c2"
+        kind: .Group
+        title: "Equipo"
+        last_message_preview: "Listo"
+        last_message_timestamp_ms: BASE_MS + 400_000i64
+        unread_count: 0u32
+    })
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c3"
+        kind: .Direct
+        title: "Viejo"
+        last_message_preview: "Chau"
+        last_message_timestamp_ms: BASE_MS + 500_000i64
+        unread_count: 1u32
+        archived: true
+    })
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c4"
+        kind: .Direct
+        title: "Fijado"
+        last_message_preview: "Fijo"
+        last_message_timestamp_ms: BASE_MS + 100_000i64
+        pinned: true
+    })
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c5"
+        kind: .Direct
+        title: "Canal"
+        last_message_preview: "Noticias"
+        last_message_timestamp_ms: BASE_MS + 600_000i64
+        unread_count: 5u32
+        transport_jid: "news@newsletter"
+    })
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c6"
+        kind: .Direct
+        title: "Mencion"
+        last_message_preview: "@vos mira"
+        last_message_timestamp_ms: BASE_MS + 200_000i64
+    })
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c7"
+        kind: .Direct
+        title: "Favorito"
+        last_message_preview: ""
+        last_message_timestamp_ms: BASE_MS + 150_000i64
+    })
+    store
+}
+
+priv fn seed_state() -> wf.app.sidebar.SidebarState {
+    let state = wf.app.sidebar.SidebarState.new()
+    state.set_now(BASE_MS + 3_600_000i64)
+    state.set_tz(0i32)
+    state
+}
+
+priv fn joined(ids: Vec<str>) -> str {
+    let out = ""
+    for i in 0..ids.len() {
+        if i > 0u64 {
+            out = "${out},"
+        }
+        out = "${out}${ids[i]}"
+    }
+    out
+}
+
+priv fn visible_tag(state: wf.app.sidebar.SidebarState, store: wf.model.Store) -> str {
+    joined(wf.app.sidebar.visible_chat_ids(state, store))
+}
+
+priv fn action_tag(action: wf.app.sidebar.SidebarAction) -> str {
+    match action {
+        .None => "None"
+        .OpenChat { chat_id } => "OpenChat:${chat_id}"
+        .OpenCreateGroup => "OpenCreateGroup"
+        .OpenPinDialog => "OpenPinDialog"
+        .AskLogout => "AskLogout"
+        .MarkAllRead => "MarkAllRead"
+        .OpenInfo { chat_id } => "OpenInfo:${chat_id}"
+        .FocusSearch => "FocusSearch"
+        .ToggleFavorite { chat_id, favorite } => "ToggleFavorite:${chat_id}:${favorite}"
+        .ClearChat { chat_id } => "ClearChat:${chat_id}"
+        .DeleteChat { chat_id } => "DeleteChat:${chat_id}"
+        .SaveChatSound { chat_id, value } => match value {
+            .Some(text) => "SaveChatSound:${chat_id}:${text}"
+            .None => "SaveChatSound:${chat_id}:-"
+        }
+        .PickChatSoundFile { chat_id } => "PickChatSoundFile:${chat_id}"
+        .Toast { message } => "Toast:${message}"
+        .LoadChats { cursor } => "LoadChats:${cursor}"
+        .OpenArchived => "OpenArchived"
+    }
+}
+
+priv fn unread_of(store: wf.model.Store, chat_id: str) -> u32 {
+    match store.chat_by_id(chat_id) {
+        .Some(chat) => chat.unread_count
+        .None => 0u32
+    }
+}
+
+priv fn muted_of(store: wf.model.Store, chat_id: str) -> bool {
+    match store.chat_by_id(chat_id) {
+        .Some(chat) => chat.muted
+        .None => false
+    }
+}
+
+priv fn pinned_of(store: wf.model.Store, chat_id: str) -> bool {
+    match store.chat_by_id(chat_id) {
+        .Some(chat) => chat.pinned
+        .None => false
+    }
+}
+
+priv fn archived_of(store: wf.model.Store, chat_id: str) -> bool {
+    match store.chat_by_id(chat_id) {
+        .Some(chat) => chat.archived
+        .None => false
+    }
+}
+
+priv fn blocked_of(store: wf.model.Store, chat_id: str) -> bool {
+    match store.chat_by_id(chat_id) {
+        .Some(chat) => chat.blocked
+        .None => false
+    }
+}
+
+test "sidebar: constants, filters, labels and sizes match the oracle" {
+    let cat = wf.i18n.Catalog.fallback()
+    assert near(wf.app.sidebar.MIN_WIDTH, 260.0)
+    assert near(wf.app.sidebar.MAX_WIDTH, 560.0)
+    assert near(wf.app.sidebar.DEFAULT_WIDTH, 312.0)
+    assert near(wf.app.sidebar.LINE_HEIGHT, 1.53)
+    assert near(wf.app.sidebar.PREVIEW_FONT_RATIO, 0.875)
+    assert near(wf.app.sidebar.TITLE_FONT_SIZE, 24.0)
+    assert near(wf.app.sidebar.ROW_AVATAR_SIZE, 49.0)
+    assert near(wf.app.sidebar.ROW_HEIGHT, 72.0)
+    assert near(wf.app.sidebar.COMPACT_ROW_HEIGHT, 64.0)
+    assert near(wf.app.sidebar.SEARCH_HEIGHT, 38.0)
+    assert near(wf.app.sidebar.FILTER_MENU_WIDTH, 210.0)
+    assert near(wf.app.sidebar.FILTER_MENU_ITEM_HEIGHT, 34.0)
+    assert near(wf.app.sidebar.MENU_WIDTH, 240.0)
+    assert near(wf.app.sidebar.MENU_ITEM_HEIGHT, 38.0)
+    assert near(wf.app.sidebar.LIST_MENU_WIDTH, 248.0)
+    assert near(wf.app.sidebar.LIST_MENU_HEIGHT, 244.0)
+    assert near(wf.app.sidebar.SWITCHER_WIDTH, 500.0)
+    assert near(wf.app.sidebar.SWITCHER_HEAD_HEIGHT, 56.0)
+    assert near(wf.app.sidebar.SWITCHER_ROW_HEIGHT, 64.0)
+    assert near(wf.app.sidebar.SWITCHER_AVATAR_SIZE, 40.0)
+    assert wf.app.sidebar.MUTE_UNTIL_INDEFINITE == 253_402_300_799_000i64
+    assert wf.app.sidebar.MIN_SEARCH_CHARS == 2u64
+    assert wf.app.sidebar.SEARCH_MESSAGES_CHARS == 3u64
+
+    // Filtros: 5 chips y 6 en el menu.
+    let chips = wf.app.sidebar.CHIPS
+    assert chips.len() == 5u64
+    assert chips[0] == wf.app.sidebar.SidebarFilter.All
+    assert chips[1] == wf.app.sidebar.SidebarFilter.Unread
+    assert chips[2] == wf.app.sidebar.SidebarFilter.Favorites
+    assert chips[3] == wf.app.sidebar.SidebarFilter.Groups
+    assert chips[4] == wf.app.sidebar.SidebarFilter.Mentions
+    let menu = wf.app.sidebar.MENU_FILTERS
+    assert menu.len() == 6u64
+    assert menu[5] == wf.app.sidebar.SidebarFilter.Archived
+    assert wf.app.sidebar.SidebarFilter.Mentions.label_key() == "Mentions"
+    assert wf.app.sidebar.filter_label(wf.app.sidebar.SidebarFilter.Archived, cat.clone()) == "Archived"
+    assert wf.app.sidebar.empty_label(wf.app.sidebar.SidebarFilter.All, cat.clone()) == "No conversations yet"
+    assert wf.app.sidebar.empty_label(wf.app.sidebar.SidebarFilter.Unread, cat.clone()) == "No unread conversations"
+    assert wf.app.sidebar.empty_label(wf.app.sidebar.SidebarFilter.Favorites, cat.clone()) == "No favorite chats yet"
+    assert wf.app.sidebar.empty_label(wf.app.sidebar.SidebarFilter.Groups, cat.clone()) == "No groups"
+    assert wf.app.sidebar.empty_label(wf.app.sidebar.SidebarFilter.Mentions, cat.clone()) == "No mentions"
+    assert wf.app.sidebar.empty_label(wf.app.sidebar.SidebarFilter.Archived, cat.clone()) == "No archived conversations"
+
+    // Alturas de menus.
+    assert near(wf.app.sidebar.filter_menu_height(1.0), 216.0)
+    assert near(wf.app.sidebar.list_menu_height(1.0), 244.0)
+    assert near(wf.app.sidebar.context_menu_height(10u64, 1.0), 364.0)
+    assert near(wf.app.sidebar.chat_menu_height(8u64, 1.0), 316.0)
+    assert near(wf.app.sidebar.filter_menu_height(1.3), 280.8)
+
+    // Busqueda activa desde 2 caracteres (trim incluido).
+    assert !wf.app.sidebar.search_active("")
+    assert !wf.app.sidebar.search_active("a")
+    assert !wf.app.sidebar.search_active("  a  ")
+    assert wf.app.sidebar.search_active("ab")
+    assert wf.app.sidebar.search_active("  ab  ")
+    assert wf.app.sidebar.search_active("hola")
+
+    // Metricas de fila y columnas.
+    assert near(wf.app.sidebar.font_size(1.0), 14.0)
+    assert near(wf.app.sidebar.title_line_height(1.0), 14.0 * 1.53)
+    assert near(wf.app.sidebar.preview_line_height(1.0), 14.0 * 0.875 * 1.53)
+    assert near(wf.app.sidebar.row_height(wf.model.Density.Comfortable), 72.0)
+    assert near(wf.app.sidebar.row_height(wf.model.Density.Compact), 64.0)
+    assert near(wf.app.sidebar.column_width(seed_state()), 312.0)
+
+    // Regla de visibilidad y clamp de ancho.
+    assert wf.app.sidebar.sidebar_shows(false, false, false)
+    assert wf.app.sidebar.sidebar_shows(false, false, true)
+    assert wf.app.sidebar.sidebar_shows(true, false, false)
+    assert !wf.app.sidebar.sidebar_shows(true, false, true)
+    assert !wf.app.sidebar.sidebar_shows(false, true, true)
+    assert wf.app.sidebar.sidebar_shows(false, true, false)
+    assert near(wf.app.sidebar.clamp_sidebar_width(312.0, 900.0, 1.0), 312.0)
+    assert near(wf.app.sidebar.clamp_sidebar_width(400.0, 900.0, 1.0), 379.8)
+    assert near(wf.app.sidebar.clamp_sidebar_width(100.0, 900.0, 1.0), 260.0)
+    assert near(wf.app.sidebar.clamp_sidebar_width(500.0, 300.0, 1.0), 260.0)
+    assert near(wf.app.sidebar.clamp_sidebar_width(500.0, 2000.0, 1.0), 500.0)
+    assert near(wf.app.sidebar.clamp_sidebar_width(900.0, 3000.0, 1.0), 560.0)
+}
+
+test "sidebar: previews, subtitles, time labels, typing and row building" {
+    let cat = wf.i18n.Catalog.fallback()
+    assert wf.app.sidebar.date_locale(cat.clone()) == wf.core.message_format.DateLocale.EnUs
+    assert wf.app.sidebar.chat_preview("Message deleted", cat.clone()) == "This message was deleted"
+    assert wf.app.sidebar.chat_preview("This message was deleted", cat.clone()) == "This message was deleted"
+    assert wf.app.sidebar.chat_preview("One-time message", cat.clone()) == "One-time message"
+    assert wf.app.sidebar.chat_preview("Voice message", cat.clone()) == "Voice message"
+    assert wf.app.sidebar.chat_preview("🎤 Voice message", cat.clone()) == "🎤 Voice message"
+    assert wf.app.sidebar.chat_preview("hola", cat.clone()) == "hola"
+
+    // Subtitle: preview, telefono o "No messages yet", y marca "You:".
+    let plain = wf.protocol.Chat { id: "p", kind: .Direct, title: "Ana", last_message_preview: "hola" }
+    assert wf.app.sidebar.chat_subtitle(plain.clone(), cat.clone()) == "hola"
+    let mine = wf.protocol.Chat {
+        id: "p2"
+        kind: .Direct
+        title: "Ana"
+        last_message_preview: "hola"
+        last_message_from_me: true
+    }
+    assert wf.app.sidebar.chat_subtitle(mine, cat.clone()) == "You: hola"
+    let with_phone = wf.protocol.Chat {
+        id: "p3"
+        kind: .Direct
+        title: "Ana"
+        phone_number: "549381550124"
+    }
+    let number = wf.core.phone.format(with_phone.phone_number.clone())
+    assert !number.is_empty()
+    assert number != "No messages yet"
+    assert wf.app.sidebar.chat_subtitle(with_phone.clone(), cat.clone()) == number
+    let same_title = wf.protocol.Chat {
+        id: "p4"
+        kind: .Direct
+        title: number.clone()
+        phone_number: "549381550124"
+    }
+    assert wf.app.sidebar.chat_subtitle(same_title, cat.clone()) == "No messages yet"
+    assert wf.app.sidebar.chat_subtitle(wf.protocol.Chat { id: "p5", title: "Vacio" }, cat.clone()) == "No messages yet"
+
+    // Hora: 0 es vacio; el resto delega a message_format.
+    assert wf.app.sidebar.chat_time_label(0i64, BASE_MS, 0i32, wf.core.message_format.DateLocale.EnUs) == ""
+    let t = wf.app.sidebar.chat_time_label(
+        BASE_MS + 300_000i64,
+        BASE_MS + 3_600_000i64,
+        0i32,
+        wf.core.message_format.DateLocale.EnUs,
+    )
+    assert t == wf.core.message_format.chat_time_label(
+        BASE_MS + 300_000i64,
+        BASE_MS + 3_600_000i64,
+        0i32,
+        0i32,
+        wf.core.message_format.DateLocale.EnUs,
+    )
+    assert t.contains(":")
+
+    // Escribiendo: directo y grupo (con y sin grabacion).
+    let store = wf.model.Store.new()
+    store.upsert_chat(wf.protocol.Chat { id: "d1", kind: .Direct, title: "Ana", last_message_preview: "Hola" })
+    store.upsert_chat(wf.protocol.Chat {
+        id: "g1"
+        kind: .Group
+        title: "Equipo"
+        last_message_preview: "Listo"
+        last_message_timestamp_ms: BASE_MS + 100_000i64
+    })
+    assert wf.app.sidebar.typing_label(store.clone(), "d1", false, BASE_MS).is_none()
+    store.typing_by_chat.insert("d1", wf.protocol.TypingChanged {
+        chat_id: "d1"
+        sender_id: "s1"
+        sender_name: "Ana"
+        typing: true
+    })
+    assert wf.app.sidebar.typing_label(store.clone(), "d1", false, BASE_MS) == Option<str>.Some("typing…")
+    store.typing_by_chat.insert("g1", wf.protocol.TypingChanged {
+        chat_id: "g1"
+        sender_id: "s2"
+        sender_name: "Luis"
+        typing: true
+    })
+    assert wf.app.sidebar.typing_label(store.clone(), "g1", true, BASE_MS) == Option<str>.Some("Luis is typing…")
+    store.typing_by_chat.insert("g1", wf.protocol.TypingChanged {
+        chat_id: "g1"
+        sender_id: "s2"
+        sender_name: "Luis"
+        recording: true
+    })
+    assert wf.app.sidebar.typing_label(store.clone(), "g1", true, BASE_MS) == Option<str>.Some("Luis is recording audio…")
+    store.typing_by_chat.insert("g1", wf.protocol.TypingChanged { chat_id: "g1", sender_id: "s2" })
+    assert wf.app.sidebar.typing_label(store.clone(), "g1", true, BASE_MS).is_none()
+
+    // Fila: favorito, seleccionado, badge y preview de escribiendo.
+    let state = seed_state()
+    let seeded = seed_store()
+    let favs: Set<str> = Set.new()
+    favs.insert("c1")
+    state.set_favorites(favs)
+    seeded.select_chat("c1")
+    let chat = match seeded.chat_by_id("c1") {
+        .Some(value) => value
+        .None => wf.protocol.Chat {}
+    }
+    let row = wf.app.sidebar.build_row(state.clone(), chat.clone(), seeded.clone(), cat.clone())
+    assert row.id == "c1"
+    assert row.title == "Ana"
+    assert row.preview == "Hola"
+    assert row.selected
+    assert row.favorite
+    assert row.unread == 2u32
+    assert row.unread_label == "2"
+    assert !row.typing
+    assert !row.is_group
+    assert row.time.contains(":")
+    seeded.typing_by_chat.insert("c1", wf.protocol.TypingChanged {
+        chat_id: "c1"
+        sender_id: "s1"
+        sender_name: "Ana"
+        typing: true
+    })
+    let row2 = wf.app.sidebar.build_row(state.clone(), chat, seeded.clone(), cat.clone())
+    assert row2.typing
+    assert row2.preview == "typing…"
+
+    // chat_has_mention: preview con @ o mensaje de texto ajeno con @.
+    assert wf.app.sidebar.chat_has_mention(seeded.clone(), "c6")
+    assert !wf.app.sidebar.chat_has_mention(seeded.clone(), "c1")
+    seeded.upsert_chat(wf.protocol.Chat { id: "m1", title: "Msj" })
+    assert !wf.app.sidebar.chat_has_mention(seeded.clone(), "m1")
+    seeded.upsert_message(wf.protocol.Message {
+        id: "msg1"
+        chat_id: "m1"
+        sender_id: "s1"
+        from_me: false
+        content: Option<wf.protocol.Message_Content>.Some(wf.protocol.Message_Content.Text(wf.protocol.TextContent {
+            text: "hola @vos"
+        }))
+    })
+    assert wf.app.sidebar.chat_has_mention(seeded.clone(), "m1")
+}
+
+test "sidebar: filtering, order, counters, query, folders and favorites" {
+    let state = seed_state()
+    let store = seed_store()
+    let cat = wf.i18n.Catalog.fallback()
+
+    // All: fijado primero, luego por ultimo mensaje; archivados y canales ocultos fuera.
+    assert visible_tag(state.clone(), store.clone()) == "c4,c2,c1,c6,c7"
+    assert wf.app.sidebar.visible_count(state.clone(), store.clone()) == 5u64
+    assert wf.app.sidebar.archived_chat_ids(store.clone()).len() == 1u64
+    assert wf.app.sidebar.archived_chat_ids(store.clone())[0] == "c3"
+    assert wf.app.sidebar.unread_chat_count(store.clone()) == 2u64
+    assert wf.app.sidebar.unread_message_count(store.clone()) == 3u64
+
+    // Filtros por estado.
+    let s_unread = seed_state()
+    s_unread.set_view(wf.app.navrail.SidebarView.Chats)
+    let _ = wf.app.sidebar.update(mut s_unread, mut store, wf.app.sidebar.SidebarMsg.SetFilter { filter: wf.app.sidebar.SidebarFilter.Unread }, cat.clone())
+    assert visible_tag(s_unread.clone(), store.clone()) == "c1"
+    assert s_unread.filter == wf.app.sidebar.SidebarFilter.Unread
+
+    let s_groups = seed_state()
+    let _ = wf.app.sidebar.update(mut s_groups, mut store, wf.app.sidebar.SidebarMsg.SetFilter { filter: wf.app.sidebar.SidebarFilter.Groups }, cat.clone())
+    assert visible_tag(s_groups.clone(), store.clone()) == "c2"
+
+    let s_arch = seed_state()
+    let _ = wf.app.sidebar.update(mut s_arch, mut store, wf.app.sidebar.SidebarMsg.SetFilter { filter: wf.app.sidebar.SidebarFilter.Archived }, cat.clone())
+    assert visible_tag(s_arch.clone(), store.clone()) == "c3"
+    assert s_arch.view == wf.app.navrail.SidebarView.Archived
+
+    let s_mentions = seed_state()
+    let _ = wf.app.sidebar.update(mut s_mentions, mut store, wf.app.sidebar.SidebarMsg.SetFilter { filter: wf.app.sidebar.SidebarFilter.Mentions }, cat.clone())
+    assert visible_tag(s_mentions.clone(), store.clone()) == "c6"
+
+    let s_favs = seed_state()
+    let favs: Set<str> = Set.new()
+    favs.insert("c1")
+    favs.insert("c7")
+    s_favs.set_favorites(favs)
+    let _ = wf.app.sidebar.update(mut s_favs, mut store, wf.app.sidebar.SidebarMsg.SetFilter { filter: wf.app.sidebar.SidebarFilter.Favorites }, cat.clone())
+    assert visible_tag(s_favs.clone(), store.clone()) == "c1,c7"
+    assert wf.app.sidebar.visible_rows(s_favs.clone(), store.clone(), cat.clone()).len() == 2u64
+
+    // filter_includes y chat_is_group.
+    let c1 = match store.chat_by_id("c1") { .Some(value) => value, .None => wf.protocol.Chat {} }
+    let c2 = match store.chat_by_id("c2") { .Some(value) => value, .None => wf.protocol.Chat {} }
+    let c3 = match store.chat_by_id("c3") { .Some(value) => value, .None => wf.protocol.Chat {} }
+    let c5 = match store.chat_by_id("c5") { .Some(value) => value, .None => wf.protocol.Chat {} }
+    assert wf.app.sidebar.filter_includes(wf.app.sidebar.SidebarFilter.All, c1.clone())
+    assert !wf.app.sidebar.filter_includes(wf.app.sidebar.SidebarFilter.All, c3.clone())
+    assert wf.app.sidebar.filter_includes(wf.app.sidebar.SidebarFilter.Unread, c1.clone())
+    assert wf.app.sidebar.filter_includes(wf.app.sidebar.SidebarFilter.Archived, c3.clone())
+    assert wf.app.sidebar.filter_includes(wf.app.sidebar.SidebarFilter.Groups, c2.clone())
+    assert !wf.app.sidebar.filter_includes(wf.app.sidebar.SidebarFilter.Groups, c1.clone())
+    assert !wf.app.sidebar.filter_includes(wf.app.sidebar.SidebarFilter.All, c5.clone())
+    assert wf.app.sidebar.chat_is_group(c2.clone())
+    assert !wf.app.sidebar.chat_is_group(c1.clone())
+
+    // Busqueda sobre titulo/preview, sin distinguir mayusculas.
+    let s_query = seed_state()
+    let _ = wf.app.sidebar.update(mut s_query, mut store, wf.app.sidebar.SidebarMsg.SearchChanged { text: "EQU" }, cat.clone())
+    assert visible_tag(s_query.clone(), store.clone()) == "c2"
+    let _ = wf.app.sidebar.update(mut s_query, mut store, wf.app.sidebar.SidebarMsg.SearchChanged { text: "ana" }, cat.clone())
+    assert visible_tag(s_query.clone(), store.clone()) == "c1"
+    let _ = wf.app.sidebar.update(mut s_query, mut store, wf.app.sidebar.SidebarMsg.SearchChanged { text: "a" }, cat.clone())
+    assert visible_tag(s_query.clone(), store.clone()) == "c4,c2,c1,c6,c7"
+
+    // Carpeta personalizada: reemplaza el filtro y conserva el orden de All.
+    let folders: Vec<wf.model.ChatFolder> = [
+        wf.model.ChatFolder { name: "Trabajo", chat_ids: ["c1", "c2"] },
+        wf.model.ChatFolder { name: "Otra", chat_ids: ["c6"] },
+    ]
+    let s_folder = seed_state()
+    let _ = wf.app.sidebar.update(mut s_folder, mut store, wf.app.sidebar.SidebarMsg.SetFolders { folders: folders }, cat.clone())
+    let _ = wf.app.sidebar.update(mut s_folder, mut store, wf.app.sidebar.SidebarMsg.SetFolder { folder: Option<str>.Some("Trabajo") }, cat.clone())
+    assert s_folder.active_folder == Option<str>.Some("Trabajo")
+    assert s_folder.filter == wf.app.sidebar.SidebarFilter.All
+    assert visible_tag(s_folder.clone(), store.clone()) == "c2,c1"
+    let _ = wf.app.sidebar.update(mut s_folder, mut store, wf.app.sidebar.SidebarMsg.SetFolder { folder: Option<str>.None }, cat.clone())
+    assert visible_tag(s_folder.clone(), store.clone()) == "c4,c2,c1,c6,c7"
+
+    // Favoritos desde toggle_favorite y accion de la columna.
+    let s_toggle = seed_state()
+    let act = wf.app.sidebar.update(mut s_toggle, mut store, wf.app.sidebar.SidebarMsg.ContextAction {
+        action: wf.app.sidebar.ChatContextAction.Favorite
+        chat_id: "c6"
+    }, cat.clone())
+    assert action_tag(act) == "ToggleFavorite:c6:true"
+    assert s_toggle.favorites.contains_str("c6")
+    let act2 = wf.app.sidebar.update(mut s_toggle, mut store, wf.app.sidebar.SidebarMsg.ContextAction {
+        action: wf.app.sidebar.ChatContextAction.Favorite
+        chat_id: "c6"
+    }, cat.clone())
+    assert action_tag(act2) == "ToggleFavorite:c6:false"
+    assert !s_toggle.favorites.contains_str("c6")
+}
+
+test "sidebar: update handles search, selection, context, menus, sounds and switcher" {
+    let cat = wf.i18n.Catalog.fallback()
+    let state = seed_state()
+    let store = seed_store()
+
+    // Foco en el buscador.
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.FocusSearch, cat.clone())) == "FocusSearch"
+    assert state.focus_search
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.SearchChanged { text: "hola" }, cat.clone())
+    assert state.query == "hola"
+
+    // Clic en fila: selecciona, marca leida y devuelve OpenChat.
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.RowClicked { chat_id: "c1" }, cat.clone())) == "OpenChat:c1"
+    assert store.selected_chat_id == Option<str>.Some("c1")
+    assert unread_of(store.clone(), "c1") == 0u32
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.RowClicked { chat_id: "zz" }, cat.clone())) == "None"
+
+    // Seleccion multiple.
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.StartSelection, cat.clone())
+    assert state.selection.is_some()
+    assert wf.app.sidebar.selection_count(state.clone()) == 0u64
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ToggleSelection { chat_id: "c1" }, cat.clone())
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ToggleSelection { chat_id: "c2" }, cat.clone())
+    assert wf.app.sidebar.selection_count(state.clone()) == 2u64
+    assert wf.app.sidebar.selection_has(state.clone(), "c2")
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ToggleSelection { chat_id: "c2" }, cat.clone())
+    assert wf.app.sidebar.selection_count(state.clone()) == 1u64
+    // Con seleccion, clic en fila agrega en vez de abrir.
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.RowClicked { chat_id: "c2" }, cat.clone())) == "None"
+    assert wf.app.sidebar.selection_count(state.clone()) == 2u64
+    // SelectionPin fija y apaga la seleccion.
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.SelectionPin, cat.clone())
+    assert state.selection.is_none()
+    assert pinned_of(store.clone(), "c1")
+    assert pinned_of(store.clone(), "c2")
+    // SelectionMute y SelectionArchive.
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.StartSelection, cat.clone())
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ToggleSelection { chat_id: "c6" }, cat.clone())
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.SelectionMute, cat.clone())
+    assert muted_of(store.clone(), "c6")
+    let c6 = match store.chat_by_id("c6") { .Some(value) => value, .None => wf.protocol.Chat {} }
+    assert c6.mute_until_ms == wf.app.sidebar.MUTE_UNTIL_INDEFINITE
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.StartSelection, cat.clone())
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ToggleSelection { chat_id: "c6" }, cat.clone())
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.SelectionArchive, cat.clone())
+    assert archived_of(store.clone(), "c6")
+    assert state.selection.is_none()
+
+    // Menu contextual: abrir y ejecutar acciones.
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.OpenContextMenu { chat_id: "c2", x: 20.0, y: 30.0 }, cat.clone())
+    assert state.context_menu.is_some()
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.CloseContextMenu, cat.clone())
+    assert state.context_menu.is_none()
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ContextAction { action: wf.app.sidebar.ChatContextAction.Pin, chat_id: "c4" }, cat.clone())
+    assert !pinned_of(store.clone(), "c4")
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ContextAction { action: wf.app.sidebar.ChatContextAction.Mute, chat_id: "c2" }, cat.clone())
+    assert muted_of(store.clone(), "c2")
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ContextAction { action: wf.app.sidebar.ChatContextAction.Archive, chat_id: "c2" }, cat.clone())
+    assert archived_of(store.clone(), "c2")
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ContextAction { action: wf.app.sidebar.ChatContextAction.Block, chat_id: "c2" }, cat.clone())
+    assert blocked_of(store.clone(), "c2")
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ContextAction { action: wf.app.sidebar.ChatContextAction.MarkRead, chat_id: "c1" }, cat.clone())
+    assert unread_of(store.clone(), "c1") == 0u32
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ContextAction { action: wf.app.sidebar.ChatContextAction.MarkUnread, chat_id: "c1" }, cat.clone())
+    assert unread_of(store.clone(), "c1") == 1u32
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ContextAction { action: wf.app.sidebar.ChatContextAction.Clear, chat_id: "c1" }, cat.clone())) == "ClearChat:c1"
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ContextAction { action: wf.app.sidebar.ChatContextAction.Delete, chat_id: "c1" }, cat.clone())) == "DeleteChat:c1"
+    // Un contexto nuevo cierra los otros menus.
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.OpenChatMenu { chat_id: "c7", x: 5.0, y: 6.0 }, cat.clone())
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.OpenContextMenu { chat_id: "c7", x: 1.0, y: 2.0 }, cat.clone())
+    assert state.chat_menu.is_none()
+    assert state.context_menu.is_some()
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.CloseContextMenu, cat.clone())
+
+    // Menu de tres puntos.
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ToggleListMenu, cat.clone())
+    assert state.list_menu_open
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ListMenuStarred, cat.clone())) == "Toast:Not available yet"
+    assert !state.list_menu_open
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ListMenuNewGroup, cat.clone())) == "OpenCreateGroup"
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ListMenuAppLock, cat.clone())) == "OpenPinDialog"
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ListMenuLogout, cat.clone())) == "AskLogout"
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ListMenuSelectChats, cat.clone())
+    assert state.selection.is_some()
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.CancelSelection, cat.clone())
+    assert state.selection.is_none()
+    // Mark all read: con no leidos devuelve MarkAllRead; sin no leidos, toast.
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ListMenuMarkAllRead, cat.clone())
+    assert wf.app.sidebar.unread_chat_count(store.clone()) == 0u64
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ListMenuMarkAllRead, cat.clone())) == "Toast:All chats are read"
+
+    // Menu de filtros: posicion por defecto y personalizada.
+    let s_fm = seed_state()
+    let _ = wf.app.sidebar.update(mut s_fm, mut store, wf.app.sidebar.SidebarMsg.ToggleFilterMenu { x: 0.0, y: 0.0 }, cat.clone())
+    assert s_fm.filter_menu_open
+    assert near(s_fm.filter_menu_x, 94.0)
+    assert near(s_fm.filter_menu_y, 150.0)
+    let _ = wf.app.sidebar.update(mut s_fm, mut store, wf.app.sidebar.SidebarMsg.ToggleFilterMenu { x: 0.0, y: 0.0 }, cat.clone())
+    assert !s_fm.filter_menu_open
+    let _ = wf.app.sidebar.update(mut s_fm, mut store, wf.app.sidebar.SidebarMsg.ToggleFilterMenu { x: 12.0, y: 34.0 }, cat.clone())
+    assert near(s_fm.filter_menu_x, 12.0)
+    assert near(s_fm.filter_menu_y, 34.0)
+    let _ = wf.app.sidebar.update(mut s_fm, mut store, wf.app.sidebar.SidebarMsg.ChooseFilter { filter: wf.app.sidebar.SidebarFilter.Archived }, cat.clone())
+    assert s_fm.filter == wf.app.sidebar.SidebarFilter.Archived
+    assert !s_fm.filter_menu_open
+    assert s_fm.view == wf.app.navrail.SidebarView.Archived
+    let _ = wf.app.sidebar.update(mut s_fm, mut store, wf.app.sidebar.SidebarMsg.CloseFilterMenu, cat.clone())
+
+    // Menu de la conversacion y accion Sound -> abre selector de sonido.
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.OpenChatMenu { chat_id: "c7", x: 40.0, y: 50.0 }, cat.clone())
+    assert state.chat_menu.is_some()
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.CloseChatMenu, cat.clone())
+    assert state.chat_menu.is_none()
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ChatMenuAction { action: wf.app.sidebar.ChatMenuAction.Info, chat_id: "c7" }, cat.clone())) == "OpenInfo:c7"
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ChatMenuAction { action: wf.app.sidebar.ChatMenuAction.Search, chat_id: "c7" }, cat.clone())) == "FocusSearch"
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ChatMenuAction { action: wf.app.sidebar.ChatMenuAction.Mute, chat_id: "c7" }, cat.clone())
+    assert muted_of(store.clone(), "c7")
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ChatMenuAction { action: wf.app.sidebar.ChatMenuAction.Sound, chat_id: "c7" }, cat.clone())) == "None"
+    assert state.sound_menu.is_some()
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.CloseSoundMenu, cat.clone())
+    assert state.sound_menu.is_none()
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.OpenChatMenu { chat_id: "c7", x: 11.0, y: 22.0 }, cat.clone())
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ChatMenuAction { action: wf.app.sidebar.ChatMenuAction.Sound, chat_id: "c7" }, cat.clone())
+    match state.sound_menu.clone() {
+        .Some(menu) => {
+            assert menu.chat_id == "c7"
+            assert near(menu.position_x, 11.0)
+            assert near(menu.position_y, 22.0)
+        },
+        .None => assert false
+    }
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ChatMenuAction { action: wf.app.sidebar.ChatMenuAction.Block, chat_id: "c7" }, cat.clone())
+    assert blocked_of(store.clone(), "c7")
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ChatMenuAction { action: wf.app.sidebar.ChatMenuAction.Clear, chat_id: "c7" }, cat.clone())) == "ClearChat:c7"
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ChatMenuAction { action: wf.app.sidebar.ChatMenuAction.Delete, chat_id: "c7" }, cat.clone())) == "DeleteChat:c7"
+
+    // Elegir sonido del chat: guarda, quita y archivo.
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ChooseChatSound { chat_id: "c7", value: Option<str>.Some("builtin:ding") }, cat.clone())) == "SaveChatSound:c7:builtin:ding"
+    assert state.chat_sounds.lookup_str("c7") == Option<str>.Some("builtin:ding")
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ChooseChatSound { chat_id: "c7", value: Option<str>.None }, cat.clone())) == "SaveChatSound:c7:-"
+    assert state.chat_sounds.lookup_str("c7").is_none()
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.OpenSoundMenu { chat_id: "c7", x: 3.0, y: 4.0 }, cat.clone())
+    assert state.sound_menu.is_some()
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ChooseChatSoundFile { chat_id: "c7" }, cat.clone())) == "PickChatSoundFile:c7"
+    assert state.sound_menu.is_none()
+
+    // Cambiador de chats.
+    let sw_ids: Vec<str> = ["c4", "c2", "c1"]
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.SetSwitcher { chat_ids: sw_ids.clone(), highlighted: 9u64 }, cat.clone())
+    match state.switcher.clone() {
+        .Some(sw) => {
+            assert sw.chat_ids.len() == 3u64
+            assert sw.highlighted == 2u64
+        },
+        .None => assert false
+    }
+    assert action_tag(wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.ChooseSwitcher { chat_id: "c2" }, cat.clone())) == "OpenChat:c2"
+    assert state.switcher.is_none()
+    assert store.selected_chat_id == Option<str>.Some("c2")
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.SetSwitcher { chat_ids: sw_ids.clone(), highlighted: 0u64 }, cat.clone())
+    let _ = wf.app.sidebar.update(mut state, mut store, wf.app.sidebar.SidebarMsg.CloseSwitcher, cat.clone())
+    assert state.switcher.is_none()
+
+    // Vistas, ancho, visibilidad, paginacion, sync y foco.
+    let s_misc = seed_state()
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.ToggleSettingsView, cat.clone())
+    assert s_misc.view == wf.app.navrail.SidebarView.Settings
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.ToggleSettingsView, cat.clone())
+    assert s_misc.view == wf.app.navrail.SidebarView.Chats
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SetWidth { width: 100.0 }, cat.clone())
+    assert near(s_misc.sidebar_width, 260.0)
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SetWidth { width: 900.0 }, cat.clone())
+    assert near(s_misc.sidebar_width, 560.0)
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SetWidth { width: 400.0 }, cat.clone())
+    assert near(wf.app.sidebar.sidebar_width_for(s_misc.clone(), 900.0), 379.8)
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SetHidden { hidden: true }, cat.clone())
+    assert s_misc.sidebar_hidden
+    assert !wf.app.sidebar.sidebar_visible(s_misc.clone(), false, true)
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SetScale { scale: 1.25 }, cat.clone())
+    assert near(s_misc.scale, 1.3)
+    assert near(wf.app.sidebar.column_width(s_misc.clone()), 400.0 * 1.3)
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SetDensity { density: wf.model.Density.Compact }, cat.clone())
+    assert s_misc.density == wf.model.Density.Compact
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SetTotalChats { total: 5u64 }, cat.clone())
+    assert s_misc.total_chats == 5u64
+    assert wf.app.sidebar.local_status(s_misc.clone()) == "5 chats"
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SyncProgress { chats: 2u64, messages: 10u64, complete: false }, cat.clone())
+    assert s_misc.sync_active
+    assert wf.app.sidebar.local_status(s_misc.clone()) == "5 chats · scanned 2 chats · 10 messages"
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SyncProgress { chats: 1u64, messages: 5u64, complete: true }, cat.clone())
+    assert !s_misc.sync_active
+    assert s_misc.sync_complete
+    assert s_misc.sync_chats == 3u64
+    assert s_misc.sync_messages == 15u64
+    assert wf.app.sidebar.local_status(s_misc.clone()) == "5 chats"
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.MarkSyncReady, cat.clone())
+    assert s_misc.sync_complete
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SetFocused { focused: true }, cat.clone())
+    assert s_misc.chat_list_focused
+    assert action_tag(wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.LoadMore, cat.clone())) == "None"
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SetNextCursor { cursor: "cur1".clone() }, cat.clone())
+    assert wf.app.sidebar.has_more(s_misc.clone())
+    assert action_tag(wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.LoadMore, cat.clone())) == "LoadChats:cur1"
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SetProfileBadge { badge: Option<str>.Some("Beta".clone()) }, cat.clone())
+    assert s_misc.profile_badge == Option<str>.Some("Beta")
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SetView { view: wf.app.navrail.SidebarView.Channels }, cat.clone())
+    assert s_misc.view == wf.app.navrail.SidebarView.Channels
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SetNow { now_ms: 123i64 }, cat.clone())
+    assert s_misc.now_ms == 123i64
+    let _ = wf.app.sidebar.update(mut s_misc, mut store, wf.app.sidebar.SidebarMsg.SetTz { tz_offset_min: -180i32 }, cat.clone())
+    assert s_misc.tz_offset_min == -180i32
+}
+
+test "sidebar: menus entries, danger flags and sound choices match the oracle" {
+    let cat = wf.i18n.Catalog.fallback()
+    let store = seed_store()
+    let c1 = match store.chat_by_id("c1") { .Some(value) => value, .None => wf.protocol.Chat {} }
+    let c2 = match store.chat_by_id("c2") { .Some(value) => value, .None => wf.protocol.Chat {} }
+
+    // Contexto de un contacto con no leidos: incluye Block y dos separadores.
+    let direct = wf.app.sidebar.context_entries(c1.clone(), false, cat.clone())
+    assert direct.len() == 10u64
+    assert direct[0].action == wf.app.sidebar.ChatContextAction.Pin
+    assert direct[0].icon == wf.app.icons.Icon.Pin
+    assert direct[0].label == "Pin chat"
+    assert direct[1].action == wf.app.sidebar.ChatContextAction.Mute
+    assert direct[1].label == "Mute notifications"
+    assert direct[2].action == wf.app.sidebar.ChatContextAction.Archive
+    assert direct[2].label == "Archive chat"
+    assert direct[3].action == wf.app.sidebar.ChatContextAction.Favorite
+    assert direct[3].label == "Add to favorites"
+    assert direct[4].action == wf.app.sidebar.ChatContextAction.MarkRead
+    assert direct[4].label == "Mark as read"
+    assert direct[5].separator
+    assert direct[6].action == wf.app.sidebar.ChatContextAction.Block
+    assert direct[6].label == "Block contact"
+    assert direct[7].separator
+    assert direct[8].action == wf.app.sidebar.ChatContextAction.Clear
+    assert direct[9].action == wf.app.sidebar.ChatContextAction.Delete
+    assert direct[9].label == "Delete chat"
+    assert direct[9].icon == wf.app.icons.Icon.Trash
+    assert wf.app.sidebar.context_is_danger(wf.app.sidebar.ChatContextAction.Block)
+    assert wf.app.sidebar.context_is_danger(wf.app.sidebar.ChatContextAction.Delete)
+    assert !wf.app.sidebar.context_is_danger(wf.app.sidebar.ChatContextAction.Clear)
+    assert !wf.app.sidebar.context_is_danger(wf.app.sidebar.ChatContextAction.Pin)
+
+    // Grupo: sin Block, un separador, MarkUnread si no hay no leidos.
+    let group = wf.app.sidebar.context_entries(c2.clone(), false, cat.clone())
+    assert group.len() == 8u64
+    assert group[4].action == wf.app.sidebar.ChatContextAction.MarkUnread
+    assert group[4].label == "Mark as unread"
+    assert group[5].separator
+    assert group[6].action == wf.app.sidebar.ChatContextAction.Clear
+    assert group[7].action == wf.app.sidebar.ChatContextAction.Delete
+    // Etiquetas alternas segun el estado y favoritos.
+    let alt = wf.protocol.Chat {
+        id: "alt"
+        title: "Alt"
+        pinned: true
+        muted: true
+        archived: true
+        blocked: true
+    }
+    let alt_entries = wf.app.sidebar.context_entries(alt, true, cat.clone())
+    assert alt_entries[0].label == "Unpin chat"
+    assert alt_entries[1].label == "Unmute notifications"
+    assert alt_entries[2].label == "Unarchive chat"
+    assert alt_entries[3].label == "Remove from favorites"
+    assert alt_entries[6].label == "Unblock contact"
+
+    // Menu de opciones: contacto (8) vs grupo (7).
+    let menu_direct = wf.app.sidebar.chat_menu_entries(c1.clone(), false, cat.clone())
+    assert menu_direct.len() == 8u64
+    assert menu_direct[0].action == wf.app.sidebar.ChatMenuAction.Info
+    assert menu_direct[0].label == "Contact info"
+    assert menu_direct[0].icon == wf.app.icons.Icon.Info
+    assert menu_direct[1].action == wf.app.sidebar.ChatMenuAction.Search
+    assert menu_direct[2].action == wf.app.sidebar.ChatMenuAction.Mute
+    assert menu_direct[3].action == wf.app.sidebar.ChatMenuAction.Sound
+    assert menu_direct[3].label == "Sound of this chat"
+    assert menu_direct[4].action == wf.app.sidebar.ChatMenuAction.Favorite
+    assert menu_direct[5].action == wf.app.sidebar.ChatMenuAction.Block
+    assert menu_direct[6].action == wf.app.sidebar.ChatMenuAction.Clear
+    assert menu_direct[7].action == wf.app.sidebar.ChatMenuAction.Delete
+    let menu_group = wf.app.sidebar.chat_menu_entries(c2.clone(), false, cat.clone())
+    assert menu_group.len() == 7u64
+    assert menu_group[0].label == "Group info"
+    assert menu_group[5].action == wf.app.sidebar.ChatMenuAction.Clear
+    assert menu_group[6].action == wf.app.sidebar.ChatMenuAction.Delete
+    assert wf.app.sidebar.chat_menu_is_danger(wf.app.sidebar.ChatMenuAction.Block)
+    assert wf.app.sidebar.chat_menu_is_danger(wf.app.sidebar.ChatMenuAction.Delete)
+    assert !wf.app.sidebar.chat_menu_is_danger(wf.app.sidebar.ChatMenuAction.Sound)
+
+    // Sonidos: 12 filas (perfil + 10 integrados + silencio) y luego archivo.
+    let rows = wf.app.sidebar.sound_choices(Option<str>.None, cat.clone())
+    assert rows.len() == 12u64
+    assert rows[0].active
+    assert rows[0].key == "default"
+    assert rows[0].value.is_none()
+    assert rows[1].key == "builtin-pop"
+    assert rows[1].value == Option<str>.Some("builtin:pop")
+    assert rows[1].label == "Pop"
+    assert !rows[1].active
+    assert rows[10].key == "builtin-sparkle"
+    assert rows[11].key == "none"
+    assert rows[11].value == Option<str>.Some("none")
+    assert !rows[11].active
+
+    let none_rows = wf.app.sidebar.sound_choices(Option<str>.Some("none"), cat.clone())
+    assert !none_rows[0].active
+    assert none_rows[11].active
+    let ping_rows = wf.app.sidebar.sound_choices(Option<str>.Some("builtin:ping"), cat.clone())
+    assert ping_rows[3].active
+    assert ping_rows[3].label == "Ping"
+    assert !ping_rows[0].active
+    let file_rows = wf.app.sidebar.sound_choices(Option<str>.Some("file:/tmp/ding.ogg"), cat.clone())
+    assert !file_rows[0].active
+    let mut_active = false
+    for i in 0..file_rows.len() {
+        if file_rows[i].active {
+            mut_active = true
+        }
+    }
+    assert !mut_active
+    assert wf.app.sidebar.sound_file_label(wf.app.sidebar.parse_sound_choice(Option<str>.Some("file:/tmp/ding.ogg")), cat.clone()) == "ding.ogg"
+    assert wf.app.sidebar.sound_file_label(Option<wf.app.sounds.Choice>.None, cat.clone()) == "Choose a file…"
+    assert wf.app.sidebar.builtin_label(wf.app.sounds.Builtin.Marimba) == "Marimba"
+    assert wf.app.sidebar.choice_is_builtin(Option<wf.app.sounds.Choice>.Some(wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Bell)), wf.app.sounds.Builtin.Bell)
+    assert !wf.app.sidebar.choice_is_builtin(Option<wf.app.sounds.Choice>.Some(wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Bell)), wf.app.sounds.Builtin.Wood)
+    assert wf.app.sidebar.choice_is_none(Option<wf.app.sounds.Choice>.Some(wf.app.sounds.Choice.None))
+}
+
+test "sidebar: color and scale helpers" {
+    let c = wf.app.sidebar.color_hex(0x25d366, 1.0)
+    let half = wf.app.sidebar.color_hex(0x000000, 0.5)
+    let _ = c
+    let _ = half
+    assert wf.app.sidebar.normalized_scale(1.0) == 1.0
+    assert near(wf.app.sidebar.normalized_scale(1.25), 1.3)
+    assert near(wf.app.sidebar.normalized_scale(0.2), 1.0)
+}
+
+test "sidebar: draw smoke in ui.View dark and light, with and without chats" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+    assert dark.is_dark
+    assert !light.is_dark
+    let state = seed_state()
+    let store = seed_store()
+    let avatars: Map<str, ui.ImageId> = Map.new()
+
+    // Con chats, tema oscuro y claro; con foco, badge y densidad compacta.
+    let v_dark = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw(mut v_dark, state.clone(), store.clone(), avatars.clone(), dark.clone(), cat.clone())
+    assert v_dark.node_count() > 60u64
+
+    let v_light = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw(mut v_light, state.clone(), store.clone(), avatars.clone(), light.clone(), cat.clone())
+    assert v_light.node_count() > 60u64
+
+    let s_focus = seed_state()
+    let _ = wf.app.sidebar.update(mut s_focus, mut store, wf.app.sidebar.SidebarMsg.SetFocused { focused: true }, cat.clone())
+    let _ = wf.app.sidebar.update(mut s_focus, mut store, wf.app.sidebar.SidebarMsg.SetProfileBadge { badge: Option<str>.Some("Beta".clone()) }, cat.clone())
+    let _ = wf.app.sidebar.update(mut s_focus, mut store, wf.app.sidebar.SidebarMsg.SetDensity { density: wf.model.Density.Compact }, cat.clone())
+    let _ = wf.app.sidebar.update(mut s_focus, mut store, wf.app.sidebar.SidebarMsg.SetScale { scale: 1.25 }, cat.clone())
+    let _ = wf.app.sidebar.update(mut s_focus, mut store, wf.app.sidebar.SidebarMsg.SetTotalChats { total: 5u64 }, cat.clone())
+    let _ = wf.app.sidebar.update(mut s_focus, mut store, wf.app.sidebar.SidebarMsg.SyncProgress { chats: 2u64, messages: 10u64, complete: false }, cat.clone())
+    let v_focus = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 1100.0, 800.0)
+    wf.app.sidebar.draw(mut v_focus, s_focus.clone(), store.clone(), avatars.clone(), light.clone(), cat.clone())
+    assert v_focus.node_count() > 60u64
+
+    // Sin chats: estado vacio y sin error.
+    let empty_store = wf.model.Store.new()
+    let v_empty = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 700.0, 600.0)
+    wf.app.sidebar.draw(mut v_empty, seed_state(), empty_store, avatars.clone(), dark.clone(), cat.clone())
+    assert v_empty.node_count() > 15u64
+
+    // Busqueda activa (con y sin resultados) y aviso de 3 caracteres.
+    let s_search = seed_state()
+    let _ = wf.app.sidebar.update(mut s_search, mut store, wf.app.sidebar.SidebarMsg.SearchChanged { text: "an" }, cat.clone())
+    let v_search = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw(mut v_search, s_search.clone(), store.clone(), avatars.clone(), dark.clone(), cat.clone())
+    assert v_search.node_count() > 30u64
+
+    let _ = wf.app.sidebar.update(mut s_search, mut store, wf.app.sidebar.SidebarMsg.SearchChanged { text: "zzz" }, cat.clone())
+    let v_no_search = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw(mut v_no_search, s_search.clone(), store.clone(), avatars.clone(), light.clone(), cat.clone())
+    assert v_no_search.node_count() > 20u64
+
+    // Menus superpuestos: filtros, tres puntos, contexto, chat y sonido.
+    let s_menu = seed_state()
+    let _ = wf.app.sidebar.update(mut s_menu, mut store, wf.app.sidebar.SidebarMsg.ToggleFilterMenu { x: 0.0, y: 0.0 }, cat.clone())
+    let v_fmenu = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw(mut v_fmenu, s_menu.clone(), store.clone(), avatars.clone(), dark.clone(), cat.clone())
+    assert v_fmenu.node_count() > 80u64
+
+    let s_list = seed_state()
+    let _ = wf.app.sidebar.update(mut s_list, mut store, wf.app.sidebar.SidebarMsg.ToggleListMenu, cat.clone())
+    let v_lmenu = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw(mut v_lmenu, s_list.clone(), store.clone(), avatars.clone(), light.clone(), cat.clone())
+    assert v_lmenu.node_count() > 80u64
+
+    let s_ctx = seed_state()
+    let _ = wf.app.sidebar.update(mut s_ctx, mut store, wf.app.sidebar.SidebarMsg.OpenContextMenu { chat_id: "c1", x: 20.0, y: 30.0 }, cat.clone())
+    let v_ctx = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw(mut v_ctx, s_ctx.clone(), store.clone(), avatars.clone(), dark.clone(), cat.clone())
+    assert v_ctx.node_count() > 80u64
+    // Un grupo no dibuja Block (menu mas corto) y no falla.
+    let _ = wf.app.sidebar.update(mut s_ctx, mut store, wf.app.sidebar.SidebarMsg.OpenContextMenu { chat_id: "c2", x: 850.0, y: 650.0 }, cat.clone())
+    let v_ctx_group = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw(mut v_ctx_group, s_ctx.clone(), store.clone(), avatars.clone(), light.clone(), cat.clone())
+    assert v_ctx_group.node_count() > 80u64
+
+    let s_chat = seed_state()
+    let _ = wf.app.sidebar.update(mut s_chat, mut store, wf.app.sidebar.SidebarMsg.OpenChatMenu { chat_id: "c1", x: 40.0, y: 60.0 }, cat.clone())
+    let v_chat = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw(mut v_chat, s_chat.clone(), store.clone(), avatars.clone(), dark.clone(), cat.clone())
+    assert v_chat.node_count() > 80u64
+
+    let s_sound = seed_state()
+    let _ = wf.app.sidebar.update(mut s_sound, mut store, wf.app.sidebar.SidebarMsg.OpenSoundMenu { chat_id: "c1", x: 40.0, y: 60.0 }, cat.clone())
+    let v_sound = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw(mut v_sound, s_sound.clone(), store.clone(), avatars.clone(), dark.clone(), cat.clone())
+    assert v_sound.node_count() > 80u64
+    let _ = wf.app.sidebar.update(mut s_sound, mut store, wf.app.sidebar.SidebarMsg.ChooseChatSound { chat_id: "c1", value: Option<str>.Some("file:/tmp/ding.ogg") }, cat.clone())
+    let v_sound_file = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw(mut v_sound_file, s_sound.clone(), store.clone(), avatars.clone(), light.clone(), cat.clone())
+    assert v_sound_file.node_count() > 80u64
+
+    // Seleccion multiple activa: dibuja los circulos de check.
+    let s_sel = seed_state()
+    let _ = wf.app.sidebar.update(mut s_sel, mut store, wf.app.sidebar.SidebarMsg.StartSelection, cat.clone())
+    let _ = wf.app.sidebar.update(mut s_sel, mut store, wf.app.sidebar.SidebarMsg.ToggleSelection { chat_id: "c1" }, cat.clone())
+    let v_sel = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw(mut v_sel, s_sel.clone(), store.clone(), avatars.clone(), dark.clone(), cat.clone())
+    assert v_sel.node_count() > 70u64
+    // El pie de carga con cursor pendiente.
+    let _ = wf.app.sidebar.update(mut s_sel, mut store, wf.app.sidebar.SidebarMsg.SetNextCursor { cursor: "next".clone() }, cat.clone())
+    let v_more = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw(mut v_more, s_sel.clone(), store.clone(), avatars.clone(), dark.clone(), cat.clone())
+    assert v_more.node_count() > 70u64
+
+    // Cambiador de chats.
+    let s_sw = seed_state()
+    let sw_ids: Vec<str> = ["c4", "c2", "c1"]
+    let _ = wf.app.sidebar.update(mut s_sw, mut store, wf.app.sidebar.SidebarMsg.SetSwitcher { chat_ids: sw_ids.clone(), highlighted: 1u64 }, cat.clone())
+    let v_sw = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 1000.0, 700.0)
+    wf.app.sidebar.draw(mut v_sw, s_sw.clone(), store.clone(), avatars.clone(), dark.clone(), cat.clone())
+    assert v_sw.node_count() > 60u64
+    let v_sw_light = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 1000.0, 700.0)
+    wf.app.sidebar.draw(mut v_sw_light, s_sw.clone(), store.clone(), avatars.clone(), light.clone(), cat.clone())
+    assert v_sw_light.node_count() > 60u64
+
+    // Vista de archivados (con archivados y vacia).
+    let v_arch = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 600.0, 700.0)
+    wf.app.sidebar.draw_archived(mut v_arch, seed_state(), store.clone(), avatars.clone(), dark.clone(), cat.clone())
+    assert v_arch.node_count() > 15u64
+    let v_arch_empty = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 600.0, 700.0)
+    wf.app.sidebar.draw_archived(mut v_arch_empty, seed_state(), wf.model.Store.new(), avatars.clone(), light.clone(), cat.clone())
+    assert v_arch_empty.node_count() > 5u64
+
+    // Panel de canales.
+    let v_chan = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw_channels_panel(mut v_chan, dark.clone(), 1.0, cat.clone())
+    assert v_chan.node_count() > 5u64
+    let v_chan_light = ui.View.new<wf.app.sidebar.SidebarMsg>(2048u64, 900.0, 700.0)
+    wf.app.sidebar.draw_channels_panel(mut v_chan_light, light.clone(), 1.25, cat.clone())
+    assert v_chan_light.node_count() > 5u64
+}

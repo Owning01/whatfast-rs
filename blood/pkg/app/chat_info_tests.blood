@@ -1,0 +1,1194 @@
+﻿namespace wf.app.chat_info_tests
+
+// Tests de wf.app.chat_info: constantes, helpers puros (titulo, subtitulo,
+// participantes, creador, media), update (abrir/cerrar/cargar/error/acciones),
+// menu de participante, detalle de reacciones y smoke render en ui.View.
+
+priv fn approx(a: f32, b: f32) -> bool {
+    let diff = a - b
+    if diff < 0.0 {
+        diff = -diff
+    }
+    diff < 0.0001
+}
+
+priv fn person(
+    id: str,
+    name: str,
+    phone: str,
+    admin: bool,
+    super_admin: bool,
+    me: bool,
+) -> wf.protocol.ChatParticipant {
+    wf.protocol.ChatParticipant {
+        participant_id: id.clone()
+        display_name: name.clone()
+        phone_number: phone.clone()
+        is_admin: admin
+        is_super_admin: super_admin
+        is_me: me
+    }
+}
+
+priv fn group_chat(id: str, title: str) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone()
+        kind: .Group
+        title: title.clone()
+        transport_jid: id.clone()
+    }
+}
+
+priv fn direct_chat(id: str, title: str, phone: str) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone()
+        kind: .Direct
+        title: title.clone()
+        phone_number: phone.clone()
+        transport_jid: id.clone()
+    }
+}
+
+priv fn base_info(participants: Vec<wf.protocol.ChatParticipant>) -> wf.protocol.GetChatInfoResponse {
+    wf.protocol.GetChatInfoResponse {
+        participants: participants.clone()
+        participant_count: participants.len().to_u32()
+    }
+}
+
+priv fn text_message(id: str, text: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "chat-1".clone()
+        content: Option.Some(wf.protocol.Message_Content.Text(wf.protocol.TextContent {
+            text: text.clone()
+        }))
+    }
+}
+
+priv fn image_message_full(
+    id: str,
+    local_path: str,
+    thumbnail_path: str,
+    caption: str,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "chat-1".clone()
+        content: Option.Some(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {
+            local_path: local_path.clone()
+            thumbnail_path: thumbnail_path.clone()
+            caption: caption.clone()
+        }))
+    }
+}
+
+priv fn image_message(id: str, local_path: str, thumbnail_path: str) -> wf.protocol.Message {
+    image_message_full(id, local_path, thumbnail_path, "")
+}
+
+priv fn attachment_message(
+    id: str,
+    kind: str,
+    file_name: str,
+    local_path: str,
+    caption: str,
+    voice_note: bool,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "chat-1".clone()
+        content: Option.Some(wf.protocol.Message_Content.Attachment(wf.protocol.AttachmentContent {
+            kind: kind.clone()
+            file_name: file_name.clone()
+            local_path: local_path.clone()
+            caption: caption.clone()
+            voice_note: voice_note
+        }))
+    }
+}
+
+priv fn long_run(count: u64, ch: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < count {
+        out.push(ch.clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn many_people(count: u64) -> Vec<wf.protocol.ChatParticipant> {
+    let people: Vec<wf.protocol.ChatParticipant> = []
+    for i in 0..count {
+        people.push(person("u${i}", "", "1${i}", false, false, false))
+    }
+    people
+}
+
+priv fn reaction_with(
+    sender_id: str,
+    name: str,
+    phone: str,
+    from_me: bool,
+    avatar: str,
+) -> wf.protocol.Reaction {
+    wf.protocol.Reaction {
+        chat_id: "chat-1".clone()
+        message_id: "m1".clone()
+        sender_id: sender_id.clone()
+        sender_name: name.clone()
+        sender_phone_number: phone.clone()
+        from_me: from_me
+        sender_avatar_path: avatar.clone()
+        emoji: "like".clone()
+    }
+}
+
+priv fn loaded_panel(
+    chat_id: str,
+    info: wf.protocol.GetChatInfoResponse,
+) -> wf.app.chat_info.ChatInfoPanel {
+    let panel = wf.app.chat_info.ChatInfoPanel.new()
+    let open_action = wf.app.chat_info.update(
+        mut panel,
+        wf.app.chat_info.ChatInfoMsg.Open { chat_id: chat_id.clone() },
+    )
+    match open_action {
+        .OpenRequests { .. } => (),
+        _ => assert false,
+    }
+    let loaded = wf.app.chat_info.update(
+        mut panel,
+        wf.app.chat_info.ChatInfoMsg.InfoLoaded {
+            chat_id: chat_id.clone()
+            info: info.clone()
+        },
+    )
+    match loaded {
+        .None => (),
+        _ => assert false,
+    }
+    panel
+}
+
+test "chat_info: constants, colors and load error key match the oracle" {
+    assert wf.app.chat_info.PANEL_WIDTH == 400.0
+    assert wf.app.chat_info.HEADER_HEIGHT == 48.0
+    assert wf.app.chat_info.IDENTITY_AVATAR_SIZE == 140.0
+    assert wf.app.chat_info.MEMBER_AVATAR_SIZE == 32.0
+    assert wf.app.chat_info.MAX_MEMBER_ROWS == 200u64
+    assert wf.app.chat_info.AVATAR_WARMUP == 24u64
+    assert wf.app.chat_info.MEDIA_MAX_HEIGHT == 210.0
+    assert wf.app.chat_info.MEDIA_THUMB_SIZE == 64.0
+    assert wf.app.chat_info.MEDIA_TAKE == 24u64
+    assert wf.app.chat_info.MEDIA_LIST_TAKE == 25u64
+    assert wf.app.chat_info.MEDIA_LABEL_CHARS == 72u64
+    assert wf.app.chat_info.MEDIA_LIMIT == 60u32
+    assert wf.app.chat_info.DEFAULT_MEDIA_TAB == "media"
+    assert wf.app.chat_info.TEXT_LOAD_ERROR == "The chat information could not be loaded. Try again."
+    assert wf.app.chat_info.error_color() == ui.Color.srgb(0xefu8, 0x44u8, 0x44u8, 1.0)
+    assert wf.app.chat_info.backdrop_color() == ui.Color.srgb(0x00u8, 0x00u8, 0x00u8, 0.4)
+}
+
+test "chat_info: titles, subtitles, tabs and flags" {
+    let cat = wf.i18n.Catalog.fallback()
+    let group = group_chat("g1@g.us", "Equipo")
+    let direct = direct_chat("d1@s.whatsapp.net", "Juan", "5493816041868")
+    let direct_avatar = direct.clone()
+    direct_avatar.avatar_path = "avatares/juan.jpg".clone()
+
+    assert wf.app.chat_info.is_group_chat(Option.Some(group.clone()))
+    assert !wf.app.chat_info.is_group_chat(Option.Some(direct.clone()))
+    assert !wf.app.chat_info.is_group_chat(Option.None)
+
+    assert wf.app.chat_info.panel_title(true, cat.clone()) == "Group info"
+    assert wf.app.chat_info.panel_title(false, cat.clone()) == "Contact info"
+    provide { std.sys.Host } {
+        let es = wf.i18n.load_default("pkg/i18n")
+        wf.i18n.set_locale(mut es, wf.i18n.Locale.Es)
+        assert wf.app.chat_info.panel_title(true, es.clone()) == es.t("Group info")
+        assert es.t("Group info") != "Group info"
+    }
+
+    assert wf.app.chat_info.chat_title(Option.Some(group.clone()), cat.clone()) == "Equipo"
+    assert wf.app.chat_info.chat_title(Option.Some(direct.clone()), cat.clone()) == "Juan"
+    assert wf.app.chat_info.chat_title(Option.None, cat.clone()) == cat.t("Conversation")
+    assert wf.app.chat_info.chat_avatar_path(Option.Some(direct_avatar.clone())) == "avatares/juan.jpg"
+    assert wf.app.chat_info.chat_avatar_path(Option.Some(group.clone())) == ""
+    assert wf.app.chat_info.chat_avatar_path(Option.None) == ""
+
+    let members = many_people(5u64)
+    let info = base_info(members.clone())
+    let group_sub = wf.app.chat_info.subtitle(true, Option.Some(info.clone()), Option.Some(group.clone()), cat.clone())
+    assert group_sub.starts_with(cat.t("Group"))
+    assert group_sub.ends_with(cat.t("members"))
+    assert std.text.contains(group_sub, " 5 ")
+    assert wf.app.chat_info.subtitle(true, Option.None, Option.Some(group.clone()), cat.clone()) == cat.t("Group")
+    assert wf.app.chat_info.subtitle(false, Option.Some(info.clone()), Option.Some(direct.clone()), cat.clone()) == "+54 9 381 604-1868"
+    assert wf.app.chat_info.subtitle(false, Option.None, Option.None, cat.clone()) == ""
+}
+
+test "chat_info: participant names, roles, clickable rows and avatar warmup" {
+    let cat = wf.i18n.Catalog.fallback()
+    let me = person("me@s.whatsapp.net", "Yo", "5493816041868", false, false, true)
+    let named = person("ana@s.whatsapp.net", "Ana", "5493816041868", true, false, false)
+    let owner = person("o@s.whatsapp.net", "", "5493816041868", true, true, false)
+    let blank = person("", "", "", false, false, false)
+
+    assert wf.app.chat_info.participant_display_name(me.clone(), cat.clone()) == cat.t("You")
+    assert wf.app.chat_info.participant_display_name(named.clone(), cat.clone()) == "Ana"
+    assert wf.app.chat_info.participant_display_name(owner.clone(), cat.clone()) == "+54 9 381 604-1868"
+    assert wf.app.chat_info.participant_phone_detail(me.clone()) == ""
+    assert wf.app.chat_info.participant_phone_detail(owner.clone()) == "+54 9 381 604-1868"
+    assert wf.app.chat_info.participant_phone_detail(named.clone()) == "+54 9 381 604-1868"
+    assert wf.app.chat_info.participant_phone_detail(blank.clone()) == ""
+
+    assert wf.app.chat_info.participant_badge(owner.clone(), cat.clone()) == Option.Some(cat.t("Owner"))
+    assert wf.app.chat_info.participant_badge(named.clone(), cat.clone()) == Option.Some(cat.t("Admin"))
+    let regular = person("r@s.whatsapp.net", "R", "1", false, false, false)
+    assert wf.app.chat_info.participant_badge(regular.clone(), cat.clone()) == Option.None
+
+    assert !wf.app.chat_info.participant_clickable(me.clone())
+    assert !wf.app.chat_info.participant_clickable(blank.clone())
+    assert wf.app.chat_info.participant_clickable(named.clone())
+
+    let crowd = many_people(30u64)
+    let crowd_info = base_info(crowd.clone())
+    let empty_avatars: Map<str, ui.ImageId> = Map.new()
+    let pending = wf.app.chat_info.pending_avatar_ids(Option.Some(crowd_info.clone()), empty_avatars.clone())
+    assert pending.len() == 24u64
+    assert pending[0u64] == "u0"
+    assert pending[23u64] == "u23"
+    let cached: Map<str, ui.ImageId> = Map.new()
+    match ui.ExternalSlot.new(1u32) {
+        Option.Some(slot) => cached.insert("u0".clone(), ui.ImageId.external(slot)),
+        Option.None => (),
+    }
+    let pending_cached = wf.app.chat_info.pending_avatar_ids(Option.Some(crowd_info), cached)
+    assert pending_cached.len() == 23u64
+    assert pending_cached[0u64] == "u1"
+    assert wf.app.chat_info.pending_avatar_ids(Option.None, empty_avatars).is_empty()
+
+    assert wf.app.chat_info.more_members_label(0u64).is_none()
+    assert wf.app.chat_info.more_members_label(200u64).is_none()
+    let prefix = wf.app.chat_info.MORE_MEMBERS_PREFIX
+    match wf.app.chat_info.more_members_label(201u64) {
+        Option.Some(label) => assert label == "${prefix}and 1 more",
+        Option.None => assert false,
+    }
+    match wf.app.chat_info.more_members_label(250u64) {
+        Option.Some(label) => assert label == "${prefix}and 50 more",
+        Option.None => assert false,
+    }
+}
+
+test "chat_info: timer, group notes and chat flag pills" {
+    let cat = wf.i18n.Catalog.fallback()
+    assert wf.app.chat_info.timer_card_label(86_400u32, cat.clone()) == cat.t("24 hours")
+    assert wf.app.chat_info.timer_card_label(604_800u32, cat.clone()) == cat.t("7 days")
+    assert wf.app.chat_info.timer_card_label(7_776_000u32, cat.clone()) == cat.t("90 days")
+    assert wf.app.chat_info.timer_card_label(0u32, cat.clone()) == cat.t("Off")
+    assert wf.app.chat_info.timer_card_label(60u32, cat.clone()) == cat.t("Off")
+    assert wf.app.chat_info.timer_row_label(86_400u32, cat.clone())
+        == "${cat.t("Timer")}: ${cat.t("24 hours")}"
+
+    let info = base_info([])
+    info.is_community = true
+    info.announce_only = true
+    info.locked = true
+    info.join_approval_required = true
+    let notes = wf.app.chat_info.group_notes(info.clone(), cat.clone())
+    assert notes.len() == 4u64
+    assert notes[0u64] == cat.t("Community group")
+    assert notes[1u64] == cat.t("Only admins can send messages")
+    assert notes[2u64] == cat.t("Only admins can edit group info")
+    assert notes[3u64] == cat.t("Admins approve new members")
+    let quiet = base_info([])
+    quiet.announce_only = true
+    let one_note = wf.app.chat_info.group_notes(quiet, cat.clone())
+    assert one_note.len() == 1u64
+    assert one_note[0u64] == cat.t("Only admins can send messages")
+    assert wf.app.chat_info.group_notes(base_info([]), cat.clone()).is_empty()
+
+    let chat = group_chat("g1@g.us", "G")
+    assert wf.app.chat_info.chat_flags(Option.Some(chat.clone())).is_empty()
+    chat.pinned = true
+    chat.muted = true
+    chat.archived = true
+    let flags = wf.app.chat_info.chat_flags(Option.Some(chat))
+    assert flags.len() == 3u64
+    assert flags[0u64] == "Pinned"
+    assert flags[1u64] == "Muted"
+    assert flags[2u64] == "Archived"
+    assert wf.app.chat_info.chat_flags(Option.None).is_empty()
+}
+
+test "chat_info: group creator resolution and created label" {
+    let cat = wf.i18n.Catalog.fallback()
+    let info = base_info([])
+    info.created_by = "ana@lid".clone()
+    info.participants.push(person("ana@lid", "Ana", "", false, false, false))
+    assert wf.app.chat_info.resolve_creator(info.clone(), []) == "Ana"
+
+    let by_phone = base_info([])
+    by_phone.created_by = "ana@lid".clone()
+    by_phone.participants.push(person("ana@s.whatsapp.net", "", "5493816041868", false, false, false))
+    assert wf.app.chat_info.resolve_creator(by_phone, []) == "+54 9 381 604-1868"
+
+    let by_chat = base_info([])
+    by_chat.created_by = "bob@lid".clone()
+    let bob_chat = direct_chat("bob@s.whatsapp.net", "Bob Chat", "1")
+    assert wf.app.chat_info.resolve_creator(by_chat.clone(), [bob_chat]) == "Bob Chat"
+
+    let unresolved = base_info([])
+    unresolved.created_by = "carl@lid".clone()
+    assert wf.app.chat_info.resolve_creator(unresolved, []) == "carl"
+
+    // El primer participante que coincide sin nombre no sigue buscando en los
+    // demas participantes: cae a los chats y al numero base.
+    let first_match = base_info([])
+    first_match.created_by = "ana@lid".clone()
+    first_match.participants.push(person("ana@lid", "", "", false, false, false))
+    first_match.participants.push(person("ana@other", "Second", "", false, false, false))
+    assert wf.app.chat_info.resolve_creator(first_match, []) == "ana"
+
+    let created = base_info([])
+    created.created_at_ms = 0i64
+    let none = wf.app.chat_info.created_label_at_offset(created.clone(), [], 0i32, cat.clone())
+    assert none.is_none()
+    created.created_at_ms = 1_768_478_400_000i64
+    let plain = wf.app.chat_info.created_label_at_offset(created.clone(), [], 0i32, cat.clone())
+    match plain {
+        Option.Some(label) => assert label == "${cat.t("Created")} 15 Jan 2026",
+        Option.None => assert false,
+    }
+    created.created_by = "ana@lid".clone()
+    created.participants.push(person("ana@lid", "Ana", "", false, false, false))
+    let with_creator = wf.app.chat_info.created_label_at_offset(created, [], 0i32, cat.clone())
+    match with_creator {
+        Option.Some(label) => assert label == "${cat.t("Created")} 15 Jan 2026 ${cat.t("by")} Ana",
+        Option.None => assert false,
+    }
+}
+
+test "chat_info: detail rows for direct chats and groups" {
+    let cat = wf.i18n.Catalog.fallback()
+    let chat = direct_chat("d1@s.whatsapp.net", "Juan", "5493816041868")
+    chat.business_name = "Empresa".clone()
+    chat.push_name = "Juancho".clone()
+    let info = base_info([])
+    info.about = "Hola".clone()
+    info.verified_name = "Juan S.A.".clone()
+    let rows = wf.app.chat_info.detail_rows(info.clone(), Option.Some(chat.clone()), false, cat.clone())
+    assert rows.len() == 5u64
+    assert rows[0u64].title == cat.t("About") && rows[0u64].value == "Hola"
+    assert rows[1u64].title == cat.t("Phone") && rows[1u64].value == "+54 9 381 604-1868"
+    assert rows[2u64].title == cat.t("Verified business") && rows[2u64].value == "Juan S.A."
+    assert rows[3u64].title == cat.t("Business name") && rows[3u64].value == "Empresa"
+    assert rows[4u64].title == cat.t("Profile name") && rows[4u64].value == "~Juancho"
+
+    // Los nombres iguales al titulo no se repiten.
+    let same = chat.clone()
+    same.business_name = same.title.clone()
+    same.push_name = same.title.clone()
+    let filtered = wf.app.chat_info.detail_rows(base_info([]), Option.Some(same), false, cat.clone())
+    assert filtered.len() == 1u64
+    assert filtered[0u64].title == cat.t("Phone")
+
+    let group_info = base_info([])
+    group_info.disappearing_timer_seconds = 86_400u32
+    let empty_group = wf.app.chat_info.detail_rows(group_info.clone(), Option.None, true, cat.clone())
+    assert empty_group.len() == 2u64
+    assert empty_group[0u64].title == cat.t("Description")
+    assert empty_group[0u64].value == cat.t("No description")
+    assert empty_group[1u64].title == cat.t("Disappearing messages")
+    assert empty_group[1u64].value == "24 hours"
+    group_info.description = "Equipo".clone()
+    group_info.disappearing_timer_seconds = 0u32
+    let described = wf.app.chat_info.detail_rows(group_info, Option.None, true, cat.clone())
+    assert described.len() == 1u64
+    assert described[0u64].value == "Equipo"
+}
+
+test "chat_info: media fallback counts, tab labels and item helpers" {
+    let cat = wf.i18n.Catalog.fallback()
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(image_message("m1", "", ""))
+    msgs.push(image_message_full("m2", "", "", "http://img"))
+    msgs.push(attachment_message("m3", "document", "a.pdf", "", "", false))
+    msgs.push(attachment_message("m4", "audio", "", "", "", false))
+    msgs.push(attachment_message("m5", "document", "", "", "", true))
+    msgs.push(text_message("m6", "mira https://x"))
+    msgs.push(attachment_message("m7", "file", "", "", "http://cap", false))
+    let fallback = wf.app.chat_info.media_counts_fallback(msgs.clone())
+    assert fallback == (2u32, 2u32, 3u32)
+    assert wf.app.chat_info.resolve_media_counts(Option.None, msgs).1 == 2u32
+    assert wf.app.chat_info.resolve_media_counts(Option.Some((9u32, 8u32, 7u32)), []) == (9u32, 8u32, 7u32)
+
+    let counts = (2u32, 2u32, 3u32)
+    assert wf.app.chat_info.media_tab_label("media", counts, cat.clone()) == "2 Photos"
+    assert wf.app.chat_info.media_tab_label("docs", counts, cat.clone()) == "2 documents"
+    assert wf.app.chat_info.media_tab_label("links", counts, cat.clone()) == "3 Links"
+    assert wf.app.chat_info.media_tab_label("docs", (0u32, 1u32, 0u32), cat.clone()) == "1 document"
+    assert wf.app.chat_info.media_tab_label("media", (0u32, 1u32, 0u32), cat.clone()) == "0 Photos"
+    assert wf.app.chat_info.media_tab_label("links", (0u32, 1u32, 0u32), cat.clone()) == "0 Links"
+
+    assert wf.app.chat_info.truncate_chars("abcdef", 3u64) == "abc"
+    assert wf.app.chat_info.truncate_chars("abcdef", 10u64) == "abcdef"
+    assert wf.app.chat_info.truncate_chars("abcdef", 0u64) == ""
+
+    let long = long_run(90u64, "a")
+    let label = wf.app.chat_info.media_item_label(text_message("t1", "${long}\nsegunda"))
+    assert std.text.char_count(label) == 72u64
+    assert label == long[0u64..72u64].clone()
+    assert wf.app.chat_info.media_item_label(attachment_message("t2", "document", "doc.pdf", "", "", false)) == "doc.pdf"
+    assert wf.app.chat_info.media_item_label(attachment_message("t3", "document", "", "", "", false)) == "document"
+
+    assert wf.app.chat_info.media_thumb_path(image_message("i1", "l.jpg", "t.jpg")) == Option.Some("l.jpg")
+    assert wf.app.chat_info.media_thumb_path(image_message("i2", "", "t.jpg")) == Option.Some("t.jpg")
+    assert wf.app.chat_info.media_thumb_path(image_message("i3", "", "")).is_none()
+    assert wf.app.chat_info.media_thumb_path(attachment_message("a1", "file", "f.pdf", "local/f.pdf", "", false)) == Option.Some("local/f.pdf")
+    assert wf.app.chat_info.media_thumb_path(attachment_message("a2", "file", "f.pdf", "", "", false)).is_none()
+    assert wf.app.chat_info.media_thumb_path(text_message("t4", "hola")).is_none()
+
+    assert wf.app.chat_info.effective_scale(0.0) == 1.0
+    assert wf.app.chat_info.effective_scale(-2.0) == 1.0
+    assert wf.app.chat_info.effective_scale(1.25) == 1.25
+}
+
+test "chat_info: update opens, loads, fails, retries, changes tab and emits actions" {
+    let cat = wf.i18n.Catalog.fallback()
+    let panel = wf.app.chat_info.ChatInfoPanel.new()
+    assert !wf.app.chat_info.ChatInfoPanel.is_open(panel.clone())
+    let untouched = panel.clone()
+    assert wf.app.chat_info.close_if_chat(mut untouched, "c1") == false
+
+    let action = wf.app.chat_info.update(
+        mut panel,
+        wf.app.chat_info.ChatInfoMsg.Open { chat_id: "c1".clone() },
+    )
+    match action {
+        .OpenRequests { chat_id, media_category, media_limit } => {
+            assert chat_id == "c1"
+            assert media_category == "media"
+            assert media_limit == 60u32
+        },
+        _ => assert false,
+    }
+    match panel.state.clone() {
+        Option.Some(state) => {
+            assert state.chat_id == "c1"
+            assert state.loading
+            assert state.error.is_none()
+            assert state.info.is_none()
+            assert state.media_tab == "media"
+            assert state.media_loading
+            assert state.media_items.is_empty()
+            assert state.media_counts.is_none()
+        },
+        Option.None => assert false,
+    }
+
+    let _ = wf.app.chat_info.update(
+        mut panel,
+        wf.app.chat_info.ChatInfoMsg.InfoFailed { chat_id: "other".clone() },
+    )
+    match panel.state.clone() {
+        Option.Some(state) => assert state.loading && state.error.is_none(),
+        Option.None => assert false,
+    }
+    let _ = wf.app.chat_info.update(
+        mut panel,
+        wf.app.chat_info.ChatInfoMsg.InfoFailed { chat_id: "c1".clone() },
+    )
+    match panel.state.clone() {
+        Option.Some(state) => {
+            assert !state.loading
+            assert state.error == Option.Some(wf.app.chat_info.TEXT_LOAD_ERROR)
+        },
+        Option.None => assert false,
+    }
+
+    let retry = wf.app.chat_info.update(mut panel, wf.app.chat_info.ChatInfoMsg.Retry)
+    match retry {
+        .OpenRequests { chat_id, .. } => assert chat_id == "c1",
+        _ => assert false,
+    }
+    match panel.state.clone() {
+        Option.Some(state) => assert state.loading && state.error.is_none() && state.info.is_none(),
+        Option.None => assert false,
+    }
+
+    let direct = direct_chat("c1", "Juan", "5493816041868")
+    let info = base_info([person("p1", "Ana", "", false, false, false)])
+    let _ = wf.app.chat_info.update(
+        mut panel,
+        wf.app.chat_info.ChatInfoMsg.InfoLoaded { chat_id: "other".clone(), info: info.clone() },
+    )
+    match panel.state.clone() {
+        Option.Some(state) => assert state.info.is_none() && state.loading,
+        Option.None => assert false,
+    }
+    let _ = wf.app.chat_info.update(
+        mut panel,
+        wf.app.chat_info.ChatInfoMsg.InfoLoaded { chat_id: "c1".clone(), info: info.clone() },
+    )
+    match panel.state.clone() {
+        Option.Some(state) => {
+            assert !state.loading
+            assert state.error.is_none()
+            assert state.info.is_some()
+        },
+        Option.None => assert false,
+    }
+    let wrong_chat = panel.clone()
+    assert !wf.app.chat_info.close_if_chat(mut wrong_chat, "other")
+    let right_chat = panel.clone()
+    assert wf.app.chat_info.close_if_chat(mut right_chat, "c1")
+    assert !wf.app.chat_info.ChatInfoPanel.is_open(right_chat)
+    assert wf.app.chat_info.ChatInfoPanel.is_open(panel.clone())
+
+    // Medios y pestanas.
+    let media_panel = loaded_panel("c2", info.clone())
+    let media_msgs: Vec<wf.protocol.Message> = []
+    media_msgs.push(image_message("m1", "", ""))
+    media_msgs.push(image_message("m2", "", ""))
+    let _ = wf.app.chat_info.update(
+        mut media_panel,
+        wf.app.chat_info.ChatInfoMsg.MediaLoaded {
+            chat_id: "c2".clone()
+            category: "docs".clone()
+            items: media_msgs.clone()
+            media_counts: (5u32, 4u32, 3u32)
+        },
+    )
+    match media_panel.state.clone() {
+        Option.Some(state) => {
+            assert state.media_counts == Option.Some((5u32, 4u32, 3u32))
+            assert state.media_tab == "media"
+            assert state.media_loading
+            assert state.media_items.is_empty()
+        },
+        Option.None => assert false,
+    }
+    let _ = wf.app.chat_info.update(
+        mut media_panel,
+        wf.app.chat_info.ChatInfoMsg.MediaLoaded {
+            chat_id: "c2".clone()
+            category: "media".clone()
+            items: media_msgs.clone()
+            media_counts: (2u32, 1u32, 0u32)
+        },
+    )
+    match media_panel.state.clone() {
+        Option.Some(state) => {
+            assert state.media_counts == Option.Some((2u32, 1u32, 0u32))
+            assert !state.media_loading
+            assert state.media_items.len() == 2u64
+        },
+        Option.None => assert false,
+    }
+
+    let tab_action = wf.app.chat_info.update(
+        mut media_panel,
+        wf.app.chat_info.ChatInfoMsg.SelectMediaTab { category: "docs".clone() },
+    )
+    match tab_action {
+        .MediaRequested { chat_id, category, limit } => {
+            assert chat_id == "c2"
+            assert category == "docs"
+            assert limit == 60u32
+        },
+        _ => assert false,
+    }
+    match media_panel.state.clone() {
+        Option.Some(state) => {
+            assert state.media_tab == "docs"
+            assert state.media_loading
+            assert state.media_items.is_empty()
+        },
+        Option.None => assert false,
+    }
+    let _ = wf.app.chat_info.update(
+        mut media_panel,
+        wf.app.chat_info.ChatInfoMsg.MediaFailed { chat_id: "c2".clone(), category: "docs".clone() },
+    )
+    match media_panel.state.clone() {
+        Option.Some(state) => assert !state.media_loading,
+        Option.None => assert false,
+    }
+    let _ = wf.app.chat_info.update(
+        mut media_panel,
+        wf.app.chat_info.ChatInfoMsg.SelectMediaTab { category: "links".clone() },
+    )
+    let _ = wf.app.chat_info.update(
+        mut media_panel,
+        wf.app.chat_info.ChatInfoMsg.MediaFailed { chat_id: "c2".clone(), category: "docs".clone() },
+    )
+    match media_panel.state.clone() {
+        Option.Some(state) => {
+            assert state.media_tab == "links"
+            assert state.media_loading
+        },
+        Option.None => assert false,
+    }
+    let links: Vec<wf.protocol.Message> = []
+    links.push(text_message("l1", "https://example.com"))
+    let _ = wf.app.chat_info.update(
+        mut media_panel,
+        wf.app.chat_info.ChatInfoMsg.MediaLoaded {
+            chat_id: "c2".clone()
+            category: "links".clone()
+            items: links.clone()
+            media_counts: (0u32, 0u32, 1u32)
+        },
+    )
+    match media_panel.state.clone() {
+        Option.Some(state) => {
+            assert !state.media_loading
+            assert state.media_items.len() == 1u64
+            assert state.media_counts == Option.Some((0u32, 0u32, 1u32))
+        },
+        Option.None => assert false,
+    }
+
+    let closed = wf.app.chat_info.update(mut media_panel, wf.app.chat_info.ChatInfoMsg.Close)
+    match closed {
+        .Closed => (),
+        _ => assert false,
+    }
+    assert !wf.app.chat_info.ChatInfoPanel.is_open(media_panel.clone())
+    match wf.app.chat_info.update(mut media_panel, wf.app.chat_info.ChatInfoMsg.Retry) {
+        .None => (),
+        _ => assert false,
+    }
+    match wf.app.chat_info.update(
+        mut media_panel,
+        wf.app.chat_info.ChatInfoMsg.SelectMediaTab { category: "media".clone() },
+    ) {
+        .None => (),
+        _ => assert false,
+    }
+
+    // Acciones de la ficha.
+    let contact_panel = loaded_panel("c3", info.clone())
+    let contact_action = wf.app.chat_info.update(
+        mut contact_panel,
+        wf.app.chat_info.ChatInfoMsg.OpenContact { participant_id: "ana@s.whatsapp.net".clone() },
+    )
+    match contact_action {
+        .OpenContact { participant_id } => assert participant_id == "ana@s.whatsapp.net",
+        _ => assert false,
+    }
+    assert !wf.app.chat_info.ChatInfoPanel.is_open(contact_panel.clone())
+
+    let fav_panel = loaded_panel("c3", info.clone())
+    let fav_action = wf.app.chat_info.update(
+        mut fav_panel,
+        wf.app.chat_info.ChatInfoMsg.ToggleFavorite { chat_id: "c3".clone() },
+    )
+    match fav_action {
+        .ToggleFavorite { chat_id } => assert chat_id == "c3",
+        _ => assert false,
+    }
+    assert wf.app.chat_info.ChatInfoPanel.is_open(fav_panel.clone())
+
+    let clear_panel = loaded_panel("c3", info.clone())
+    let clear_action = wf.app.chat_info.update(
+        mut clear_panel,
+        wf.app.chat_info.ChatInfoMsg.ClearChat { chat_id: "c3".clone() },
+    )
+    match clear_action {
+        .ClearChat { chat_id } => assert chat_id == "c3",
+        _ => assert false,
+    }
+    assert !wf.app.chat_info.ChatInfoPanel.is_open(clear_panel.clone())
+
+    let delete_panel = loaded_panel("c3", info.clone())
+    let delete_action = wf.app.chat_info.update(
+        mut delete_panel,
+        wf.app.chat_info.ChatInfoMsg.DeleteChat { chat_id: "c3".clone() },
+    )
+    match delete_action {
+        .DeleteChat { chat_id } => assert chat_id == "c3",
+        _ => assert false,
+    }
+    assert !wf.app.chat_info.ChatInfoPanel.is_open(delete_panel.clone())
+
+    let _ = direct;
+    let _ = cat;
+}
+
+test "chat_info: participant menu state, geometry, actions and draw" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let panel = wf.app.chat_info.ParticipantMenuPanel.new()
+    assert !wf.app.chat_info.ParticipantMenuPanel.is_open(panel.clone())
+    assert wf.app.chat_info.PARTICIPANT_MENU_WIDTH == 250.0
+    assert wf.app.chat_info.participant_menu_rows(true) == 3u64
+    assert wf.app.chat_info.participant_menu_rows(false) == 2u64
+    assert approx(wf.app.chat_info.participant_menu_height(false, 1.0), 136.0)
+    assert approx(wf.app.chat_info.participant_menu_height(true, 1.0), 170.0)
+    assert approx(wf.app.chat_info.participant_menu_height(false, 2.0), 272.0)
+
+    let menu = wf.app.chat_info.ParticipantMenuState {
+        chat_id: "g1@g.us".clone()
+        participant_id: "ana@s.whatsapp.net".clone()
+        name: "Ana".clone()
+        phone_number: "5493816041868".clone()
+        shows_number: true
+        message_id: "m1".clone()
+        preview: "Hola".clone()
+        x: 100.0
+        y: 100.0
+    }
+    let pos = wf.app.chat_info.participant_menu_position(menu.clone(), 1000.0, 800.0, 1.0)
+    assert approx(pos.0, 100.0)
+    assert approx(pos.1, 100.0)
+    let corner = menu.clone()
+    corner.x = 990.0
+    corner.y = 790.0
+    let clamped = wf.app.chat_info.participant_menu_position(corner, 1000.0, 800.0, 1.0)
+    assert approx(clamped.0, 742.0)
+    assert approx(clamped.1, 800.0 - 170.0 - 8.0)
+    let negative = menu.clone()
+    negative.x = -20.0
+    negative.y = -5.0
+    let floored = wf.app.chat_info.participant_menu_position(negative, 1000.0, 800.0, 1.0)
+    assert approx(floored.0, 8.0)
+    assert approx(floored.1, 8.0)
+    assert wf.app.chat_info.participant_menu_phone(menu.clone()) == "+54 9 381 604-1868"
+    assert wf.app.chat_info.participant_menu_message_label("Ana", cat.clone()) == "Message Ana"
+
+    match wf.app.chat_info.update_participant_menu(
+        mut panel,
+        wf.app.chat_info.ParticipantMenuMsg.Close,
+    ) {
+        .None => (),
+        _ => assert false,
+    }
+    let _ = wf.app.chat_info.update_participant_menu(
+        mut panel,
+        wf.app.chat_info.ParticipantMenuMsg.Open { menu: menu.clone() },
+    )
+    assert wf.app.chat_info.ParticipantMenuPanel.is_open(panel.clone())
+    let msg_action = wf.app.chat_info.update_participant_menu(
+        mut panel,
+        wf.app.chat_info.ParticipantMenuMsg.Message,
+    )
+    match msg_action {
+        .Message { chat_id, participant_id, phone_number, name, message_id, preview } => {
+            assert chat_id == "g1@g.us"
+            assert participant_id == "ana@s.whatsapp.net"
+            assert phone_number == "5493816041868"
+            assert name == "Ana"
+            assert message_id == "m1"
+            assert preview == "Hola"
+        },
+        _ => assert false,
+    }
+    assert !wf.app.chat_info.ParticipantMenuPanel.is_open(panel.clone())
+
+    let _ = wf.app.chat_info.update_participant_menu(
+        mut panel,
+        wf.app.chat_info.ParticipantMenuMsg.Open { menu: menu.clone() },
+    )
+    match wf.app.chat_info.update_participant_menu(
+        mut panel,
+        wf.app.chat_info.ParticipantMenuMsg.ReplyPrivately,
+    ) {
+        .ReplyPrivately { preview, .. } => assert preview == "Hola",
+        _ => assert false,
+    }
+    let _ = wf.app.chat_info.update_participant_menu(
+        mut panel,
+        wf.app.chat_info.ParticipantMenuMsg.Open { menu: menu.clone() },
+    )
+    match wf.app.chat_info.update_participant_menu(
+        mut panel,
+        wf.app.chat_info.ParticipantMenuMsg.CopyNumber,
+    ) {
+        .CopyNumber { number } => assert number == "+54 9 381 604-1868",
+        _ => assert false,
+    }
+    assert !wf.app.chat_info.ParticipantMenuPanel.is_open(panel.clone())
+    match wf.app.chat_info.update_participant_menu(
+        mut panel,
+        wf.app.chat_info.ParticipantMenuMsg.Message,
+    ) {
+        .None => (),
+        _ => assert false,
+    }
+    let _ = wf.app.chat_info.update_participant_menu(
+        mut panel,
+        wf.app.chat_info.ParticipantMenuMsg.Open { menu: menu.clone() },
+    )
+    match wf.app.chat_info.update_participant_menu(
+        mut panel,
+        wf.app.chat_info.ParticipantMenuMsg.Close,
+    ) {
+        .Closed => (),
+        _ => assert false,
+    }
+
+    let v0 = ui.View.new<wf.app.chat_info.ParticipantMenuMsg>(512u64, 800.0, 600.0)
+    wf.app.chat_info.draw_participant_menu(
+        mut v0,
+        wf.app.chat_info.ParticipantMenuPanel.new(),
+        1000.0,
+        800.0,
+        dark,
+        1.0,
+        cat.clone(),
+    )
+    assert v0.node_count() == 0u64
+
+    let open = wf.app.chat_info.ParticipantMenuPanel { state: Option.Some(menu.clone()) }
+    let v1 = ui.View.new<wf.app.chat_info.ParticipantMenuMsg>(512u64, 800.0, 600.0)
+    wf.app.chat_info.draw_participant_menu(mut v1, open.clone(), 1000.0, 800.0, dark, 1.0, cat.clone())
+    assert v1.node_count() > 12u64
+
+    let no_number = menu.clone()
+    no_number.shows_number = false
+    let open_no = wf.app.chat_info.ParticipantMenuPanel { state: Option.Some(no_number) }
+    let v2 = ui.View.new<wf.app.chat_info.ParticipantMenuMsg>(512u64, 800.0, 600.0)
+    wf.app.chat_info.draw_participant_menu(mut v2, open_no, 1000.0, 800.0, dark, 1.0, cat)
+    assert v2.node_count() > 8u64
+    assert v1.node_count() > v2.node_count()
+}
+
+test "chat_info: reaction details helpers, state and draw" {
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    assert wf.app.chat_info.REACTION_DETAILS_WIDTH == 420.0
+    assert wf.app.chat_info.REACTION_DETAILS_HEADER == 58.0
+    assert wf.app.chat_info.REACTION_DETAILS_ROW == 58.0
+    assert wf.app.chat_info.REACTION_DETAILS_AVATAR == 38.0
+    assert wf.app.chat_info.REACTION_DETAILS_MAX_ROWS == 7u64
+    assert wf.app.chat_info.reaction_backdrop_color() == ui.Color.srgb(0x00u8, 0x00u8, 0x00u8, 0x88u8.to_f32() / 255.0)
+    assert wf.app.chat_info.reaction_details_title("like") == "like Reactions"
+    assert wf.app.chat_info.reaction_details_count_label(1u64) == "1 person"
+    assert wf.app.chat_info.reaction_details_count_label(0u64) == "0 people"
+    assert wf.app.chat_info.reaction_details_count_label(3u64) == "3 people"
+    assert wf.app.chat_info.reaction_details_list_height(0u64) == 58.0
+    assert wf.app.chat_info.reaction_details_list_height(1u64) == 58.0
+    assert wf.app.chat_info.reaction_details_list_height(7u64) == 406.0
+    assert wf.app.chat_info.reaction_details_list_height(10u64) == 406.0
+
+    let mine = reaction_with("me@s.whatsapp.net", "Yo", "1", true, "")
+    assert wf.app.chat_info.reaction_sender_name(mine.clone()) == "You"
+    assert wf.app.chat_info.reaction_sender_detail(mine.clone()) == "1"
+    let mine_no_phone = reaction_with("me@s.whatsapp.net", "Yo", "", true, "")
+    assert wf.app.chat_info.reaction_sender_detail(mine_no_phone) == "Your reaction"
+    let named = reaction_with("ana@s.whatsapp.net", "  Ana  ", "", false, "")
+    assert wf.app.chat_info.reaction_sender_name(named.clone()) == "Ana"
+    assert wf.app.chat_info.reaction_sender_detail(named.clone()) == "ana@s.whatsapp.net"
+    let by_phone = reaction_with("p@s.whatsapp.net", "   ", " 549 111 ", false, "")
+    assert wf.app.chat_info.reaction_sender_name(by_phone.clone()) == "549 111"
+    assert wf.app.chat_info.reaction_sender_detail(by_phone.clone()) == "p@s.whatsapp.net"
+    let by_id = reaction_with(" solo@s.whatsapp.net ", "", "", false, "")
+    assert wf.app.chat_info.reaction_sender_name(by_id.clone()) == "solo@s.whatsapp.net"
+    assert wf.app.chat_info.reaction_sender_detail(by_id) == "WhatsApp contact"
+    let nobody = reaction_with("", "", "", false, "")
+    assert wf.app.chat_info.reaction_sender_name(nobody.clone()) == "Unknown contact"
+    assert wf.app.chat_info.reaction_sender_detail(nobody) == "WhatsApp contact"
+
+    let panel = wf.app.chat_info.ReactionDetailsPanel.new()
+    assert !wf.app.chat_info.ReactionDetailsPanel.is_open(panel.clone())
+    match wf.app.chat_info.update_reaction_details(
+        mut panel,
+        wf.app.chat_info.ReactionDetailsMsg.Close,
+    ) {
+        .None => (),
+        _ => assert false,
+    }
+    let reactions: Vec<wf.protocol.Reaction> = []
+    reactions.push(reaction_with("me@s.whatsapp.net", "Yo", "", true, ""))
+    reactions.push(reaction_with("u1", "Uno", "", false, ""))
+    let details = wf.app.chat_info.ReactionDetailsState {
+        chat_id: "chat-1".clone()
+        message_id: "m1".clone()
+        emoji: "like".clone()
+        reactions: reactions.clone()
+    }
+    let _ = wf.app.chat_info.update_reaction_details(
+        mut panel,
+        wf.app.chat_info.ReactionDetailsMsg.Open { details: details.clone() },
+    )
+    assert wf.app.chat_info.ReactionDetailsPanel.is_open(panel.clone())
+
+    let avatars: Map<str, ui.ImageId> = Map.new()
+    let pending = wf.app.chat_info.reaction_pending_avatar_ids(Option.Some(details.clone()), avatars.clone())
+    assert pending.len() == 2u64
+    let cached: Map<str, ui.ImageId> = Map.new()
+    match ui.ExternalSlot.new(2u32) {
+        Option.Some(slot) => cached.insert("me@s.whatsapp.net".clone(), ui.ImageId.external(slot)),
+        Option.None => (),
+    }
+    let pending2 = wf.app.chat_info.reaction_pending_avatar_ids(Option.Some(details), cached)
+    assert pending2.len() == 1u64
+    assert pending2[0u64] == "u1"
+    assert wf.app.chat_info.reaction_pending_avatar_ids(Option.None, avatars.clone()).is_empty()
+
+    match wf.app.chat_info.update_reaction_details(
+        mut panel,
+        wf.app.chat_info.ReactionDetailsMsg.Close,
+    ) {
+        .Closed => (),
+        _ => assert false,
+    }
+    assert !wf.app.chat_info.ReactionDetailsPanel.is_open(panel.clone())
+
+    let v0 = ui.View.new<wf.app.chat_info.ReactionDetailsMsg>(512u64, 800.0, 600.0)
+    wf.app.chat_info.draw_reaction_details(
+        mut v0,
+        wf.app.chat_info.ReactionDetailsPanel.new(),
+        avatars.clone(),
+        dark,
+    )
+    assert v0.node_count() == 0u64
+
+    let open = wf.app.chat_info.ReactionDetailsPanel { state: Option.Some(wf.app.chat_info.ReactionDetailsState {
+        chat_id: "chat-1".clone()
+        message_id: "m1".clone()
+        emoji: "like".clone()
+        reactions: reactions.clone()
+    }) }
+    let v1 = ui.View.new<wf.app.chat_info.ReactionDetailsMsg>(512u64, 800.0, 600.0)
+    wf.app.chat_info.draw_reaction_details(mut v1, open.clone(), avatars.clone(), dark)
+    assert v1.node_count() > 15u64
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+    let v2 = ui.View.new<wf.app.chat_info.ReactionDetailsMsg>(512u64, 800.0, 600.0)
+    wf.app.chat_info.draw_reaction_details(mut v2, open, avatars, light)
+    assert v2.node_count() > 15u64
+}
+
+test "chat_info: draw renders closed, loading, error and loaded panels" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+    let avatars: Map<str, ui.ImageId> = Map.new()
+    let group = group_chat("g1@g.us", "Equipo")
+    let chats: Vec<wf.protocol.Chat> = []
+    chats.push(group.clone())
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(text_message("m1", "https://example.com"))
+    msgs.push(image_message("m2", "", ""))
+
+    // Cerrado: no dibuja nada.
+    let v0 = ui.View.new<wf.app.chat_info.ChatInfoMsg>(512u64, 300.0, 500.0)
+    wf.app.chat_info.draw(
+        mut v0,
+        wf.app.chat_info.ChatInfoPanel.new(),
+        Option.Some(group.clone()),
+        chats.clone(),
+        msgs.clone(),
+        false,
+        ui.ImageId.none(),
+        avatars.clone(),
+        dark,
+        1.0,
+        0i32,
+        cat.clone(),
+    )
+    assert v0.node_count() == 0u64
+
+    // Abierto cargando.
+    let loading = wf.app.chat_info.ChatInfoPanel.new()
+    let _ = wf.app.chat_info.update(
+        mut loading,
+        wf.app.chat_info.ChatInfoMsg.Open { chat_id: "g1@g.us".clone() },
+    )
+    let v1 = ui.View.new<wf.app.chat_info.ChatInfoMsg>(512u64, 300.0, 500.0)
+    wf.app.chat_info.draw(
+        mut v1,
+        loading.clone(),
+        Option.Some(group.clone()),
+        chats.clone(),
+        msgs.clone(),
+        false,
+        ui.ImageId.none(),
+        avatars.clone(),
+        dark,
+        1.0,
+        0i32,
+        cat.clone(),
+    )
+    assert v1.node_count() > 8u64
+
+    // Error con boton de reintentar.
+    let failed = loading.clone()
+    let _ = wf.app.chat_info.update(
+        mut failed,
+        wf.app.chat_info.ChatInfoMsg.InfoFailed { chat_id: "g1@g.us".clone() },
+    )
+    let v2 = ui.View.new<wf.app.chat_info.ChatInfoMsg>(512u64, 300.0, 500.0)
+    wf.app.chat_info.draw(
+        mut v2,
+        failed.clone(),
+        Option.Some(group.clone()),
+        chats.clone(),
+        msgs.clone(),
+        false,
+        ui.ImageId.none(),
+        avatars.clone(),
+        dark,
+        1.0,
+        0i32,
+        cat.clone(),
+    )
+    assert v2.node_count() > v1.node_count()
+
+    // Grupo completo: descripcion, creado, notas, miembros, flags y favorito.
+    let group_info = base_info([
+        person("me@s.whatsapp.net", "Yo", "", false, false, true),
+        person("ana@s.whatsapp.net", "Ana", "5493816041868", true, false, false),
+        person("o@s.whatsapp.net", "", "5493816041868", true, true, false),
+    ])
+    group_info.description = "Equipo de trabajo".clone()
+    group_info.created_at_ms = 1_768_478_400_000i64
+    group_info.created_by = "ana@s.whatsapp.net".clone()
+    group_info.disappearing_timer_seconds = 86_400u32
+    group_info.is_community = true
+    group_info.address = "Calle 1".clone()
+    let rich_group = group.clone()
+    rich_group.pinned = true
+    rich_group.muted = true
+    rich_group.archived = true
+    let group_panel = loaded_panel("g1@g.us", group_info.clone())
+    let v3 = ui.View.new<wf.app.chat_info.ChatInfoMsg>(512u64, 300.0, 500.0)
+    wf.app.chat_info.draw(
+        mut v3,
+        group_panel.clone(),
+        Option.Some(rich_group.clone()),
+        chats.clone(),
+        msgs.clone(),
+        true,
+        ui.ImageId.none(),
+        avatars.clone(),
+        dark,
+        1.0,
+        0i32,
+        cat.clone(),
+    )
+    assert v3.node_count() > 45u64
+
+    let v4 = ui.View.new<wf.app.chat_info.ChatInfoMsg>(512u64, 300.0, 500.0)
+    wf.app.chat_info.draw(
+        mut v4,
+        group_panel,
+        Option.Some(rich_group),
+        chats.clone(),
+        msgs.clone(),
+        false,
+        ui.ImageId.none(),
+        avatars.clone(),
+        light,
+        1.25,
+        0i32,
+        cat.clone(),
+    )
+    assert v4.node_count() > 45u64
+
+    // Directo con pestana de documentos cargada.
+    let direct = direct_chat("d1@s.whatsapp.net", "Juan", "5493816041868");
+    let direct_chat_value = direct.clone()
+    direct_chat_value.business_name = "Empresa".clone()
+    direct_chat_value.push_name = "Juancho".clone()
+    let dm_info = base_info([])
+    dm_info.about = "Hola".clone()
+    dm_info.verified_name = "Juan S.A.".clone()
+    dm_info.address = "Av. Siempre Viva 742".clone()
+    let dm_panel = loaded_panel("d1@s.whatsapp.net", dm_info.clone())
+    let _ = wf.app.chat_info.update(
+        mut dm_panel,
+        wf.app.chat_info.ChatInfoMsg.SelectMediaTab { category: "docs".clone() },
+    )
+    let doc_items: Vec<wf.protocol.Message> = []
+    doc_items.push(attachment_message("d1", "document", "contrato.pdf", "", "", false))
+    doc_items.push(text_message("d2", "https://example.com"))
+    let _ = wf.app.chat_info.update(
+        mut dm_panel,
+        wf.app.chat_info.ChatInfoMsg.MediaLoaded {
+            chat_id: "d1@s.whatsapp.net".clone()
+            category: "docs".clone()
+            items: doc_items.clone()
+            media_counts: (1u32, 2u32, 1u32)
+        },
+    )
+    let v5 = ui.View.new<wf.app.chat_info.ChatInfoMsg>(512u64, 300.0, 500.0)
+    wf.app.chat_info.draw(
+        mut v5,
+        dm_panel.clone(),
+        Option.Some(direct_chat_value.clone()),
+        chats.clone(),
+        doc_items.clone(),
+        false,
+        ui.ImageId.none(),
+        avatars.clone(),
+        light,
+        1.0,
+        0i32,
+        cat.clone(),
+    )
+    assert v5.node_count() > 30u64
+
+    // Pestana de fotos con miniaturas y luego vacia sin carga.
+    let media_panel = loaded_panel("d1@s.whatsapp.net", dm_info.clone())
+    let photos: Vec<wf.protocol.Message> = []
+    for i in 0..7u64 {
+        photos.push(image_message("ph${i}", "", ""))
+    }
+    let _ = wf.app.chat_info.update(
+        mut media_panel,
+        wf.app.chat_info.ChatInfoMsg.MediaLoaded {
+            chat_id: "d1@s.whatsapp.net".clone()
+            category: "media".clone()
+            items: photos.clone()
+            media_counts: (7u32, 0u32, 0u32)
+        },
+    )
+    let v6 = ui.View.new<wf.app.chat_info.ChatInfoMsg>(512u64, 300.0, 500.0)
+    wf.app.chat_info.draw(
+        mut v6,
+        media_panel,
+        Option.Some(direct_chat_value.clone()),
+        chats.clone(),
+        photos,
+        false,
+        ui.ImageId.none(),
+        avatars.clone(),
+        dark,
+        1.0,
+        0i32,
+        cat.clone(),
+    )
+    assert v6.node_count() > 25u64
+
+    let empty_panel = loaded_panel("d1@s.whatsapp.net", dm_info);
+    let _ = wf.app.chat_info.update(
+        mut empty_panel,
+        wf.app.chat_info.ChatInfoMsg.MediaLoaded {
+            chat_id: "d1@s.whatsapp.net".clone()
+            category: "media".clone()
+            items: []
+            media_counts: (0u32, 0u32, 0u32)
+        },
+    )
+    let v7 = ui.View.new<wf.app.chat_info.ChatInfoMsg>(512u64, 300.0, 500.0)
+    wf.app.chat_info.draw(
+        mut v7,
+        empty_panel,
+        Option.Some(direct_chat_value),
+        chats,
+        [],
+        false,
+        ui.ImageId.none(),
+        avatars,
+        light,
+        1.0,
+        0i32,
+        cat,
+    )
+    assert v7.node_count() > 20u64
+}

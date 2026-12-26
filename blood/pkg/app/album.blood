@@ -1,0 +1,1546 @@
+namespace wf.app.album
+
+// El album de fotos de una burbuja (port 1:1 de
+// `crates/whatfast-ui/src/render/album.rs` y de las reglas de album de
+// `crates/whatfast-ui/src/render/mod.rs`).
+//
+// El agrupador y la medida ya viven en `wf.core.grouping` y
+// `wf.app.measure`: este modulo los envuelve con los nombres del oracle
+// (`photo_albums`, `album_ids_for_message`, `album_reactions`,
+// `measure_album_height`), aporta las rutas de imagen y dibuja sobre
+// `ui.View<AlbumMsg>`.
+//
+// Adaptaciones documentadas de `ui` 0.0.23:
+// - No hay posicion absoluta: la insignia de descarga y la etiqueta "+N" se
+//   montan con `v.stack` y capas `Fill` alineadas (igual que las tarjetas de
+//   `wf.app.attachments`).
+// - No hay `group_hover`: la insignia de descarga se dibuja siempre visible
+//   en la celda (en el oracle aparece al pasar el cursor por la celda).
+// - No hay `object_fit`: `album_cell_fit` conserva la regla (contain para
+//   stickers, cover para fotos) y la imagen se dibuja al tamano de la celda.
+// - No hay clic secundario (`on_aux_click`): el menu del mensaje de la celda
+//   y del album queda como `AlbumMsg.OpenMessageMenu { message_id, x, y }`
+//   para el host.
+// - No hay `mention_directories` ni `ParticipantMenu` en este modulo: la
+//   cabecera de grupo emite `OpenSenderMenu { sender_id }` con el nombre
+//   visible; el color de identidad sale de `wf.app.theme.identity_color`.
+// - En modo seleccion la burbuja se tapa con una capa clickeable: las celdas
+//   y el checkbox emiten `ToggleSelection { ids }` y la insignia de descarga
+//   no se dibuja.
+// - El texto enriquecido de la leyenda (`render_linkified_text`) se dibuja
+//   como texto plano del ancho de la leyenda.
+
+// ---------------------------------------------------------------------------
+// Constantes (1:1 con render/mod.rs y render/album.rs)
+// ---------------------------------------------------------------------------
+
+pub const ALBUM_MAX_WIDTH: f32 = 336.0
+pub const ALBUM_GAP: f32 = 3.0
+pub const ALBUM_THREE_TOP: f32 = 172.0
+pub const ALBUM_THREE_BOTTOM: f32 = 136.0
+pub const ALBUM_FOUR_CELL: f32 = 156.0
+pub const ALBUM_FOOTER_HEIGHT: f32 = 28.0
+pub const ALBUM_REACTIONS_HEIGHT: f32 = 30.0
+pub const ALBUM_FOOTER_PAD_X: f32 = 8.0
+pub const ALBUM_BLOCK_GAP: f32 = 4.0
+pub const ALBUM_CAPTION_INSET: f32 = 16.0
+pub const ALBUM_CAPTION_MIN_WIDTH: f32 = 60.0
+pub const ALBUM_CAPTION_PAD_X: f32 = 8.0
+pub const ALBUM_GROUP_HEADER_HEIGHT: f32 = 22.0
+pub const ALBUM_GROUP_HEADER_PAD_X: f32 = 8.0
+pub const ALBUM_GROUP_HEADER_RADIUS: f32 = 6.0
+pub const ALBUM_REPLY_HEIGHT: f32 = 54.0
+pub const ALBUM_REPLY_MIN_WIDTH: f32 = 180.0
+pub const ALBUM_REPLY_PAD_X: f32 = 8.0
+pub const ALBUM_REPLY_BAR_WIDTH: f32 = 2.0
+pub const ALBUM_REPLY_BAR_HEIGHT: f32 = 34.0
+pub const ALBUM_REPLY_RADIUS: f32 = 6.0
+pub const ALBUM_QUOTE_PAD_X: f32 = 12.0
+pub const ALBUM_QUOTE_PAD_Y: f32 = 8.0
+pub const ALBUM_CELL_RADIUS: f32 = 6.0
+pub const ALBUM_BUBBLE_RADIUS: f32 = 12.0
+pub const ALBUM_DOWNLOAD_BADGE_SIZE: f32 = 28.0
+pub const ALBUM_DOWNLOAD_BADGE_INSET: f32 = 6.0
+pub const ALBUM_DOWNLOAD_ICON_SIZE: f32 = 15.0
+pub const ALBUM_DOWNLOAD_BG_RGB: u32 = 0x1c1c1cu32
+pub const ALBUM_DOWNLOAD_BG_ALPHA_BYTE: u32 = 0xe6u32
+pub const ALBUM_OVERLAY_ALPHA_BYTE: u32 = 0x88u32
+pub const ALBUM_OWN_REACTION_DARK_RGB: u32 = 0x164e3du32
+pub const ALBUM_OWN_REACTION_LIGHT_RGB: u32 = 0xd9fdd3u32
+pub const ALBUM_SELECTION_BADGE: f32 = 22.0
+pub const ALBUM_SELECTION_CHECK: f32 = 13.0
+pub const ALBUM_SELECTION_TINT_ALPHA: f32 = 0.12
+pub const ALBUM_SELECTION_GAP_RIGHT: f32 = 8.0
+pub const ALBUM_STAR_SIZE: f32 = 11.0
+pub const ALBUM_STATUS_ICON_SIZE: f32 = 13.0
+pub const ALBUM_META_FONT_SIZE: f32 = 10.5
+pub const ALBUM_CAPTION_FONT_SIZE: f32 = 13.5
+pub const ALBUM_GROUP_FONT_SIZE: f32 = 12.5
+pub const ALBUM_REACTION_FONT_SIZE: f32 = 11.0
+pub const ALBUM_REPLY_FONT_SIZE: f32 = 12.0
+pub const ALBUM_QUOTE_AUTHOR_SIZE: f32 = 11.0
+pub const ALBUM_OVERLAY_FONT_SIZE: f32 = 20.0
+pub const ALBUM_PLACEHOLDER_FONT_SIZE: f32 = 11.5
+pub const ALBUM_DOWNLOAD_FONT_SIZE: f32 = 11.5
+pub const ALBUM_FOOTER_ICON_SIZE: f32 = 13.0
+pub const ALBUM_REACTION_PAD_X: f32 = 8.0
+pub const ALBUM_REACTION_PAD_Y: f32 = 2.0
+pub const ALBUM_META_GAP: f32 = 3.0
+pub const ALBUM_GROUP_SENDER_MAX: u64 = 40u64
+pub const ALBUM_PREVIEW_MAX_CHARS: u64 = 96u64
+pub const ALBUM_PLACEHOLDER_WINDOW_MS: i64 = 15_000i64
+pub const ALBUM_MIN_PHOTOS: u64 = 3u64
+pub const ALBUM_GRID_MAX_CELLS: u64 = 4u64
+pub const ALBUM_COMPACT_PAD_START: f32 = 6.0
+pub const ALBUM_COMPACT_PAD_CONT: f32 = 4.0
+pub const ALBUM_PAD_START: f32 = 10.0
+pub const ALBUM_PAD_CONT: f32 = 7.0
+pub const ALBUM_DAY_PAD_Y: f32 = 8.0
+pub const ALBUM_DAY_HEIGHT: f32 = 22.0
+pub const ALBUM_DAY_PAD_X: f32 = 12.0
+
+// ---------------------------------------------------------------------------
+// Colores (helpers puros)
+// ---------------------------------------------------------------------------
+
+pub fn rgb_hex(rgb: u32) -> ui.Color {
+    let r = ((rgb >> 16u32) & 255u32).to_u8()
+    let g = ((rgb >> 8u32) & 255u32).to_u8()
+    let b = (rgb & 255u32).to_u8()
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+pub fn rgba_byte(rgb: u32, alpha_byte: u32) -> ui.Color {
+    let r = ((rgb >> 16u32) & 255u32).to_u8()
+    let g = ((rgb >> 8u32) & 255u32).to_u8()
+    let b = (rgb & 255u32).to_u8()
+    ui.Color.srgb(r, g, b, alpha_byte.to_f32() / 255.0)
+}
+
+pub fn album_overlay_color() -> ui.Color {
+    rgba_byte(0x000000u32, ALBUM_OVERLAY_ALPHA_BYTE)
+}
+
+pub fn album_download_bg_color() -> ui.Color {
+    rgba_byte(ALBUM_DOWNLOAD_BG_RGB, ALBUM_DOWNLOAD_BG_ALPHA_BYTE)
+}
+
+/// El fondo de la chapita de reaccion propia: verde oscuro en tema oscuro,
+/// verde claro en tema claro (el oracle: 0x164e3d / 0xd9fdd3).
+pub fn album_own_reaction_color(dark: bool) -> ui.Color {
+    if dark {
+        rgb_hex(ALBUM_OWN_REACTION_DARK_RGB)
+    } else {
+        rgb_hex(ALBUM_OWN_REACTION_LIGHT_RGB)
+    }
+}
+
+/// El color de la tilde de estado del pie: azul si leido, peligro si fallo,
+/// apagado el resto.
+pub fn album_status_color(
+    glyph: wf.app.helpers.StatusGlyph,
+    pal: wf.app.theme.Palette,
+) -> ui.Color {
+    wf.app.message_view.status_color(glyph, pal, pal.fg_muted)
+}
+
+// ---------------------------------------------------------------------------
+// Rutas de imagen del album y del visor
+// ---------------------------------------------------------------------------
+
+/// La ruta de la miniatura que usan las filas del chat.
+pub fn image_row_path(image: wf.protocol.ImageContent) -> str {
+    image.thumbnail_path.clone()
+}
+
+/// La ruta del archivo completo que abre el visor.
+pub fn image_viewer_path(image: wf.protocol.ImageContent) -> str {
+    image.local_path.clone()
+}
+
+/// La ruta que dibuja la celda del album: la primera candidata existente
+/// (miniatura para fotos, archivo completo para stickers animados).
+pub fn album_cell_image_path(image: wf.protocol.ImageContent, exists: |str| -> bool) -> str {
+    let row_path = image_row_path(image.clone())
+    let viewer_path = image_viewer_path(image.clone())
+    let candidates = wf.app.helpers.image_source_candidates(image.clone(), row_path, viewer_path)
+    for i in 0..2u64 {
+        let candidate = candidates[i].clone()
+        if !candidate.is_empty() && exists(candidate.clone()) {
+            return candidate
+        }
+    }
+    ""
+}
+
+priv fn album_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Igual que `album_cell_image_path` consultando el disco.
+pub fn album_cell_image_path_fs(image: wf.protocol.ImageContent) -> str needs { std.sys.Fs } {
+    let row_path = image_row_path(image.clone())
+    let viewer_path = image_viewer_path(image.clone())
+    let candidates = wf.app.helpers.image_source_candidates(image.clone(), row_path, viewer_path)
+    for i in 0..2u64 {
+        let candidate = candidates[i].clone()
+        if !candidate.is_empty() && album_file_exists(candidate.clone()) {
+            return candidate
+        }
+    }
+    ""
+}
+
+/// La ruta que abre el visor para una foto: el archivo completo cuando esta
+/// en disco; si no, la misma que dibuja la burbuja.
+pub fn album_viewer_image_path(image: wf.protocol.ImageContent, exists: |str| -> bool) -> str {
+    let viewer_path = image_viewer_path(image.clone())
+    if !viewer_path.is_empty() && exists(viewer_path.clone()) {
+        return viewer_path
+    }
+    album_cell_image_path(image, exists)
+}
+
+/// Igual que `album_viewer_image_path` consultando el disco.
+pub fn album_viewer_image_path_fs(image: wf.protocol.ImageContent) -> str needs { std.sys.Fs } {
+    let viewer_path = image_viewer_path(image.clone())
+    if !viewer_path.is_empty() && album_file_exists(viewer_path.clone()) {
+        return viewer_path
+    }
+    album_cell_image_path_fs(image)
+}
+
+/// El encaje de la celda: `contain` para stickers, `cover` para fotos. `ui`
+/// 0.0.23 no expone `object_fit`; la regla queda como dato testeable.
+pub fn album_cell_fit(sticker: bool) -> str {
+    if sticker {
+        "contain"
+    } else {
+        "cover"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reglas de album (mismo comportamiento que render/mod.rs)
+// ---------------------------------------------------------------------------
+
+pub fn is_view_once_message(message: wf.protocol.Message) -> bool {
+    match message.content.clone() {
+        .Some(.Unsupported(unsupported)) => unsupported.type_name == "view_once",
+        _ => false,
+    }
+}
+
+/// Si el mensaje puede entrar en un album de fotos.
+pub fn is_album_photo(message: wf.protocol.Message) -> bool {
+    if message.revoked || message.is_zap || is_view_once_message(message.clone()) {
+        return false
+    }
+    match message.content.clone() {
+        .Some(.Image(image)) => !image.sticker,
+        _ => false,
+    }
+}
+
+/// Si el mensaje es el contenedor de un album del historial ("album").
+pub fn is_album_placeholder(message: wf.protocol.Message) -> bool {
+    match message.content.clone() {
+        .Some(.Unsupported(unsupported)) => unsupported.type_name == "album",
+        _ => false,
+    }
+}
+
+priv fn placeholder_is_child(candidate: wf.protocol.Message, album: wf.protocol.Message) -> bool {
+    if candidate.from_me != album.from_me {
+        return false
+    }
+    if !album.from_me && candidate.sender_id != album.sender_id {
+        return false
+    }
+    match candidate.content.clone() {
+        .Some(.Image(image)) => !image.sticker,
+        .Some(.Attachment(attachment)) => attachment.kind == "video",
+        _ => false,
+    }
+}
+
+/// Si el contenedor de album tiene al menos una foto o video en la ventana
+/// de 15 segundos alrededor suyo.
+pub fn album_placeholder_has_children(
+    messages: Vec<wf.protocol.Message>,
+    index: u64,
+) -> bool {
+    let album: wf.protocol.Message = match messages.get_cloned(index) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let cursor = index + 1u64
+    while cursor < messages.len() {
+        let candidate: wf.protocol.Message = match messages.get_cloned(cursor) {
+            .Some(value) => value,
+            .None => break,
+        }
+        if candidate.timestamp_ms - album.timestamp_ms > ALBUM_PLACEHOLDER_WINDOW_MS {
+            break
+        }
+        if placeholder_is_child(candidate.clone(), album.clone()) {
+            return true
+        }
+        cursor += 1u64
+    }
+    let back = index
+    while back > 0u64 {
+        back -= 1u64
+        let previous: wf.protocol.Message = match messages.get_cloned(back) {
+            .Some(value) => value,
+            .None => break,
+        }
+        if album.timestamp_ms - previous.timestamp_ms > ALBUM_PLACEHOLDER_WINDOW_MS {
+            break
+        }
+        if placeholder_is_child(previous.clone(), album.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// La leyenda del album (el mismo texto de burbuja que usa el oraculo).
+pub fn album_caption(message: wf.protocol.Message) -> str {
+    wf.app.attachments.bubble_text(message.clone())
+}
+
+/// Si el mensaje abre un dia nuevo (delegado a `wf.app.shell`).
+pub fn starts_a_day(
+    messages: Vec<wf.protocol.Message>,
+    index: u64,
+    tz_offset_min: i32,
+) -> bool {
+    wf.app.shell.starts_a_day(messages.clone(), index, tz_offset_min)
+}
+
+/// Si el mensaje abre un cluster nuevo (delegado a `wf.app.shell`).
+pub fn starts_cluster(
+    messages: Vec<wf.protocol.Message>,
+    index: u64,
+    tz_offset_min: i32,
+) -> bool {
+    wf.app.shell.starts_cluster(messages.clone(), index, tz_offset_min)
+}
+
+/// Si una foto puede seguir a la anterior en el mismo album.
+pub fn album_continues(
+    messages: Vec<wf.protocol.Message>,
+    previous: u64,
+    current: u64,
+    tz_offset_min: i32,
+) -> bool {
+    current > 0u64
+        && previous + 1u64 == current
+        && !wf.app.shell.starts_cluster(messages.clone(), current, tz_offset_min)
+}
+
+/// Proyecta los mensajes en filas de la lista virtual: albumes de fotos de
+/// tres o mas fotos y pilas de Zaps activos. Delega en `wf.core.grouping`
+/// (la misma proyeccion que `wf.app.measure.display_rows`).
+pub fn photo_albums(
+    messages: Vec<wf.protocol.Message>,
+    now_ms: i64,
+    tz_offset_min: i32,
+) -> Vec<wf.core.grouping.GroupingRow> {
+    let converted = wf.app.measure.to_grouping_messages(messages.clone(), tz_offset_min)
+    wf.core.grouping.group_messages(converted, now_ms)
+}
+
+/// La fila de la lista virtual donde esta un mensaje.
+pub fn display_index_for_message(
+    messages: Vec<wf.protocol.Message>,
+    message_id: str,
+    now_ms: i64,
+    tz_offset_min: i32,
+) -> Option<u64> {
+    let rows = photo_albums(messages.clone(), now_ms, tz_offset_min)
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        match row {
+            .Single { index } => {
+                if index < messages.len() && messages[index].id == message_id {
+                    return Option.Some(i)
+                }
+            },
+            .PhotoAlbum { group } => {
+                for j in 0..group.indices.len() {
+                    let at = group.indices[j]
+                    if at < messages.len() && messages[at].id == message_id {
+                        return Option.Some(i)
+                    }
+                }
+            },
+            .ZapStack { group } => {
+                for j in 0..group.indices.len() {
+                    let at = group.indices[j]
+                    if at < messages.len() && messages[at].id == message_id {
+                        return Option.Some(i)
+                    }
+                }
+            },
+        }
+    }
+    Option.None
+}
+
+/// Los ids de las fotos del album (o pila de Zaps) al que pertenece un
+/// mensaje; un mensaje suelto devuelve su propio id.
+pub fn album_ids_for_message(
+    messages: Vec<wf.protocol.Message>,
+    message_id: str,
+    now_ms: i64,
+    tz_offset_min: i32,
+) -> Vec<str> {
+    let converted = wf.app.measure.to_grouping_messages(messages.clone(), tz_offset_min)
+    wf.core.grouping.row_ids_for_message(converted, now_ms, message_id)
+}
+
+/// Suma las reacciones de todas las fotos del album por emoji.
+pub fn album_reactions(
+    messages: Vec<wf.protocol.Message>,
+    indices: Vec<u64>,
+) -> Vec<wf.app.measure.AlbumReaction> {
+    wf.app.measure.album_reactions(messages, indices)
+}
+
+/// El primer epigrafe no vacio de las fotos del album.
+pub fn album_caption_for(
+    messages: Vec<wf.protocol.Message>,
+    indices: Vec<u64>,
+) -> str {
+    for i in 0..indices.len() {
+        let index = indices[i]
+        if index >= messages.len() {
+            continue
+        }
+        let text = album_caption(messages[index].clone())
+        if !text.is_empty() {
+            return text
+        }
+    }
+    ""
+}
+
+/// Si la burbuja del album lleva cabecera de remitente: solo los albumes
+/// recibidos en un grupo.
+pub fn album_group_incoming(from_me: bool, chat_is_group: bool) -> bool {
+    !from_me && chat_is_group
+}
+
+/// Si alguna foto del album esta destacada.
+pub fn album_starred(flags: Vec<bool>) -> bool {
+    for i in 0..flags.len() {
+        if flags[i] {
+            return true
+        }
+    }
+    false
+}
+
+/// El remitente y el avance de la cita de la primera foto del album.
+pub struct AlbumReplyMeta {
+    pub sender: str = ""
+    pub preview: str = ""
+}
+
+/// Resuelve la cita de la primera foto con el mismo texto de respaldo del
+/// oracle: sin destinatario, "Original message" / "Message unavailable".
+pub fn album_reply_meta(
+    reply_to_message_id: str,
+    target: Option<wf.protocol.Message>,
+    catalog: wf.i18n.Catalog,
+) -> Option<AlbumReplyMeta> {
+    if reply_to_message_id.is_empty() {
+        return Option.None
+    }
+    match target {
+        .Some(message) => {
+            let name_raw = message.sender_name.trim().clone()
+            let sender = if message.from_me {
+                catalog.t("You")
+            } else if !name_raw.is_empty() {
+                name_raw.clone()
+            } else {
+                let phone_raw = message.sender_phone_number.trim().clone()
+                if !phone_raw.is_empty() {
+                    wf.core.phone.format(phone_raw)
+                } else if !message.sender_id.trim().is_empty() {
+                    let user = wf.core.phone.jid_user(message.sender_id.trim().clone())
+                    if !user.is_empty() {
+                        user
+                    } else {
+                        message.sender_id.trim().clone()
+                    }
+                } else {
+                    catalog.t("Unknown contact")
+                }
+            }
+            let preview = wf.app.helpers.message_preview(message.clone(), catalog.clone())
+            Option.Some(AlbumReplyMeta { sender: sender, preview: preview })
+        },
+        .None => Option.Some(AlbumReplyMeta {
+            sender: catalog.t("Original message")
+            preview: catalog.t("Message unavailable")
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rejilla y medida
+// ---------------------------------------------------------------------------
+
+/// El ancho de la burbuja del album: `min(bubble_width, 336 * scale)`.
+pub fn album_width(bubble_width: f32, scale: f32) -> f32 {
+    std.f32.min(bubble_width, ALBUM_MAX_WIDTH * scale)
+}
+
+/// El ancho de la leyenda: `max(album_width - 16 * scale, 60)`.
+pub fn album_caption_width(bubble_width: f32, scale: f32) -> f32 {
+    let raw = album_width(bubble_width, scale) - ALBUM_CAPTION_INSET * scale
+    std.f32.max(raw, ALBUM_CAPTION_MIN_WIDTH)
+}
+
+/// El alto de la rejilla del album: tres fotos usan la celda ancha arriba y
+/// dos abajo; cuatro o mas usan 2x2.
+pub fn album_grid_height(count: u64, scale: f32) -> f32 {
+    if count == ALBUM_MIN_PHOTOS {
+        (ALBUM_THREE_TOP + ALBUM_GAP + ALBUM_THREE_BOTTOM) * scale
+    } else {
+        (ALBUM_FOUR_CELL * 2.0 + ALBUM_GAP) * scale
+    }
+}
+
+/// El relleno vertical de la burbuja del album (igual en la medida y en el
+/// dibujo). `compact` corresponde a `Density::Compact`.
+pub fn album_vertical_padding(starts_cluster: bool, compact: bool, scale: f32) -> f32 {
+    if compact {
+        (if starts_cluster { ALBUM_COMPACT_PAD_START } else { ALBUM_COMPACT_PAD_CONT }) * scale
+    } else {
+        (if starts_cluster { ALBUM_PAD_START } else { ALBUM_PAD_CONT }) * scale
+    }
+}
+
+/// El aire de arriba cuando el album abre un cluster que no es de un dia
+/// nuevo (`first_index > 0 && starts_cluster && !starts_a_day`).
+pub fn album_top_gap(
+    first_index: u64,
+    starts_cluster: bool,
+    starts_a_day: bool,
+    scale: f32,
+) -> f32 {
+    if first_index > 0u64 && starts_cluster && !starts_a_day {
+        10.0 * scale
+    } else {
+        0.0
+    }
+}
+
+/// Mide la burbuja del album con las mismas sumas del oracle.
+pub fn measure_album_height(
+    count: u64,
+    scale: f32,
+    group_incoming: bool,
+    has_reply: bool,
+    caption_height: f32,
+    reaction_count: u64,
+    starts_cluster: bool,
+    compact: bool,
+) -> f32 {
+    let blocks = 2u64
+    let blocks = if group_incoming { blocks + 1u64 } else { blocks }
+    let blocks = if has_reply { blocks + 1u64 } else { blocks }
+    let blocks = if caption_height > 0.0 { blocks + 1u64 } else { blocks }
+    let blocks = if reaction_count > 0u64 { blocks + 1u64 } else { blocks }
+    let gaps = ALBUM_BLOCK_GAP * scale * (blocks - 1u64).to_f32()
+    let padding = album_vertical_padding(starts_cluster, compact, scale) * 2.0
+    let header_height = if group_incoming { ALBUM_GROUP_HEADER_HEIGHT * scale } else { 0.0 }
+    let reply_height = if has_reply { ALBUM_REPLY_HEIGHT * scale } else { 0.0 }
+    let reactions_height = if reaction_count > 0u64 { ALBUM_REACTIONS_HEIGHT * scale } else { 0.0 }
+    header_height
+        + reply_height
+        + album_grid_height(count, scale)
+        + caption_height
+        + ALBUM_FOOTER_HEIGHT * scale
+        + reactions_height
+        + gaps
+        + padding
+}
+
+/// La etiqueta de la ultima celda de un album de mas de cuatro fotos:
+/// "+N" con N = count - 4; con cuatro exactas no hay etiqueta.
+pub fn album_overlay_label(count: u64) -> Option<str> {
+    if count > ALBUM_GRID_MAX_CELLS {
+        let extra = count - ALBUM_GRID_MAX_CELLS
+        Option.Some("+${extra}")
+    } else {
+        Option.None
+    }
+}
+
+/// La caja de una celda de la rejilla, en pixeles ya escalados.
+pub struct AlbumCellBox {
+    pub position: u64 = 0u64
+    pub row: u64 = 0u64
+    pub column: u64 = 0u64
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub overlay: Option<str> = .None
+}
+
+/// Las cajas de las celdas visibles (hasta 4) segun la cantidad de fotos.
+pub fn album_cell_boxes(count: u64, bubble_width: f32, scale: f32) -> Vec<AlbumCellBox> {
+    let out: Vec<AlbumCellBox> = []
+    if count < ALBUM_MIN_PHOTOS {
+        return out
+    }
+    let width = album_width(bubble_width, scale)
+    let gap = ALBUM_GAP * scale
+    if count == ALBUM_MIN_PHOTOS {
+        out.push(AlbumCellBox {
+            position: 0u64
+            row: 0u64
+            column: 0u64
+            x: 0.0
+            y: 0.0
+            w: width
+            h: ALBUM_THREE_TOP * scale
+            overlay: Option.None
+        })
+        let bottom_w = (width - gap) * 0.5
+        let bottom_y = ALBUM_THREE_TOP * scale + gap
+        out.push(AlbumCellBox {
+            position: 1u64
+            row: 1u64
+            column: 0u64
+            x: 0.0
+            y: bottom_y
+            w: bottom_w
+            h: ALBUM_THREE_BOTTOM * scale
+            overlay: Option.None
+        })
+        out.push(AlbumCellBox {
+            position: 2u64
+            row: 1u64
+            column: 1u64
+            x: bottom_w + gap
+            y: bottom_y
+            w: bottom_w
+            h: ALBUM_THREE_BOTTOM * scale
+            overlay: Option.None
+        })
+        return out
+    }
+    let half_w = (width - gap) * 0.5
+    let cell_h = ALBUM_FOUR_CELL * scale
+    let row2_y = cell_h + gap
+    let overlay = album_overlay_label(count)
+    out.push(AlbumCellBox {
+        position: 0u64
+        row: 0u64
+        column: 0u64
+        x: 0.0
+        y: 0.0
+        w: half_w
+        h: cell_h
+        overlay: Option.None
+    })
+    out.push(AlbumCellBox {
+        position: 1u64
+        row: 0u64
+        column: 1u64
+        x: half_w + gap
+        y: 0.0
+        w: half_w
+        h: cell_h
+        overlay: Option.None
+    })
+    out.push(AlbumCellBox {
+        position: 2u64
+        row: 1u64
+        column: 0u64
+        x: 0.0
+        y: row2_y
+        w: half_w
+        h: cell_h
+        overlay: Option.None
+    })
+    out.push(AlbumCellBox {
+        position: 3u64
+        row: 1u64
+        column: 1u64
+        x: half_w + gap
+        y: row2_y
+        w: half_w
+        h: cell_h
+        overlay: overlay
+    })
+    out
+}
+
+/// La etiqueta de una chapita de reaccion del album.
+pub fn album_reaction_label(reaction: wf.app.measure.AlbumReaction) -> str {
+    if reaction.count <= 1u32 {
+        reaction.emoji.clone()
+    } else {
+        "${reaction.emoji} ${reaction.count}"
+    }
+}
+
+/// La etiqueta del boton de guardar todo: "Download all ({n})".
+pub fn album_download_label(count: u64, catalog: wf.i18n.Catalog) -> str {
+    let n = "${count}"
+    catalog.t_args("Download all ({n})", [("n", n)])
+}
+
+/// Los ids de los mensajes de las celdas, en orden.
+pub fn album_cell_ids(cells: Vec<AlbumCellSpec>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..cells.len() {
+        if !cells[i].message_id.is_empty() {
+            out.push(cells[i].message_id.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Mensajes y acciones del album
+// ---------------------------------------------------------------------------
+
+pub enum AlbumMsg {
+    /// Corta la propagacion de un clic (tarjeta o capa interna).
+    Noop
+    OpenImage { chat_id: str, message_id: str }
+    SaveImage { chat_id: str, message_id: str }
+    DownloadAll { chat_id: str, ids: Vec<str> }
+    OpenMessageMenu { message_id: str, x: f32, y: f32 }
+    OpenSenderMenu { sender_id: str }
+    ScrollToReply { message_id: str }
+    ClickReaction { chat_id: str, message_id: str, emoji: str, from_me: bool }
+    ToggleSelection { ids: Vec<str> }
+}
+
+pub enum AlbumAction {
+    None
+    OpenImage { chat_id: str, message_id: str }
+    SaveImage { chat_id: str, message_id: str }
+    DownloadAll { chat_id: str, ids: Vec<str> }
+    OpenMessageMenu { message_id: str, x: f32, y: f32 }
+    OpenSenderMenu { sender_id: str }
+    ScrollToReply { message_id: str }
+    ClickReaction { chat_id: str, message_id: str, emoji: str, from_me: bool }
+    ToggleSelection { ids: Vec<str> }
+}
+
+/// Traduce un mensaje del album a la accion que ejecuta el host.
+pub fn update(move msg: AlbumMsg) -> AlbumAction {
+    match move msg {
+        .Noop => AlbumAction.None,
+        .OpenImage { chat_id, message_id } => AlbumAction.OpenImage {
+            chat_id: chat_id.clone()
+            message_id: message_id.clone()
+        },
+        .SaveImage { chat_id, message_id } => AlbumAction.SaveImage {
+            chat_id: chat_id.clone()
+            message_id: message_id.clone()
+        },
+        .DownloadAll { chat_id, ids } => AlbumAction.DownloadAll {
+            chat_id: chat_id.clone()
+            ids: ids.clone()
+        },
+        .OpenMessageMenu { message_id, x, y } => AlbumAction.OpenMessageMenu {
+            message_id: message_id.clone()
+            x: x
+            y: y
+        },
+        .OpenSenderMenu { sender_id } => AlbumAction.OpenSenderMenu { sender_id: sender_id.clone() },
+        .ScrollToReply { message_id } => AlbumAction.ScrollToReply { message_id: message_id.clone() },
+        .ClickReaction { chat_id, message_id, emoji, from_me } => AlbumAction.ClickReaction {
+            chat_id: chat_id.clone()
+            message_id: message_id.clone()
+            emoji: emoji.clone()
+            from_me: from_me
+        },
+        .ToggleSelection { ids } => AlbumAction.ToggleSelection { ids: ids.clone() },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo
+// ---------------------------------------------------------------------------
+
+/// Los datos de una celda del album: el mensaje que abre en el visor, la
+/// ruta de la imagen resuelta y si es un sticker.
+pub struct AlbumCellSpec {
+    pub message_id: str = ""
+    pub image_path: str = ""
+    pub sticker: bool = false
+}
+
+/// Todo lo que necesita la burbuja del album para dibujarse.
+pub struct AlbumBubble {
+    pub chat_id: str = ""
+    pub cells: Vec<AlbumCellSpec> = []
+    pub bubble_width: f32 = ALBUM_MAX_WIDTH
+    pub scale: f32 = 1.0
+    pub from_me: bool = false
+    pub group_incoming: bool = false
+    pub sender_id: str = ""
+    pub sender_name: str = ""
+    pub reply_to_message_id: str = ""
+    pub reply_sender: str = ""
+    pub reply_preview: str = ""
+    pub caption: str = ""
+    pub starred: bool = false
+    pub edited: bool = false
+    pub time_label: str = ""
+    pub status: wf.protocol.MessageStatus = .Unspecified
+    pub reactions: Vec<wf.app.measure.AlbumReaction> = []
+    pub selecting: bool = false
+    pub checked: bool = false
+    pub starts_cluster: bool = false
+    pub starts_a_day: bool = false
+    pub compact: bool = false
+    pub first_index: u64 = 0u64
+    pub day_separator_label: str = ""
+}
+
+/// Una celda de la rejilla del album: la imagen o el aviso de carga, la
+/// insignia de descarga, la etiqueta "+N" y el clic que abre el visor.
+pub fn render_album_cell(
+    mut v: ui.View<AlbumMsg>,
+    key: str,
+    chat_id: str,
+    cell: AlbumCellSpec,
+    width: f32,
+    height: f32,
+    overlay: Option<str>,
+    image: ui.ImageId,
+    selecting: bool,
+    selection_ids: Vec<str>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    if cell.message_id.is_empty() {
+        let empty_st = v.style(ui.Style { bg: .Some(pal.bg_elevated) })
+        v.rect("${key}-empty", ui.Box {
+            w: .Fixed { pt: width }
+            h: .Fixed { pt: height }
+            style: empty_st
+        })
+        return
+    }
+    let has_picture = !image.is_none()
+    let cell_bg: Option<ui.Color> = if has_picture { Option.None } else { Option.Some(pal.bg_elevated) }
+    let cell_st = v.style(ui.Style {
+        bg: cell_bg
+        radius: ALBUM_CELL_RADIUS * scale
+        clip_children: true
+    })
+    let placeholder_st = v.style(wf.app.theme.text_style(ALBUM_PLACEHOLDER_FONT_SIZE * scale, pal.fg_muted))
+    let placeholder_label = catalog.t("Loading the photo…")
+    let white = rgb_hex(0xffffffu32)
+    let overlay_text_st = v.style(wf.app.theme.semi_style(ALBUM_OVERLAY_FONT_SIZE * scale, white))
+    v.stack(key, ui.Box {
+        w: .Fixed { pt: width }
+        h: .Fixed { pt: height }
+        style: cell_st
+    }, { mut v =>
+        if selecting {
+            v.on_click(AlbumMsg.ToggleSelection { ids: selection_ids.clone() })
+        } else {
+            v.on_click(AlbumMsg.OpenImage {
+                chat_id: chat_id.clone()
+                message_id: cell.message_id.clone()
+            })
+        }
+        if has_picture {
+            v.image("img", ui.Size { w: width, h: height }, image)
+        } else {
+            v.row("placeholder", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+                pad: ui.Insets.xy(8.0 * scale, 4.0 * scale)
+            }, { mut v =>
+                let short = wf.app.uix.ellipsize_chars(placeholder_label.clone(), 28u64)
+                v.text("label", short, placeholder_st)
+            })
+        }
+        if !selecting {
+            v.row("badge-layer", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Start
+                justify: .End
+                pad: ui.Insets.all(ALBUM_DOWNLOAD_BADGE_INSET * scale)
+            }, { mut v =>
+                wf.app.uix.icon_btn(
+                    mut v,
+                    "album-cell-download",
+                    ALBUM_DOWNLOAD_BADGE_SIZE * scale,
+                    ALBUM_DOWNLOAD_ICON_SIZE * scale,
+                    .Download,
+                    white,
+                    Option.Some(album_download_bg_color()),
+                    album_download_bg_color(),
+                    999.0 * scale,
+                    AlbumMsg.SaveImage {
+                        chat_id: chat_id.clone()
+                        message_id: cell.message_id.clone()
+                    },
+                )
+            })
+        }
+        match overlay {
+            .Some(label) => {
+                let overlay_bg: Option<ui.Color> = Option.Some(album_overlay_color())
+                let overlay_st = v.style(ui.Style { bg: overlay_bg })
+                v.row("overlay", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .Center
+                    justify: .Center
+                    style: overlay_st
+                }, { mut v =>
+                    v.text("label", label.clone(), overlay_text_st)
+                })
+            },
+            .None => (),
+        }
+    })
+}
+
+priv fn render_album_cell_at(
+    mut v: ui.View<AlbumMsg>,
+    key: str,
+    position: u64,
+    chat_id: str,
+    cells: Vec<AlbumCellSpec>,
+    width: f32,
+    height: f32,
+    overlay: Option<str>,
+    selecting: bool,
+    selection_ids: Vec<str>,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let cell: AlbumCellSpec = match cells.get_cloned(position) {
+        .Some(value) => value,
+        .None => AlbumCellSpec {}
+    }
+    let image_id: ui.ImageId = if cell.image_path.is_empty() {
+        ui.ImageId.none()
+    } else {
+        match images.lookup(cell.image_path.clone()) {
+            .Some(id) => id,
+            .None => ui.ImageId.none()
+        }
+    }
+    render_album_cell(
+        mut v,
+        key,
+        chat_id.clone(),
+        cell,
+        width,
+        height,
+        overlay,
+        image_id,
+        selecting,
+        selection_ids.clone(),
+        pal,
+        scale,
+        catalog.clone(),
+    )
+}
+
+/// Dibuja la rejilla del album: tres fotos van con la celda ancha arriba y
+/// dos abajo; cuatro o mas van en 2x2, con "+N" sobre la ultima celda solo
+/// cuando sobran fotos.
+pub fn render_album_grid(
+    mut v: ui.View<AlbumMsg>,
+    key: str,
+    chat_id: str,
+    cells: Vec<AlbumCellSpec>,
+    bubble_width: f32,
+    selecting: bool,
+    selection_ids: Vec<str>,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let count = cells.len()
+    if count == 0u64 {
+        return
+    }
+    let boxes = album_cell_boxes(count, bubble_width, scale)
+    if boxes.len() < ALBUM_MIN_PHOTOS {
+        return
+    }
+    let width = album_width(bubble_width, scale)
+    let gap = ALBUM_GAP * scale
+    if count == ALBUM_MIN_PHOTOS {
+        let box0 = boxes[0].clone()
+        let box1 = boxes[1].clone()
+        let box2 = boxes[2].clone()
+        v.col("${key}-grid", ui.Box {
+            w: .Fixed { pt: width }
+            h: .Hug
+            gap: gap
+        }, { mut v =>
+            render_album_cell_at(
+                mut v,
+                "${key}-cell-0",
+                0u64,
+                chat_id.clone(),
+                cells.clone(),
+                box0.w,
+                box0.h,
+                box0.overlay.clone(),
+                selecting,
+                selection_ids.clone(),
+                images.clone(),
+                pal,
+                scale,
+                catalog.clone(),
+            )
+            v.row("${key}-grid-bottom", ui.Box {
+                w: .Fixed { pt: width }
+                h: .Hug
+                gap: gap
+            }, { mut v =>
+                render_album_cell_at(
+                    mut v,
+                    "${key}-cell-1",
+                    1u64,
+                    chat_id.clone(),
+                    cells.clone(),
+                    box1.w,
+                    box1.h,
+                    box1.overlay.clone(),
+                    selecting,
+                    selection_ids.clone(),
+                    images.clone(),
+                    pal,
+                    scale,
+                    catalog.clone(),
+                )
+                render_album_cell_at(
+                    mut v,
+                    "${key}-cell-2",
+                    2u64,
+                    chat_id.clone(),
+                    cells.clone(),
+                    box2.w,
+                    box2.h,
+                    box2.overlay.clone(),
+                    selecting,
+                    selection_ids.clone(),
+                    images.clone(),
+                    pal,
+                    scale,
+                    catalog.clone(),
+                )
+            })
+        })
+        return
+    }
+    let box0 = boxes[0].clone()
+    let box1 = boxes[1].clone()
+    let box2 = boxes[2].clone()
+    let box3 = boxes[3].clone()
+    v.col("${key}-grid", ui.Box {
+        w: .Fixed { pt: width }
+        h: .Hug
+        gap: gap
+    }, { mut v =>
+        v.row("${key}-grid-row-0", ui.Box {
+            w: .Fixed { pt: width }
+            h: .Hug
+            gap: gap
+        }, { mut v =>
+            render_album_cell_at(
+                mut v,
+                "${key}-cell-0",
+                0u64,
+                chat_id.clone(),
+                cells.clone(),
+                box0.w,
+                box0.h,
+                box0.overlay.clone(),
+                selecting,
+                selection_ids.clone(),
+                images.clone(),
+                pal,
+                scale,
+                catalog.clone(),
+            )
+            render_album_cell_at(
+                mut v,
+                "${key}-cell-1",
+                1u64,
+                chat_id.clone(),
+                cells.clone(),
+                box1.w,
+                box1.h,
+                box1.overlay.clone(),
+                selecting,
+                selection_ids.clone(),
+                images.clone(),
+                pal,
+                scale,
+                catalog.clone(),
+            )
+        })
+        v.row("${key}-grid-row-1", ui.Box {
+            w: .Fixed { pt: width }
+            h: .Hug
+            gap: gap
+        }, { mut v =>
+            render_album_cell_at(
+                mut v,
+                "${key}-cell-2",
+                2u64,
+                chat_id.clone(),
+                cells.clone(),
+                box2.w,
+                box2.h,
+                box2.overlay.clone(),
+                selecting,
+                selection_ids.clone(),
+                images.clone(),
+                pal,
+                scale,
+                catalog.clone(),
+            )
+            render_album_cell_at(
+                mut v,
+                "${key}-cell-3",
+                3u64,
+                chat_id.clone(),
+                cells.clone(),
+                box3.w,
+                box3.h,
+                box3.overlay.clone(),
+                selecting,
+                selection_ids.clone(),
+                images.clone(),
+                pal,
+                scale,
+                catalog.clone(),
+            )
+        })
+    })
+}
+
+/// La cita de la primera foto del album: el mismo bloque que la cita de una
+/// burbuja suelta, sin reemplazar el contexto de la respuesta.
+priv fn render_album_reply(
+    mut v: ui.View<AlbumMsg>,
+    key: str,
+    bubble: AlbumBubble,
+    scale: f32,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+) {
+    let target_id = bubble.reply_to_message_id.clone()
+    let sender_raw = bubble.reply_sender.trim().clone()
+    let sender = if sender_raw.is_empty() {
+        catalog.t("Original message")
+    } else {
+        sender_raw.clone()
+    }
+    let preview_line = wf.app.helpers.one_line(bubble.reply_preview.clone())
+    let preview = if preview_line.is_empty() {
+        catalog.t("Message unavailable")
+    } else {
+        wf.app.uix.ellipsize_chars(preview_line.clone(), ALBUM_PREVIEW_MAX_CHARS)
+    }
+    let short_sender = wf.app.uix.ellipsize_chars(sender.clone(), 32u64)
+    let quote_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        radius: ALBUM_REPLY_RADIUS * scale
+        clip_children: true
+        hover_bg: .Some(pal.bg_hover)
+    })
+    let bar_st = v.style(ui.Style { bg: .Some(pal.accent) })
+    let author_st = v.style(wf.app.theme.semi_style(ALBUM_QUOTE_AUTHOR_SIZE * scale, pal.accent))
+    let preview_st = v.style(wf.app.theme.text_style(ALBUM_REPLY_FONT_SIZE * scale, pal.fg_muted))
+    v.col("${key}-reply-wrap", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets.xy(ALBUM_REPLY_PAD_X * scale, 0.0)
+    }, { mut v =>
+        v.row("${key}-reply", ui.Box {
+            w: .Fill
+            h: .Hug
+            min_w: ALBUM_REPLY_MIN_WIDTH * scale
+            align: .Center
+            style: quote_st
+        }, { mut v =>
+            v.on_click(AlbumMsg.ScrollToReply { message_id: target_id.clone() })
+            v.rect("${key}-reply-bar", ui.Box {
+                w: .Fixed { pt: ALBUM_REPLY_BAR_WIDTH * scale }
+                h: .Fixed { pt: ALBUM_REPLY_BAR_HEIGHT * scale }
+                style: bar_st
+            })
+            v.col("${key}-reply-col", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 2.0 * scale
+                pad: ui.Insets {
+                    left: 8.0 * scale
+                    right: 10.0 * scale
+                    top: 4.0 * scale
+                    bottom: 4.0 * scale
+                }
+            }, { mut v =>
+                v.text("sender", short_sender.clone(), author_st)
+                v.text_box("preview", preview.clone(), ui.Sizing.Fill, ui.Sizing.Hug, preview_st)
+            })
+        })
+    })
+}
+
+/// La burbuja completa del album: cabecera de grupo si toca, cita de la
+/// primera foto, rejilla, leyenda, pie con "Download all (n)" y meta, y las
+/// reacciones sumadas de todas las fotos.
+pub fn render_photo_album(
+    mut v: ui.View<AlbumMsg>,
+    key: str,
+    bubble: AlbumBubble,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+) {
+    let cells = bubble.cells.clone()
+    let count = cells.len()
+    if count == 0u64 {
+        return
+    }
+    let scale = if bubble.scale > 0.0 { bubble.scale } else { 1.0 }
+    let width = album_width(bubble.bubble_width, scale)
+    let from_me = bubble.from_me
+    let selecting = bubble.selecting
+    let checked = bubble.checked && selecting
+    let fg = if from_me { pal.bubble_out_fg } else { pal.bubble_in_fg }
+    let bg = if from_me { pal.bubble_out_bg } else { pal.bubble_in_bg }
+    let meta_fg = if from_me { pal.bubble_out_fg.with_alpha(0.72) } else { pal.fg_muted }
+    let top_gap = album_top_gap(bubble.first_index, bubble.starts_cluster, bubble.starts_a_day, scale)
+    let vpad = album_vertical_padding(bubble.starts_cluster, bubble.compact, scale)
+    let ids = album_cell_ids(cells.clone())
+    let row_bg: Option<ui.Color> = if checked {
+        Option.Some(pal.accent.with_alpha(ALBUM_SELECTION_TINT_ALPHA))
+    } else {
+        Option.None
+    }
+    let row_st = v.style(ui.Style {
+        bg: row_bg
+        radius: 6.0 * scale
+    })
+    let bubble_st = v.style(ui.Style {
+        bg: .Some(bg)
+        color: .Some(fg)
+        radius: ALBUM_BUBBLE_RADIUS * scale
+        clip_children: true
+        pad: ui.Insets { left: 0.0, top: vpad, right: 0.0, bottom: vpad }
+    })
+    let day_row_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, ALBUM_DAY_PAD_Y * scale) })
+    let day_st = v.style(wf.app.theme.text_style(ALBUM_META_FONT_SIZE * scale, pal.fg_muted))
+    let day_pill_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        radius: 999.0 * scale
+        pad: ui.Insets.xy(ALBUM_DAY_PAD_X * scale, 0.0)
+    })
+    v.col("${key}-root", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets { left: 0.0, top: top_gap, right: 0.0, bottom: 0.0 }
+    }, { mut v =>
+        if !bubble.day_separator_label.is_empty() {
+            v.row("${key}-day-row", ui.Box {
+                w: .Fill
+                h: .Hug
+                justify: .Center
+                style: day_row_st
+            }, { mut v =>
+                v.row("${key}-day", ui.Box {
+                    w: .Hug
+                    h: .Fixed { pt: ALBUM_DAY_HEIGHT * scale }
+                    align: .Center
+                    justify: .Center
+                    style: day_pill_st
+                }, { mut v =>
+                    v.text("label", bubble.day_separator_label.clone(), day_st)
+                })
+            })
+        }
+        v.row("${key}-row", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            justify: if from_me { .End } else { .Start }
+            style: row_st
+        }, { mut v =>
+            if selecting {
+                let cb_border = if checked { pal.accent } else { pal.fg_muted }
+                let cb_bg: Option<ui.Color> = if checked { Option.Some(pal.accent) } else { Option.None }
+                let cb_st = v.style(ui.Style {
+                    bg: cb_bg
+                    border: .Some(cb_border)
+                    border_w: 1.0
+                    radius: 999.0 * scale
+                })
+                v.row("${key}-check-wrap", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    pad: ui.Insets { left: 0.0, top: 0.0, right: ALBUM_SELECTION_GAP_RIGHT * scale, bottom: 0.0 }
+                }, { mut v =>
+                    v.row("${key}-check", ui.Box {
+                        w: .Fixed { pt: ALBUM_SELECTION_BADGE * scale }
+                        h: .Fixed { pt: ALBUM_SELECTION_BADGE * scale }
+                        align: .Center
+                        justify: .Center
+                        style: cb_st
+                    }, { mut v =>
+                        v.on_click(AlbumMsg.ToggleSelection { ids: ids.clone() })
+                        if checked {
+                            wf.app.uix.icon_view(
+                                mut v,
+                                "ic",
+                                ALBUM_SELECTION_CHECK * scale,
+                                .Check,
+                                pal.accent_fg,
+                                1.7,
+                            )
+                        }
+                    })
+                })
+            }
+            v.stack("${key}-bubble-layer", ui.Box {
+                w: .Fixed { pt: width }
+                h: .Hug
+            }, { mut v =>
+                v.col("${key}-bubble", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: ALBUM_BLOCK_GAP * scale
+                    style: bubble_st
+                }, { mut v =>
+                    if bubble.group_incoming {
+                        let sender_raw = bubble.sender_name.trim().clone()
+                        let sender = if sender_raw.is_empty() {
+                            catalog.t("Unknown contact")
+                        } else {
+                            sender_raw.clone()
+                        }
+                        let seed = if !bubble.sender_id.trim().is_empty() {
+                            bubble.sender_id.trim().clone()
+                        } else {
+                            sender.clone()
+                        }
+                        let color = wf.app.theme.identity_color(seed, pal.is_dark)
+                        let header_st = v.style(ui.Style {
+                            hover_bg: .Some(pal.bg_hover)
+                            radius: ALBUM_GROUP_HEADER_RADIUS * scale
+                        })
+                        let name_st = v.style(wf.app.theme.semi_style(ALBUM_GROUP_FONT_SIZE * scale, color))
+                        let short_name = wf.app.uix.ellipsize_chars(sender.clone(), ALBUM_GROUP_SENDER_MAX)
+                        v.row("${key}-sender", ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: ALBUM_GROUP_HEADER_HEIGHT * scale }
+                            pad: ui.Insets.xy(ALBUM_GROUP_HEADER_PAD_X * scale, 0.0)
+                            align: .Center
+                            style: header_st
+                        }, { mut v =>
+                            v.on_click(AlbumMsg.OpenSenderMenu { sender_id: bubble.sender_id.clone() })
+                            v.text("name", short_name.clone(), name_st)
+                        })
+                    }
+                    if !bubble.reply_to_message_id.is_empty() {
+                        render_album_reply(mut v, key.clone(), bubble.clone(), scale, pal, catalog.clone())
+                    }
+                    render_album_grid(
+                        mut v,
+                        key.clone(),
+                        bubble.chat_id.clone(),
+                        cells.clone(),
+                        bubble.bubble_width,
+                        selecting,
+                        ids.clone(),
+                        images.clone(),
+                        pal,
+                        scale,
+                        catalog.clone(),
+                    )
+                    let caption_raw = bubble.caption.trim().clone()
+                    if !caption_raw.is_empty() {
+                        let caption_st = v.style(wf.app.theme.text_style(ALBUM_CAPTION_FONT_SIZE * scale, fg))
+                        v.col("${key}-caption-wrap", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            pad: ui.Insets.xy(ALBUM_CAPTION_PAD_X * scale, 0.0)
+                        }, { mut v =>
+                            v.text_box("caption", caption_raw.clone(), ui.Sizing.Fill, ui.Sizing.Hug, caption_st)
+                        })
+                    }
+                    // Pie: "Download all (n)" a la izquierda; estrella, editado,
+                    // hora y tilde a la derecha.
+                    let download_label = album_download_label(count, catalog.clone())
+                    let short_download = wf.app.uix.ellipsize_chars(download_label.clone(), 24u64)
+                    let ghost_st = v.style(ui.Style {
+                        hover_bg: .Some(pal.bg_hover)
+                        radius: 6.0 * scale
+                        pad: ui.Insets.xy(6.0 * scale, 2.0 * scale)
+                    })
+                    let download_st = v.style(wf.app.theme.text_style(ALBUM_DOWNLOAD_FONT_SIZE * scale, pal.accent))
+                    let meta_st = v.style(wf.app.theme.text_style(ALBUM_META_FONT_SIZE * scale, meta_fg))
+                    let edited_label = catalog.t("edited")
+                    v.row("${key}-footer", ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: ALBUM_FOOTER_HEIGHT * scale }
+                        pad: ui.Insets.xy(ALBUM_FOOTER_PAD_X * scale, 0.0)
+                        align: .Center
+                        justify: .SpaceBetween
+                    }, { mut v =>
+                        v.row("${key}-download", ui.Box {
+                            w: .Hug
+                            h: .Hug
+                            align: .Center
+                            gap: 4.0 * scale
+                            style: ghost_st
+                        }, { mut v =>
+                            v.on_click(AlbumMsg.DownloadAll {
+                                chat_id: bubble.chat_id.clone()
+                                ids: ids.clone()
+                            })
+                            wf.app.uix.icon_view(
+                                mut v,
+                                "ic",
+                                ALBUM_FOOTER_ICON_SIZE * scale,
+                                .Download,
+                                pal.accent,
+                                1.7,
+                            )
+                            v.text("label", short_download.clone(), download_st)
+                        })
+                        v.row("${key}-meta", ui.Box {
+                            w: .Hug
+                            h: .Hug
+                            align: .Center
+                            gap: ALBUM_META_GAP * scale
+                        }, { mut v =>
+                            if bubble.starred {
+                                wf.app.uix.icon_view(
+                                    mut v,
+                                    "star",
+                                    ALBUM_STAR_SIZE * scale,
+                                    .Star,
+                                    pal.accent,
+                                    1.7,
+                                )
+                            }
+                            if bubble.edited {
+                                v.text("edited", edited_label.clone(), meta_st)
+                            }
+                            v.text("time", bubble.time_label.clone(), meta_st)
+                            if from_me {
+                                match wf.app.helpers.message_status_glyph(bubble.status.clone()) {
+                                    .Some(glyph) => {
+                                        let color = album_status_color(glyph.clone(), pal)
+                                        let icon = wf.app.message_view.status_icon(glyph.clone())
+                                        wf.app.uix.icon_view(
+                                            mut v,
+                                            "tick",
+                                            ALBUM_STATUS_ICON_SIZE * scale,
+                                            icon,
+                                            color,
+                                            1.7,
+                                        )
+                                    },
+                                    .None => (),
+                                }
+                            }
+                        })
+                    })
+                    // Reacciones de todas las fotos, sumadas por emoji.
+                    if !bubble.reactions.is_empty() {
+                        v.row("${key}-reactions", ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: ALBUM_REACTIONS_HEIGHT * scale }
+                            pad: ui.Insets.xy(ALBUM_FOOTER_PAD_X * scale, 0.0)
+                            align: .Center
+                            gap: 4.0 * scale
+                        }, { mut v =>
+                            for i in 0..bubble.reactions.len() {
+                                let reaction: wf.app.measure.AlbumReaction = bubble.reactions[i].clone()
+                                let mine = reaction.from_me
+                                let border = if mine { pal.accent } else { pal.border }
+                                let chip_bg: ui.Color = if mine {
+                                    album_own_reaction_color(pal.is_dark)
+                                } else {
+                                    pal.bg_elevated
+                                }
+                                let chip_st = v.style(ui.Style {
+                                    bg: .Some(chip_bg)
+                                    border: .Some(border)
+                                    border_w: 1.0
+                                    radius: 999.0 * scale
+                                    pad: ui.Insets.xy(ALBUM_REACTION_PAD_X * scale, ALBUM_REACTION_PAD_Y * scale)
+                                })
+                                let chip_txt = v.style(wf.app.theme.text_style(ALBUM_REACTION_FONT_SIZE * scale, pal.fg))
+                                let label = album_reaction_label(reaction.clone())
+                                let chip_message_id = reaction.message_id.clone()
+                                let chip_emoji = reaction.emoji.clone()
+                                v.row("${key}-reaction-${i}", ui.Box {
+                                    w: .Hug
+                                    h: .Hug
+                                    align: .Center
+                                    style: chip_st
+                                }, { mut v =>
+                                    v.on_click(AlbumMsg.ClickReaction {
+                                        chat_id: bubble.chat_id.clone()
+                                        message_id: chip_message_id.clone()
+                                        emoji: chip_emoji.clone()
+                                        from_me: mine
+                                    })
+                                    v.text("label", label.clone(), chip_txt)
+                                })
+                            }
+                        })
+                    }
+                })
+                if selecting {
+                    let overlay_st = v.style(ui.Style { bg: .None, blocks_input: true })
+                    v.row("${key}-selection", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        style: overlay_st
+                    }, { mut v =>
+                        v.on_click(AlbumMsg.ToggleSelection { ids: ids.clone() })
+                    })
+                }
+            })
+        })
+    })
+}

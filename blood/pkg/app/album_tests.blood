@@ -1,0 +1,1555 @@
+namespace wf.app.album_tests
+
+// Tests de wf.app.album: constantes y colores del oracle, rutas y encaje de
+// imagen, reglas de album (agrupacion, lugar en la lista virtual, ids del
+// album y Zaps), reacciones sumadas, rejilla y medida, mensajes del album y
+// smoke render de la burbuja y sus celdas en ui.View.
+
+priv fn approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001
+}
+
+priv fn cat() -> wf.i18n.Catalog {
+    wf.i18n.Catalog.fallback()
+}
+
+priv fn pal_dark() -> wf.app.theme.Palette {
+    wf.app.theme.palette_for_id("whatsapp-dark")
+}
+
+priv fn pal_light() -> wf.app.theme.Palette {
+    wf.app.theme.palette_for_id("whatsapp-light")
+}
+
+priv fn photo_msg(
+    id: str,
+    sender: str,
+    from_me: bool,
+    ts: i64,
+    caption: str,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "c1"
+        sender_id: sender.clone()
+        sender_name: "Ana"
+        from_me: from_me
+        timestamp_ms: ts
+        content: .Some(.Image(wf.protocol.ImageContent {
+            caption: caption.clone()
+            local_path: "C:/media/${id}.jpg"
+            thumbnail_path: "C:/thumbs/${id}.jpg"
+        }))
+    }
+}
+
+priv fn text_msg(id: str, ts: i64, text: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "c1"
+        sender_id: "ana@s.whatsapp.net"
+        sender_name: "Ana"
+        timestamp_ms: ts
+        content: .Some(.Text(wf.protocol.TextContent { text: text.clone() }))
+    }
+}
+
+priv fn sticker_msg(id: str, sender: str, ts: i64) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "c1"
+        sender_id: sender.clone()
+        sender_name: "Ana"
+        timestamp_ms: ts
+        content: .Some(.Image(wf.protocol.ImageContent {
+            sticker: true
+            local_path: "C:/media/${id}.webp"
+            thumbnail_path: "C:/thumbs/${id}.webp"
+        }))
+    }
+}
+
+priv fn unsupported_msg(id: str, sender: str, ts: i64, type_name: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "c1"
+        sender_id: sender.clone()
+        sender_name: "Ana"
+        timestamp_ms: ts
+        content: .Some(.Unsupported(wf.protocol.UnsupportedContent {
+            type_name: type_name.clone()
+        }))
+    }
+}
+
+priv fn video_msg(id: str, sender: str, ts: i64) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "c1"
+        sender_id: sender.clone()
+        sender_name: "Ana"
+        timestamp_ms: ts
+        content: .Some(.Attachment(wf.protocol.AttachmentContent {
+            kind: "video"
+            mime_type: "video/mp4"
+            file_name: "clip.mp4"
+        }))
+    }
+}
+
+priv fn base_ts() -> i64 {
+    1_700_000_000_000i64
+}
+
+priv fn three_photos() -> Vec<wf.protocol.Message> {
+    let base = base_ts()
+    let list: Vec<wf.protocol.Message> = []
+    list.push(photo_msg("m0", "ana@s.whatsapp.net", false, base + 1000i64, ""))
+    list.push(photo_msg("m1", "ana@s.whatsapp.net", false, base + 2000i64, ""))
+    list.push(photo_msg("m2", "ana@s.whatsapp.net", false, base + 3000i64, ""))
+    list
+}
+
+priv fn reaction(emoji: str, from_me: bool, sender_id: str) -> wf.protocol.Reaction {
+    wf.protocol.Reaction {
+        chat_id: "c1"
+        sender_id: sender_id.clone()
+        emoji: emoji.clone()
+        from_me: from_me
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constantes, colores y rutas
+// ---------------------------------------------------------------------------
+
+test "album: constants and colors match the oracle" {
+    assert wf.app.album.ALBUM_MAX_WIDTH == 336.0
+    assert wf.app.album.ALBUM_GAP == 3.0
+    assert wf.app.album.ALBUM_THREE_TOP == 172.0
+    assert wf.app.album.ALBUM_THREE_BOTTOM == 136.0
+    assert wf.app.album.ALBUM_FOUR_CELL == 156.0
+    assert wf.app.album.ALBUM_FOOTER_HEIGHT == 28.0
+    assert wf.app.album.ALBUM_REACTIONS_HEIGHT == 30.0
+    assert wf.app.album.ALBUM_FOOTER_PAD_X == 8.0
+    assert wf.app.album.ALBUM_BLOCK_GAP == 4.0
+    assert wf.app.album.ALBUM_CAPTION_INSET == 16.0
+    assert wf.app.album.ALBUM_CAPTION_MIN_WIDTH == 60.0
+    assert wf.app.album.ALBUM_CAPTION_PAD_X == 8.0
+    assert wf.app.album.ALBUM_GROUP_HEADER_HEIGHT == 22.0
+    assert wf.app.album.ALBUM_GROUP_HEADER_PAD_X == 8.0
+    assert wf.app.album.ALBUM_GROUP_HEADER_RADIUS == 6.0
+    assert wf.app.album.ALBUM_REPLY_HEIGHT == 54.0
+    assert wf.app.album.ALBUM_REPLY_MIN_WIDTH == 180.0
+    assert wf.app.album.ALBUM_REPLY_BAR_WIDTH == 2.0
+    assert wf.app.album.ALBUM_REPLY_BAR_HEIGHT == 34.0
+    assert wf.app.album.ALBUM_REPLY_RADIUS == 6.0
+    assert wf.app.album.ALBUM_CELL_RADIUS == 6.0
+    assert wf.app.album.ALBUM_BUBBLE_RADIUS == 12.0
+    assert wf.app.album.ALBUM_DOWNLOAD_BADGE_SIZE == 28.0
+    assert wf.app.album.ALBUM_DOWNLOAD_BADGE_INSET == 6.0
+    assert wf.app.album.ALBUM_DOWNLOAD_ICON_SIZE == 15.0
+    assert wf.app.album.ALBUM_DOWNLOAD_BG_RGB == 0x1c1c1cu32
+    assert wf.app.album.ALBUM_DOWNLOAD_BG_ALPHA_BYTE == 0xe6u32
+    assert wf.app.album.ALBUM_OVERLAY_ALPHA_BYTE == 0x88u32
+    assert wf.app.album.ALBUM_OWN_REACTION_DARK_RGB == 0x164e3du32
+    assert wf.app.album.ALBUM_OWN_REACTION_LIGHT_RGB == 0xd9fdd3u32
+    assert wf.app.album.ALBUM_SELECTION_BADGE == 22.0
+    assert wf.app.album.ALBUM_SELECTION_CHECK == 13.0
+    assert wf.app.album.ALBUM_SELECTION_TINT_ALPHA == 0.12
+    assert wf.app.album.ALBUM_SELECTION_GAP_RIGHT == 8.0
+    assert wf.app.album.ALBUM_STAR_SIZE == 11.0
+    assert wf.app.album.ALBUM_STATUS_ICON_SIZE == 13.0
+    assert wf.app.album.ALBUM_OVERLAY_FONT_SIZE == 20.0
+    assert wf.app.album.ALBUM_PLACEHOLDER_WINDOW_MS == 15_000i64
+    assert wf.app.album.ALBUM_MIN_PHOTOS == 3u64
+    assert wf.app.album.ALBUM_GRID_MAX_CELLS == 4u64
+    assert wf.app.album.ALBUM_COMPACT_PAD_START == 6.0
+    assert wf.app.album.ALBUM_COMPACT_PAD_CONT == 4.0
+    assert wf.app.album.ALBUM_PAD_START == 10.0
+    assert wf.app.album.ALBUM_PAD_CONT == 7.0
+
+    assert wf.app.album.album_overlay_color() == ui.Color.srgb(0u8, 0u8, 0u8, 0x88u32.to_f32() / 255.0)
+    assert wf.app.album.album_download_bg_color()
+        == ui.Color.srgb(0x1cu8, 0x1cu8, 0x1cu8, 0xe6u32.to_f32() / 255.0)
+    assert wf.app.album.album_own_reaction_color(true) == ui.Color.srgb(0x16u8, 0x4eu8, 0x3du8, 1.0)
+    assert wf.app.album.album_own_reaction_color(false) == ui.Color.srgb(0xd9u8, 0xfdu8, 0xd3u8, 1.0)
+
+    let dark = pal_dark()
+    let light = pal_light()
+    assert wf.app.album.album_status_color(wf.app.helpers.StatusGlyph.Read, dark.clone())
+        == wf.app.message_view.status_color(wf.app.helpers.StatusGlyph.Read, dark.clone(), dark.fg_muted)
+    assert wf.app.album.album_status_color(wf.app.helpers.StatusGlyph.Failed, dark.clone()) == dark.danger
+    assert wf.app.album.album_status_color(wf.app.helpers.StatusGlyph.Single, dark.clone()) == dark.fg_muted
+    assert wf.app.album.album_status_color(wf.app.helpers.StatusGlyph.Double, light.clone()) == light.fg_muted
+    assert wf.app.album.album_status_color(wf.app.helpers.StatusGlyph.Clock, light.clone()) == light.fg_muted
+}
+
+test "album: image row and viewer paths, candidates and fit" {
+    let image = wf.protocol.ImageContent {
+        caption: "foto"
+        local_path: "C:/full.jpg"
+        thumbnail_path: "C:/thumb.jpg"
+    }
+    assert wf.app.album.image_row_path(image.clone()) == "C:/thumb.jpg"
+    assert wf.app.album.image_viewer_path(image.clone()) == "C:/full.jpg"
+
+    // Foto normal: miniatura primero, archivo completo como respaldo.
+    assert wf.app.album.album_cell_image_path(image.clone(), { path => true }) == "C:/thumb.jpg"
+    assert wf.app.album.album_cell_image_path(image.clone(), { path => path == "C:/thumb.jpg" }) == "C:/thumb.jpg"
+    assert wf.app.album.album_cell_image_path(image.clone(), { path => path == "C:/full.jpg" }) == "C:/full.jpg"
+    assert wf.app.album.album_cell_image_path(image.clone(), { path => false }) == ""
+
+    // Sticker animado: el archivo completo va primero.
+    let animated = wf.protocol.ImageContent {
+        animated: true
+        local_path: "C:/full.webp"
+        thumbnail_path: "C:/thumb.webp"
+    }
+    assert wf.app.album.image_row_path(animated.clone()) == "C:/thumb.webp"
+    assert wf.app.album.image_viewer_path(animated.clone()) == "C:/full.webp"
+    assert wf.app.album.album_cell_image_path(animated.clone(), { path => true }) == "C:/full.webp"
+    assert wf.app.album.album_cell_image_path(animated.clone(), { path => path == "C:/thumb.webp" }) == "C:/thumb.webp"
+
+    let animated_missing = wf.protocol.ImageContent {
+        animated: true
+        thumbnail_path: "C:/thumb.webp"
+    }
+    assert wf.app.album.album_cell_image_path(animated_missing, { path => true }) == "C:/thumb.webp"
+
+    let empty_image = wf.protocol.ImageContent { caption: "sin archivo" }
+    assert wf.app.album.image_row_path(empty_image.clone()).is_empty()
+    assert wf.app.album.image_viewer_path(empty_image.clone()).is_empty()
+    assert wf.app.album.album_cell_image_path(empty_image.clone(), { path => true }) == ""
+    assert wf.app.album.album_viewer_image_path(empty_image, { path => true }) == ""
+
+    // El visor prefiere el archivo completo; si no esta, la miniatura.
+    assert wf.app.album.album_viewer_image_path(image.clone(), { path => true }) == "C:/full.jpg"
+    assert wf.app.album.album_viewer_image_path(image.clone(), { path => path == "C:/full.jpg" }) == "C:/full.jpg"
+    assert wf.app.album.album_viewer_image_path(image.clone(), { path => path == "C:/thumb.jpg" }) == "C:/thumb.jpg"
+    assert wf.app.album.album_viewer_image_path(image.clone(), { path => false }) == ""
+    assert wf.app.album.album_viewer_image_path(animated.clone(), { path => true }) == "C:/full.webp"
+
+    assert wf.app.album.album_cell_fit(true) == "contain"
+    assert wf.app.album.album_cell_fit(false) == "cover"
+}
+
+test "album: FS path helpers pick the first existing candidate" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-app-album")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let thumb = std.path.join(dir.clone(), "thumb.jpg")
+        let full = std.path.join(dir.clone(), "full.jpg")
+        let bytes: Vec<u8> = []
+        std.sys.Fs.write(full.clone(), bytes.clone())?
+
+        let image = wf.protocol.ImageContent {
+            local_path: full.clone()
+            thumbnail_path: thumb.clone()
+        }
+        // Solo existe el archivo completo: la celda cae al respaldo y el
+        // visor lo abre directo.
+        assert wf.app.album.album_cell_image_path_fs(image.clone()) == full
+        assert wf.app.album.album_viewer_image_path_fs(image.clone()) == full
+
+        // Con miniatura escrita, la celda la prefiere y el visor conserva el
+        // archivo completo.
+        std.sys.Fs.write(thumb.clone(), bytes.clone())?
+        assert wf.app.album.album_cell_image_path_fs(image.clone()) == thumb
+        assert wf.app.album.album_viewer_image_path_fs(image.clone()) == full
+
+        // Si el archivo completo no esta, el visor usa la miniatura.
+        let thumb_only = wf.protocol.ImageContent {
+            local_path: std.path.join(dir.clone(), "missing.jpg")
+            thumbnail_path: thumb.clone()
+        }
+        assert wf.app.album.album_cell_image_path_fs(thumb_only.clone()) == thumb
+        assert wf.app.album.album_viewer_image_path_fs(thumb_only) == thumb
+
+        // Ninguno de los dos esta: vacio.
+        let gone = wf.protocol.ImageContent {
+            local_path: std.path.join(dir.clone(), "nope.jpg")
+            thumbnail_path: std.path.join(dir.clone(), "nope-thumb.jpg")
+        }
+        assert wf.app.album.album_cell_image_path_fs(gone.clone()) == ""
+        assert wf.app.album.album_viewer_image_path_fs(gone) == ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reglas de album y agrupacion
+// ---------------------------------------------------------------------------
+
+test "album: is_album_photo, placeholder detection and view once" {
+    let base = base_ts()
+    let photo = photo_msg("p", "ana@s.whatsapp.net", false, base, "")
+    assert wf.app.album.is_album_photo(photo.clone())
+
+    let sticker = sticker_msg("s", "ana@s.whatsapp.net", base)
+    assert !wf.app.album.is_album_photo(sticker)
+
+    let revoked = photo.clone()
+    revoked.revoked = true
+    assert !wf.app.album.is_album_photo(revoked)
+
+    let zap = photo.clone()
+    zap.is_zap = true
+    assert !wf.app.album.is_album_photo(zap)
+
+    let text = text_msg("t", base, "hola")
+    assert !wf.app.album.is_album_photo(text.clone())
+    assert !wf.app.album.is_view_once_message(text)
+
+    let video = video_msg("v", "ana@s.whatsapp.net", base)
+    assert !wf.app.album.is_album_photo(video.clone())
+
+    let view_once = unsupported_msg("vo", "ana@s.whatsapp.net", base, "view_once")
+    assert wf.app.album.is_view_once_message(view_once.clone())
+    assert !wf.app.album.is_album_photo(view_once.clone())
+    assert !wf.app.album.is_album_placeholder(view_once)
+
+    let album_box = unsupported_msg("a", "ana@s.whatsapp.net", base, "album")
+    assert wf.app.album.is_album_placeholder(album_box.clone())
+    assert !wf.app.album.is_view_once_message(album_box.clone())
+    assert !wf.app.album.is_album_placeholder(photo.clone())
+    assert !wf.app.album.is_album_placeholder(text)
+}
+
+test "album: placeholder hides only when photos or videos arrive within 15s" {
+    let base = base_ts()
+    let sender = "ana@s.whatsapp.net"
+
+    // Hijo foto a 1s: el contenedor se oculta y las tres fotos forman album.
+    let near: Vec<wf.protocol.Message> = []
+    near.push(unsupported_msg("box", sender, base, "album"))
+    near.push(photo_msg("p0", sender, false, base + 1000i64, ""))
+    near.push(photo_msg("p1", sender, false, base + 2000i64, ""))
+    near.push(photo_msg("p2", sender, false, base + 3000i64, ""))
+    assert wf.app.album.album_placeholder_has_children(near.clone(), 0u64)
+    let rows = wf.app.album.photo_albums(near.clone(), base + 4000i64, 0)
+    assert rows.len() == 1u64
+    match rows[0u64].clone() {
+        .PhotoAlbum { group } => {
+            assert group.indices.len() == 3u64
+            assert group.indices[0u64] == 1u64
+            assert group.indices[1u64] == 2u64
+            assert group.indices[2u64] == 3u64
+        },
+        _ => assert false,
+    }
+
+    // Foto a 16s: fuera de la ventana de 15s, el contenedor queda suelto.
+    let far: Vec<wf.protocol.Message> = []
+    far.push(unsupported_msg("box", sender, base, "album"))
+    far.push(photo_msg("p0", sender, false, base + 16_000i64, ""))
+    far.push(photo_msg("p1", sender, false, base + 17_000i64, ""))
+    far.push(photo_msg("p2", sender, false, base + 18_000i64, ""))
+    assert !wf.app.album.album_placeholder_has_children(far.clone(), 0u64)
+    let far_rows = wf.app.album.photo_albums(far.clone(), base + 20_000i64, 0)
+    assert far_rows.len() == 2u64
+    match far_rows[0u64].clone() {
+        .Single { index } => assert index == 0u64,
+        _ => assert false,
+    }
+    match far_rows[1u64].clone() {
+        .PhotoAlbum { group } => assert group.indices.len() == 3u64,
+        _ => assert false,
+    }
+
+    // Ventana exacta de 15s: cuenta como hija.
+    let edge: Vec<wf.protocol.Message> = []
+    edge.push(unsupported_msg("box", sender, base, "album"))
+    edge.push(photo_msg("p0", sender, false, base + 15_000i64, ""))
+    assert wf.app.album.album_placeholder_has_children(edge, 0u64)
+
+    // Un video de otro remitente no cuenta; el mismo remitente si.
+    let other: Vec<wf.protocol.Message> = []
+    other.push(unsupported_msg("box", sender, base, "album"))
+    other.push(photo_msg("p0", "bob@s.whatsapp.net", false, base + 1000i64, ""))
+    assert !wf.app.album.album_placeholder_has_children(other.clone(), 0u64)
+    other.push(video_msg("v0", sender, base + 2000i64))
+    assert wf.app.album.album_placeholder_has_children(other, 0u64)
+
+    // Fuera de rango no explota.
+    assert !wf.app.album.album_placeholder_has_children(three_photos(), 9u64)
+}
+
+test "album: three or more consecutive photos of one sender form an album" {
+    let base = base_ts()
+    let sender = "ana@s.whatsapp.net"
+    let now = base + 5000i64
+
+    let two: Vec<wf.protocol.Message> = []
+    two.push(photo_msg("p0", sender, false, base + 1000i64, ""))
+    two.push(photo_msg("p1", sender, false, base + 2000i64, ""))
+    let two_rows = wf.app.album.photo_albums(two, now, 0)
+    assert two_rows.len() == 2u64
+    match two_rows[0u64].clone() {
+        .Single { index } => assert index == 0u64,
+        _ => assert false,
+    }
+    match two_rows[1u64].clone() {
+        .Single { index } => assert index == 1u64,
+        _ => assert false,
+    }
+
+    let three_rows = wf.app.album.photo_albums(three_photos(), now, 0)
+    assert three_rows.len() == 1u64
+    match three_rows[0u64].clone() {
+        .PhotoAlbum { group } => {
+            assert group.indices.len() == 3u64
+            assert group.indices[0u64] == 0u64
+            assert group.indices[1u64] == 1u64
+            assert group.indices[2u64] == 2u64
+        },
+        _ => assert false,
+    }
+
+    // Cuatro o mas fotos siguen en un solo album.
+    let four: Vec<wf.protocol.Message> = []
+    for i in 0..4u64 {
+        four.push(photo_msg("f${i}", sender, false, base + 1000i64 + i.to_i64() * 1000i64, ""))
+    }
+    let four_rows = wf.app.album.photo_albums(four, now, 0)
+    assert four_rows.len() == 1u64
+    match four_rows[0u64].clone() {
+        .PhotoAlbum { group } => assert group.indices.len() == 4u64,
+        _ => assert false,
+    }
+
+    // Otro remitente corta el album: dos de Ana y dos de Bob quedan sueltos.
+    let mixed: Vec<wf.protocol.Message> = []
+    mixed.push(photo_msg("a0", sender, false, base + 1000i64, ""))
+    mixed.push(photo_msg("a1", sender, false, base + 2000i64, ""))
+    mixed.push(photo_msg("b0", "bob@s.whatsapp.net", false, base + 3000i64, ""))
+    mixed.push(photo_msg("b1", "bob@s.whatsapp.net", false, base + 4000i64, ""))
+    let mixed_rows = wf.app.album.photo_albums(mixed, now, 0)
+    assert mixed_rows.len() == 4u64
+    for row in mixed_rows {
+        match row {
+            .Single { index } => assert index == 0u64 || index == 1u64 || index == 2u64 || index == 3u64,
+            _ => assert false,
+        }
+    }
+
+    // Seis fotos: dos albumes (tres y tres) si cambia el remitente.
+    let two_albums: Vec<wf.protocol.Message> = []
+    for i in 0..3u64 {
+        two_albums.push(photo_msg("a${i}", sender, false, base + 1000i64 + i.to_i64() * 1000i64, ""))
+    }
+    for i in 0..3u64 {
+        two_albums.push(photo_msg("b${i}", "bob@s.whatsapp.net", false, base + 4000i64 + i.to_i64() * 1000i64, ""))
+    }
+    let two_album_rows = wf.app.album.photo_albums(two_albums, now, 0)
+    assert two_album_rows.len() == 2u64
+    match two_album_rows[0u64].clone() {
+        .PhotoAlbum { group } => assert group.indices.len() == 3u64,
+        _ => assert false,
+    }
+    match two_album_rows[1u64].clone() {
+        .PhotoAlbum { group } => {
+            assert group.indices.len() == 3u64
+            assert group.indices[0u64] == 3u64
+        },
+        _ => assert false,
+    }
+}
+
+test "album: album breaks by time gap, day change, reply, revoked, sticker and zap" {
+    let base = base_ts()
+    let sender = "ana@s.whatsapp.net"
+    let now = base + 200_000i64
+
+    // Corte por mas de 60 segundos entre fotos.
+    let gap: Vec<wf.protocol.Message> = []
+    gap.push(photo_msg("p0", sender, false, base + 1000i64, ""))
+    gap.push(photo_msg("p1", sender, false, base + 2000i64, ""))
+    gap.push(photo_msg("p2", sender, false, base + 70_000i64, ""))
+    let gap_rows = wf.app.album.photo_albums(gap, now, 0)
+    assert gap_rows.len() == 3u64
+    for row in gap_rows {
+        match row {
+            .Single { index } => assert index == 0u64 || index == 1u64 || index == 2u64,
+            _ => assert false,
+        }
+    }
+
+    // El corte por dia tambien abre cluster nuevo.
+    let next_day = base + 86_400_000i64
+    let day: Vec<wf.protocol.Message> = []
+    day.push(photo_msg("p0", sender, false, base + 1000i64, ""))
+    day.push(photo_msg("p1", sender, false, base + 2000i64, ""))
+    day.push(photo_msg("p2", sender, false, next_day + 1000i64, ""))
+    let day_rows = wf.app.album.photo_albums(day, next_day + 5000i64, 0)
+    assert day_rows.len() == 3u64
+
+    // Una respuesta en el medio corta el album.
+    let replied: Vec<wf.protocol.Message> = []
+    for i in 0..4u64 {
+        let m = photo_msg("r${i}", sender, false, base + 1000i64 + i.to_i64() * 1000i64, "")
+        if i == 2u64 {
+            m.reply_to_message_id = "r0".clone()
+        }
+        replied.push(m)
+    }
+    let replied_rows = wf.app.album.photo_albums(replied, now, 0)
+    assert replied_rows.len() == 4u64
+    for row in replied_rows {
+        match row {
+            .Single { index } => assert index == 0u64 || index == 1u64 || index == 2u64 || index == 3u64,
+            _ => assert false,
+        }
+    }
+
+    // La primera foto con respuesta no impide que las siguientes se unan.
+    let first_reply: Vec<wf.protocol.Message> = []
+    for i in 0..4u64 {
+        let m = photo_msg("q${i}", sender, false, base + 1000i64 + i.to_i64() * 1000i64, "")
+        if i == 1u64 {
+            m.reply_to_message_id = "q0".clone()
+        }
+        first_reply.push(m)
+    }
+    let first_rows = wf.app.album.photo_albums(first_reply, now, 0)
+    assert first_rows.len() == 2u64
+    match first_rows[0u64].clone() {
+        .Single { index } => assert index == 0u64,
+        _ => assert false,
+    }
+    match first_rows[1u64].clone() {
+        .PhotoAlbum { group } => {
+            assert group.indices.len() == 3u64
+            assert group.indices[0u64] == 1u64
+            assert group.indices[2u64] == 3u64
+        },
+        _ => assert false,
+    }
+
+    // Un sticker o una foto revocada no son fotos de album.
+    let broken: Vec<wf.protocol.Message> = []
+    broken.push(photo_msg("p0", sender, false, base + 1000i64, ""))
+    broken.push(sticker_msg("s1", sender, base + 2000i64))
+    broken.push(photo_msg("p2", sender, false, base + 3000i64, ""))
+    let revoked = photo_msg("p3", sender, false, base + 4000i64, "")
+    revoked.revoked = true
+    broken.push(revoked)
+    broken.push(photo_msg("p4", sender, false, base + 5000i64, ""))
+    broken.push(photo_msg("p5", sender, false, base + 6000i64, ""))
+    let broken_rows = wf.app.album.photo_albums(broken, now, 0)
+    assert broken_rows.len() == 6u64
+    for row in broken_rows {
+        match row {
+            .Single { index } => assert index < 6u64,
+            _ => assert false,
+        }
+    }
+
+    // Un Zap no entra en el album y tampoco lo corta en dos mitades unidas:
+    // las fotos antes y despues quedan en grupos de dos -> sueltas.
+    let zapped: Vec<wf.protocol.Message> = []
+    zapped.push(photo_msg("p0", sender, false, base + 1000i64, ""))
+    zapped.push(photo_msg("p1", sender, false, base + 2000i64, ""))
+    zapped.push(zap_photo("z0", sender, base + 3000i64))
+    zapped.push(photo_msg("p2", sender, false, base + 4000i64, ""))
+    zapped.push(photo_msg("p3", sender, false, base + 5000i64, ""))
+    let zapped_rows = wf.app.album.photo_albums(zapped, base + 6000i64, 0)
+    // El zap suelto (pila de uno) y las cuatro fotos sueltas.
+    assert zapped_rows.len() == 5u64
+    for row in zapped_rows {
+        match row {
+            .Single { index } => assert index < 5u64,
+            _ => assert false,
+        }
+    }
+}
+
+priv fn zap_photo(id: str, sender: str, ts: i64) -> wf.protocol.Message {
+    let m = photo_msg(id, sender, false, ts, "")
+    m.is_zap = true
+    m
+}
+
+test "album: captions join, match or split photos" {
+    let base = base_ts()
+    let sender = "ana@s.whatsapp.net"
+    let now = base + 5000i64
+
+    // Leyenda vacia al principio, luego una no vacia: siguen siendo album.
+    let first_empty: Vec<wf.protocol.Message> = []
+    first_empty.push(photo_msg("p0", sender, false, base + 1000i64, ""))
+    first_empty.push(photo_msg("p1", sender, false, base + 2000i64, "b"))
+    first_empty.push(photo_msg("p2", sender, false, base + 3000i64, ""))
+    let first_rows = wf.app.album.photo_albums(first_empty.clone(), now, 0)
+    assert first_rows.len() == 1u64
+    match first_rows[0u64].clone() {
+        .PhotoAlbum { group } => assert group.indices.len() == 3u64,
+        _ => assert false,
+    }
+    assert wf.app.album.album_caption_for(first_empty, [0u64, 1u64, 2u64]) == "b"
+
+    // Leyenda distinta en la primera: las demas siguen con ella.
+    let lead: Vec<wf.protocol.Message> = []
+    lead.push(photo_msg("p0", sender, false, base + 1000i64, "a"))
+    lead.push(photo_msg("p1", sender, false, base + 2000i64, ""))
+    lead.push(photo_msg("p2", sender, false, base + 3000i64, "a"))
+    let lead_rows = wf.app.album.photo_albums(lead.clone(), now, 0)
+    assert lead_rows.len() == 1u64
+    assert wf.app.album.album_caption_for(lead, [0u64, 1u64, 2u64]) == "a"
+
+    // Leyendas distintas entre fotos: corta el album.
+    let differing: Vec<wf.protocol.Message> = []
+    differing.push(photo_msg("p0", sender, false, base + 1000i64, "a"))
+    differing.push(photo_msg("p1", sender, false, base + 2000i64, "b"))
+    differing.push(photo_msg("p2", sender, false, base + 3000i64, "c"))
+    let differing_rows = wf.app.album.photo_albums(differing, now, 0)
+    assert differing_rows.len() == 3u64
+    for row in differing_rows {
+        match row {
+            .Single { index } => assert index == 0u64 || index == 1u64 || index == 2u64,
+            _ => assert false,
+        }
+    }
+
+    // Dos con la misma leyenda y una distinta al final: las primeras dos no
+    // alcanzan para album, la tercera queda suelta.
+    let cut_last: Vec<wf.protocol.Message> = []
+    cut_last.push(photo_msg("p0", sender, false, base + 1000i64, "a"))
+    cut_last.push(photo_msg("p1", sender, false, base + 2000i64, "a"))
+    cut_last.push(photo_msg("p2", sender, false, base + 3000i64, "b"))
+    let cut_rows = wf.app.album.photo_albums(cut_last, now, 0)
+    assert cut_rows.len() == 3u64
+    for row in cut_rows {
+        match row {
+            .Single { index } => assert index == 0u64 || index == 1u64 || index == 2u64,
+            _ => assert false,
+        }
+    }
+
+    // Solo la ultima trae leyenda: se agrupan igual (la primera vacia no corta).
+    let last_caption: Vec<wf.protocol.Message> = []
+    last_caption.push(photo_msg("p0", sender, false, base + 1000i64, ""))
+    last_caption.push(photo_msg("p1", sender, false, base + 2000i64, ""))
+    last_caption.push(photo_msg("p2", sender, false, base + 3000i64, "c"))
+    let last_rows = wf.app.album.photo_albums(last_caption.clone(), now, 0)
+    assert last_rows.len() == 1u64
+    assert wf.app.album.album_caption_for(last_caption, [0u64, 1u64, 2u64]) == "c"
+
+    // Sin leyendas: vacio.
+    assert wf.app.album.album_caption_for(three_photos(), [0u64, 1u64, 2u64]) == ""
+    assert wf.app.album.album_caption_for(three_photos(), [999u64]) == ""
+    assert wf.app.album.album_caption(photo_msg("x", sender, false, base, "hola")) == "hola"
+}
+
+test "album: album ids, display index, Zap stacks and continue rules" {
+    let base = base_ts()
+    let sender = "ana@s.whatsapp.net"
+    let now = base + 5000i64
+
+    // Tres fotos: cualquier miembro devuelve los tres ids.
+    let ids = wf.app.album.album_ids_for_message(three_photos(), "m1", now, 0)
+    assert ids.len() == 3u64
+    assert ids[0u64] == "m0"
+    assert ids[1u64] == "m1"
+    assert ids[2u64] == "m2"
+    let ids_last = wf.app.album.album_ids_for_message(three_photos(), "m2", now, 0)
+    assert ids_last.len() == 3u64
+    let ids_none = wf.app.album.album_ids_for_message(three_photos(), "nope", now, 0)
+    assert ids_none.is_empty()
+
+    // Un mensaje suelto devuelve su propio id.
+    let singles: Vec<wf.protocol.Message> = []
+    singles.push(text_msg("t0", base + 1000i64, "hola"))
+    singles.push(photo_msg("p1", sender, false, base + 2000i64, ""))
+    let single_ids = wf.app.album.album_ids_for_message(singles.clone(), "p1", now, 0)
+    assert single_ids.len() == 1u64
+    assert single_ids[0u64] == "p1"
+
+    // display_index_for_message: album en fila 0, texto en fila 1.
+    let list: Vec<wf.protocol.Message> = []
+    list.push(photo_msg("m0", sender, false, base + 1000i64, ""))
+    list.push(photo_msg("m1", sender, false, base + 2000i64, ""))
+    list.push(photo_msg("m2", sender, false, base + 3000i64, ""))
+    list.push(text_msg("t3", base + 4_000_000i64, "separado"))
+    let idx0 = wf.app.album.display_index_for_message(list.clone(), "m0", now, 0)
+    match idx0 {
+        .Some(v) => assert v == 0u64,
+        .None => assert false,
+    }
+    let idx2 = wf.app.album.display_index_for_message(list.clone(), "m2", now, 0)
+    match idx2 {
+        .Some(v) => assert v == 0u64,
+        .None => assert false,
+    }
+    let idx3 = wf.app.album.display_index_for_message(list.clone(), "t3", now, 0)
+    match idx3 {
+        .Some(v) => assert v == 1u64,
+        .None => assert false,
+    }
+    let idx_none = wf.app.album.display_index_for_message(list, "nope", now, 0)
+    assert idx_none is .None
+
+    // Dos Zaps activos del mismo remitente forman una pila; la pila esta en
+    // las filas y sus ids salen juntos.
+    let zaps: Vec<wf.protocol.Message> = []
+    zaps.push(zap_photo("z0", sender, base + 1000i64))
+    zaps.push(zap_photo("z1", sender, base + 2000i64))
+    zaps.push(zap_photo("z2", sender, base + 3000i64))
+    let zap_rows = wf.app.album.photo_albums(zaps.clone(), now, 0)
+    assert zap_rows.len() == 1u64
+    match zap_rows[0u64].clone() {
+        .ZapStack { group } => {
+            assert group.indices.len() == 3u64
+            assert group.indices[0u64] == 0u64
+            assert group.indices[2u64] == 2u64
+        },
+        _ => assert false,
+    }
+    let zap_ids = wf.app.album.album_ids_for_message(zaps.clone(), "z1", now, 0)
+    assert zap_ids.len() == 3u64
+    assert zap_ids[0u64] == "z0"
+    assert zap_ids[2u64] == "z2"
+    let zap_idx = wf.app.album.display_index_for_message(zaps.clone(), "z2", now, 0)
+    match zap_idx {
+        .Some(v) => assert v == 0u64,
+        .None => assert false,
+    }
+
+    // Un solo Zap activo queda suelto.
+    let lone_zap: Vec<wf.protocol.Message> = []
+    lone_zap.push(zap_photo("z0", sender, base + 1000i64))
+    let lone_rows = wf.app.album.photo_albums(lone_zap, now, 0)
+    assert lone_rows.len() == 1u64
+    match lone_rows[0u64].clone() {
+        .Single { index } => assert index == 0u64,
+        _ => assert false,
+    }
+
+    // album_continues: solo si es la siguiente y no abre cluster.
+    let photos = three_photos();
+    assert wf.app.album.album_continues(photos.clone(), 0u64, 1u64, 0)
+    assert wf.app.album.album_continues(photos.clone(), 1u64, 2u64, 0)
+    assert !wf.app.album.album_continues(photos.clone(), 0u64, 2u64, 0)
+    assert !wf.app.album.album_continues(photos.clone(), 1u64, 1u64, 0)
+    assert !wf.app.album.album_continues(photos.clone(), 0u64, 0u64, 0)
+    let gap: Vec<wf.protocol.Message> = []
+    gap.push(photo_msg("p0", sender, false, base + 1000i64, ""))
+    gap.push(photo_msg("p1", sender, false, base + 2000i64, ""))
+    gap.push(photo_msg("p2", sender, false, base + 70_000i64, ""))
+    assert !wf.app.album.album_continues(gap, 1u64, 2u64, 0)
+
+    // Envolturas de dia y cluster.
+    assert wf.app.album.starts_a_day(photos.clone(), 0u64, 0)
+    assert !wf.app.album.starts_a_day(photos.clone(), 1u64, 0)
+    assert wf.app.album.starts_cluster(photos.clone(), 0u64, 0)
+    assert !wf.app.album.starts_cluster(photos.clone(), 1u64, 0)
+    assert !wf.app.album.starts_cluster(photos.clone(), 2u64, 0)
+    let next_day: Vec<wf.protocol.Message> = []
+    next_day.push(photo_msg("d0", sender, false, base + 1000i64, ""))
+    next_day.push(photo_msg("d1", sender, false, base + 86_400_000i64 + 1000i64, ""))
+    assert wf.app.album.starts_a_day(next_day.clone(), 1u64, 0)
+    assert wf.app.album.starts_cluster(next_day, 1u64, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Reacciones agregadas y datos derivados
+// ---------------------------------------------------------------------------
+
+test "album: aggregated reactions keep first message id and from_me" {
+    let base = base_ts()
+    let sender = "ana@s.whatsapp.net"
+    let list: Vec<wf.protocol.Message> = []
+    let m0 = photo_msg("m0", sender, false, base + 1000i64, "")
+    m0.reactions.push(reaction("👍", false, "bob@s.whatsapp.net"))
+    m0.reactions.push(reaction("❤️", true, "me@s.whatsapp.net"))
+    let m1 = photo_msg("m1", sender, false, base + 2000i64, "")
+    m1.reactions.push(reaction("👍", false, "carol@s.whatsapp.net"))
+    let m2 = photo_msg("m2", sender, false, base + 3000i64, "")
+    m2.reactions.push(reaction("😂", true, "me@s.whatsapp.net"))
+    list.push(m0)
+    list.push(m1)
+    list.push(m2)
+
+    let rx = wf.app.album.album_reactions(list.clone(), [0u64, 1u64, 2u64])
+    assert rx.len() == 3u64
+    assert rx[0u64].emoji == "👍"
+    assert rx[0u64].count == 2u32
+    assert !rx[0u64].from_me
+    assert rx[0u64].message_id == "m0"
+    assert rx[1u64].emoji == "❤️"
+    assert rx[1u64].count == 1u32
+    assert rx[1u64].from_me
+    assert rx[1u64].message_id == "m0"
+    assert rx[2u64].emoji == "😂"
+    assert rx[2u64].count == 1u32
+    assert rx[2u64].from_me
+    assert rx[2u64].message_id == "m2"
+
+    // Si una foto posterior tiene reaccion propia del mismo emoji, la
+    // chapita queda como propia y conserva el id de la primera foto.
+    let mine: Vec<wf.protocol.Message> = []
+    mine.push(photo_msg("n0", sender, false, base + 1000i64, ""))
+    let n0 = mine[0u64].clone()
+    n0.reactions.push(reaction("👍", false, "bob@s.whatsapp.net"))
+    mine[0u64] = n0
+    let n1 = photo_msg("n1", sender, false, base + 2000i64, "")
+    n1.reactions.push(reaction("👍", true, "me@s.whatsapp.net"))
+    mine.push(n1)
+    let rx2 = wf.app.album.album_reactions(mine, [0u64, 1u64])
+    assert rx2.len() == 1u64
+    assert rx2[0u64].count == 2u32
+    assert rx2[0u64].from_me
+    assert rx2[0u64].message_id == "n0"
+
+    let plain = wf.app.album.album_reactions(three_photos(), [0u64, 1u64, 2u64])
+    assert plain.is_empty()
+    let out_of_range = wf.app.album.album_reactions(three_photos(), [9u64, 99u64])
+    assert out_of_range.is_empty()
+
+    // Etiquetas de chapita y helpers varios.
+    let one = wf.app.measure.AlbumReaction { emoji: "👍", count: 1u32, from_me: false, message_id: "m0" }
+    assert wf.app.album.album_reaction_label(one.clone()) == "👍"
+    let zero = wf.app.measure.AlbumReaction { emoji: "👍", count: 0u32 }
+    assert wf.app.album.album_reaction_label(zero) == "👍"
+    let many = wf.app.measure.AlbumReaction { emoji: "👍", count: 3u32 }
+    assert wf.app.album.album_reaction_label(many) == "👍 3"
+
+    assert wf.app.album.album_starred([false, true]) == true
+    assert wf.app.album.album_starred([false, false]) == false
+    assert wf.app.album.album_starred([]) == false
+    assert wf.app.album.album_group_incoming(false, true) == true
+    assert wf.app.album.album_group_incoming(true, true) == false
+    assert wf.app.album.album_group_incoming(false, false) == false
+    assert wf.app.album.album_download_label(4u64, cat())
+        == cat().t_args("Download all ({n})", [("n", "4")])
+}
+
+test "album: reply meta resolves target or falls back like the oracle" {
+    let base = base_ts()
+    let c = cat()
+
+    assert wf.app.album.album_reply_meta("", Option<wf.protocol.Message>.None, c.clone()) is .None
+
+    let missing = wf.app.album.album_reply_meta("r1", Option<wf.protocol.Message>.None, c.clone())
+    match missing {
+        .Some(meta) => {
+            assert meta.sender == c.t("Original message")
+            assert meta.preview == c.t("Message unavailable")
+        },
+        .None => assert false,
+    }
+
+    let own = photo_msg("r1", "me@s.whatsapp.net", true, base, "hola")
+    let own_meta = wf.app.album.album_reply_meta(
+        "r1",
+        Option<wf.protocol.Message>.Some(own.clone()),
+        c.clone(),
+    )
+    match own_meta {
+        .Some(meta) => {
+            assert meta.sender == c.t("You")
+            assert meta.preview == wf.app.helpers.message_preview(own.clone(), c.clone())
+        },
+        .None => assert false,
+    }
+
+    let named = photo_msg("r1", "ana@s.whatsapp.net", false, base, "hola")
+    named.sender_name = "  Ana Pérez  ".clone()
+    let named_meta = wf.app.album.album_reply_meta(
+        "r1",
+        Option<wf.protocol.Message>.Some(named.clone()),
+        c.clone(),
+    )
+    match named_meta {
+        .Some(meta) => {
+            assert meta.sender == "Ana Pérez"
+            assert meta.preview == wf.app.helpers.message_preview(named.clone(), c.clone())
+        },
+        .None => assert false,
+    }
+
+    let phone_only = photo_msg("r1", "ana@s.whatsapp.net", false, base, "hola")
+    phone_only.sender_name = "".clone()
+    phone_only.sender_phone_number = "+54 9 11 5555-1234".clone()
+    let phone_meta = wf.app.album.album_reply_meta(
+        "r1",
+        Option<wf.protocol.Message>.Some(phone_only.clone()),
+        c.clone(),
+    )
+    match phone_meta {
+        .Some(meta) => assert meta.sender == wf.core.phone.format("+54 9 11 5555-1234"),
+        .None => assert false,
+    }
+
+    let jid_only = photo_msg("r1", "ana@s.whatsapp.net", false, base, "hola")
+    jid_only.sender_name = "".clone()
+    let jid_meta = wf.app.album.album_reply_meta(
+        "r1",
+        Option<wf.protocol.Message>.Some(jid_only.clone()),
+        c.clone(),
+    )
+    match jid_meta {
+        .Some(meta) => assert meta.sender == wf.core.phone.jid_user("ana@s.whatsapp.net"),
+        .None => assert false,
+    }
+
+    let nobody = photo_msg("r1", "", false, base, "hola")
+    nobody.sender_name = "".clone()
+    let nobody_meta = wf.app.album.album_reply_meta(
+        "r1",
+        Option<wf.protocol.Message>.Some(nobody),
+        c.clone(),
+    )
+    match nobody_meta {
+        .Some(meta) => assert meta.sender == c.t("Unknown contact"),
+        .None => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rejilla, medida y etiquetas
+// ---------------------------------------------------------------------------
+
+test "album: widths, grid height, padding, top gap and overlay label" {
+    assert approx(wf.app.album.album_width(400.0, 1.0), 336.0)
+    assert approx(wf.app.album.album_width(300.0, 1.0), 300.0)
+    assert approx(wf.app.album.album_width(400.0, 1.25), 400.0)
+    assert approx(wf.app.album.album_width(700.0, 1.25), 420.0)
+    assert approx(wf.app.album.album_width(0.0, 1.0), 0.0)
+
+    assert approx(wf.app.album.album_caption_width(400.0, 1.0), 320.0)
+    assert approx(wf.app.album.album_caption_width(300.0, 1.0), 284.0)
+    assert approx(wf.app.album.album_caption_width(70.0, 1.0), 60.0)
+    assert approx(wf.app.album.album_caption_width(700.0, 1.25), 400.0)
+    assert approx(wf.app.album.album_caption_width(64.0, 1.0), 60.0)
+
+    assert approx(wf.app.album.album_grid_height(3u64, 1.0), 311.0)
+    assert approx(wf.app.album.album_grid_height(4u64, 1.0), 315.0)
+    assert approx(wf.app.album.album_grid_height(5u64, 1.0), 315.0)
+    assert approx(wf.app.album.album_grid_height(3u64, 1.25), 388.75)
+    assert approx(wf.app.album.album_grid_height(4u64, 0.8), 252.0)
+
+    assert approx(wf.app.album.album_vertical_padding(true, false, 1.0), 10.0)
+    assert approx(wf.app.album.album_vertical_padding(false, false, 1.0), 7.0)
+    assert approx(wf.app.album.album_vertical_padding(true, true, 1.0), 6.0)
+    assert approx(wf.app.album.album_vertical_padding(false, true, 1.0), 4.0)
+    assert approx(wf.app.album.album_vertical_padding(true, false, 1.25), 12.5)
+    assert approx(wf.app.album.album_vertical_padding(false, true, 1.25), 5.0)
+
+    assert approx(wf.app.album.album_top_gap(0u64, true, false, 1.0), 0.0)
+    assert approx(wf.app.album.album_top_gap(1u64, true, false, 1.0), 10.0)
+    assert approx(wf.app.album.album_top_gap(1u64, true, true, 1.0), 0.0)
+    assert approx(wf.app.album.album_top_gap(1u64, false, false, 1.0), 0.0)
+    assert approx(wf.app.album.album_top_gap(2u64, true, false, 1.25), 12.5)
+
+    assert wf.app.album.album_overlay_label(0u64) is .None
+    assert wf.app.album.album_overlay_label(3u64) is .None
+    assert wf.app.album.album_overlay_label(4u64) is .None
+    match wf.app.album.album_overlay_label(5u64) {
+        .Some(label) => assert label == "+1",
+        .None => assert false,
+    }
+    match wf.app.album.album_overlay_label(6u64) {
+        .Some(label) => assert label == "+2",
+        .None => assert false,
+    }
+    match wf.app.album.album_overlay_label(10u64) {
+        .Some(label) => assert label == "+6",
+        .None => assert false,
+    }
+}
+
+test "album: cell boxes for three and four or more photos" {
+    assert wf.app.album.album_cell_boxes(2u64, 400.0, 1.0).is_empty()
+    assert wf.app.album.album_cell_boxes(0u64, 400.0, 1.0).is_empty()
+
+    // Tres fotos: 336 de ancho, 172 arriba y 136 abajo con gap 3.
+    let three = wf.app.album.album_cell_boxes(3u64, 400.0, 1.0)
+    assert three.len() == 3u64
+    assert three[0u64].position == 0u64
+    assert three[0u64].row == 0u64
+    assert three[0u64].column == 0u64
+    assert approx(three[0u64].x, 0.0)
+    assert approx(three[0u64].y, 0.0)
+    assert approx(three[0u64].w, 336.0)
+    assert approx(three[0u64].h, 172.0)
+    assert three[0u64].overlay is .None
+    assert three[1u64].position == 1u64
+    assert three[1u64].row == 1u64
+    assert three[1u64].column == 0u64
+    assert approx(three[1u64].x, 0.0)
+    assert approx(three[1u64].y, 175.0)
+    assert approx(three[1u64].w, 166.5)
+    assert approx(three[1u64].h, 136.0)
+    assert three[1u64].overlay is .None
+    assert three[2u64].position == 2u64
+    assert three[2u64].row == 1u64
+    assert three[2u64].column == 1u64
+    assert approx(three[2u64].x, 169.5)
+    assert approx(three[2u64].y, 175.0)
+    assert approx(three[2u64].w, 166.5)
+    assert approx(three[2u64].h, 136.0)
+    assert three[2u64].overlay is .None
+
+    // Cuatro fotos: 2x2 de 156 de alto, sin etiqueta "+N".
+    let four = wf.app.album.album_cell_boxes(4u64, 400.0, 1.0)
+    assert four.len() == 4u64
+    assert approx(four[0u64].x, 0.0)
+    assert approx(four[0u64].y, 0.0)
+    assert approx(four[0u64].w, 166.5)
+    assert approx(four[0u64].h, 156.0)
+    assert approx(four[1u64].x, 169.5)
+    assert approx(four[1u64].y, 0.0)
+    assert approx(four[1u64].w, 166.5)
+    assert approx(four[1u64].h, 156.0)
+    assert approx(four[2u64].x, 0.0)
+    assert approx(four[2u64].y, 159.0)
+    assert approx(four[2u64].h, 156.0)
+    assert approx(four[3u64].x, 169.5)
+    assert approx(four[3u64].y, 159.0)
+    assert approx(four[3u64].h, 156.0)
+    for box in four {
+        assert box.overlay is .None
+    }
+
+    // Siete fotos: "+3" solo en la cuarta celda.
+    let seven = wf.app.album.album_cell_boxes(7u64, 400.0, 1.0)
+    assert seven.len() == 4u64
+    assert seven[0u64].overlay is .None
+    assert seven[1u64].overlay is .None
+    assert seven[2u64].overlay is .None
+    match seven[3u64].overlay {
+        .Some(label) => assert label == "+3",
+        .None => assert false,
+    }
+
+    // Escala 1.25 y burbuja angosta.
+    let scaled = wf.app.album.album_cell_boxes(4u64, 700.0, 1.25)
+    // album_width = min(700, 420) = 420; gap 3.75; celda (420-3.75)/2 = 208.125
+    assert approx(scaled[0u64].w, 208.125)
+    assert approx(scaled[0u64].h, 195.0)
+    assert approx(scaled[1u64].x, 211.875)
+    assert approx(scaled[2u64].y, 198.75)
+    let narrow = wf.app.album.album_cell_boxes(3u64, 200.0, 1.0)
+    assert approx(narrow[0u64].w, 200.0)
+    assert approx(narrow[1u64].w, 98.5)
+    assert approx(narrow[2u64].x, 101.5)
+}
+
+test "album: measure_album_height matches the oracle block sum" {
+    // Dos bloques base (rejilla y pie), 3 bloques de gap, padding 10*2.
+    let base = wf.app.album.measure_album_height(3u64, 1.0, false, false, 0.0, 0u64, true, false)
+    assert approx(base, 311.0 + 28.0 + 4.0 + 20.0)
+
+    // Sin padding inicial (no abre cluster): 7*2.
+    let cont = wf.app.album.measure_album_height(3u64, 1.0, false, false, 0.0, 0u64, false, false)
+    assert approx(cont, 311.0 + 28.0 + 4.0 + 14.0)
+
+    // Todos los bloques: cabecera, cita, leyenda, reacciones.
+    let full = wf.app.album.measure_album_height(4u64, 1.0, true, true, 40.0, 2u64, false, false)
+    assert approx(full, 523.0)
+
+    // Densidad compacta con 3 fotos y cluster inicial.
+    let compact = wf.app.album.measure_album_height(3u64, 1.0, true, true, 10.0, 1u64, true, true)
+    assert approx(compact, 487.0)
+
+    // Escala 1.25 sin bloques extra.
+    let scaled = wf.app.album.measure_album_height(4u64, 1.25, false, false, 0.0, 0u64, true, false)
+    assert approx(scaled, 458.75)
+
+    // Un caption de alto 0 no suma bloque aunque exista como parametro.
+    let no_caption = wf.app.album.measure_album_height(4u64, 1.0, false, false, 0.0, 1u64, true, false)
+    // grid 315 + footer 28 + reactions 30 (3 bloques) => gaps 2*4=8 + padding 20
+    assert approx(no_caption, 315.0 + 28.0 + 30.0 + 8.0 + 20.0)
+}
+
+// ---------------------------------------------------------------------------
+// Mensajes y acciones
+// ---------------------------------------------------------------------------
+
+test "album: update maps every AlbumMsg to its AlbumAction" {
+    let noop = wf.app.album.update(wf.app.album.AlbumMsg.Noop)
+    match noop {
+        .None => (),
+        _ => assert false,
+    }
+
+    let open = wf.app.album.update(wf.app.album.AlbumMsg.OpenImage { chat_id: "c1", message_id: "m1" })
+    match open {
+        .OpenImage { chat_id, message_id } => {
+            assert chat_id == "c1"
+            assert message_id == "m1"
+        },
+        _ => assert false,
+    }
+
+    let save = wf.app.album.update(wf.app.album.AlbumMsg.SaveImage { chat_id: "c1", message_id: "m2" })
+    match save {
+        .SaveImage { chat_id, message_id } => {
+            assert chat_id == "c1"
+            assert message_id == "m2"
+        },
+        _ => assert false,
+    }
+
+    let ids: Vec<str> = ["m0", "m1", "m2"]
+    let all = wf.app.album.update(wf.app.album.AlbumMsg.DownloadAll { chat_id: "c1", ids: ids.clone() })
+    match all {
+        .DownloadAll { chat_id, ids: got } => {
+            assert chat_id == "c1"
+            assert got.len() == 3u64
+            assert got[2u64] == "m2"
+        },
+        _ => assert false,
+    }
+
+    let menu = wf.app.album.update(wf.app.album.AlbumMsg.OpenMessageMenu {
+        message_id: "m2"
+        x: 120.5
+        y: 80.25
+    })
+    match menu {
+        .OpenMessageMenu { message_id, x, y } => {
+            assert message_id == "m2"
+            assert approx(x, 120.5)
+            assert approx(y, 80.25)
+        },
+        _ => assert false,
+    }
+
+    let sender = wf.app.album.update(wf.app.album.AlbumMsg.OpenSenderMenu { sender_id: "ana@s.whatsapp.net" })
+    match sender {
+        .OpenSenderMenu { sender_id } => assert sender_id == "ana@s.whatsapp.net",
+        _ => assert false,
+    }
+
+    let scroll = wf.app.album.update(wf.app.album.AlbumMsg.ScrollToReply { message_id: "orig" })
+    match scroll {
+        .ScrollToReply { message_id } => assert message_id == "orig",
+        _ => assert false,
+    }
+
+    let click = wf.app.album.update(wf.app.album.AlbumMsg.ClickReaction {
+        chat_id: "c1"
+        message_id: "m0"
+        emoji: "👍"
+        from_me: true
+    })
+    match click {
+        .ClickReaction { chat_id, message_id, emoji, from_me } => {
+            assert chat_id == "c1"
+            assert message_id == "m0"
+            assert emoji == "👍"
+            assert from_me
+        },
+        _ => assert false,
+    }
+
+    let toggle = wf.app.album.update(wf.app.album.AlbumMsg.ToggleSelection { ids: ids.clone() })
+    match toggle {
+        .ToggleSelection { ids: got } => {
+            assert got.len() == 3u64
+            assert got[0u64] == "m0"
+        },
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Render
+// ---------------------------------------------------------------------------
+
+priv fn cell_spec(id: str) -> wf.app.album.AlbumCellSpec {
+    wf.app.album.AlbumCellSpec {
+        message_id: id.clone()
+        image_path: "C:/media/${id}.jpg"
+        sticker: false
+    }
+}
+
+priv fn cells(count: u64) -> Vec<wf.app.album.AlbumCellSpec> {
+    let out: Vec<wf.app.album.AlbumCellSpec> = []
+    for i in 0..count {
+        out.push(cell_spec("m${i}"))
+    }
+    out
+}
+
+priv fn reaction_item(emoji: str, count: u32, from_me: bool, message_id: str) -> wf.app.measure.AlbumReaction {
+    wf.app.measure.AlbumReaction {
+        emoji: emoji.clone()
+        count: count
+        from_me: from_me
+        message_id: message_id.clone()
+    }
+}
+
+test "album: render_album_cell placeholder, badge, overlay and selection" {
+    let c = cat();
+    let dark = pal_dark();
+    let empty_selection: Vec<str> = []
+
+    // Celda vacia: un rect de relleno.
+    let v0 = ui.View.new<wf.app.album.AlbumMsg>(256u64, 200.0, 150.0)
+    wf.app.album.render_album_cell(
+        mut v0,
+        "empty-cell",
+        "c1".clone(),
+        wf.app.album.AlbumCellSpec {},
+        160.0,
+        120.0,
+        Option<str>.None,
+        ui.ImageId.none(),
+        false,
+        empty_selection.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v0.node_count() == 1u64
+
+    // Celda sin imagen: placeholder con "Loading the photo…" e insignia de
+    // descarga.
+    let v = ui.View.new<wf.app.album.AlbumMsg>(256u64, 200.0, 150.0)
+    wf.app.album.render_album_cell(
+        mut v,
+        "cell-a",
+        "c1".clone(),
+        cell_spec("m0"),
+        160.0,
+        136.0,
+        Option<str>.None,
+        ui.ImageId.none(),
+        false,
+        empty_selection.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    let normal = v.node_count()
+    assert normal > 5u64
+
+    // Con imagen resuelta: cambia el placeholder por la imagen.
+    let v_img = ui.View.new<wf.app.album.AlbumMsg>(256u64, 200.0, 150.0)
+    wf.app.album.render_album_cell(
+        mut v_img,
+        "cell-b",
+        "c1".clone(),
+        cell_spec("m1"),
+        160.0,
+        136.0,
+        Option<str>.None,
+        ui.ImageId { raw: 3u32 },
+        false,
+        empty_selection.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v_img.node_count() > 4u64
+    assert v_img.node_count() < normal
+
+    // Con overlay "+3": suma la capa con la etiqueta.
+    let v_overlay = ui.View.new<wf.app.album.AlbumMsg>(256u64, 200.0, 150.0)
+    wf.app.album.render_album_cell(
+        mut v_overlay,
+        "cell-c",
+        "c1".clone(),
+        cell_spec("m3"),
+        160.0,
+        136.0,
+        Option<str>.Some("+3".clone()),
+        ui.ImageId.none(),
+        false,
+        empty_selection.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v_overlay.node_count() > normal
+
+    // En modo seleccion no hay insignia de descarga y el clic selecciona.
+    let v_sel = ui.View.new<wf.app.album.AlbumMsg>(256u64, 200.0, 150.0)
+    wf.app.album.render_album_cell(
+        mut v_sel,
+        "cell-d",
+        "c1".clone(),
+        cell_spec("m0"),
+        160.0,
+        136.0,
+        Option<str>.None,
+        ui.ImageId.none(),
+        true,
+        ["m0".clone(), "m1".clone()],
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v_sel.node_count() > 2u64
+    assert v_sel.node_count() < normal
+
+    // Tema claro y escala 1.25.
+    let v_light = ui.View.new<wf.app.album.AlbumMsg>(256u64, 300.0, 200.0)
+    wf.app.album.render_album_cell(
+        mut v_light,
+        "cell-e",
+        "c1".clone(),
+        cell_spec("m0"),
+        200.0,
+        170.0,
+        Option<str>.Some("+1".clone()),
+        ui.ImageId.none(),
+        false,
+        empty_selection,
+        pal_light(),
+        1.25,
+        c.clone(),
+    )
+    assert v_light.node_count() > 7u64
+}
+
+test "album: render_album_grid three photos and 2x2 with overlay" {
+    let c = cat();
+    let dark = pal_dark();
+    let images: Map<str, ui.ImageId> = Map.new();
+    let none_selection: Vec<str> = []
+
+    let v3 = ui.View.new<wf.app.album.AlbumMsg>(512u64, 400.0, 400.0)
+    wf.app.album.render_album_grid(
+        mut v3,
+        "grid3",
+        "c1".clone(),
+        cells(3u64),
+        400.0,
+        false,
+        none_selection.clone(),
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    let three_count = v3.node_count()
+    assert three_count > 15u64
+
+    let v4 = ui.View.new<wf.app.album.AlbumMsg>(512u64, 400.0, 400.0)
+    wf.app.album.render_album_grid(
+        mut v4,
+        "grid4",
+        "c1".clone(),
+        cells(4u64),
+        400.0,
+        false,
+        none_selection.clone(),
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    let four_count = v4.node_count()
+    assert four_count > three_count
+
+    // Con 7 fotos aparece el "+3" sobre la cuarta celda: un nodo mas que con 4.
+    let v7 = ui.View.new<wf.app.album.AlbumMsg>(512u64, 400.0, 400.0)
+    wf.app.album.render_album_grid(
+        mut v7,
+        "grid7",
+        "c1".clone(),
+        cells(7u64),
+        400.0,
+        false,
+        none_selection.clone(),
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v7.node_count() > four_count
+
+    // Grid vacio o con menos de 3 fotos no dibuja nada.
+    let v0 = ui.View.new<wf.app.album.AlbumMsg>(512u64, 400.0, 400.0)
+    wf.app.album.render_album_grid(
+        mut v0,
+        "grid0",
+        "c1".clone(),
+        [],
+        400.0,
+        false,
+        none_selection.clone(),
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v0.node_count() == 0u64
+
+    let v2 = ui.View.new<wf.app.album.AlbumMsg>(512u64, 400.0, 400.0)
+    wf.app.album.render_album_grid(
+        mut v2,
+        "grid2",
+        "c1".clone(),
+        cells(2u64),
+        400.0,
+        false,
+        none_selection,
+        images,
+        dark,
+        1.0,
+        c,
+    )
+    assert v2.node_count() == 0u64
+}
+
+test "album: render_photo_album bubble, header, reply, caption, footer, reactions and selection" {
+    let c = cat();
+    let dark = pal_dark();
+    let light = pal_light();
+    let images: Map<str, ui.ImageId> = Map.new();
+
+    // Album minimo de 3 fotos: rejilla, pie y nada mas.
+    let minimal = wf.app.album.AlbumBubble {
+        chat_id: "c1".clone()
+        cells: cells(3u64)
+        bubble_width: 400.0
+        first_index: 3u64
+        time_label: "10:30".clone()
+    }
+    let v = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v, "alb-min", minimal.clone(), images.clone(), dark.clone(), c.clone())
+    let base = v.node_count()
+    assert base > 20u64
+
+    // Sin celdas no dibuja nada.
+    let empty = wf.app.album.AlbumBubble { chat_id: "c1".clone() }
+    let v_empty = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v_empty, "alb-empty", empty, images.clone(), dark.clone(), c.clone())
+    assert v_empty.node_count() == 0u64
+
+    // Cabecera de grupo: suma la fila del remitente.
+    let grouped = minimal.clone()
+    grouped.group_incoming = true
+    grouped.sender_id = "ana@s.whatsapp.net".clone()
+    grouped.sender_name = "Ana Pérez".clone()
+    let v_group = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v_group, "alb-group", grouped.clone(), images.clone(), dark.clone(), c.clone())
+    let group_count = v_group.node_count()
+    assert group_count > base
+
+    // Cita de la primera foto: suma el bloque con barra y textos.
+    let quoted = minimal.clone()
+    quoted.reply_to_message_id = "orig".clone()
+    quoted.reply_sender = "Bob".clone()
+    quoted.reply_preview = "mensaje original".clone()
+    let v_quote = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v_quote, "alb-quote", quoted.clone(), images.clone(), dark.clone(), c.clone())
+    assert v_quote.node_count() > base
+
+    // Cita sin remitente ni preview: usa los textos de respaldo.
+    let orphan_quote = minimal.clone()
+    orphan_quote.reply_to_message_id = "missing".clone()
+    let v_orphan = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v_orphan, "alb-orphan", orphan_quote, images.clone(), dark.clone(), c.clone())
+    assert v_orphan.node_count() > base
+
+    // Leyenda no vacia: suma el texto.
+    let captioned = minimal.clone()
+    captioned.caption = "  mis fotos  ".clone()
+    let v_cap = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v_cap, "alb-cap", captioned.clone(), images.clone(), dark.clone(), c.clone())
+    assert v_cap.node_count() > base
+
+    // Leyenda solo con espacios: no se dibuja.
+    let blank_caption = minimal.clone()
+    blank_caption.caption = "   ".clone()
+    let v_blank = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v_blank, "alb-blank", blank_caption, images.clone(), dark.clone(), c.clone())
+    assert v_blank.node_count() == base
+
+    // Separador de dia: suma la fila con la pastilla.
+    let day = minimal.clone()
+    day.day_separator_label = "Hoy".clone()
+    let v_day = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v_day, "alb-day", day, images.clone(), dark.clone(), c.clone())
+    assert v_day.node_count() > base
+
+    // Cuatro fotos contra siete: la etiqueta "+3" agrega nodos.
+    let four = minimal.clone()
+    four.cells = cells(4u64)
+    let v_four = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v_four, "alb-four", four, images.clone(), dark.clone(), c.clone())
+    let four_count = v_four.node_count()
+    let seven = minimal.clone()
+    seven.cells = cells(7u64)
+    let v_seven = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v_seven, "alb-seven", seven, images.clone(), dark.clone(), c.clone())
+    assert v_seven.node_count() > four_count
+
+    // Album completo: grupo, cita, leyenda, estrella, editado, hora, tilde
+    // leido, reacciones y tema claro a escala 1.25.
+    let full = wf.app.album.AlbumBubble {
+        chat_id: "c1".clone()
+        cells: cells(4u64)
+        bubble_width: 500.0
+        scale: 1.25
+        from_me: true
+        group_incoming: true
+        sender_id: "ana@s.whatsapp.net".clone()
+        sender_name: "Ana Pérez".clone()
+        reply_to_message_id: "orig".clone()
+        reply_sender: "Bob".clone()
+        reply_preview: "una respuesta larga que se muestra en una linea".clone()
+        caption: "Un pie de album con texto".clone()
+        starred: true
+        edited: true
+        time_label: "10:30".clone()
+        status: wf.protocol.MessageStatus.Read
+        reactions: [
+            reaction_item("👍", 2u32, false, "m0"),
+            reaction_item("❤️", 1u32, true, "m1")
+        ]
+        starts_cluster: true
+        first_index: 2u64
+        day_separator_label: "25/12/2026".clone()
+    }
+    let v_full = ui.View.new<wf.app.album.AlbumMsg>(1024u64, 800.0, 700.0)
+    wf.app.album.render_photo_album(mut v_full, "alb-full", full, images.clone(), light.clone(), c.clone())
+    assert v_full.node_count() > 40u64
+
+    // Reacciones: una fila con las chapitas.
+    let with_rx = minimal.clone()
+    with_rx.reactions = [reaction_item("👍", 1u32, false, "m0"), reaction_item("😂", 3u32, true, "m1")]
+    let v_rx = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v_rx, "alb-rx", with_rx, images.clone(), dark.clone(), c.clone())
+    assert v_rx.node_count() > base
+
+    // Seleccion: checkbox y capa clickeable; marcado agrega la tilde.
+    let selecting = minimal.clone()
+    selecting.selecting = true
+    selecting.checked = false
+    let v_sel = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v_sel, "alb-sel", selecting.clone(), images.clone(), dark.clone(), c.clone())
+    let sel_count = v_sel.node_count()
+    // En seleccion no se dibujan las insignias de descarga de las celdas.
+    assert sel_count > 20u64
+    selecting.checked = true
+    let v_checked = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v_checked, "alb-checked", selecting, images.clone(), dark.clone(), c.clone())
+    assert v_checked.node_count() > sel_count
+
+    // Desde arriba con otro dia no se suma el aire; con cluster nuevo si.
+    let border = minimal.clone()
+    border.first_index = 1u64
+    border.starts_cluster = true
+    border.starts_a_day = false
+    let v_pt = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v_pt, "alb-pt", border, images.clone(), dark.clone(), c.clone())
+    assert v_pt.node_count() == base
+
+    // Tema oscuro con reacciones propias para el color de fondo propio.
+    let own = minimal.clone()
+    own.reactions = [reaction_item("🙏", 4u32, true, "m2")]
+    own.compact = true
+    own.starts_cluster = false
+    let v_own = ui.View.new<wf.app.album.AlbumMsg>(512u64, 500.0, 500.0)
+    wf.app.album.render_photo_album(mut v_own, "alb-own", own, images.clone(), dark.clone(), c.clone())
+    assert v_own.node_count() > base
+}
