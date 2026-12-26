@@ -1,0 +1,324 @@
+/// The guide that tells each harness what an agent of Whatfast may do
+/// (port of `crates/whatfast-agents/src/guide.rs`).
+///
+/// The text lives once, in [[RULES]], and travels into the rules file that the
+/// harness already reads. The block is fenced by two HTML comments, so a later
+/// run replaces only its own lines and leaves the rest of the file untouched.
+///
+/// - Claude Code reads `~/.claude/CLAUDE.md`.
+/// - Codex reads `~/.codex/AGENTS.md`.
+/// - OpenCode reads `~/.config/opencode/AGENTS.md`.
+/// - Cursor reads `~/.cursor/rules/whatfast.mdc`.
+namespace wf.agents.guide
+
+/// The guide, in Spanish, as the agent reads it.
+///
+/// It is one block of Markdown because every covered harness reads Markdown:
+/// Claude Code and Codex take it as memory, Cursor as a rule file.
+pub const RULES: str = """
+# Whatfast: guía del agente
+
+Podés leer chats y proponer mensajes. No cambiás ajustes ni la sesión.
+Hablás con Whatfast por el MCP, nunca con la sesión de WhatsApp.
+
+- Escribí corto y en el idioma del chat.
+- Citá el mensaje con `reply_to_message_id` si respondés a uno.
+- No mandes links ni archivos sin pedir permiso.
+- Un chat por envío. Nunca difusión.
+- Si el chat no está en tus permisos, pedilo; no insistas.
+- En un chat sin permiso de envío el mensaje queda como borrador: usá `draft_propose` y avisá.
+- Aprobar un borrador no lo envía: el envío es del usuario.
+- Cerrá con: `Borrador: { chat_id, reply_to_message_id?, text, reason, confidence 0-1 }`.
+
+"""
+
+/// The first line of the block that belongs to Whatfast.
+pub const START: str = "<!-- whatfast:inicio -->"
+
+/// The last line of the block that belongs to Whatfast.
+pub const END: str = "<!-- whatfast:fin -->"
+
+/// The suffix of the copy taken before a change.
+pub const BACKUP: str = "whatfast-backup"
+
+/// How the report names this change.
+pub const METHOD: str = "guide"
+
+/// The rules file of one harness, as a template for expansion.
+priv struct Target {
+    id: str
+    file: str
+}
+
+/// Where each covered harness reads its rules.
+priv fn targets() -> Vec<Target> {
+    let out: Vec<Target> = []
+    out.push(Target { id: "claude-code", file: "~/.claude/CLAUDE.md" })
+    out.push(Target { id: "codex", file: "~/.codex/AGENTS.md" })
+    out.push(Target { id: "opencode", file: "~/.config/opencode/AGENTS.md" })
+    out.push(Target { id: "cursor", file: "~/.cursor/rules/whatfast.mdc" })
+    out
+}
+
+/// The guide of one harness, when the harness reads a file of rules.
+pub fn guide_for(agent_id: str) -> Option<str> {
+    for target in targets() {
+        if target.id == agent_id {
+            return .Some(RULES.clone())
+        }
+    }
+    .None
+}
+
+/// The rules file of one harness on this system, when it has one.
+pub fn rules_file(spec: wf.agents.spec.ClientSpec) -> Option<str> needs { std.sys.Env } {
+    for target in targets() {
+        if target.id == spec.id {
+            return wf.agents.paths.expand(target.file)
+        }
+    }
+    .None
+}
+
+/// Writes the guide into the rules file of one harness.
+pub fn install(spec: wf.agents.spec.ClientSpec, exe: str) -> wf.agents.Report needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = exe
+    match rules_file(spec) {
+        .Some(path) => install_at(path)?,
+        .None => wf.agents.Report {
+            method: METHOD.clone(),
+            target: "",
+            backup: .None,
+        },
+    }
+}
+
+/// Takes the block out of the rules file of one harness.
+pub fn remove(spec: wf.agents.spec.ClientSpec) -> bool needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    match rules_file(spec) {
+        .Some(path) => remove_at(path)?,
+        .None => false,
+    }
+}
+
+/// True when the rules file of the harness holds the block.
+pub fn installed(spec: wf.agents.spec.ClientSpec) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match rules_file(spec) {
+        .Some(path) => installed_at(path),
+        .None => false,
+    }
+}
+
+/// Adds the block to `text`, or replaces the one that is already there.
+pub fn with_block(text: str) -> Option<str> fails { std.sys.IoError } {
+    let newline = newline_of(text)
+    let block = render_block(newline)
+    match block_span(text)? {
+        .Some((start, end)) => {
+            if text[start..end] == block {
+                return .None
+            }
+            let out = std.text.with_capacity(text.len + block.len)
+            out.push(text[..start].clone())
+            out.push(block)
+            out.push(text[end..].clone())
+            .Some(out)
+        }
+        .None => {
+            let out = std.text.with_capacity(text.len + block.len + 2)
+            out.push(text)
+            if !text.is_empty() {
+                if !text.ends_with("\n") {
+                    out.push(newline)
+                }
+                if !text.ends_with("\n\n") && !text.ends_with("\r\n\r\n") {
+                    out.push(newline)
+                }
+            }
+            out.push(block)
+            .Some(out)
+        }
+    }
+}
+
+/// Takes the block out of `text`, or returns `None` when there is none.
+pub fn without_block(text: str) -> Option<str> fails { std.sys.IoError } {
+    match block_span(text)? {
+        .None => .None,
+        .Some((start, end)) => {
+            let keep = start
+            if text[..start].ends_with("\r\n\r\n") {
+                keep = start - 2
+            } else if text[..start].ends_with("\n\n") {
+                keep = start - 1
+            }
+            let out = std.text.with_capacity(text.len)
+            out.push(text[..keep].clone())
+            out.push(text[end..].clone())
+            .Some(out)
+        }
+    }
+}
+
+/// The block with the line breaks of the target file.
+priv fn render_block(newline: str) -> str {
+    let out = std.text.with_capacity(RULES.len + 2 * newline.len + 64)
+    out.push(START)
+    out.push(newline)
+    for line in RULES.lines() {
+        out.push(line)
+        out.push(newline)
+    }
+    out.push(END)
+    out.push(newline)
+    out
+}
+
+/// The byte range of the block, including the end of its last line.
+priv fn block_span(text: str) -> Option<(u64, u64)> fails { std.sys.IoError } {
+    let start = find_opt(text, START)
+    if start is .None {
+        return .None
+    }
+    let start_at = start ?? 0
+    let after = start_at + START.len
+    let rest = text[after..]
+    let found = find_opt(rest, END)
+    if found is .None {
+        fail std.sys.io(.Invalid, "")
+    }
+    let end_at = after + (found ?? 0) + END.len
+    let end = end_at
+    if text[end_at..].starts_with("\r\n") {
+        end = end_at + 2
+    } else if text[end_at..].starts_with("\n") {
+        end = end_at + 1
+    }
+    .Some((start_at, end))
+}
+
+/// The line break of a file, or the one of the system when it has none yet.
+priv fn newline_of(text: str) -> str {
+    let pos = find_opt(text, "\n")
+    match pos {
+        .Some(at) => if at > 0 && std.text.byte(text, at - 1) == '\r' { "\r\n" } else { "\n" },
+        .None => system_newline(),
+    }
+}
+
+/// The line break that a new file takes on this system.
+priv fn system_newline() -> str {
+    if std.os.windows() { "\r\n" } else { "\n" }
+}
+
+/// Writes or refreshes the block at one path.
+priv fn install_at(path: str) -> wf.agents.Report needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = read_or_empty(path)?
+    let report = wf.agents.Report { method: METHOD.clone(), target: path.clone(), backup: .None }
+    match with_block(text)? {
+        .None => report,
+        .Some(next) => {
+            let backup_path = backup(path)?
+            ensure_parent(path)?
+            std.sys.write_text(path, next)?
+            wf.agents.Report { method: METHOD.clone(), target: path.clone(), backup: backup_path }
+        },
+    }
+}
+
+/// Takes the block out of one path.
+priv fn remove_at(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = read_or_empty(path)?
+    match without_block(text)? {
+        .None => false,
+        .Some(next) => {
+            std.sys.write_text(path, next)?
+            true
+        },
+    }
+}
+
+/// True when one path holds the block.
+priv fn installed_at(path: str) -> bool needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    try {
+        match block_span(text)? {
+            .Some(_) => true,
+            .None => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The text of a file, or an empty document when it is not there.
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !wf.agents.detect.path_exists(path) {
+        return ""
+    }
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail std.sys.io(.Other { code: 1 }, path),
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path),
+    }
+}
+
+/// Copies the file once, before the first change.
+priv fn backup(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !wf.agents.detect.path_exists(path) {
+        return .None
+    }
+    let ext = extension_or(path, "md")
+    let suffix = "${ext}.${BACKUP}"
+    let target = try {
+        std.path.with_extension_in(std.path.host_flavor(), path, suffix)?
+    } catch {
+        std.NotFound { .. } => "${path}.whatfast-backup",
+    }
+    if wf.agents.detect.path_exists(target) {
+        return .Some(target)
+    }
+    std.sys.Fs.copy_file(path, target)?
+    .Some(target)
+}
+
+/// Creates the folder of a new rules file, when it is missing.
+priv fn ensure_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match parent_of(path) {
+        .Some(parent) => if !wf.agents.detect.path_exists(parent) { std.sys.Fs.make_dir_all(parent)? },
+        .None => {},
+    }
+}
+
+/// The extension of a path, or the fallback when it has none.
+priv fn extension_or(path: str, fallback: str) -> str {
+    try {
+        std.path.extension_in(std.path.host_flavor(), path)?
+    } catch {
+        std.NotFound { .. } => fallback.clone(),
+    }
+}
+
+/// The folder of a path, when it has one.
+priv fn parent_of(path: str) -> Option<str> {
+    try {
+        .Some(std.path.parent_in(std.path.host_flavor(), path)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn find_opt(haystack: str, needle: str) -> Option<u64> {
+    let found = try {
+        haystack.find(needle)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    .Some(found)
+}

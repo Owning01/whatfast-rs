@@ -1,0 +1,65 @@
+/// The catalog of agent harnesses that Whatfast can connect (port of
+/// `crates/whatfast-agents`).
+///
+/// One `ClientSpec` per harness says how the harness is detected, how the MCP
+/// server is registered, how the harness runs a prompt without a terminal and
+/// what to tell the user after the change. The modules keep the same names as
+/// the Rust oracle: `wf.agents.spec`, `wf.agents.paths`, `wf.agents.detect`,
+/// `wf.agents.token`, `wf.agents.guide` and `wf.agents.write`.
+namespace wf.agents
+
+/// Every harness this build knows.
+pub const AGENT_COUNT: u64 = 9
+
+/// The name of the server inside every client.
+pub const SERVER: str = "whatfast"
+
+/// The command a harness runs to start the MCP server of Whatfast.
+///
+/// Every client registers the same three parts: the installed executable, the
+/// `mcp` subcommand and the agent id that names the grants and the log.
+pub struct McpCommand {
+    /// The path of `whatfast.exe` on this machine.
+    pub exe: str
+    /// The agent this connection belongs to: `codex`, `cursor`.
+    pub agent: str
+}
+
+/// Builds the command for one agent.
+pub fn McpCommand.new(exe: str, agent: str) -> McpCommand {
+    McpCommand { exe: exe.clone(), agent: agent.clone() }
+}
+
+/// The argument list of the server, without the executable.
+pub fn McpCommand.args(cmd: McpCommand) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("mcp")
+    args.push("--agent")
+    args.push(cmd.agent.clone())
+    args
+}
+
+/// The executable as the string a config file stores.
+pub fn McpCommand.exe_string(cmd: McpCommand) -> str {
+    cmd.exe.clone()
+}
+
+/// One thing a registration did, for the card in the interface.
+pub struct Report {
+    /// How the client was registered: `cli`, `json`, `jsonc`, `toml`, `yaml`, `guide`.
+    pub method: str
+    /// The file or the command that changed.
+    pub target: str
+    /// The copy taken before the change, when the write touched a file.
+    pub backup: Option<str>
+}
+
+/// Every spec, in the order of the screen (same as `wf.agents.spec.all`).
+pub fn all() -> Vec<wf.agents.spec.ClientSpec> {
+    wf.agents.spec.all()
+}
+
+/// The spec with this id (same as `wf.agents.spec.by_id`).
+pub fn by_id(id: str) -> Option<wf.agents.spec.ClientSpec> {
+    wf.agents.spec.by_id(id)
+}

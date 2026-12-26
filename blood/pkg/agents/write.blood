@@ -1,0 +1,1214 @@
+/// The registration of the MCP server in each client
+/// (port of `crates/whatfast-agents/src/write.rs`).
+///
+/// Every write takes a copy of the file before it changes. JSON is parsed and
+/// written again, JSONC is cleaned before parsing and keeps its head comments,
+/// TOML and YAML get the one block replaced in place so comments and keys of
+/// the user survive.
+namespace wf.agents.write
+
+/// The suffix of the copy taken before a change.
+pub const BACKUP: str = "whatfast-backup"
+
+/// Registers the server of Whatfast in one client.
+pub fn register(
+    spec: wf.agents.spec.ClientSpec,
+    cmd: wf.agents.McpCommand,
+) -> wf.agents.Report needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    match saved_path(spec.id) {
+        .Some(path) => return register_at(spec, cmd, path)?,
+        .None => {}
+    }
+    let name = wf.agents.spec.SERVER.clone()
+    match spec.method.clone() {
+        .Json { file, key } => {
+            let path = require(file_path(file))?
+            let saved = backup(path)?
+            let text = read_or_empty(path)?
+            let value = wf.agents.spec.ClientSpec.server_json(spec, cmd)
+            let merged = merge_json(text, key, name, value)?
+            std.sys.write_text(path, merged)?
+            wf.agents.Report { method: "json", target: path.clone(), backup: saved }
+        }
+        .Toml { file, section } => {
+            let path = require(file_path(file))?
+            let saved = backup(path)?
+            let text = read_or_empty(path)?
+            let merged = upsert_toml(text, section, toml_body(cmd))
+            std.sys.write_text(path, merged)?
+            wf.agents.Report { method: "toml", target: path.clone(), backup: saved }
+        }
+        .Yaml { file, key } => {
+            let path = require(file_path(file))?
+            let saved = backup(path)?
+            let text = read_or_empty(path)?
+            let merged = upsert_yaml(text, key, name, yaml_body(cmd))
+            std.sys.write_text(path, merged)?
+            wf.agents.Report { method: "yaml", target: path.clone(), backup: saved }
+        }
+        .OpenCode { file } => {
+            let path = require(file_path(file))?
+            let saved = backup(path)?
+            let text = read_or_empty(path)?
+            let merged = merge_opencode(text, name, wf.agents.spec.ClientSpec.server_argv(spec, cmd))?
+            std.sys.write_text(path, merged)?
+            wf.agents.Report { method: "jsonc", target: path.clone(), backup: saved }
+        }
+        .Cli { bin, args } => {
+            let full: Vec<str> = []
+            for arg in args {
+                full.push(arg.clone())
+            }
+            for arg in wf.agents.spec.ClientSpec.server_argv(spec, cmd) {
+                full.push(arg.clone())
+            }
+            run_cli(bin, full)?
+            let target = bin.clone()
+            target.push(" ")
+            target.push(std.text.join(args, " "))
+            wf.agents.Report { method: "cli", target, backup: .None }
+        }
+        .JsonArg { bin, flag } => {
+            let definition = json_arg_definition(cmd)
+            let full: Vec<str> = []
+            full.push(flag.clone())
+            full.push(definition)
+            run_cli(bin, full)?
+            let target = bin.clone()
+            target.push(" ")
+            target.push(flag)
+            wf.agents.Report { method: "cli", target, backup: .None }
+        }
+    }
+}
+
+/// Removes the server from one client.
+pub fn unregister(
+    spec: wf.agents.spec.ClientSpec,
+    cmd: wf.agents.McpCommand,
+) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = cmd
+    match saved_path(spec.id) {
+        .Some(path) => return unregister_at(spec, path)?,
+        .None => {}
+    }
+    let name = wf.agents.spec.SERVER.clone()
+    match spec.method.clone() {
+        .Json { file, key } => {
+            match file_path(file) {
+                .None => {}
+                .Some(path) => {
+                    if wf.agents.detect.path_exists(path) {
+                        let text = read_or_empty(path)?
+                        let merged = remove_json(text, key, name)?
+                        std.sys.write_text(path, merged)?
+                    }
+                }
+            }
+        }
+        .Toml { file, section } => {
+            match file_path(file) {
+                .None => {}
+                .Some(path) => {
+                    if wf.agents.detect.path_exists(path) {
+                        let text = read_or_empty(path)?
+                        std.sys.write_text(path, remove_toml(text, section))?
+                    }
+                }
+            }
+        }
+        .Yaml { file, key } => {
+            match file_path(file) {
+                .None => {}
+                .Some(path) => {
+                    if wf.agents.detect.path_exists(path) {
+                        let text = read_or_empty(path)?
+                        std.sys.write_text(path, remove_yaml(text, key, name))?
+                    }
+                }
+            }
+        }
+        .OpenCode { file } => {
+            match file_path(file) {
+                .None => {}
+                .Some(path) => {
+                    if wf.agents.detect.path_exists(path) {
+                        let text = read_or_empty(path)?
+                        let cleaned = remove_opencode(text, name)?
+                        std.sys.write_text(path, cleaned)?
+                    }
+                }
+            }
+        }
+        .Cli { .. } | .JsonArg { .. } => fail std.sys.io(.Invalid, spec.name),
+    }
+}
+
+/// Registers the server in one file the user picked by hand.
+pub fn register_at(
+    spec: wf.agents.spec.ClientSpec,
+    cmd: wf.agents.McpCommand,
+    path: str,
+) -> wf.agents.Report needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = wf.agents.spec.SERVER.clone()
+    let ext = extension_or(path, "json")
+    let extension = std.text.ascii_lower_str(ext)
+    let saved = backup(path)?
+    let text = read_or_empty(path)?
+    let method = "json"
+    let merged = ""
+    if matches_opencode(spec) || extension == "jsonc" {
+        method = "jsonc"
+        merged = merge_opencode(text, name, wf.agents.spec.ClientSpec.server_argv(spec, cmd))?
+    } else if extension == "toml" {
+        method = "toml"
+        let section = match spec.method.clone() {
+            .Toml { section, .. } => section,
+            _ => "mcp_servers.whatfast",
+        }
+        merged = upsert_toml(text, section, toml_body(cmd))
+    } else if extension == "yaml" || extension == "yml" {
+        method = "yaml"
+        let key = match spec.method.clone() {
+            .Yaml { key, .. } => key,
+            _ => "mcpServers",
+        }
+        merged = upsert_yaml(text, key, name, yaml_body(cmd))
+    } else {
+        method = "json"
+        let key = match spec.method.clone() {
+            .Json { key, .. } => key,
+            _ => "mcpServers",
+        }
+        let value = wf.agents.spec.ClientSpec.server_json(spec, cmd)
+        merged = merge_json(text, key, name, value)?
+    }
+    ensure_parent(path)?
+    std.sys.write_text(path, merged)?
+    wf.agents.Report { method, target: path.clone(), backup: saved }
+}
+
+/// The file the user picked for a harness, when it picked one.
+pub fn saved_path(agent: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match wf.agents.paths.agents_dir() {
+        .Some(folder) => {
+            let path = std.path.join(folder, "${agent}.config")
+            let text = try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                std.sys.IoError { .. } => return .None,
+                std.Malformed { .. } => return .None,
+            }
+            let trimmed = text.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+        }
+        .None => .None,
+    }
+}
+
+/// Remembers the file the user picked for a harness.
+pub fn save_path(agent: str, path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let folder = match wf.agents.paths.agents_dir() {
+        .Some(value) => value,
+        .None => fail std.sys.io(.Other { code: 1 }, ""),
+    }
+    std.sys.Fs.make_dir_all(folder)?
+    let file = std.path.join(folder, "${agent}.config")
+    let text = path.clone()
+    text.push("\n")
+    std.sys.write_text(file, text)?
+    file
+}
+
+/// Takes the server out of one file the user picked by hand.
+pub fn unregister_at(
+    spec: wf.agents.spec.ClientSpec,
+    path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = wf.agents.spec.SERVER.clone()
+    if wf.agents.detect.path_exists(path) {
+        let text = read_or_empty(path)?
+        let cleaned = match spec.method.clone() {
+            .OpenCode { .. } => remove_opencode(text, name)?,
+            .Toml { section, .. } => remove_toml(text, section),
+            .Yaml { key, .. } => remove_yaml(text, key, name),
+            _ => remove_json(text, key_of(spec), name)?,
+        }
+        std.sys.write_text(path, cleaned)?
+    }
+}
+
+/// The key a client keeps its servers under, for the files that hold objects.
+priv fn key_of(spec: wf.agents.spec.ClientSpec) -> str {
+    match spec.method.clone() {
+        .Json { key, .. } => key,
+        .Yaml { key, .. } => key,
+        .OpenCode { .. } => "mcp.servers",
+        .Toml { .. } | .Cli { .. } | .JsonArg { .. } => "mcpServers",
+    }
+}
+
+priv fn matches_opencode(spec: wf.agents.spec.ClientSpec) -> bool {
+    match spec.method.clone() {
+        .OpenCode { .. } => true,
+        _ => false,
+    }
+}
+
+/// The path of a location, or `None` when this system has none.
+priv fn file_path(location: wf.agents.spec.Location) -> Option<str> needs { std.sys.Env } {
+    wf.agents.detect.location_path(location)
+}
+
+/// An existing file, or an error that names it.
+priv fn require(path: Option<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    match path {
+        .Some(value) => {
+            match parent_of(value) {
+                .Some(parent) => if !wf.agents.detect.path_exists(parent) { fail std.sys.io(.NotFound, parent) },
+                .None => {},
+            }
+            value.clone()
+        }
+        .None => fail std.sys.io(.NotFound, "this system has no path for the client"),
+    }
+}
+
+/// The definition of the server for the clients that take one JSON argument.
+priv fn json_arg_definition(cmd: wf.agents.McpCommand) -> str {
+    let obj = std.json.object()
+    obj.push("name", std.json.Value.Str { value: wf.agents.spec.SERVER.clone() })
+    obj.push("command", std.json.Value.Str { value: cmd.exe_string() })
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for arg in cmd.args() {
+        items.push(std.json.Value.Str { value: arg.clone() })
+    }
+    obj.push("args", std.json.Value.List { items })
+    std.json.encode(obj.finish())
+}
+
+// ---------------------------------------------------------------- JSON
+
+/// Puts one server in the object of servers of a JSON file.
+pub fn merge_json(
+    text: str,
+    key: str,
+    name: str,
+    value: std.json.Value,
+) -> str fails { std.sys.IoError } {
+    let root: std.json.Value = if text.trim().is_empty() {
+        empty_object()
+    } else {
+        try {
+            std.json.Value.parse(text)?
+        } catch {
+            std.json.Bad { .. } => fail std.sys.io(.Invalid, "json"),
+        }
+    }
+    match root.clone() {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let count = std.num.min<u64>(ks.len(), vs.len())
+            let out = std.json.object()
+            let found = false
+            let i: u64 = 0
+            while i < count {
+                if ks[i] == key {
+                    let current = vs[i].clone()
+                    let servers = put_server(current, name, value)?
+                    out.push(ks[i].clone(), servers)
+                    found = true
+                } else {
+                    out.push(ks[i].clone(), vs[i].clone())
+                }
+                i += 1
+            }
+            if !found {
+                out.push(key.clone(), put_server(empty_object(), name, value)?)
+            }
+            pretty_json(out.finish())
+        }
+        _ => fail std.sys.io(.Invalid, "json"),
+    }
+}
+
+/// Adds or replaces one entry inside an object of servers.
+priv fn put_server(
+    current: std.json.Value,
+    name: str,
+    entry: std.json.Value,
+) -> std.json.Value fails { std.sys.IoError } {
+    match current.clone() {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let count = std.num.min<u64>(ks.len(), vs.len())
+            let out = std.json.object()
+            let target = match find_index(ks, name) {
+                .Some(found) => if found < count { found } else { count },
+                .None => count,
+            }
+            let i: u64 = 0
+            while i < target {
+                out.push(ks[i].clone(), vs[i].clone())
+                i += 1
+            }
+            if target < count {
+                out.push(ks[target].clone(), entry)
+                i = target + 1
+                while i < count {
+                    out.push(ks[i].clone(), vs[i].clone())
+                    i += 1
+                }
+            } else {
+                out.push(name, entry)
+            }
+            out.finish()
+        }
+        _ => fail std.sys.io(.Invalid, "mcpServers"),
+    }
+}
+
+/// Takes one server out of the object of servers of a JSON file.
+pub fn remove_json(text: str, key: str, name: str) -> str fails { std.sys.IoError } {
+    let root: std.json.Value = if text.trim().is_empty() {
+        empty_object()
+    } else {
+        try {
+            std.json.Value.parse(text)?
+        } catch {
+            std.json.Bad { .. } => fail std.sys.io(.Invalid, "json"),
+        }
+    }
+    match root.clone() {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let count = std.num.min<u64>(ks.len(), vs.len())
+            let out = std.json.object()
+            let i: u64 = 0
+            while i < count {
+                if ks[i] == key {
+                    let cleaned = drop_server(vs[i].clone(), name)
+                    out.push(ks[i].clone(), cleaned)
+                } else {
+                    out.push(ks[i].clone(), vs[i].clone())
+                }
+                i += 1
+            }
+            pretty_json(out.finish())
+        }
+        _ => pretty_json(root),
+    }
+}
+
+/// Removes one member from an object, or returns it unchanged when it is not an object.
+priv fn drop_server(current: std.json.Value, name: str) -> std.json.Value {
+    match current.clone() {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let count = std.num.min<u64>(ks.len(), vs.len())
+            let out = std.json.object()
+            let i: u64 = 0
+            while i < count {
+                if ks[i] != name {
+                    out.push(ks[i].clone(), vs[i].clone())
+                }
+                i += 1
+            }
+            out.finish()
+        }
+        _ => current,
+    }
+}
+
+// ---------------------------------------------------------------- JSONC
+
+/// The entry of the server in the JSONC file of OpenCode.
+priv fn merge_opencode(text: str, name: str, argv: Vec<str>) -> str fails { std.sys.IoError } {
+    let root = parse_jsonc(text)?
+    let out = std.json.object()
+    let had_mcp = false
+    match root.clone() {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let count = std.num.min<u64>(ks.len(), vs.len())
+            let i: u64 = 0
+            while i < count {
+                if ks[i] == "mcp" {
+                    let mcp = merge_opencode_mcp(vs[i].clone(), name, argv)
+                    out.push(ks[i].clone(), mcp)
+                    had_mcp = true
+                } else {
+                    out.push(ks[i].clone(), vs[i].clone())
+                }
+                i += 1
+            }
+        }
+        .Null => {}
+        _ => fail std.sys.io(.Invalid, "jsonc"),
+    }
+    if !had_mcp {
+        out.push("mcp", merge_opencode_mcp(empty_object(), name, argv))
+    }
+    write_jsonc(text, out.finish())
+}
+
+priv fn merge_opencode_mcp(current: std.json.Value, name: str, argv: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    match current.clone() {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let count = std.num.min<u64>(ks.len(), vs.len())
+            let had_servers = false
+            let i: u64 = 0
+            while i < count {
+                if ks[i] == "servers" {
+                    let servers = put_opencode_server(vs[i].clone(), name, argv)
+                    out.push(ks[i].clone(), servers)
+                    had_servers = true
+                } else {
+                    out.push(ks[i].clone(), vs[i].clone())
+                }
+                i += 1
+            }
+            if !had_servers {
+                out.push("servers", put_opencode_server(empty_object(), name, argv))
+            }
+        }
+        _ => {
+            out.push("servers", put_opencode_server(empty_object(), name, argv))
+        }
+    }
+    out.finish()
+}
+
+priv fn put_opencode_server(current: std.json.Value, name: str, argv: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    match current.clone() {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let count = std.num.min<u64>(ks.len(), vs.len())
+            let found = false
+            let i: u64 = 0
+            while i < count {
+                if ks[i] == name {
+                    out.push(ks[i].clone(), opencode_entry(argv))
+                    found = true
+                } else {
+                    out.push(ks[i].clone(), vs[i].clone())
+                }
+                i += 1
+            }
+            if !found {
+                out.push(name, opencode_entry(argv))
+            }
+        }
+        _ => {
+            out.push(name, opencode_entry(argv))
+        }
+    }
+    out.finish()
+}
+
+priv fn opencode_entry(argv: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("type", std.json.Value.Str { value: "local" })
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for arg in argv {
+        items.push(std.json.Value.Str { value: arg.clone() })
+    }
+    out.push("command", std.json.Value.List { items })
+    out.finish()
+}
+
+/// Takes the server out of the JSONC file of OpenCode.
+priv fn remove_opencode(text: str, name: str) -> str fails { std.sys.IoError } {
+    let root = parse_jsonc(text)?
+    match root.clone() {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let count = std.num.min<u64>(ks.len(), vs.len())
+            let mcp_at: Option<u64> = find_index(ks, "mcp")
+            if mcp_at is .None {
+                return text.clone()
+            }
+            let mcp_pos = mcp_at ?? 0
+            if mcp_pos >= count {
+                return text.clone()
+            }
+            let cleaned_mcp = remove_opencode_servers(vs[mcp_pos].clone(), name)
+            if cleaned_mcp is .None {
+                return text.clone()
+            }
+            let new_mcp = cleaned_mcp ?? empty_object()
+            let out = std.json.object()
+            let i: u64 = 0
+            while i < mcp_pos {
+                out.push(ks[i].clone(), vs[i].clone())
+                i += 1
+            }
+            out.push(ks[mcp_pos].clone(), new_mcp)
+            i = mcp_pos + 1
+            while i < count {
+                out.push(ks[i].clone(), vs[i].clone())
+                i += 1
+            }
+            write_jsonc(text, out.finish())
+        }
+        _ => text.clone(),
+    }
+}
+
+/// Removes the named server from `mcp.servers`, or `None` when it is not there.
+priv fn remove_opencode_servers(mcp: std.json.Value, name: str) -> Option<std.json.Value> {
+    match mcp.clone() {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let count = std.num.min<u64>(ks.len(), vs.len())
+            let servers_at = find_index(ks, "servers")
+            if servers_at is .None {
+                return .None
+            }
+            let servers_pos = servers_at ?? 0
+            if servers_pos >= count {
+                return .None
+            }
+            let cleaned_servers = drop_named_server(vs[servers_pos].clone(), name)
+            if cleaned_servers is .None {
+                return .None
+            }
+            let new_servers = cleaned_servers ?? empty_object()
+            let out = std.json.object()
+            let i: u64 = 0
+            while i < servers_pos {
+                out.push(ks[i].clone(), vs[i].clone())
+                i += 1
+            }
+            out.push(ks[servers_pos].clone(), new_servers)
+            i = servers_pos + 1
+            while i < count {
+                out.push(ks[i].clone(), vs[i].clone())
+                i += 1
+            }
+            .Some(out.finish())
+        }
+        _ => .None,
+    }
+}
+
+priv fn drop_named_server(servers: std.json.Value, name: str) -> Option<std.json.Value> {
+    match servers.clone() {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let count = std.num.min<u64>(ks.len(), vs.len())
+            let at = find_index(ks, name)
+            if at is .None {
+                return .None
+            }
+            let target = at ?? 0
+            if target >= count {
+                return .None
+            }
+            let out = std.json.object()
+            let i: u64 = 0
+            while i < count {
+                if i != target {
+                    out.push(ks[i].clone(), vs[i].clone())
+                }
+                i += 1
+            }
+            .Some(out.finish())
+        }
+        _ => .None,
+    }
+}
+
+/// The document with its head comments and the object, written again.
+priv fn write_jsonc(original: str, root: std.json.Value) -> str {
+    let body = std.json.encode_pretty(root)
+    let head = head_comments(original)
+    let out = std.text.with_capacity(head.len + body.len + 1)
+    out.push(head)
+    out.push(body)
+    out.push("\n")
+    out
+}
+
+/// The comment lines that open the document, which are kept as they are.
+priv fn head_comments(text: str) -> str {
+    let head = ""
+    for line in text.lines() {
+        let trimmed = line.trim_start()
+        if trimmed.starts_with("//") {
+            head.push(line)
+            head.push("\n")
+        } else if trimmed.is_empty() && head.is_empty() {
+            continue
+        } else {
+            break
+        }
+    }
+    head
+}
+
+/// Reads a JSONC document: comments and trailing commas are dropped first.
+priv fn parse_jsonc(text: str) -> std.json.Value fails { std.sys.IoError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return std.json.Value.Null
+    }
+    let clean = strip_jsonc(trimmed)
+    try {
+        std.json.Value.parse(clean)?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, "jsonc"),
+    }
+}
+
+/// The same text without comments and without the commas before a closing bracket.
+priv fn strip_jsonc(text: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for ch in text.chars() {
+        chars.push(ch)
+    }
+    let without_comments = ""
+    let in_string = false
+    let escaped = false
+    let i: u64 = 0
+    while i < chars.len() {
+        let character = chars[i]
+        if in_string {
+            without_comments.push_char(character)
+            if escaped {
+                escaped = false
+            } else if character == '\\' {
+                escaped = true
+            } else if character == '"' {
+                in_string = false
+            }
+            i += 1
+            continue
+        }
+        if character == '"' {
+            in_string = true
+            without_comments.push_char(character)
+            i += 1
+            continue
+        }
+        if character == '/' {
+            if i + 1 < chars.len() && chars[i + 1] == '/' {
+                i += 2
+                while i < chars.len() {
+                    if chars[i] == '\n' {
+                        without_comments.push_char(std.text.Char('\n'))
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if i + 1 < chars.len() && chars[i + 1] == '*' {
+                i += 2
+                while i < chars.len() {
+                    if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                        i += 2
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            without_comments.push_char(character)
+            i += 1
+            continue
+        }
+        without_comments.push_char(character)
+        i += 1
+    }
+    drop_trailing_commas(without_comments)
+}
+
+/// Removes the comma that a JSONC document may leave before `}` or `]`.
+priv fn drop_trailing_commas(text: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for ch in text.chars() {
+        chars.push(ch)
+    }
+    let clean = ""
+    let in_string = false
+    let escaped = false
+    let i: u64 = 0
+    while i < chars.len() {
+        let character = chars[i]
+        if in_string {
+            clean.push_char(character)
+            if escaped {
+                escaped = false
+            } else if character == '\\' {
+                escaped = true
+            } else if character == '"' {
+                in_string = false
+            }
+            i += 1
+            continue
+        }
+        if character == '"' {
+            in_string = true
+            clean.push_char(character)
+            i += 1
+            continue
+        }
+        if character == ',' {
+            let look = i + 1
+            while look < chars.len() && is_space_char(chars[look]) {
+                look += 1
+            }
+            if look < chars.len() && (chars[look] == '}' || chars[look] == ']') {
+                i += 1
+                continue
+            }
+        }
+        clean.push_char(character)
+        i += 1
+    }
+    clean
+}
+
+priv fn is_space_char(c: std.text.Char) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// ---------------------------------------------------------------- TOML
+
+/// The keys of the table, in the order TOML wants.
+pub fn toml_body(cmd: wf.agents.McpCommand) -> Vec<(str, str)> {
+    let args = ""
+    let first = true
+    for arg in cmd.args() {
+        if !first {
+            args.push(", ")
+        }
+        args.push("\"")
+        args.push(escape(arg))
+        args.push("\"")
+        first = false
+    }
+    let command_value = "\""
+    command_value.push(escape(cmd.exe_string()))
+    command_value.push("\"")
+    let args_value = "["
+    args_value.push(args)
+    args_value.push("]")
+    let body: Vec<(str, str)> = []
+    body.push(("command", command_value))
+    body.push(("args", args_value))
+    body
+}
+
+/// Replaces or adds one `[section]` with its keys.
+pub fn upsert_toml(text: str, section: str, body: Vec<(str, str)>) -> str {
+    let header = "["
+    header.push(section)
+    header.push("]")
+    let lines: Vec<str> = text.lines()
+    let start: Option<u64> = .None
+    let s: u64 = 0
+    while s < lines.len() {
+        if lines[s].trim() == header {
+            start = .Some(s)
+            break
+        }
+        s += 1
+    }
+    let out: Vec<str> = []
+    match start {
+        .Some(at) => {
+            let h: u64 = 0
+            while h <= at {
+                out.push(lines[h].clone())
+                h += 1
+            }
+            let end = at + 1
+            while end < lines.len() && !lines[end].trim_start().starts_with("[") {
+                end += 1
+            }
+            for pair in body {
+                let line = pair.0.clone()
+                line.push(" = ")
+                line.push(pair.1)
+                out.push(line)
+            }
+            let k = end
+            while k < lines.len() {
+                out.push(lines[k].clone())
+                k += 1
+            }
+        }
+        .None => {
+            for line in lines {
+                out.push(line.clone())
+            }
+            if out.len() > 0 && !out[out.len() - 1].trim().is_empty() {
+                out.push("")
+            }
+            out.push(header.clone())
+            for pair in body {
+                let line = pair.0.clone()
+                line.push(" = ")
+                line.push(pair.1)
+                out.push(line)
+            }
+        }
+    }
+    let joined = join_lines(out)
+    joined.push("\n")
+    joined
+}
+
+/// Takes one `[section]` out.
+pub fn remove_toml(text: str, section: str) -> str {
+    let header = "["
+    header.push(section)
+    header.push("]")
+    let lines: Vec<str> = text.lines()
+    let out: Vec<str> = []
+    let skipping = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if line.trim() == header {
+            skipping = true
+            i += 1
+            continue
+        }
+        if skipping && line.trim_start().starts_with("[") {
+            skipping = false
+        }
+        if !skipping {
+            out.push(line.clone())
+        }
+        i += 1
+    }
+    let joined = join_lines(out)
+    if !joined.is_empty() {
+        joined.push("\n")
+    }
+    joined
+}
+
+// ---------------------------------------------------------------- YAML
+
+/// The keys of the mapping, as YAML lines indented four spaces.
+pub fn yaml_body(cmd: wf.agents.McpCommand) -> Vec<str> {
+    let lines: Vec<str> = []
+    let first = "    command: \""
+    first.push(escape(cmd.exe_string()))
+    first.push("\"")
+    lines.push(first)
+    lines.push("    args:")
+    for arg in cmd.args() {
+        let item = "      - \""
+        item.push(escape(arg))
+        item.push("\"")
+        lines.push(item)
+    }
+    lines
+}
+
+/// Replaces or adds the mapping of one server under `key`.
+pub fn upsert_yaml(text: str, key: str, name: str, body: Vec<str>) -> str {
+    let lines: Vec<str> = text.lines()
+    let header = key.clone()
+    header.push(":")
+    let start: Option<u64> = .None
+    let s: u64 = 0
+    while s < lines.len() {
+        if lines[s].trim_end() == header {
+            start = .Some(s)
+            break
+        }
+        s += 1
+    }
+    let out: Vec<str> = []
+    match start {
+        .Some(at) => {
+            let end = at + 1
+            while end < lines.len()
+                && (lines[end].trim().is_empty()
+                    || lines[end].starts_with("  ")
+                    || lines[end].starts_with("\t")) {
+                end += 1
+            }
+            let inner: Vec<str> = []
+            let i = at + 1
+            while i < end {
+                inner.push(lines[i].clone())
+                i += 1
+            }
+            let name_key = name.clone()
+            name_key.push(":")
+            let entry_line = "  "
+            entry_line.push(name_key)
+            let existing: Option<u64> = .None
+            let e: u64 = 0
+            while e < inner.len() {
+                if inner[e].trim() == name_key {
+                    existing = .Some(e)
+                    break
+                }
+                e += 1
+            }
+            let rebuilt: Vec<str> = []
+            match existing {
+                .Some(pos) => {
+                    let p: u64 = 0
+                    while p < pos {
+                        rebuilt.push(inner[p].clone())
+                        p += 1
+                    }
+                    rebuilt.push(entry_line.clone())
+                    for line in body {
+                        rebuilt.push(line.clone())
+                    }
+                    let after = pos + 1
+                    while after < inner.len()
+                        && (inner[after].starts_with("    ") || inner[after].trim().is_empty()) {
+                        after += 1
+                    }
+                    let q = after
+                    while q < inner.len() {
+                        rebuilt.push(inner[q].clone())
+                        q += 1
+                    }
+                }
+                .None => {
+                    for line in inner {
+                        rebuilt.push(line.clone())
+                    }
+                    rebuilt.push(entry_line.clone())
+                    for line in body {
+                        rebuilt.push(line.clone())
+                    }
+                }
+            }
+            let h: u64 = 0
+            while h <= at {
+                out.push(lines[h].clone())
+                h += 1
+            }
+            for line in rebuilt {
+                out.push(line.clone())
+            }
+            let k = end
+            while k < lines.len() {
+                out.push(lines[k].clone())
+                k += 1
+            }
+        }
+        .None => {
+            for line in lines {
+                out.push(line.clone())
+            }
+            if out.len() > 0 && !out[out.len() - 1].trim().is_empty() {
+                out.push("")
+            }
+            out.push(header.clone())
+            let entry_line = "  "
+            entry_line.push(name)
+            entry_line.push(":")
+            out.push(entry_line)
+            for line in body {
+                out.push(line.clone())
+            }
+        }
+    }
+    let joined = join_lines(out)
+    joined.push("\n")
+    joined
+}
+
+/// Takes the mapping of one server out of `key`.
+pub fn remove_yaml(text: str, key: str, name: str) -> str {
+    let lines: Vec<str> = text.lines()
+    let key_header = key.clone()
+    key_header.push(":")
+    let name_line = name.clone()
+    name_line.push(":")
+    let out: Vec<str> = []
+    let skip_depth: Option<u64> = .None
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if skip_depth is .Some(depth) {
+            let indent = line.len() - line.trim_start().len()
+            if line.trim().is_empty() || indent > depth {
+                i += 1
+                continue
+            }
+            skip_depth = .None
+        }
+        if line.trim_end() == key_header && line == line.trim_start() {
+            out.push(line.clone())
+            i += 1
+            continue
+        }
+        if line.starts_with("  ") && line.trim() == name_line {
+            skip_depth = .Some(2)
+            i += 1
+            continue
+        }
+        out.push(line.clone())
+        i += 1
+    }
+    let joined = join_lines(out)
+    if !joined.is_empty() {
+        joined.push("\n")
+    }
+    joined
+}
+
+/// Escapes a string for TOML and for YAML in double quotes.
+pub fn escape(value: str) -> str {
+    let out = ""
+    for ch in value.chars() {
+        if ch == '\\' {
+            out.push_char(std.text.Char('\\'))
+            out.push_char(std.text.Char('\\'))
+        } else if ch == '"' {
+            out.push_char(std.text.Char('\\'))
+            out.push_char(std.text.Char('"'))
+        } else {
+            out.push_char(ch)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- files
+
+/// Runs a program and turns a failure into the text it printed.
+priv fn run_cli(bin: str, args: Vec<str>) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(bin)
+    for arg in args {
+        std.sys.arg(mut command, arg)
+    }
+    let output = std.sys.run_bytes(command, 1_048_576)?
+    let success = match output.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !success {
+        let detail = std.text.from_utf8_lossy(output.stderr.view_of())
+        let trimmed = detail.trim()
+        if !trimmed.is_empty() {
+            fail std.sys.io(.Other { code: 1 }, trimmed)
+        }
+        fail std.sys.io(.Other { code: 1 }, bin)
+    }
+}
+
+/// Copies the file once, before the first change.
+priv fn backup(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !wf.agents.detect.path_exists(path) {
+        return .None
+    }
+    let ext = extension_or(path, "json")
+    let suffix = "${ext}.${BACKUP}"
+    let target = try {
+        std.path.with_extension_in(std.path.host_flavor(), path, suffix)?
+    } catch {
+        std.NotFound { .. } => "${path}.whatfast-backup",
+    }
+    if wf.agents.detect.path_exists(target) {
+        return .Some(target)
+    }
+    std.sys.Fs.copy_file(path, target)?
+    .Some(target)
+}
+
+/// The extension of a file, without the dot, or the fallback when it has none.
+priv fn extension_or(path: str, fallback: str) -> str {
+    try {
+        std.path.extension_in(std.path.host_flavor(), path)?
+    } catch {
+        std.NotFound { .. } => fallback.clone(),
+    }
+}
+
+/// The folder of a path, when it has one.
+priv fn parent_of(path: str) -> Option<str> {
+    try {
+        .Some(std.path.parent_in(std.path.host_flavor(), path)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// Creates the folder of a file when it is missing.
+priv fn ensure_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match parent_of(path) {
+        .Some(parent) => if !wf.agents.detect.path_exists(parent) { std.sys.Fs.make_dir_all(parent)? },
+        .None => {},
+    }
+}
+
+/// The text of a file, or an empty document.
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !wf.agents.detect.path_exists(path) {
+        return ""
+    }
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail std.sys.io(.Other { code: 1 }, path),
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path),
+    }
+}
+
+/// An empty JSON object.
+priv fn empty_object() -> std.json.Value {
+    std.json.object().finish()
+}
+
+/// A JSON value as pretty text with its closing newline.
+priv fn pretty_json(value: std.json.Value) -> str {
+    let out = std.json.encode_pretty(value)
+    out.push("\n")
+    out
+}
+
+/// The index of a key in a view of keys.
+priv fn find_index(keys: [str], key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Joins lines with a line break between them, without a trailing one.
+priv fn join_lines(lines: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(lines[i].clone())
+        i += 1
+    }
+    out
+}

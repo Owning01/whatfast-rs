@@ -1,0 +1,55 @@
+/// The token that names one agent, and the file that keeps it
+/// (port of `crates/whatfast-agents/src/token.rs`).
+///
+/// The token travels in the configuration of the harness, never on the command
+/// line: a process list is public on a shared machine. The server reads it from
+/// `agents/<id>.token` and compares it with the one the harness presented.
+namespace wf.agents.token
+
+/// A random token, as lowercase hex.
+pub struct Token {
+    priv value: str
+}
+
+/// 32 random bytes, from the system generator, as 64 lowercase hex characters.
+pub fn Token.generate() -> Token needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(32)?
+    Token { value: std.enc.hex_str(bytes.view_of()) }
+}
+
+/// Builds a token from its text (for configuration tests and imports).
+pub fn Token.from_str(value: str) -> Token {
+    Token { value: value.clone() }
+}
+
+/// The token as the configuration stores it.
+pub fn Token.as_str(token: Token) -> str {
+    token.value.clone()
+}
+
+/// Writes the token of one agent and returns the file.
+pub fn write(agent: str, token: Token) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let folder = match wf.agents.paths.agents_dir() {
+        .Some(path) => path,
+        .None => fail std.sys.io(.Other { code: 1 }, ""),
+    }
+    std.sys.Fs.make_dir_all(folder)?
+    let path = std.path.join(folder, "${agent}.token")
+    let text = token.as_str()
+    text.push("\n")
+    std.sys.write_text(path, text)?
+    path
+}
+
+/// Deletes the token of one agent. A missing file is not an error.
+pub fn revoke(agent: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    match wf.agents.paths.agents_dir() {
+        .Some(folder) => {
+            let path = std.path.join(folder, "${agent}.token")
+            if wf.agents.detect.path_exists(path) {
+                std.sys.Fs.remove(path)?
+            }
+        }
+        .None => {}
+    }
+}

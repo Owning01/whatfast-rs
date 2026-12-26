@@ -1,0 +1,275 @@
+/// One spec per harness, and the table the interface reads
+/// (port of `crates/whatfast-agents/src/spec.rs`).
+namespace wf.agents.spec
+
+/// Every harness this build knows.
+pub const CLIENT_COUNT: u64 = 9
+
+/// The name of the server inside the client.
+pub const SERVER: str = "whatfast"
+
+/// Where a configuration file lives on each system.
+///
+/// A system without a path means the client does not exist there. The paths
+/// accept `~`, `%APPDATA%`, `%USERPROFILE%`, `$HOME` and `$XDG_CONFIG_HOME`;
+/// `wf.agents.paths.expand` resolves them.
+@derive(Eq)
+pub struct Location {
+    /// The path on Windows.
+    pub windows: Option<str>
+    /// The path on macOS.
+    pub macos: Option<str>
+    /// The path on Linux.
+    pub linux: Option<str>
+}
+
+/// The path for one system.
+pub fn Location.for_os(location: Location, os: wf.agents.paths.Os) -> Option<str> {
+    match os {
+        .Windows => location.windows.clone(),
+        .Macos => location.macos.clone(),
+        .Linux => location.linux.clone(),
+    }
+}
+
+/// A file at the same path on every system, under the home directory.
+priv fn home(path: str) -> Location {
+    Location {
+        windows: .Some(path.clone()),
+        macos: .Some(path.clone()),
+        linux: .Some(path.clone()),
+    }
+}
+
+/// How the harness is found on this machine.
+@derive(Eq)
+pub enum Detect {
+    /// A program on `PATH`.
+    Bin(str)
+    /// A configuration file or a folder.
+    File(Location)
+    /// Either of the two.
+    BinOrFile(str, Location)
+}
+
+/// How the MCP server of Whatfast is registered in the client.
+@derive(Eq)
+pub enum Method {
+    /// The client has a command that edits its own configuration.
+    Cli { bin: str, args: Vec<str> }
+    /// The client takes the definition as one JSON argument.
+    JsonArg { bin: str, flag: str }
+    /// A JSON file with an object of servers.
+    Json { file: Location, key: str }
+    /// The JSONC file of OpenCode, which keeps its servers under `mcp.servers`
+    /// with the command as an array and no arguments of its own.
+    OpenCode { file: Location }
+    /// A TOML file with one table per server.
+    Toml { file: Location, section: str }
+    /// A YAML file with one mapping per server.
+    Yaml { file: Location, key: str }
+}
+
+/// The way the harness runs one prompt without a terminal.
+@derive(Eq)
+pub struct RunSpec {
+    /// The program to run.
+    pub bin: str
+    /// The arguments that put it in print mode. The prompt goes to stdin.
+    pub print_args: Vec<str>
+}
+
+/// One agent harness, as the interface and the connector see it.
+@derive(Eq)
+pub struct ClientSpec {
+    /// The stable id: it names the agent, its token and its grants.
+    pub id: str
+    /// The name the card shows.
+    pub name: str
+    /// How the harness is found.
+    pub detect: Detect
+    /// How the server is registered.
+    pub method: Method
+    /// How the harness answers a prompt, when it can.
+    pub run: Option<RunSpec>
+    /// What the user must do after the change.
+    pub restart: str
+}
+
+priv fn strings(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn claude_desktop_location() -> Location {
+    Location {
+        windows: .Some("%APPDATA%/Claude/claude_desktop_config.json")
+        macos: .Some("~/Library/Application Support/Claude/claude_desktop_config.json")
+        linux: .Some("$$XDG_CONFIG_HOME/Claude/claude_desktop_config.json")
+    }
+}
+
+priv fn claude_code() -> ClientSpec {
+    ClientSpec {
+        id: "claude-code"
+        name: "Claude Code"
+        detect: .Bin("claude")
+        method: .Cli {
+            bin: "claude"
+            args: strings(["mcp", "add", "--scope", "user", "whatfast", "--"])
+        }
+        run: .Some(RunSpec { bin: "claude", print_args: strings(["-p"]) })
+        restart: "Reiniciá la sesión de Claude Code para que tome el servidor."
+    }
+}
+
+priv fn codex() -> ClientSpec {
+    let file = home("~/.codex/config.toml")
+    ClientSpec {
+        id: "codex"
+        name: "Codex"
+        detect: .BinOrFile("codex", file.clone())
+        method: .Toml { file: file.clone(), section: "mcp_servers.whatfast" }
+        run: .Some(RunSpec { bin: "codex", print_args: strings(["exec"]) })
+        restart: "Reiniciá Codex para que tome el servidor."
+    }
+}
+
+priv fn opencode() -> ClientSpec {
+    ClientSpec {
+        id: "opencode"
+        name: "OpenCode"
+        detect: .Bin("opencode")
+        method: .OpenCode { file: home("~/.config/opencode/opencode.jsonc") }
+        run: .Some(RunSpec { bin: "opencode", print_args: strings(["run"]) })
+        restart: "Reiniciá OpenCode para que tome el servidor."
+    }
+}
+
+priv fn cursor() -> ClientSpec {
+    let file = home("~/.cursor/mcp.json")
+    ClientSpec {
+        id: "cursor"
+        name: "Cursor"
+        detect: .File(file.clone())
+        method: .Json { file: file.clone(), key: "mcpServers" }
+        run: .None
+        restart: "Reiniciá Cursor para que tome el servidor."
+    }
+}
+
+priv fn claude_desktop() -> ClientSpec {
+    let file = claude_desktop_location()
+    ClientSpec {
+        id: "claude-desktop"
+        name: "Claude Desktop"
+        detect: .File(file.clone())
+        method: .Json { file: file.clone(), key: "mcpServers" }
+        run: .None
+        restart: "Cerrá y abrí Claude Desktop para que tome el servidor."
+    }
+}
+
+priv fn vscode() -> ClientSpec {
+    ClientSpec {
+        id: "vscode"
+        name: "VS Code"
+        detect: .Bin("code")
+        method: .JsonArg { bin: "code", flag: "--add-mcp" }
+        run: .None
+        restart: "Reiniciá la ventana de VS Code para que tome el servidor."
+    }
+}
+
+priv fn antigravity() -> ClientSpec {
+    let file = home("~/.gemini/config/mcp_config.json")
+    ClientSpec {
+        id: "antigravity"
+        name: "Antigravity"
+        detect: .BinOrFile("antigravity", file.clone())
+        method: .Json { file: file.clone(), key: "mcpServers" }
+        run: .None
+        restart: "Reiniciá Antigravity para que tome el servidor."
+    }
+}
+
+priv fn pi() -> ClientSpec {
+    ClientSpec {
+        id: "pi"
+        name: "Pi"
+        detect: .Bin("pi")
+        method: .Cli { bin: "pi", args: strings(["mcp", "add", "whatfast", "--"]) }
+        run: .Some(RunSpec { bin: "pi", print_args: strings(["--print"]) })
+        restart: "Reiniciá Pi para que tome el servidor."
+    }
+}
+
+priv fn hermes() -> ClientSpec {
+    let file = home("~/.hermes/config.yaml")
+    ClientSpec {
+        id: "hermes"
+        name: "Hermes"
+        detect: .BinOrFile("hermes", file.clone())
+        method: .Yaml { file: file.clone(), key: "mcp_servers" }
+        run: .None
+        restart: "Reiniciá Hermes o corré /reload-mcp para que tome el servidor."
+    }
+}
+
+/// Every spec, in the order of the screen.
+pub fn all() -> Vec<ClientSpec> {
+    let out: Vec<ClientSpec> = []
+    out.push(claude_code())
+    out.push(codex())
+    out.push(opencode())
+    out.push(cursor())
+    out.push(claude_desktop())
+    out.push(vscode())
+    out.push(antigravity())
+    out.push(pi())
+    out.push(hermes())
+    out
+}
+
+/// The spec with this id.
+pub fn by_id(id: str) -> Option<ClientSpec> {
+    for spec in all() {
+        if spec.id == id {
+            return .Some(spec.clone())
+        }
+    }
+    .None
+}
+
+/// The argument vector of the server for this agent.
+pub fn ClientSpec.server_argv(spec: ClientSpec, cmd: wf.agents.McpCommand) -> Vec<str> {
+    let _ = spec
+    let argv: Vec<str> = []
+    argv.push(cmd.exe_string())
+    for arg in cmd.args() {
+        argv.push(arg.clone())
+    }
+    argv
+}
+
+/// The definition as the clients that take JSON show it.
+pub fn ClientSpec.server_json(spec: ClientSpec, cmd: wf.agents.McpCommand) -> std.json.Value {
+    let _ = spec
+    let obj = std.json.object()
+    obj.push("command", std.json.Value.Str { value: cmd.exe_string() })
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for arg in cmd.args() {
+        items.push(std.json.Value.Str { value: arg.clone() })
+    }
+    obj.push("args", std.json.Value.List { items })
+    obj.finish()
+}
+
+/// The name of the server inside the client.
+pub fn ClientSpec.server_name(spec: ClientSpec) -> str {
+    let _ = spec
+    SERVER.clone()
+}

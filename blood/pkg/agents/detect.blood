@@ -1,0 +1,71 @@
+/// Whether a harness exists on this machine, and where
+/// (port of `crates/whatfast-agents/src/detect.rs`).
+namespace wf.agents.detect
+
+/// What the detection found.
+pub struct Found {
+    /// The program on `PATH`, when the client ships one.
+    pub bin: Option<str>
+    /// The configuration file or folder, when the client has one.
+    pub file: Option<str>
+}
+
+/// An empty finding.
+pub fn Found.new() -> Found {
+    Found { bin: .None, file: .None }
+}
+
+/// True when at least one of the two appeared.
+pub fn Found.is_some(found: Found) -> bool {
+    if found.bin is .Some(_) {
+        return true
+    }
+    found.file is .Some(_)
+}
+
+/// Looks for one client on this machine.
+pub fn find(spec: wf.agents.spec.ClientSpec) -> Found needs { std.sys.Env, std.sys.Fs } {
+    match spec.detect.clone() {
+        .Bin(name) => Found { bin: which(name), file: .None },
+        .File(location) => Found { bin: .None, file: existing(location) },
+        .BinOrFile(name, location) => Found {
+            bin: which(name),
+            file: existing(location),
+        },
+    }
+}
+
+/// True when the client is installed.
+pub fn installed(spec: wf.agents.spec.ClientSpec) -> bool needs { std.sys.Env, std.sys.Fs } {
+    find(spec).is_some()
+}
+
+/// The path of a location on this system, expanded.
+pub fn location_path(location: wf.agents.spec.Location) -> Option<str> needs { std.sys.Env } {
+    match location.for_os(wf.agents.paths.current_os()) {
+        .Some(raw) => wf.agents.paths.expand(raw),
+        .None => .None,
+    }
+}
+
+/// The path when it exists.
+priv fn existing(location: wf.agents.spec.Location) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match location_path(location) {
+        .Some(path) => if path_exists(path) { .Some(path) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Finds a program on `PATH`, with the extensions of Windows.
+pub fn which(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(name, .AllowScripts)
+}
+
+/// Whether anything stands at `path`.
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

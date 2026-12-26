@@ -1,0 +1,186 @@
+/// The folders of Whatfast on each system, and the expansion of the paths that
+/// the specs write with variables (port of `crates/whatfast-agents/src/paths.rs`).
+namespace wf.agents.paths
+
+/// The system this build runs on.
+@derive(Copy, Eq)
+pub enum Os {
+    /// Microsoft Windows.
+    Windows
+    /// Apple macOS.
+    Macos
+    /// Linux and the systems that follow its layout.
+    Linux
+}
+
+/// The system of this build.
+pub fn current_os() -> Os {
+    match std.os.target() {
+        .Windows => .Windows,
+        .MacOs => .Macos,
+        .Linux => .Linux,
+        .Wasm => .Linux,
+    }
+}
+
+/// Alias of [[current_os]] with the name of the Rust oracle.
+pub fn os() -> Os {
+    current_os()
+}
+
+/// The folder of the user data: the device store, the media and the agents.
+///
+/// `%LOCALAPPDATA%\\Whatfast` on Windows, `~/Library/Application Support/Whatfast`
+/// on macOS, `$XDG_DATA_HOME/whatfast` on Linux.
+pub fn data_dir() -> Option<str> needs { std.sys.Env } {
+    match current_os() {
+        .Windows => expand("%LOCALAPPDATA%/Whatfast"),
+        .Macos => expand("~/Library/Application Support/Whatfast"),
+        .Linux => {
+            if expand("$$XDG_DATA_HOME/whatfast") is .Some(folder) {
+                .Some(folder)
+            } else {
+                expand("~/.local/share/whatfast")
+            }
+        }
+    }
+}
+
+/// The folder of the agents: one token file per agent.
+pub fn agents_dir() -> Option<str> needs { std.sys.Env } {
+    match data_dir() {
+        .Some(folder) => .Some(std.path.join(folder, "agents")),
+        .None => .None,
+    }
+}
+
+/// Resolves `~`, `%VAR%`, `$VAR` and `${VAR}` in a path.
+///
+/// It returns `None` when a variable has no value, so a spec with a path that
+/// does not exist on this system is skipped instead of pointing at a literal.
+pub fn expand(template: str) -> Option<str> needs { std.sys.Env } {
+    let out = std.text.with_capacity(template.len)
+    let rest = template.clone()
+    if template == "~" {
+        return match home() {
+            .Some(value) => .Some(value),
+            .None => .None,
+        }
+    }
+    if template.starts_with("~/") {
+        match home() {
+            .Some(value) => {
+                out.push(value)
+                out.push("/")
+            }
+            .None => return .None,
+        }
+        rest = template[2..].clone()
+    }
+    let chars: Vec<std.text.Char> = []
+    for ch in rest.chars() {
+        chars.push(ch)
+    }
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if c == '%' {
+            let close = find_char(chars, '%', i + 1)
+            if close is .None {
+                return .None
+            }
+            let at = close ?? 0
+            let name = chars_to_str(chars, i + 1, at)
+            let value = match variable(name) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            out.push(value)
+            i = at + 1
+            continue
+        }
+        if c == '$' {
+            if i + 1 < chars.len() && chars[i + 1] == '{' {
+                let close = find_char(chars, '}', i + 2)
+                if close is .None {
+                    return .None
+                }
+                let at = close ?? 0
+                let name = chars_to_str(chars, i + 2, at)
+                let value = match variable(name) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                out.push(value)
+                i = at + 1
+                continue
+            }
+            let end = i + 1
+            while end < chars.len() && is_var_char(chars[end]) {
+                end += 1
+            }
+            if end > i + 1 {
+                let name = chars_to_str(chars, i + 1, end)
+                let value = match variable(name) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                out.push(value)
+                i = end
+                continue
+            }
+        }
+        out.push_char(c)
+        i += 1
+    }
+    .Some(out)
+}
+
+/// The home folder of the user.
+pub fn home() -> Option<str> needs { std.sys.Env } {
+    let chosen: Option<str> = match std.sys.Env.var("HOME") {
+        .Some(value) => .Some(value),
+        .None => std.sys.Env.var("USERPROFILE"),
+    }
+    match chosen {
+        .Some(value) => if value.is_empty() { .None } else { .Some(value) },
+        .None => .None,
+    }
+}
+
+/// One environment variable, with the two names Windows and the rest use.
+priv fn variable(name: str) -> Option<str> needs { std.sys.Env } {
+    let raw: Option<str> = match std.sys.Env.var(name) {
+        .Some(value) => .Some(value),
+        .None => std.sys.Env.var(std.text.ascii_upper_str(name)),
+    }
+    match raw {
+        .Some(value) => if value.is_empty() { .None } else { .Some(value) },
+        .None => .None,
+    }
+}
+
+priv fn find_char(chars: Vec<std.text.Char>, target: std.text.Char, from: u64) -> Option<u64> {
+    let i = from
+    while i < chars.len() {
+        if chars[i] == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_var_char(c: std.text.Char) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn chars_to_str(chars: Vec<std.text.Char>, start: u64, end: u64) -> str {
+    let out = ""
+    let i = start
+    while i < end {
+        out.push_char(chars[i])
+        i += 1
+    }
+    out
+}

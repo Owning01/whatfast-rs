@@ -1,0 +1,1068 @@
+/// Tests for `wf.agents`: catalog, path expansion, detection, tokens, guide
+/// and real JSON/JSONC/TOML/YAML register + unregister in TempDir.
+namespace wf.agents.tests
+
+// ---------------------------------------------------------------- helpers
+
+priv fn temp_location(path: str) -> wf.agents.spec.Location {
+    wf.agents.spec.Location {
+        windows: .Some(path.clone()),
+        macos: .Some(path.clone()),
+        linux: .Some(path.clone()),
+    }
+}
+
+priv fn agent_spec(id: str, method: wf.agents.spec.Method) -> wf.agents.spec.ClientSpec {
+    wf.agents.spec.ClientSpec {
+        id: id.clone()
+        name: id.clone()
+        detect: wf.agents.spec.Detect.Bin("wf-test-bin")
+        method: method.clone()
+        run: .None
+        restart: "listo"
+    }
+}
+
+priv fn strings(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn seed_home(dir: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", dir)
+    std.sys.Env.Test.set("USERPROFILE", dir)
+    std.sys.Env.Test.set("LOCALAPPDATA", dir)
+    std.sys.Env.Test.set("APPDATA", dir)
+    std.sys.Env.Test.set("XDG_DATA_HOME", dir)
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", dir)
+}
+
+// ---------------------------------------------------------------- catalog
+
+test "catalog lists the nine harnesses in order with exact specs" {
+    assert wf.agents.AGENT_COUNT == 9
+    assert wf.agents.spec.CLIENT_COUNT == 9
+    assert wf.agents.SERVER == "whatfast"
+    assert wf.agents.spec.SERVER == "whatfast"
+
+    let all = wf.agents.spec.all()
+    assert all.len() == 9
+    let ids = [
+        "claude-code",
+        "codex",
+        "opencode",
+        "cursor",
+        "claude-desktop",
+        "vscode",
+        "antigravity",
+        "pi",
+        "hermes",
+    ]
+    let names = [
+        "Claude Code",
+        "Codex",
+        "OpenCode",
+        "Cursor",
+        "Claude Desktop",
+        "VS Code",
+        "Antigravity",
+        "Pi",
+        "Hermes",
+    ]
+    for i in 0..9 {
+        assert all[i].id == ids[i]
+        assert all[i].name == names[i]
+        assert !all[i].restart.is_empty()
+        match wf.agents.spec.by_id(ids[i]) {
+            .Some(found) => {
+                assert found.id == ids[i]
+                assert found.name == names[i]
+            }
+            .None => assert false,
+        }
+    }
+    assert wf.agents.spec.by_id("nope") is .None
+    assert wf.agents.all().len() == 9
+    match wf.agents.by_id("pi") {
+        .Some(pi_spec) => assert pi_spec.name == "Pi",
+        .None => assert false,
+    }
+
+    // claude-code
+    match all[0].detect.clone() {
+        .Bin(bin) => assert bin == "claude",
+        _ => assert false,
+    }
+    match all[0].method.clone() {
+        .Cli { bin, args } => {
+            assert bin == "claude"
+            assert args.len() == 6
+            assert args[0] == "mcp" && args[1] == "add" && args[2] == "--scope"
+            assert args[3] == "user" && args[4] == "whatfast" && args[5] == "--"
+        }
+        _ => assert false,
+    }
+    match all[0].run.clone() {
+        .Some(run) => {
+            assert run.bin == "claude"
+            assert run.print_args.len() == 1 && run.print_args[0] == "-p"
+        }
+        .None => assert false,
+    }
+
+    // codex
+    match all[1].detect.clone() {
+        .BinOrFile(bin, loc) => {
+            assert bin == "codex"
+            assert loc.windows == .Some("~/.codex/config.toml")
+            assert loc.macos == .Some("~/.codex/config.toml")
+            assert loc.linux == .Some("~/.codex/config.toml")
+        }
+        _ => assert false,
+    }
+    match all[1].method.clone() {
+        .Toml { file, section } => {
+            assert section == "mcp_servers.whatfast"
+            assert file.windows == .Some("~/.codex/config.toml")
+        }
+        _ => assert false,
+    }
+    match all[1].run.clone() {
+        .Some(run) => {
+            assert run.bin == "codex"
+            assert run.print_args.len() == 1 && run.print_args[0] == "exec"
+        }
+        .None => assert false,
+    }
+
+    // opencode
+    match all[2].method.clone() {
+        .OpenCode { file } => {
+            assert file.windows == .Some("~/.config/opencode/opencode.jsonc")
+            assert file.linux == .Some("~/.config/opencode/opencode.jsonc")
+        }
+        _ => assert false,
+    }
+    match all[2].run.clone() {
+        .Some(run) => {
+            assert run.bin == "opencode"
+            assert run.print_args.len() == 1 && run.print_args[0] == "run"
+        }
+        .None => assert false,
+    }
+
+    // cursor
+    match all[3].detect.clone() {
+        .File(loc) => assert loc.windows == .Some("~/.cursor/mcp.json"),
+        _ => assert false,
+    }
+    match all[3].method.clone() {
+        .Json { file, key } => {
+            assert key == "mcpServers"
+            assert file.macos == .Some("~/.cursor/mcp.json")
+        }
+        _ => assert false,
+    }
+    assert all[3].run is .None
+
+    // claude-desktop
+    match all[4].method.clone() {
+        .Json { file, key } => {
+            assert key == "mcpServers"
+            assert file.windows == .Some("%APPDATA%/Claude/claude_desktop_config.json")
+            assert file.macos == .Some("~/Library/Application Support/Claude/claude_desktop_config.json")
+            assert file.linux == .Some("$$XDG_CONFIG_HOME/Claude/claude_desktop_config.json")
+        }
+        _ => assert false,
+    }
+    assert all[4].run is .None
+
+    // vscode
+    match all[5].detect.clone() {
+        .Bin(bin) => assert bin == "code",
+        _ => assert false,
+    }
+    match all[5].method.clone() {
+        .JsonArg { bin, flag } => {
+            assert bin == "code"
+            assert flag == "--add-mcp"
+        }
+        _ => assert false,
+    }
+    assert all[5].run is .None
+
+    // antigravity
+    match all[6].detect.clone() {
+        .BinOrFile(bin, loc) => {
+            assert bin == "antigravity"
+            assert loc.windows == .Some("~/.gemini/config/mcp_config.json")
+        }
+        _ => assert false,
+    }
+    match all[6].method.clone() {
+        .Json { file, key } => {
+            assert key == "mcpServers"
+            assert file.linux == .Some("~/.gemini/config/mcp_config.json")
+        }
+        _ => assert false,
+    }
+    assert all[6].run is .None
+
+    // pi
+    match all[7].method.clone() {
+        .Cli { bin, args } => {
+            assert bin == "pi"
+            assert args.len() == 4
+            assert args[0] == "mcp" && args[1] == "add" && args[2] == "whatfast" && args[3] == "--"
+        }
+        _ => assert false,
+    }
+    match all[7].run.clone() {
+        .Some(run) => {
+            assert run.bin == "pi"
+            assert run.print_args.len() == 1 && run.print_args[0] == "--print"
+        }
+        .None => assert false,
+    }
+
+    // hermes
+    match all[8].detect.clone() {
+        .BinOrFile(bin, loc) => {
+            assert bin == "hermes"
+            assert loc.windows == .Some("~/.hermes/config.yaml")
+        }
+        _ => assert false,
+    }
+    match all[8].method.clone() {
+        .Yaml { file, key } => {
+            assert key == "mcp_servers"
+            assert file.linux == .Some("~/.hermes/config.yaml")
+        }
+        _ => assert false,
+    }
+    assert all[8].run is .None
+
+    let partial = wf.agents.spec.Location {
+        windows: .Some("w")
+        macos: .None
+        linux: .Some("l")
+    }
+    assert partial.for_os(.Windows) == .Some("w")
+    assert partial.for_os(.Macos) is .None
+    assert partial.for_os(.Linux) == .Some("l")
+}
+
+test "McpCommand, server argv and server JSON match the connector contract" {
+    let cmd = wf.agents.McpCommand.new("C:/Whatfast/whatfast.exe", "codex")
+    assert cmd.exe_string() == "C:/Whatfast/whatfast.exe"
+    let args = cmd.args()
+    assert args.len() == 3
+    assert args[0] == "mcp" && args[1] == "--agent" && args[2] == "codex"
+
+    match wf.agents.spec.by_id("cursor") {
+        .Some(spec) => {
+            assert spec.server_name() == "whatfast"
+            let argv = spec.server_argv(cmd)
+            assert argv.len() == 4
+            assert argv[0] == "C:/Whatfast/whatfast.exe"
+            assert argv[1] == "mcp" && argv[2] == "--agent" && argv[3] == "codex"
+            let json = spec.server_json(cmd)
+            assert std.json.encode(json.clone()) == "{\"command\":\"C:/Whatfast/whatfast.exe\",\"args\":[\"mcp\",\"--agent\",\"codex\"]}"
+            match json.get_view("command") {
+                .Some(command) => assert command.as_str() == .Some("C:/Whatfast/whatfast.exe"),
+                .None => assert false,
+            }
+            match json.get_view("args") {
+                .Some(list) => {
+                    assert list.is_array() && list.len() == 3
+                    match list.at_view(1) {
+                        .Some(agent_flag) => assert agent_flag.as_str() == .Some("--agent"),
+                        .None => assert false,
+                    }
+                }
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+}
+
+// ---------------------------------------------------------------- paths
+
+test "paths expand tilde, percent and dollar variables and resolve data dirs" {
+    provide { std.sys.Env.Test } {
+        assert wf.agents.paths.current_os() == wf.agents.paths.os()
+        match wf.agents.paths.current_os() {
+            .Windows | .Macos | .Linux => {}
+        }
+        assert wf.agents.paths.home() is .None
+        assert wf.agents.paths.expand("~") is .None
+        assert wf.agents.paths.expand("~/x") is .None
+
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("USERPROFILE", "C:/Users/u")
+        std.sys.Env.Test.set("APPDATA", "C:/AppData/Roaming")
+        std.sys.Env.Test.set("LOCALAPPDATA", "C:/Local")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg/cfg")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg/data")
+        std.sys.Env.Test.set("WF_UPPER", "upper")
+
+        assert wf.agents.paths.home() == .Some("/home/u")
+        assert wf.agents.paths.expand("~") == .Some("/home/u")
+        assert wf.agents.paths.expand("~/a/b") == .Some("/home/u/a/b")
+        assert wf.agents.paths.expand("%APPDATA%/Claude/x.json") == .Some("C:/AppData/Roaming/Claude/x.json")
+        assert wf.agents.paths.expand("$$HOME/x") == .Some("/home/u/x")
+        assert wf.agents.paths.expand("$${HOME}/y") == .Some("/home/u/y")
+        assert wf.agents.paths.expand("$$XDG_CONFIG_HOME/c.json") == .Some("/xdg/cfg/c.json")
+        assert wf.agents.paths.expand("$$wf_upper") == .Some("upper")
+        assert wf.agents.paths.expand("$$MISSING") is .None
+        assert wf.agents.paths.expand("%MISSING%") is .None
+        assert wf.agents.paths.expand("$${HOME") is .None
+        assert wf.agents.paths.expand("literal/$") == .Some("literal/$")
+        assert wf.agents.paths.expand("~user/x") == .Some("~user/x")
+        assert wf.agents.paths.expand("") == .Some("")
+
+        std.sys.Env.Test.set("EMPTY", "")
+        assert wf.agents.paths.expand("$$EMPTY") is .None
+
+        std.sys.Env.Test.unset("HOME")
+        assert wf.agents.paths.home() == .Some("C:/Users/u")
+        std.sys.Env.Test.unset("USERPROFILE")
+        assert wf.agents.paths.home() is .None
+
+        match wf.agents.paths.current_os() {
+            .Windows => {
+                assert wf.agents.paths.data_dir() == .Some("C:/Local/Whatfast")
+                assert wf.agents.paths.agents_dir() == .Some("C:/Local/Whatfast/agents")
+            }
+            .Macos => {
+                std.sys.Env.Test.set("HOME", "/mac/user")
+                assert wf.agents.paths.data_dir() == .Some("/mac/user/Library/Application Support/Whatfast")
+                assert wf.agents.paths.agents_dir() == .Some("/mac/user/Library/Application Support/Whatfast/agents")
+            }
+            .Linux => {
+                assert wf.agents.paths.data_dir() == .Some("/xdg/data/whatfast")
+                assert wf.agents.paths.agents_dir() == .Some("/xdg/data/whatfast/agents")
+                std.sys.Env.Test.unset("XDG_DATA_HOME")
+                std.sys.Env.Test.set("HOME", "/home/u")
+                assert wf.agents.paths.data_dir() == .Some("/home/u/.local/share/whatfast")
+                assert wf.agents.paths.agents_dir() == .Some("/home/u/.local/share/whatfast/agents")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- detect
+
+test "detect finds config files and missing binaries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-detect")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let config = std.path.join(dir, "mcp.json")
+        std.sys.write_text(config, "{\"mcpServers\":{}}")?
+
+        let loc = temp_location(config)
+        let spec = wf.agents.spec.ClientSpec {
+            id: "detect-test"
+            name: "Detect Test"
+            detect: .File(loc.clone())
+            method: .Json { file: loc.clone(), key: "mcpServers" }
+            run: .None
+            restart: "listo"
+        }
+        let found = wf.agents.detect.find(spec)
+        assert found.bin is .None
+        assert found.file == .Some(config.clone())
+        assert found.is_some()
+        assert wf.agents.detect.installed(spec)
+        assert wf.agents.detect.location_path(loc) == .Some(config.clone())
+
+        let empty = wf.agents.detect.Found.new()
+        assert !empty.is_some()
+
+        let missing = std.path.join(dir, "nope.json")
+        let missing_spec = wf.agents.spec.ClientSpec {
+            id: "detect-missing"
+            name: "Detect Missing"
+            detect: .File(temp_location(missing))
+            method: .Json { file: temp_location(missing), key: "mcpServers" }
+            run: .None
+            restart: "listo"
+        }
+        assert !wf.agents.detect.installed(missing_spec)
+        let miss = wf.agents.detect.find(missing_spec)
+        assert miss.file is .None
+        assert !miss.is_some()
+
+        let both_spec = wf.agents.spec.ClientSpec {
+            id: "detect-both"
+            name: "Detect Both"
+            detect: .BinOrFile("wf-no-such-binary-xyz", loc.clone())
+            method: .Json { file: loc.clone(), key: "mcpServers" }
+            run: .None
+            restart: "listo"
+        }
+        let both = wf.agents.detect.find(both_spec)
+        assert both.bin is .None
+        assert both.file == .Some(config.clone())
+        assert both.is_some()
+
+        assert wf.agents.detect.which("wf-no-such-binary-xyz") is .None
+    }
+}
+
+test "detect which finds an executable on PATH" {
+    let base = provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-base")?
+        std.r#test.TempDir.keep(move tmp)
+    }
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in(base, "wf-which")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let file_name = if std.os.windows() { "wf-fake-tool.cmd" } else { "wf-fake-tool" }
+        let tool = std.path.join(dir, file_name)
+        std.sys.write_text(tool, "exit 0")?
+        std.sys.Env.Test.set("PATH", dir)
+        std.sys.Env.Test.set("PATHEXT", ".EXE;.CMD;.BAT")
+        if std.os.windows() {
+            match wf.agents.detect.which("wf-fake-tool") {
+                .Some(found) => {
+                    assert found.ends_with("wf-fake-tool.cmd")
+                    assert wf.agents.detect.path_exists(found)
+                }
+                .None => assert false,
+            }
+        } else {
+            // On POSIX the file is not executable without chmod, so lookup stays empty.
+            assert wf.agents.detect.which("wf-fake-tool") is .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------- token
+
+test "tokens generate 64 lowercase hex chars, write and revoke per agent" {
+    let base = provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-base")?
+        std.r#test.TempDir.keep(move tmp)
+    }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.new_in(base, "wf-token")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        seed_home(dir)
+
+        let first = wf.agents.token.Token.generate()?
+        let second = wf.agents.token.Token.generate()?
+        let text_a = first.as_str()
+        let text_b = second.as_str()
+        assert text_a.len() == 64
+        assert text_b.len() == 64
+        assert text_a != text_b
+        for i in 0..text_a.len() {
+            let b = std.text.byte(text_a, i)
+            assert (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        }
+        assert wf.agents.token.Token.from_str("abc123").as_str() == "abc123"
+
+        let path = wf.agents.token.write("cursor", first)?
+        let agents = match wf.agents.paths.agents_dir() {
+            .Some(folder) => folder,
+            .None => return,
+        }
+        let expected = std.path.join(agents, "cursor.token")
+        assert path == expected
+        assert wf.agents.detect.path_exists(path)
+        assert std.sys.Fs.read_text(path)? == "${text_a}\n"
+
+        wf.agents.token.revoke("cursor")?
+        assert !wf.agents.detect.path_exists(path)
+        wf.agents.token.revoke("cursor")?
+        wf.agents.token.revoke("never")?
+    }
+}
+
+// ---------------------------------------------------------------- guide
+
+test "guide block preserves line endings and rejects an unclosed marker" {
+    assert wf.agents.guide.RULES.starts_with("# Whatfast: guía del agente\n")
+    assert wf.agents.guide.RULES.ends_with("confidence 0-1 }`.\n")
+    assert wf.agents.guide.guide_for("claude-code") is .Some(_)
+    assert wf.agents.guide.guide_for("codex") is .Some(_)
+    assert wf.agents.guide.guide_for("opencode") is .Some(_)
+    assert wf.agents.guide.guide_for("cursor") is .Some(_)
+    assert wf.agents.guide.guide_for("vscode") is .None
+    match wf.agents.guide.guide_for("claude-code") {
+        .Some(text) => assert text == wf.agents.guide.RULES,
+        .None => assert false,
+    }
+
+    match wf.agents.guide.with_block("hola\n")? {
+        .Some(added) => {
+            assert added.starts_with("hola\n\n<!-- whatfast:inicio -->\n")
+            assert added.contains("# Whatfast: guía del agente")
+            assert added.ends_with("<!-- whatfast:fin -->\n")
+            assert wf.agents.guide.with_block(added)? is .None
+            match wf.agents.guide.without_block(added)? {
+                .Some(removed) => assert removed == "hola\n",
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+
+    match wf.agents.guide.with_block("a\r\nb\r\n")? {
+        .Some(crlf) => {
+            assert crlf.starts_with("a\r\nb\r\n\r\n<!-- whatfast:inicio -->\r\n")
+            assert crlf.ends_with("<!-- whatfast:fin -->\r\n")
+            match wf.agents.guide.without_block(crlf)? {
+                .Some(restored) => assert restored == "a\r\nb\r\n",
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+
+    match wf.agents.guide.with_block("")? {
+        .Some(fresh) => assert fresh.starts_with(wf.agents.guide.START),
+        .None => assert false,
+    }
+
+    let broken = "<!-- whatfast:inicio -->\nsin cierre"
+    let failed = try {
+        let _ = wf.agents.guide.with_block(broken)?
+        false
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    assert failed
+}
+
+test "guide installs, backs up, reports and removes the rules file" {
+    let base = provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-base")?
+        std.r#test.TempDir.keep(move tmp)
+    }
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in(base, "wf-guide")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        seed_home(dir)
+
+        let claude = agent_spec("claude-code", .Json { file: temp_location("x"), key: "mcpServers" })
+        let rules_dir = std.path.join(dir, ".claude")
+        std.sys.Fs.make_dir_all(rules_dir)?
+        let rules_path = std.path.join(rules_dir, "CLAUDE.md")
+        std.sys.write_text(rules_path, "# mío\n")?
+        assert wf.agents.guide.rules_file(claude) == .Some(rules_path.clone())
+        assert !wf.agents.guide.installed(claude)
+
+        let report = wf.agents.guide.install(claude, "C:/Whatfast/whatfast.exe")?
+        assert report.method == "guide"
+        assert report.target == rules_path.clone()
+        let backup_path = std.path.with_extension_in(std.path.host_flavor(), rules_path, "md.whatfast-backup")?
+        assert report.backup == .Some(backup_path.clone())
+        assert wf.agents.guide.installed(claude)
+        let content = std.sys.Fs.read_text(rules_path)?
+        assert content.starts_with("# mío\n\n<!-- whatfast:inicio -->")
+        assert content.contains("# Whatfast: guía del agente")
+        assert content.ends_with("<!-- whatfast:fin -->\n")
+        assert std.sys.Fs.read_text(backup_path)? == "# mío\n"
+
+        let again = wf.agents.guide.install(claude, "C:/Whatfast/whatfast.exe")?
+        assert again.backup is .None
+        assert again.target == rules_path
+        assert wf.agents.guide.remove(claude)?
+        assert !wf.agents.guide.installed(claude)
+        assert std.sys.Fs.read_text(rules_path)? == "# mío\n"
+        assert !wf.agents.guide.remove(claude)?
+
+        let cursor = agent_spec("cursor", .Json { file: temp_location("x"), key: "mcpServers" })
+        let cursor_path = std.path.join(std.path.join(dir, ".cursor/rules"), "whatfast.mdc")
+        assert wf.agents.guide.rules_file(cursor) == .Some(cursor_path.clone())
+        let cursor_report = wf.agents.guide.install(cursor, "x")?
+        assert cursor_report.method == "guide"
+        assert cursor_report.target == cursor_path
+        assert cursor_report.backup is .None
+        assert wf.agents.guide.installed(cursor)
+        assert std.sys.Fs.read_text(cursor_path)?.starts_with("<!-- whatfast:inicio -->")
+
+        let vscode = agent_spec("vscode", .Json { file: temp_location("x"), key: "mcpServers" })
+        assert wf.agents.guide.rules_file(vscode) is .None
+        assert !wf.agents.guide.installed(vscode)
+        let none_report = wf.agents.guide.install(vscode, "x")?
+        assert none_report.method == "guide"
+        assert none_report.target == ""
+        assert none_report.backup is .None
+        assert !wf.agents.guide.remove(vscode)?
+    }
+}
+
+// ---------------------------------------------------------------- write JSON
+
+test "json register and unregister merge servers, keep keys and backup" {
+    let base = provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-base")?
+        std.r#test.TempDir.keep(move tmp)
+    }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in(base, "wf-json")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        seed_home(dir)
+        let path = std.path.join(dir, "mcp.json")
+        let original = "{\"mcpServers\":{\"other\":{\"command\":\"x\"}},\"theme\":\"dark\"}"
+        std.sys.write_text(path, original)?
+
+        let spec = agent_spec("cursor", .Json { file: temp_location(path), key: "mcpServers" })
+        let cmd = wf.agents.McpCommand.new("C:/Whatfast/whatfast.exe", "cursor")
+        let report = wf.agents.write.register(spec, cmd)?
+        assert report.method == "json"
+        assert report.target == path
+        let backup = std.path.with_extension_in(std.path.host_flavor(), path, "json.whatfast-backup")?
+        assert report.backup == .Some(backup.clone())
+        assert std.sys.Fs.read_text(backup)? == original
+
+        let merged = std.sys.Fs.read_text(path)?
+        let root = std.json.Value.parse(merged)?
+        match root.get_view("theme") {
+            .Some(theme) => assert theme.as_str() == .Some("dark"),
+            .None => assert false,
+        }
+        match root.get_view("mcpServers") {
+            .Some(servers) => {
+                assert servers.is_object()
+                assert servers.get_view("other") is .Some(_)
+                match servers.get_view("whatfast") {
+                    .Some(entry) => {
+                        match entry.get_view("command") {
+                            .Some(command) => assert command.as_str() == .Some("C:/Whatfast/whatfast.exe"),
+                            .None => assert false,
+                        }
+                        match entry.get_view("args") {
+                            .Some(list) => {
+                                assert list.is_array() && list.len() == 3
+                                match (list.at_view(0), list.at_view(1), list.at_view(2)) {
+                                    (.Some(a), .Some(b), .Some(c)) => {
+                                        assert a.as_str() == .Some("mcp")
+                                        assert b.as_str() == .Some("--agent")
+                                        assert c.as_str() == .Some("cursor")
+                                    }
+                                    _ => assert false,
+                                }
+                            }
+                            .None => assert false,
+                        }
+                    }
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+
+        // A second register keeps one entry and reuses the existing backup.
+        let report2 = wf.agents.write.register(spec, cmd)?
+        assert report2.backup == .Some(backup.clone())
+        assert std.text.count(std.sys.Fs.read_text(path)?, "\"whatfast\"") == 1
+
+        wf.agents.write.unregister(spec, cmd)?
+        let cleaned = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        match cleaned.get_view("mcpServers") {
+            .Some(servers) => {
+                assert servers.get_view("whatfast") is .None
+                assert servers.get_view("other") is .Some(_)
+            }
+            .None => assert false,
+        }
+        match cleaned.get_view("theme") {
+            .Some(theme) => assert theme.as_str() == .Some("dark"),
+            .None => assert false,
+        }
+        wf.agents.write.unregister(spec, cmd)?
+
+        // Empty document creates the object.
+        let empty_path = std.path.join(dir, "empty.json")
+        let empty_spec = agent_spec("empty", .Json { file: temp_location(empty_path), key: "mcpServers" })
+        let empty_report = wf.agents.write.register(empty_spec, cmd)?
+        assert empty_report.method == "json"
+        assert empty_report.backup is .None
+        let empty_root = std.json.Value.parse(std.sys.Fs.read_text(empty_path)?)?
+        assert empty_root.get_view("mcpServers") is .Some(_)
+
+        // Errors: unreadable JSON, non-object root, and non-object server map.
+        let bad1 = try {
+            let _ = wf.agents.write.merge_json("not json", "mcpServers", "whatfast", spec.server_json(cmd))?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert bad1
+        let bad2 = try {
+            let _ = wf.agents.write.merge_json("[]", "mcpServers", "whatfast", spec.server_json(cmd))?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert bad2
+        let bad3 = try {
+            let _ = wf.agents.write.merge_json("{\"mcpServers\":1}", "mcpServers", "whatfast", spec.server_json(cmd))?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert bad3
+        let bad4 = try {
+            let _ = wf.agents.write.remove_json("not json", "mcpServers", "whatfast")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert bad4
+
+        // A missing parent folder makes register fail instead of guessing.
+        let missing_parent = std.path.join(std.path.join(dir, "no-such-folder"), "mcp.json")
+        let bad_spec = agent_spec("bad-parent", .Json { file: temp_location(missing_parent), key: "mcpServers" })
+        let bad_parent = try {
+            let _ = wf.agents.write.register(bad_spec, cmd)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert bad_parent
+    }
+}
+
+// ---------------------------------------------------------------- write JSONC
+
+test "opencode jsonc register strips comments and trailing commas, keeps head comments" {
+    let base = provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-base")?
+        std.r#test.TempDir.keep(move tmp)
+    }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in(base, "wf-jsonc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        seed_home(dir)
+        let path = std.path.join(dir, "opencode.jsonc")
+        let original = "// head comment\n// second\n{\n  // inside\n  \"mcp\": {\n    \"servers\": {\n      \"other\": { \"type\": \"local\", \"command\": [\"x\"] },\n    },\n  },\n}\n"
+        std.sys.write_text(path, original)?
+
+        let spec = wf.agents.spec.ClientSpec {
+            id: "opencode"
+            name: "OpenCode"
+            detect: .Bin("opencode")
+            method: .OpenCode { file: temp_location(path) }
+            run: .None
+            restart: "listo"
+        }
+        let cmd = wf.agents.McpCommand.new("C:/Whatfast/whatfast.exe", "opencode")
+        let report = wf.agents.write.register(spec, cmd)?
+        assert report.method == "jsonc"
+        assert report.target == path
+        let backup = std.path.with_extension_in(std.path.host_flavor(), path, "jsonc.whatfast-backup")?
+        assert report.backup == .Some(backup.clone())
+        assert std.sys.Fs.read_text(backup)? == original
+
+        let content = std.sys.Fs.read_text(path)?
+        assert content.starts_with("// head comment\n// second\n{")
+        assert !content.contains("// inside")
+        let body_at = content.find("{\n")?
+        let root = std.json.Value.parse(content[body_at..].clone())?
+        match root.get_view("mcp") {
+            .Some(mcp) => match mcp.get_view("servers") {
+                .Some(servers) => {
+                    assert servers.get_view("other") is .Some(_)
+                    match servers.get_view("whatfast") {
+                        .Some(entry) => {
+                            match entry.get_view("type") {
+                                .Some(kind) => assert kind.as_str() == .Some("local"),
+                                .None => assert false,
+                            }
+                            match entry.get_view("command") {
+                                .Some(list) => {
+                                    assert list.is_array() && list.len() == 4
+                                    match (list.at_view(0), list.at_view(3)) {
+                                        (.Some(a), .Some(b)) => {
+                                            assert a.as_str() == .Some("C:/Whatfast/whatfast.exe")
+                                            assert b.as_str() == .Some("opencode")
+                                        }
+                                        _ => assert false,
+                                    }
+                                }
+                                .None => assert false,
+                            }
+                        }
+                        .None => assert false,
+                    }
+                }
+                .None => assert false,
+            }
+            .None => assert false,
+        }
+
+        // Register again reuses the backup and keeps a single entry.
+        let report2 = wf.agents.write.register(spec, cmd)?
+        assert report2.backup == .Some(backup.clone())
+        assert std.text.count(std.sys.Fs.read_text(path)?, "\"whatfast\"") == 1
+
+        wf.agents.write.unregister(spec, cmd)?
+        let cleaned = std.sys.Fs.read_text(path)?
+        assert cleaned.starts_with("// head comment\n// second\n{")
+        assert !cleaned.contains("whatfast")
+        assert cleaned.contains("\"other\"")
+        let after = std.sys.Fs.read_text(path)?
+        wf.agents.write.unregister(spec, cmd)?
+        assert std.sys.Fs.read_text(path)? == after
+
+        // register_at follows the extension even for a Json spec.
+        let ext_path = std.path.join(dir, "picked.jsonc")
+        std.sys.write_text(ext_path, "{\"ready\":true}")?
+        let picked_spec = agent_spec("picked", .Json { file: temp_location(ext_path), key: "mcpServers" })
+        let picked = wf.agents.write.register_at(picked_spec, cmd, ext_path)?
+        assert picked.method == "jsonc"
+        let picked_root = std.json.Value.parse(std.sys.Fs.read_text(ext_path)?)?
+        match picked_root.get_view("ready") {
+            .Some(ready) => assert ready.as_bool() == .Some(true),
+            .None => assert false,
+        }
+        match picked_root.get_view("mcp") {
+            .Some(mcp) => assert mcp.get_view("servers") is .Some(_),
+            .None => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- write TOML
+
+test "toml register replaces the codex table and unregister removes it" {
+    let base = provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-base")?
+        std.r#test.TempDir.keep(move tmp)
+    }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in(base, "wf-toml")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        seed_home(dir)
+        let path = std.path.join(dir, "config.toml")
+        let original = "# user comment\nmodel = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"other\"\nargs = [\"a\"]\n"
+        std.sys.write_text(path, original)?
+
+        let spec = agent_spec("codex", .Toml { file: temp_location(path), section: "mcp_servers.whatfast" })
+        let cmd = wf.agents.McpCommand.new("C:\\Program Files\\Whatfast\\whatfast.exe", "codex")
+        let report = wf.agents.write.register(spec, cmd)?
+        assert report.method == "toml"
+        assert report.target == path
+        let backup = std.path.with_extension_in(std.path.host_flavor(), path, "toml.whatfast-backup")?
+        assert report.backup == .Some(backup.clone())
+        assert std.sys.Fs.read_text(backup)? == original
+
+        let content = std.sys.Fs.read_text(path)?
+        assert content.starts_with("# user comment\nmodel = \"gpt-5\"")
+        assert content.contains("[mcp_servers.other]\ncommand = \"other\"")
+        assert std.text.count(content, "[mcp_servers.whatfast]") == 1
+        assert content.contains("[mcp_servers.whatfast]\ncommand = \"C:\\\\Program Files\\\\Whatfast\\\\whatfast.exe\"\nargs = [\"mcp\", \"--agent\", \"codex\"]")
+
+        let cmd2 = wf.agents.McpCommand.new("C:/Whatfast/whatfast.exe", "codex")
+        let report2 = wf.agents.write.register(spec, cmd2)?
+        assert report2.backup == .Some(backup.clone())
+        let updated = std.sys.Fs.read_text(path)?
+        assert std.text.count(updated, "[mcp_servers.whatfast]") == 1
+        assert updated.contains("command = \"C:/Whatfast/whatfast.exe\"")
+        assert !updated.contains("Program Files")
+        assert updated.contains("[mcp_servers.other]")
+
+        wf.agents.write.unregister(spec, cmd2)?
+        let cleaned = std.sys.Fs.read_text(path)?
+        assert !cleaned.contains("[mcp_servers.whatfast]")
+        assert cleaned.contains("# user comment")
+        assert cleaned.contains("[mcp_servers.other]")
+        assert cleaned.contains("command = \"other\"")
+        wf.agents.write.unregister(spec, cmd2)?
+
+        // Empty file adds the table with a trailing newline.
+        let fresh_path = std.path.join(dir, "fresh.toml")
+        let fresh_spec = agent_spec("fresh-toml", .Toml { file: temp_location(fresh_path), section: "mcp_servers.whatfast" })
+        let fresh_report = wf.agents.write.register(fresh_spec, cmd2)?
+        assert fresh_report.backup is .None
+        let fresh = std.sys.Fs.read_text(fresh_path)?
+        assert fresh == "[mcp_servers.whatfast]\ncommand = \"C:/Whatfast/whatfast.exe\"\nargs = [\"mcp\", \"--agent\", \"codex\"]\n"
+
+        // Direct helper output is deterministic.
+        let body = wf.agents.write.toml_body(cmd2)
+        assert wf.agents.write.upsert_toml("", "s", body) == "[s]\ncommand = \"C:/Whatfast/whatfast.exe\"\nargs = [\"mcp\", \"--agent\", \"codex\"]\n"
+        assert wf.agents.write.remove_toml("[s]\ncommand = \"x\"\n[t]\nkeep = 1\n", "s") == "[t]\nkeep = 1\n"
+    }
+}
+
+// ---------------------------------------------------------------- write YAML
+
+test "yaml register upserts the hermes mapping and unregister removes it" {
+    let base = provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-base")?
+        std.r#test.TempDir.keep(move tmp)
+    }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in(base, "wf-yaml")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        seed_home(dir)
+        let path = std.path.join(dir, "config.yaml")
+        let original = "# user comment\nmodel: gpt-5\nother:\n  command: other\nmcp_servers:\n  other:\n    command: \"other\"\n    args:\n      - \"a\"\n"
+        std.sys.write_text(path, original)?
+
+        let spec = agent_spec("hermes", .Yaml { file: temp_location(path), key: "mcp_servers" })
+        let cmd = wf.agents.McpCommand.new("C:/Whatfast/whatfast.exe", "hermes")
+        let report = wf.agents.write.register(spec, cmd)?
+        assert report.method == "yaml"
+        assert report.target == path
+        let backup = std.path.with_extension_in(std.path.host_flavor(), path, "yaml.whatfast-backup")?
+        assert report.backup == .Some(backup.clone())
+        assert std.sys.Fs.read_text(backup)? == original
+
+        let content = std.sys.Fs.read_text(path)?
+        assert content.starts_with("# user comment\nmodel: gpt-5")
+        assert content.contains("other:\n  command: other")
+        assert std.text.count(content, "mcp_servers:") == 1
+        assert std.text.count(content, "  whatfast:") == 1
+        assert content.contains("  whatfast:\n    command: \"C:/Whatfast/whatfast.exe\"\n    args:\n      - \"mcp\"\n      - \"--agent\"\n      - \"hermes\"")
+        assert content.contains("  other:\n    command: \"other\"")
+
+        let cmd2 = wf.agents.McpCommand.new("C:/Whatfast/whatfast2.exe", "hermes")
+        let report2 = wf.agents.write.register(spec, cmd2)?
+        assert report2.backup == .Some(backup.clone())
+        let updated = std.sys.Fs.read_text(path)?
+        assert std.text.count(updated, "  whatfast:") == 1
+        assert updated.contains("whatfast2.exe")
+        assert !updated.contains("C:/Whatfast/whatfast.exe")
+        assert updated.contains("  other:")
+
+        wf.agents.write.unregister(spec, cmd2)?
+        let cleaned = std.sys.Fs.read_text(path)?
+        assert !cleaned.contains("whatfast")
+        assert cleaned.contains("mcp_servers:")
+        assert cleaned.contains("  other:")
+        assert cleaned.contains("# user comment")
+        assert cleaned.contains("model: gpt-5")
+        wf.agents.write.unregister(spec, cmd2)?
+
+        // Fresh YAML file starts with the key.
+        let fresh_path = std.path.join(dir, "fresh.yaml")
+        let fresh_spec = agent_spec("fresh-yaml", .Yaml { file: temp_location(fresh_path), key: "mcp_servers" })
+        let fresh_report = wf.agents.write.register(fresh_spec, cmd2)?
+        assert fresh_report.backup is .None
+        let fresh = std.sys.Fs.read_text(fresh_path)?
+        assert fresh == "mcp_servers:\n  whatfast:\n    command: \"C:/Whatfast/whatfast2.exe\"\n    args:\n      - \"mcp\"\n      - \"--agent\"\n      - \"hermes\"\n"
+
+        // Escape for TOML/YAML quotes and backslashes.
+        assert wf.agents.write.escape("a\\b\"c") == "a\\\\b\\\"c"
+        assert wf.agents.write.remove_yaml("mcp_servers:\n  whatfast:\n    command: x\n  other:\n    command: y\n", "mcp_servers", "whatfast") == "mcp_servers:\n  other:\n    command: y\n"
+    }
+}
+
+// ---------------------------------------------------------------- saved path + CLI
+
+test "saved_path overrides the catalog file and register/unregister use it" {
+    let base = provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-base")?
+        std.r#test.TempDir.keep(move tmp)
+    }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in(base, "wf-saved")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        seed_home(dir)
+        let custom = std.path.join(dir, "my-cursor.json")
+        std.sys.write_text(custom, "{\"mcpServers\":{}}")?
+
+        let config_file = wf.agents.write.save_path("cursor", custom)?
+        let agents = match wf.agents.paths.agents_dir() { .Some(folder) => folder, .None => return }
+        assert config_file == std.path.join(agents, "cursor.config")
+        assert std.sys.Fs.read_text(config_file)? == "${custom}\n"
+        assert wf.agents.write.saved_path("cursor") == .Some(custom.clone())
+
+        match wf.agents.spec.by_id("cursor") {
+            .Some(cursor) => {
+                let cmd = wf.agents.McpCommand.new("C:/Whatfast/whatfast.exe", "cursor")
+                let report = wf.agents.write.register(cursor, cmd)?
+                assert report.method == "json"
+                assert report.target == custom.clone()
+                let root = std.json.Value.parse(std.sys.Fs.read_text(custom)?)?
+                match root.get_view("mcpServers") {
+                    .Some(servers) => assert servers.get_view("whatfast") is .Some(_),
+                    .None => assert false,
+                }
+                wf.agents.write.unregister(cursor, cmd)?
+                let cleaned = std.json.Value.parse(std.sys.Fs.read_text(custom)?)?
+                match cleaned.get_view("mcpServers") {
+                    .Some(servers) => assert servers.get_view("whatfast") is .None,
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+        assert wf.agents.write.saved_path("pi") is .None
+    }
+}
+
+test "CLI and JsonArg methods report cli and propagate process failures" {
+    let base = provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-base")?
+        std.r#test.TempDir.keep(move tmp)
+    }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.new_in(base, "wf-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        seed_home(dir)
+        let cmd = wf.agents.McpCommand.new("C:/Whatfast/whatfast.exe", "cli-test")
+
+        let success_bin = if std.os.windows() { "cmd" } else { "sh" }
+        let success_args = if std.os.windows() { strings(["/c", "rem"]) } else { strings(["-c", "true"]) }
+        let cli_spec = agent_spec("cli-test", .Cli { bin: success_bin.clone(), args: success_args.clone() })
+        let report = wf.agents.write.register(cli_spec, cmd)?
+        assert report.method == "cli"
+        assert report.backup is .None
+        let expected_target = if std.os.windows() { "cmd /c rem" } else { "sh -c true" }
+        assert report.target == expected_target
+
+        let missing_spec = agent_spec("missing-cli", .Cli { bin: "wf-no-such-cli-binary-xyz", args: strings(["mcp"]) })
+        let missing = try {
+            let _ = wf.agents.write.register(missing_spec, cmd)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert missing
+
+        // Unregister has no command for CLI clients.
+        match wf.agents.spec.by_id("claude-code") {
+            .Some(claude) => {
+                let failed = try {
+                    wf.agents.write.unregister(claude, cmd)?
+                    false
+                } catch {
+                    std.sys.IoError { .. } => true,
+                }
+                assert failed
+            }
+            .None => assert false,
+        }
+
+        // A JsonArg client sends the compact definition as one JSON argument.
+        let failed_jsonarg = try {
+            let bad = agent_spec("vscode-test", .JsonArg { bin: "wf-no-such-cli-binary-xyz", flag: "--add-mcp" })
+            wf.agents.write.register(bad, cmd)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert failed_jsonarg
+    }
+}
