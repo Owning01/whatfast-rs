@@ -1,0 +1,1305 @@
+namespace wf.app.automations_panel_tests
+
+// Tests de wf.app.automations_panel: constantes, etiquetas, fechas
+// (parse_local_instant, days_in_month, days_from_civil), task_when,
+// chat_choices, update (formulario, validaciones, respuestas y errores),
+// acciones de RPC y smoke render en ui.View.
+
+priv fn cat() -> wf.i18n.Catalog {
+    wf.i18n.Catalog.fallback()
+}
+
+priv fn agent(id: str, name: str) -> wf.app.quick_ask.AskAgent {
+    wf.app.quick_ask.AskAgent { id: id.clone(), name: name.clone() }
+}
+
+priv fn choice(id: str, title: str) -> wf.app.automations_panel.ChatChoice {
+    wf.app.automations_panel.ChatChoice { id: id.clone(), title: title.clone() }
+}
+
+priv fn task(
+    id: i64,
+    agent_id: str,
+    chat_id: str,
+    chat_title: str,
+    kind: str,
+    at_ms: i64,
+    cron: str,
+    prompt: str,
+    output: str,
+    window: str,
+    next_at_ms: i64,
+    paused: bool,
+) -> wf.protocol.Schedule {
+    wf.protocol.Schedule {
+        id: id
+        agent_id: agent_id.clone()
+        chat_id: chat_id.clone()
+        chat_title: chat_title.clone()
+        kind: kind.clone()
+        at_ms: at_ms
+        cron: cron.clone()
+        prompt: prompt.clone()
+        output: output.clone()
+        window: window.clone()
+        next_at_ms: next_at_ms
+        paused: paused
+    }
+}
+
+priv fn repeat_char(ch: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(ch.clone())
+    }
+    out
+}
+
+priv fn expected_local(
+    year: i64,
+    month: i64,
+    day: i64,
+    hours: i64,
+    minutes: i64,
+) -> i64 needs { wf.platform.WinPlatform } {
+    let naive = wf.app.automations_panel.days_from_civil(year, month, day) * 86_400_000i64
+        + hours * 3_600_000i64
+        + minutes * 60_000i64
+    let guess = naive - wf.platform.local_time.local_offset_minutes(naive).to_i64() * 60_000i64
+    let offset = wf.platform.local_time.local_offset_minutes(guess).to_i64()
+    naive - offset * 60_000i64
+}
+
+priv fn expect_parsed(text: str, expected: i64) needs { wf.platform.WinPlatform } {
+    match wf.app.automations_panel.parse_local_instant(text.clone()) {
+        .Some(value) => assert value == expected,
+        .None => assert false,
+    }
+}
+
+priv fn expect_invalid_instant(text: str) needs { wf.platform.WinPlatform } {
+    match wf.app.automations_panel.parse_local_instant(text.clone()) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+}
+
+test "automations_panel: constants, enums, labels and preview" {
+    assert wf.app.automations_panel.CHAT_ROW_HEIGHT == 26.0
+    assert wf.app.automations_panel.CHAT_LIST_HEIGHT == 132.0
+    assert wf.app.automations_panel.PREVIEW_CHARS == 120u64
+    assert wf.app.automations_panel.WINDOW_DEFAULT == "08:00-23:00"
+    assert wf.app.automations_panel.CRON_PLACEHOLDER == "0 9 * * *"
+    assert wf.app.automations_panel.AT_PLACEHOLDER == "2026-10-26 09:00"
+    assert wf.app.automations_panel.MAX_FORM_CHATS == 40u64
+
+    assert wf.app.automations_panel.TaskKind.wire(.Once) == "once"
+    assert wf.app.automations_panel.TaskKind.wire(.Every) == "cron"
+    assert wf.app.automations_panel.TaskKind.default() == .Once
+    assert wf.app.automations_panel.TaskOutput.wire(.Read) == "read"
+    assert wf.app.automations_panel.TaskOutput.wire(.Draft) == "draft"
+    assert wf.app.automations_panel.TaskOutput.wire(.Send) == "send"
+    assert wf.app.automations_panel.TaskOutput.default() == .Draft
+
+    let catalog = cat()
+    assert wf.app.automations_panel.output_label("read".clone(), catalog.clone()) == "Read"
+    assert wf.app.automations_panel.output_label("send".clone(), catalog.clone()) == "Send"
+    assert wf.app.automations_panel.output_label("draft".clone(), catalog.clone()) == "Draft"
+    assert wf.app.automations_panel.output_label("".clone(), catalog.clone()) == "Draft"
+    assert wf.app.automations_panel.output_label("otra".clone(), catalog.clone()) == "Draft"
+
+    assert wf.app.automations_panel.prompt_preview("") == ""
+    assert wf.app.automations_panel.prompt_preview("   ") == ""
+    assert wf.app.automations_panel.prompt_preview("  hola \n  mundo\tcruel ") == "hola mundo cruel"
+    let exact = repeat_char("a", 120u64)
+    assert wf.app.automations_panel.prompt_preview(exact.clone()) == exact
+    let long = repeat_char("a", 130u64)
+    let cut = wf.app.automations_panel.prompt_preview(long.clone())
+    assert std.text.char_count(cut.clone()) == 121u64
+    assert cut == "${repeat_char("a", 120u64)}…"
+    let emojis = repeat_char("😀", 121u64)
+    assert wf.app.automations_panel.prompt_preview(emojis.clone()) == "${repeat_char("😀", 120u64)}…"
+}
+
+test "automations_panel: chat choices keep recent chats or fall back to the profile" {
+    let all: Vec<wf.app.automations_panel.ChatChoice> = []
+    all.push(choice("a", "Ana"))
+    all.push(choice("b", "Beto"))
+    all.push(choice("c", "Carla"))
+
+    let recent: Vec<str> = []
+    recent.push("c".clone())
+    recent.push("missing".clone())
+    recent.push("a".clone())
+    let picked = wf.app.automations_panel.chat_choices(recent.clone(), all.clone())
+    assert picked.len() == 2u64
+    assert picked[0u64].id == "c" && picked[0u64].title == "Carla"
+    assert picked[1u64].id == "a" && picked[1u64].title == "Ana"
+
+    // Un recent vacio (o que no existe en el perfil) cae a todo el perfil.
+    let empty: Vec<str> = []
+    let fallback = wf.app.automations_panel.chat_choices(empty.clone(), all.clone())
+    assert fallback.len() == 3u64
+    assert fallback[0u64].id == "a" && fallback[2u64].id == "c"
+    let ghosts: Vec<str> = []
+    ghosts.push("x".clone())
+    ghosts.push("y".clone())
+    let from_ghosts = wf.app.automations_panel.chat_choices(ghosts.clone(), all.clone())
+    assert from_ghosts.len() == 3u64
+    assert from_ghosts[0u64].id == "a"
+
+    // El respaldo corta en MAX_FORM_CHATS.
+    let many: Vec<wf.app.automations_panel.ChatChoice> = []
+    for i in 0..45 {
+        many.push(choice("chat-${i}", "Chat ${i}"))
+    }
+    let capped = wf.app.automations_panel.chat_choices(empty.clone(), many.clone())
+    assert capped.len() == 40u64
+    assert capped[0u64].id == "chat-0"
+    assert capped[39u64].id == "chat-39"
+    let empty_all: Vec<wf.app.automations_panel.ChatChoice> = []
+    assert wf.app.automations_panel.chat_choices(empty.clone(), empty_all).is_empty()
+}
+
+test "automations_panel: state defaults, values, choices and messages" {
+    provide { std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let catalog = cat()
+        let state = wf.app.automations_panel.AutomationsState {}
+        assert state.schedules.is_empty()
+        assert state.agents.is_empty()
+        assert state.notice == Option.None
+        assert state.error == Option.None
+        assert !state.form_open
+        assert state.agent == Option.None
+        assert state.chat == Option.None
+        assert state.kind == wf.app.automations_panel.TaskKind.Once
+        assert state.output == wf.app.automations_panel.TaskOutput.Draft
+        assert !state.saving
+        assert state.chats.is_empty()
+        assert state.default_chat == Option.None
+        assert state.cron == "" && state.at == "" && state.prompt == ""
+        assert state.hours == "08:00-23:00"
+        assert !wf.app.automations_panel.is_saving(state.clone())
+        let vals = wf.app.automations_panel.values(state.clone())
+        assert vals.cron == "" && vals.at == "" && vals.prompt == ""
+        assert vals.hours == "08:00-23:00"
+        let picked = wf.app.automations_panel.choices(state.clone())
+        assert picked.0 == Option.None && picked.1 == Option.None
+        assert picked.2 == .Once && picked.3 == .Draft
+
+        // Cargar tareas limpia el error y conserva el aviso.
+        state.notice = Option.Some("aviso")
+        state.error = Option.Some("error")
+        let schedules: Vec<wf.protocol.Schedule> = []
+        schedules.push(task(
+            1i64,
+            "claude-code".clone(),
+            "c1".clone(),
+            "Ana".clone(),
+            "cron".clone(),
+            0i64,
+            "0 9 * * *".clone(),
+            "resumen".clone(),
+            "draft".clone(),
+            "08:00-23:00".clone(),
+            0i64,
+            false,
+        ))
+        match wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.SetSchedules { schedules: schedules.clone() },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.schedules.len() == 1u64
+        assert state.schedules[0u64].id == 1i64
+        assert state.error == Option.None
+        assert state.notice == Option.Some("aviso")
+
+        // Agentes, chats y campos.
+        let agents: Vec<wf.app.quick_ask.AskAgent> = []
+        agents.push(agent("a1", "Agente Uno"))
+        agents.push(agent("a2", "Agente Dos"))
+        wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.SetAgents { agents: agents.clone() },
+            catalog.clone(),
+        )
+        assert state.agents.len() == 2u64
+        assert state.agents[1u64].name == "Agente Dos"
+        let recent: Vec<str> = []
+        recent.push("c2".clone())
+        let all_chats: Vec<wf.app.automations_panel.ChatChoice> = []
+        all_chats.push(choice("c1", "Ana"))
+        all_chats.push(choice("c2", "Beto"))
+        wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.SetChats { recent: recent.clone(), all: all_chats.clone() },
+            catalog.clone(),
+        )
+        assert state.chats.len() == 1u64 && state.chats[0u64].id == "c2"
+        wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.SetDefaultChat { chat: Option.Some("c2") },
+            catalog.clone(),
+        )
+        assert state.default_chat == Option.Some("c2")
+        wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.SetAgent { agent: "a2".clone() },
+            catalog.clone(),
+        )
+        wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.SetChat { chat: "c1".clone() },
+            catalog.clone(),
+        )
+        wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.SetKind { kind: .Every },
+            catalog.clone(),
+        )
+        wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.SetOutput { output: .Send },
+            catalog.clone(),
+        )
+        wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.SetCron { text: " 0 9 * * * " },
+            catalog.clone(),
+        )
+        wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.SetAt { text: " 2026-10-26 09:00 " },
+            catalog.clone(),
+        )
+        wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.SetPrompt { text: "  hacer algo " },
+            catalog.clone(),
+        )
+        wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.SetHours { text: " 09:00-18:00 " },
+            catalog.clone(),
+        )
+        assert state.agent == Option.Some("a2")
+        assert state.chat == Option.Some("c1")
+        assert state.kind == .Every
+        assert state.output == .Send
+        let vals2 = wf.app.automations_panel.values(state.clone())
+        assert vals2.cron == "0 9 * * *"
+        assert vals2.at == "2026-10-26 09:00"
+        assert vals2.prompt == "hacer algo"
+        assert vals2.hours == "09:00-18:00"
+        let picked2 = wf.app.automations_panel.choices(state.clone())
+        assert picked2.0 == Option.Some("a2")
+        assert picked2.1 == Option.Some("c1")
+        assert picked2.2 == .Every
+        assert picked2.3 == .Send
+    }
+}
+
+test "automations_panel: toggle form, agents, chat fallback, saving and close" {
+    provide { std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let catalog = cat()
+        let state = wf.app.automations_panel.AutomationsState {}
+        state.error = Option.Some("viejo")
+        state.notice = Option.Some("aviso")
+        state.saving = true
+        state.prompt = "borrar"
+        let fallback: Vec<wf.app.quick_ask.AskAgent> = []
+        fallback.push(agent("a1", "Agente Uno"))
+        fallback.push(agent("a2", "Agente Dos"))
+        match wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.ToggleForm {
+                fallback: fallback.clone()
+                default_chat: Option.Some("c1")
+            },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.form_open
+        assert !state.saving
+        assert state.error == Option.None
+        assert state.notice == Option.None
+        assert state.agents.len() == 2u64
+        assert state.agent == Option.Some("a1")
+        assert state.chat == Option.Some("c1")
+        assert state.default_chat == Option.Some("c1")
+        assert state.prompt == "borrar"
+
+        // Cerrar por ToggleForm pone saving en false y conserva error/aviso.
+        state.saving = true
+        state.error = Option.Some("algo")
+        state.notice = Option.Some("aviso")
+        wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.ToggleForm {
+                fallback: []
+                default_chat: Option.Some("c2")
+            },
+            catalog.clone(),
+        )
+        assert !state.form_open
+        assert !state.saving
+        assert state.error == Option.Some("algo")
+        assert state.notice == Option.Some("aviso")
+        assert state.agent == Option.Some("a1")
+        assert state.chat == Option.Some("c1")
+
+        // Reabrir conserva agente y chat validos y no pisa el chat elegido.
+        wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.ToggleForm {
+                fallback: []
+                default_chat: Option.Some("c2")
+            },
+            catalog.clone(),
+        )
+        assert state.form_open
+        assert state.error == Option.None
+        assert state.notice == Option.None
+        assert state.agent == Option.Some("a1")
+        assert state.chat == Option.Some("c1")
+        assert state.default_chat == Option.Some("c2")
+
+        // Un agente que ya no esta en la lista pasa al primero.
+        wf.app.automations_panel.close_form(mut state)
+        state.agent = Option.Some("desconocido")
+        wf.app.automations_panel.toggle_form(mut state, fallback.clone(), Option.None)
+        assert state.agent == Option.Some("a1")
+        // Si la lista queda vacia, no hay agente.
+        wf.app.automations_panel.close_form(mut state)
+        state.agents = []
+        state.agent = Option.Some("desconocido")
+        state.chat = Option.Some("c1")
+        wf.app.automations_panel.toggle_form(mut state, [], Option.Some("c9"))
+        assert state.agent == Option.None
+        assert state.chat == Option.Some("c1")
+        // Si el chat es None, se usa el default_chat.
+        wf.app.automations_panel.close_form(mut state)
+        state.chat = Option.None
+        wf.app.automations_panel.toggle_form(mut state, fallback.clone(), Option.Some("c9"))
+        assert state.agent == Option.Some("a1")
+        assert state.chat == Option.Some("c9")
+
+        // close_form limpia solo el prompt y saving.
+        state.cron = "0 9 * * *".clone()
+        state.at = "2026-10-26 09:00".clone()
+        state.hours = "07:00-08:00".clone()
+        state.prompt = "lo que sea".clone()
+        state.saving = true
+        state.form_open = true
+        match wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.CloseForm,
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert !state.form_open
+        assert !state.saving
+        assert state.prompt == ""
+        assert state.cron == "0 9 * * *"
+        assert state.at == "2026-10-26 09:00"
+        assert state.hours == "07:00-08:00"
+
+        // mark_saving / set_failure / is_saving.
+        state.error = Option.Some("e")
+        state.notice = Option.Some("n")
+        wf.app.automations_panel.mark_saving(mut state)
+        assert state.saving && state.error == Option.None && state.notice == Option.None
+        assert wf.app.automations_panel.is_saving(state.clone())
+        wf.app.automations_panel.set_failure(mut state, "fallo".clone())
+        assert !state.saving
+        assert state.error == Option.Some("fallo")
+        assert state.notice == Option.None
+        let _ = catalog.clone()
+    }
+}
+
+test "automations_panel: save validates and builds put requests" {
+    provide { std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let catalog = cat()
+        let state = wf.app.automations_panel.AutomationsState {}
+
+        // Sin agente.
+        match wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.Save,
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.error == Option.Some("Choose an agent with a headless mode first.")
+        assert !state.saving
+
+        // Con agente pero sin chat.
+        state.agent = Option.Some("a1")
+        match wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.Save,
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.error == Option.Some("Choose the chat of the task.")
+
+        // Con agente y chat pero sin prompt.
+        state.chat = Option.Some("c1")
+        state.prompt = "   ".clone()
+        match wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.Save,
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.error == Option.Some("The task needs a prompt.")
+
+        // Kind Once sin instante valido.
+        state.prompt = "  hacer algo  ".clone()
+        state.at = "".clone()
+        match wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.Save,
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.error == Option.Some("It looks like 2026-10-26 09:00.")
+        state.at = "2026-02-30 10:00".clone()
+        match wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.Save,
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.error == Option.Some("It looks like 2026-10-26 09:00.")
+
+        // Kind Once valido: recorta prompt/horas y manda at_ms.
+        state.at = " 2026-10-26 09:00 ".clone()
+        state.cron = "ignorado".clone()
+        state.hours = " 20:00-22:00 ".clone()
+        state.output = .Draft
+        let expected_at = expected_local(2026i64, 10i64, 26i64, 9i64, 0i64)
+        match wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.Save,
+            catalog.clone(),
+        ) {
+            .PutSchedule { request } => {
+                assert request.id == 0i64
+                assert request.agent_id == "a1"
+                assert request.chat_id == "c1"
+                assert request.kind == "once"
+                assert request.at_ms == expected_at
+                assert request.cron == ""
+                assert request.prompt == "hacer algo"
+                assert request.output == "draft"
+                assert request.window == "20:00-22:00"
+            },
+            _ => assert false,
+        }
+        assert state.saving
+        assert state.error == Option.None
+        assert state.notice == Option.None
+
+        // Kind Every: pasa el cron tal cual (recortado), at_ms 0 y salida send.
+        let every = wf.app.automations_panel.AutomationsState {}
+        every.agent = Option.Some("codex")
+        every.chat = Option.Some("c9")
+        every.kind = .Every
+        every.output = .Send
+        every.at = "no importa".clone()
+        every.cron = " 0 9 * * * ".clone()
+        every.prompt = "tarea".clone()
+        every.hours = "".clone()
+        match wf.app.automations_panel.update(
+            mut every,
+            wf.app.automations_panel.AutomationsMsg.Save,
+            catalog.clone(),
+        ) {
+            .PutSchedule { request } => {
+                assert request.id == 0i64
+                assert request.agent_id == "codex"
+                assert request.chat_id == "c9"
+                assert request.kind == "cron"
+                assert request.at_ms == 0i64
+                assert request.cron == "0 9 * * *"
+                assert request.prompt == "tarea"
+                assert request.output == "send"
+                assert request.window == ""
+            },
+            _ => assert false,
+        }
+        assert every.saving
+
+        // Kind Every con cron vacio no valida nada: viaja vacio.
+        let empty_cron = wf.app.automations_panel.AutomationsState {}
+        empty_cron.agent = Option.Some("a1")
+        empty_cron.chat = Option.Some("c1")
+        empty_cron.kind = .Every
+        empty_cron.output = .Read
+        empty_cron.prompt = "leer".clone()
+        empty_cron.cron = "   ".clone()
+        match wf.app.automations_panel.save(mut empty_cron, catalog.clone()) {
+            .PutSchedule { request } => {
+                assert request.kind == "cron"
+                assert request.cron == ""
+                assert request.output == "read"
+                assert request.at_ms == 0i64
+            },
+            _ => assert false,
+        }
+        assert empty_cron.saving
+    }
+}
+
+test "automations_panel: put, pause, remove and error responses" {
+    provide { std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let catalog = cat()
+        let saved_task = task(
+            3i64,
+            "a1".clone(),
+            "c1".clone(),
+            "Ana".clone(),
+            "cron".clone(),
+            0i64,
+            "0 9 * * *".clone(),
+            "resumen".clone(),
+            "draft".clone(),
+            "08:00-23:00".clone(),
+            1_790_000_000_000i64,
+            false,
+        )
+        let paused_task = task(
+            3i64,
+            "a1".clone(),
+            "c1".clone(),
+            "Ana".clone(),
+            "cron".clone(),
+            0i64,
+            "0 9 * * *".clone(),
+            "resumen".clone(),
+            "draft".clone(),
+            "08:00-23:00".clone(),
+            1_790_000_000_000i64,
+            true,
+        )
+
+        // Guardado exitoso: cierra el formulario, limpia el prompt y recarga.
+        let state = wf.app.automations_panel.AutomationsState {}
+        state.form_open = true
+        state.saving = true
+        state.agent = Option.Some("a1")
+        state.chat = Option.Some("c1")
+        state.prompt = "lo escrito".clone()
+        state.cron = "0 9 * * *".clone()
+        state.at = "2026-10-26 09:00".clone()
+        let ok = wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.PutAnswered {
+                response: wf.protocol.SchedulePutResponse { error: "".clone(), schedule: Option.Some(saved_task.clone()) }
+            },
+            catalog.clone(),
+        )
+        match ok {
+            .ListSchedules => (),
+            _ => assert false,
+        }
+        assert state.saving == false
+        assert state.error == Option.None
+        assert state.notice == Option.Some("The task is saved.")
+        assert !state.form_open
+        assert state.prompt == ""
+        assert state.cron == "0 9 * * *"
+        assert state.at == "2026-10-26 09:00"
+
+        // Guardado fallido: queda abierto, conserva el prompt y explica.
+        let failed_form = wf.app.automations_panel.AutomationsState {}
+        failed_form.form_open = true
+        failed_form.saving = true
+        failed_form.prompt = "lo escrito".clone()
+        match wf.app.automations_panel.update(
+            mut failed_form,
+            wf.app.automations_panel.AutomationsMsg.PutAnswered {
+                response: wf.protocol.SchedulePutResponse { error: "boom".clone() }
+            },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert failed_form.saving == false
+        assert failed_form.form_open
+        assert failed_form.prompt == "lo escrito"
+        assert failed_form.notice == Option.None
+        assert failed_form.error == Option.Some("The task could not be saved: Try again.")
+
+        // Pausa: exito con pausada y reanudada; error.
+        let pause_state = wf.app.automations_panel.AutomationsState {}
+        match wf.app.automations_panel.update(
+            mut pause_state,
+            wf.app.automations_panel.AutomationsMsg.PauseAnswered {
+                response: wf.protocol.SchedulePauseResponse {
+                    error: "".clone()
+                    schedule: Option.Some(paused_task.clone())
+                }
+            },
+            catalog.clone(),
+        ) {
+            .ListSchedules => (),
+            _ => assert false,
+        }
+        assert pause_state.notice == Option.Some("The task is paused.")
+        assert pause_state.error == Option.None
+        match wf.app.automations_panel.update(
+            mut pause_state,
+            wf.app.automations_panel.AutomationsMsg.PauseAnswered {
+                response: wf.protocol.SchedulePauseResponse {
+                    error: "".clone()
+                    schedule: Option.Some(saved_task.clone())
+                }
+            },
+            catalog.clone(),
+        ) {
+            .ListSchedules => (),
+            _ => assert false,
+        }
+        assert pause_state.notice == Option.Some("The task runs again.")
+        match wf.app.automations_panel.update(
+            mut pause_state,
+            wf.app.automations_panel.AutomationsMsg.PauseAnswered {
+                response: wf.protocol.SchedulePauseResponse { error: "".clone() }
+            },
+            catalog.clone(),
+        ) {
+            .ListSchedules => (),
+            _ => assert false,
+        }
+        assert pause_state.notice == Option.Some("The task runs again.")
+        match wf.app.automations_panel.update(
+            mut pause_state,
+            wf.app.automations_panel.AutomationsMsg.PauseAnswered {
+                response: wf.protocol.SchedulePauseResponse { error: "boom".clone() }
+            },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert pause_state.notice == Option.None
+        assert pause_state.error == Option.Some("The task could not be paused: Try again.")
+
+        // Eliminacion: removed true / false; update recarga siempre.
+        let remove_state = wf.app.automations_panel.AutomationsState {}
+        match wf.app.automations_panel.update(
+            mut remove_state,
+            wf.app.automations_panel.AutomationsMsg.RemoveAnswered {
+                response: wf.protocol.ScheduleRemoveResponse { removed: true }
+            },
+            catalog.clone(),
+        ) {
+            .ListSchedules => (),
+            _ => assert false,
+        }
+        assert remove_state.notice == Option.Some("The task is removed.")
+        assert remove_state.error == Option.None
+        match wf.app.automations_panel.update(
+            mut remove_state,
+            wf.app.automations_panel.AutomationsMsg.RemoveAnswered {
+                response: wf.protocol.ScheduleRemoveResponse { removed: false }
+            },
+            catalog.clone(),
+        ) {
+            .ListSchedules => (),
+            _ => assert false,
+        }
+        assert remove_state.notice == Option.None
+        assert remove_state.error == Option.Some("That task is not in the profile anymore.")
+
+        // Errores de peticiones de esta pantalla.
+        let error_state = wf.app.automations_panel.AutomationsState {}
+        error_state.saving = true
+        error_state.notice = Option.Some("aviso")
+        assert wf.app.automations_panel.take_error(
+            mut error_state,
+            wf.app.rpc.PendingRequest.Schedules,
+            "boom".clone(),
+            catalog.clone(),
+        )
+        assert error_state.error == Option.Some("The automations could not be read: Try again.")
+        assert error_state.notice == Option.None && !error_state.saving
+
+        error_state.saving = true
+        assert wf.app.automations_panel.take_error(
+            mut error_state,
+            wf.app.rpc.PendingRequest.SchedulePut,
+            "boom".clone(),
+            catalog.clone(),
+        )
+        assert error_state.error == Option.Some("The task could not be saved: Try again.")
+        assert !error_state.saving
+
+        error_state.saving = true
+        assert wf.app.automations_panel.take_error(
+            mut error_state,
+            wf.app.rpc.PendingRequest.SchedulePause { id: 11i64 },
+            "boom".clone(),
+            catalog.clone(),
+        )
+        assert error_state.error == Option.Some("The task could not be paused: Try again.")
+        assert !error_state.saving
+
+        error_state.saving = true
+        assert wf.app.automations_panel.take_error(
+            mut error_state,
+            wf.app.rpc.PendingRequest.ScheduleRemove { id: 12i64 },
+            "boom".clone(),
+            catalog.clone(),
+        )
+        assert error_state.error == Option.Some("The task could not be removed: Try again.")
+        assert !error_state.saving
+
+        // Una peticion ajena no toca la pantalla.
+        error_state.error = Option.Some("se queda")
+        error_state.notice = Option.Some("tambien")
+        assert !wf.app.automations_panel.take_error(
+            mut error_state,
+            wf.app.rpc.PendingRequest.Reconnect,
+            "boom".clone(),
+            catalog.clone(),
+        )
+        assert error_state.error == Option.Some("se queda")
+        assert error_state.notice == Option.Some("tambien")
+
+        // Via update: RequestFailed con ajena no hace nada; con propia falla.
+        match wf.app.automations_panel.update(
+            mut error_state,
+            wf.app.automations_panel.AutomationsMsg.RequestFailed {
+                pending: wf.app.rpc.PendingRequest.Reconnect
+                message: "boom".clone()
+            },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert error_state.error == Option.Some("se queda")
+        match wf.app.automations_panel.update(
+            mut error_state,
+            wf.app.automations_panel.AutomationsMsg.RequestFailed {
+                pending: wf.app.rpc.PendingRequest.Schedules
+                message: "boom".clone()
+            },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert error_state.error == Option.Some("The automations could not be read: Try again.")
+        assert error_state.notice == Option.None
+
+        // Failed directo.
+        error_state.notice = Option.Some("aviso")
+        error_state.saving = true
+        match wf.app.automations_panel.update(
+            mut error_state,
+            wf.app.automations_panel.AutomationsMsg.Failed { message: "a mano".clone() },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert error_state.error == Option.Some("a mano")
+        assert error_state.notice == Option.None && !error_state.saving
+
+        // take_put/take_pause/take_remove directos.
+        let direct = wf.app.automations_panel.AutomationsState {}
+        direct.saving = true
+        assert wf.app.automations_panel.take_put(
+            mut direct,
+            wf.protocol.SchedulePutResponse { error: "".clone() },
+            catalog.clone(),
+        )
+        assert !direct.saving && direct.notice == Option.Some("The task is saved.")
+        direct.saving = true
+        assert !wf.app.automations_panel.take_put(
+            mut direct,
+            wf.protocol.SchedulePutResponse { error: "x".clone() },
+            catalog.clone(),
+        )
+        assert !direct.saving && direct.error == Option.Some("The task could not be saved: Try again.")
+        assert !wf.app.automations_panel.take_pause(
+            mut direct,
+            wf.protocol.SchedulePauseResponse { error: "x".clone() },
+            catalog.clone(),
+        )
+        assert direct.error == Option.Some("The task could not be paused: Try again.")
+        wf.app.automations_panel.take_remove(
+            mut direct,
+            wf.protocol.ScheduleRemoveResponse { removed: true },
+            catalog.clone(),
+        )
+        assert direct.notice == Option.Some("The task is removed.")
+    }
+}
+
+test "automations_panel: pause, remove, load and open actions" {
+    provide { std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let catalog = cat()
+        let state = wf.app.automations_panel.AutomationsState {}
+        match wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.PauseTask { id: 5i64, paused: true },
+            catalog.clone(),
+        ) {
+            .PauseSchedule { id, paused } => {
+                assert id == 5i64
+                assert paused
+            },
+            _ => assert false,
+        }
+        match wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.PauseTask { id: 6i64, paused: false },
+            catalog.clone(),
+        ) {
+            .PauseSchedule { id, paused } => {
+                assert id == 6i64
+                assert !paused
+            },
+            _ => assert false,
+        }
+        match wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.RemoveTask { id: 7i64 },
+            catalog.clone(),
+        ) {
+            .RemoveSchedule { id } => assert id == 7i64,
+            _ => assert false,
+        }
+        match wf.app.automations_panel.update(
+            mut state,
+            wf.app.automations_panel.AutomationsMsg.Load,
+            catalog.clone(),
+        ) {
+            .ListSchedules => (),
+            _ => assert false,
+        }
+        match wf.app.automations_panel.set_paused(8i64, true) {
+            .PauseSchedule { id, paused } => {
+                assert id == 8i64 && paused
+            },
+            _ => assert false,
+        }
+        match wf.app.automations_panel.remove(9i64) {
+            .RemoveSchedule { id } => assert id == 9i64,
+            _ => assert false,
+        }
+        match wf.app.automations_panel.load() {
+            .ListSchedules => (),
+            _ => assert false,
+        }
+        let agents: Vec<wf.app.quick_ask.AskAgent> = []
+        agents.push(agent("a1", "Agente Uno"))
+        match wf.app.automations_panel.open(mut state, agents.clone()) {
+            .ListSchedules => (),
+            _ => assert false,
+        }
+        assert state.agents.len() == 1u64 && state.agents[0u64].id == "a1"
+    }
+}
+
+test "automations_panel: days, local offsets, parsing and task labels" {
+    provide { wf.platform.WinPlatform } {
+        let catalog = cat()
+        assert wf.app.automations_panel.days_in_month(2024i64, 2i64) == 29i64
+        assert wf.app.automations_panel.days_in_month(2025i64, 2i64) == 28i64
+        assert wf.app.automations_panel.days_in_month(2000i64, 2i64) == 29i64
+        assert wf.app.automations_panel.days_in_month(1900i64, 2i64) == 28i64
+        assert wf.app.automations_panel.days_in_month(2026i64, 1i64) == 31i64
+        assert wf.app.automations_panel.days_in_month(2026i64, 4i64) == 30i64
+        assert wf.app.automations_panel.days_in_month(2026i64, 6i64) == 30i64
+        assert wf.app.automations_panel.days_in_month(2026i64, 9i64) == 30i64
+        assert wf.app.automations_panel.days_in_month(2026i64, 11i64) == 30i64
+        assert wf.app.automations_panel.days_in_month(2026i64, 12i64) == 31i64
+
+        assert wf.app.automations_panel.days_from_civil(1970i64, 1i64, 1i64) == 0i64
+        assert wf.app.automations_panel.days_from_civil(1970i64, 1i64, 2i64) == 1i64
+        assert wf.app.automations_panel.days_from_civil(1969i64, 12i64, 31i64) == -1i64
+        assert wf.app.automations_panel.days_from_civil(2000i64, 1i64, 1i64) == 10_957i64
+        assert wf.app.automations_panel.days_from_civil(2026i64, 10i64, 26i64) == 20_752i64
+        assert wf.app.automations_panel.days_from_civil(2024i64, 3i64, 1i64)
+            - wf.app.automations_panel.days_from_civil(2024i64, 2i64, 28i64) == 2i64
+        assert wf.app.automations_panel.days_from_civil(2000i64, 3i64, 1i64)
+            - wf.app.automations_panel.days_from_civil(2000i64, 2i64, 28i64) == 2i64
+
+        expect_parsed(
+            "2026-10-26 09:00".clone(),
+            expected_local(2026i64, 10i64, 26i64, 9i64, 0i64),
+        )
+        expect_parsed(
+            "  2026-10-26 09:00  ".clone(),
+            expected_local(2026i64, 10i64, 26i64, 9i64, 0i64),
+        )
+        expect_parsed(
+            "2026-10-26  09:00".clone(),
+            expected_local(2026i64, 10i64, 26i64, 9i64, 0i64),
+        )
+        expect_parsed(
+            "2026-1-2 3:04".clone(),
+            expected_local(2026i64, 1i64, 2i64, 3i64, 4i64),
+        )
+        expect_parsed(
+            "2026-10-26 9:5".clone(),
+            expected_local(2026i64, 10i64, 26i64, 9i64, 5i64),
+        )
+        expect_parsed(
+            "2024-02-29 23:59".clone(),
+            expected_local(2024i64, 2i64, 29i64, 23i64, 59i64),
+        )
+        expect_parsed(
+            "2000-02-29 00:00".clone(),
+            expected_local(2000i64, 2i64, 29i64, 0i64, 0i64),
+        )
+        expect_parsed(
+            "1970-01-01 00:00".clone(),
+            expected_local(1970i64, 1i64, 1i64, 0i64, 0i64),
+        )
+        expect_parsed(
+            "9999-12-31 23:59".clone(),
+            expected_local(9999i64, 12i64, 31i64, 23i64, 59i64),
+        )
+
+        expect_invalid_instant("".clone())
+        expect_invalid_instant("   ".clone())
+        expect_invalid_instant("hola".clone())
+        expect_invalid_instant("2026-10-26".clone())
+        expect_invalid_instant("2026-10-26 ".clone())
+        expect_invalid_instant("2026-10-26 09".clone())
+        expect_invalid_instant("2026-10-26 09:".clone())
+        expect_invalid_instant("2026-10-26 :00".clone())
+        expect_invalid_instant("2026-10-26 24:00".clone())
+        expect_invalid_instant("2026-10-26 23:60".clone())
+        expect_invalid_instant("2026-10-26 -1:00".clone())
+        expect_invalid_instant("2026-10-26 09:00:00".clone())
+        expect_invalid_instant("2026-10-26 09:00 extra".clone())
+        expect_invalid_instant("2026-10-26 09:xx".clone())
+        expect_invalid_instant("2026-10-26\t09:00".clone())
+        expect_invalid_instant("2026-13-01 09:00".clone())
+        expect_invalid_instant("2026-00-01 09:00".clone())
+        expect_invalid_instant("2026-10-00 09:00".clone())
+        expect_invalid_instant("2026-10-32 09:00".clone())
+        expect_invalid_instant("2026-10-26-1 09:00".clone())
+        expect_invalid_instant("2026-02-29 10:00".clone())
+        expect_invalid_instant("2026-02-30 10:00".clone())
+        expect_invalid_instant("2100-02-29 10:00".clone())
+        expect_invalid_instant("1969-12-31 23:59".clone())
+        expect_invalid_instant("10000-01-01 00:00".clone())
+        expect_invalid_instant("abcd-ef-gh 09:00".clone())
+
+        // task_when: cron, sin turno y una vez con etiqueta local.
+        let cron_task = task(
+            1i64,
+            "a1".clone(),
+            "c1".clone(),
+            "Ana".clone(),
+            "cron".clone(),
+            999i64,
+            "0 9 * * *".clone(),
+            "resumen".clone(),
+            "draft".clone(),
+            "".clone(),
+            0i64,
+            false,
+        )
+        assert wf.app.automations_panel.task_when(cron_task, 1_790_000_000_000i64, catalog.clone())
+            == "Every 0 9 * * *"
+
+        let no_turn = task(
+            2i64,
+            "a1".clone(),
+            "c1".clone(),
+            "".clone(),
+            "once".clone(),
+            0i64,
+            "".clone(),
+            "".clone(),
+            "".clone(),
+            "".clone(),
+            0i64,
+            false,
+        )
+        assert wf.app.automations_panel.task_when(no_turn.clone(), 1i64, catalog.clone()) == "No turn left"
+        let negative_turn = task(
+            3i64,
+            "a1".clone(),
+            "c1".clone(),
+            "".clone(),
+            "".clone(),
+            -5i64,
+            "".clone(),
+            "".clone(),
+            "".clone(),
+            "".clone(),
+            0i64,
+            false,
+        )
+        assert wf.app.automations_panel.task_when(negative_turn, 1i64, catalog.clone()) == "No turn left"
+
+        let once_at = expected_local(2026i64, 10i64, 26i64, 9i64, 0i64)
+        let now = expected_local(2026i64, 10i64, 26i64, 8i64, 0i64)
+        let once_task = task(
+            4i64,
+            "a1".clone(),
+            "c1".clone(),
+            "".clone(),
+            "once".clone(),
+            once_at,
+            "".clone(),
+            "".clone(),
+            "".clone(),
+            "".clone(),
+            0i64,
+            false,
+        )
+        let when = wf.app.automations_panel.task_when(once_task, now, catalog.clone())
+        let expected = wf.app.automations_panel.time_label(once_at, now, catalog.clone())
+        assert when == expected
+        assert when != ""
+    }
+}
+
+test "automations_panel: smoke draw of empty, tasks, form, chats and errors" {
+    provide { wf.platform.WinPlatform } {
+        let catalog = cat()
+        let pal = wf.app.theme.palette_for_id("whatsapp-dark")
+        let base = wf.app.automations_panel.AutomationsState {}
+        let now = expected_local(2026i64, 10i64, 26i64, 8i64, 0i64)
+        let at = expected_local(2026i64, 10i64, 26i64, 9i64, 0i64)
+        let v = ui.View.new<wf.app.automations_panel.AutomationsMsg>(4096u64, 600.0, 1600.0)
+        wf.app.automations_panel.draw(mut v, base.clone(), pal, 1.0, catalog.clone(), now)
+        let empty_nodes = v.node_count()
+        assert empty_nodes >= 8u64
+
+        // Lista de tareas, aviso, error y formulario abierto con chats.
+        let state = wf.app.automations_panel.AutomationsState {}
+        state.schedules.push(task(
+            1i64,
+            "claude-code".clone(),
+            "c1".clone(),
+            "Ana".clone(),
+            "cron".clone(),
+            0i64,
+            "0 9 * * *".clone(),
+            "  resumir   las   conversaciones del dia  ".clone(),
+            "draft".clone(),
+            "08:00-23:00".clone(),
+            at,
+            false,
+        ))
+        state.schedules.push(task(
+            2i64,
+            "agente-desconocido".clone(),
+            "c2".clone(),
+            "".clone(),
+            "once".clone(),
+            at,
+            "".clone(),
+            "".clone(),
+            "send".clone(),
+            "".clone(),
+            0i64,
+            true,
+        ))
+        state.schedules.push(task(
+            3i64,
+            "codex".clone(),
+            "c3".clone(),
+            "Carla".clone(),
+            "once".clone(),
+            0i64,
+            "".clone(),
+            "leer".clone(),
+            "read".clone(),
+            "".clone(),
+            0i64,
+            false,
+        ))
+        state.notice = Option.Some("The task is saved.".clone())
+        state.error = Option.Some("The task could not be saved: Try again.".clone())
+        state.form_open = true
+        state.saving = false
+        state.agents.push(agent("claude-code", "Claude Code"))
+        state.agents.push(agent("codex", "Codex"))
+        state.agent = Option.Some("claude-code")
+        state.chat = Option.Some("c2")
+        state.chats.push(choice("c1", "Ana"))
+        state.chats.push(choice("c2", "Beto"))
+        state.chats.push(choice("c3", "Carla"))
+        state.kind = .Once
+        state.output = .Draft
+        state.at = "2026-10-26 09:00".clone()
+        state.prompt = "hacer algo".clone()
+        state.hours = "08:00-23:00".clone()
+        let full = ui.View.new<wf.app.automations_panel.AutomationsMsg>(4096u64, 600.0, 2400.0)
+        wf.app.automations_panel.draw(mut full, state.clone(), pal, 1.0, catalog.clone(), now)
+        assert full.node_count() > empty_nodes + 30u64
+
+        // Formulario Every con agentes vacios y error de validacion.
+        let every = wf.app.automations_panel.AutomationsState {}
+        every.form_open = true
+        every.kind = .Every
+        every.output = .Send
+        every.cron = "0 9 * * *".clone()
+        every.error = Option.Some("Choose an agent with a headless mode first.".clone())
+        let v2 = ui.View.new<wf.app.automations_panel.AutomationsMsg>(4096u64, 600.0, 2000.0)
+        wf.app.automations_panel.draw(mut v2, every.clone(), pal, 1.0, catalog.clone(), now)
+        assert v2.node_count() > 15u64
+
+        // Muchos chats en el scroll y tema claro con escala.
+        let light = wf.app.theme.palette_for_id("whatsapp-light")
+        for i in 0..40 {
+            every.chats.push(choice("chat-${i}", "Chat numero ${i}"))
+        }
+        every.chat = Option.Some("chat-20")
+        every.kind = .Once
+        every.at = "2026-02-30 10:00".clone()
+        let v3 = ui.View.new<wf.app.automations_panel.AutomationsMsg>(4096u64, 600.0, 2000.0)
+        wf.app.automations_panel.draw(mut v3, every.clone(), light, 1.25, catalog.clone(), now)
+        assert v3.node_count() > 15u64
+
+        // Sin formulario, con tareas y sin avisos.
+        let list_only = wf.app.automations_panel.AutomationsState {}
+        list_only.schedules.push(task(
+            9i64,
+            "claude-code".clone(),
+            "c1".clone(),
+            "Ana".clone(),
+            "cron".clone(),
+            0i64,
+            "*/5 * * * *".clone(),
+            repeat_char("palabra ", 30u64),
+            "other".clone(),
+            "".clone(),
+            at,
+            false,
+        ))
+        let v4 = ui.View.new<wf.app.automations_panel.AutomationsMsg>(4096u64, 600.0, 2000.0)
+        wf.app.automations_panel.draw(mut v4, list_only, pal, 1.0, catalog.clone(), now)
+        assert v4.node_count() > 15u64
+    }
+}
+
+test "automations_panel: panel wrapper delegates state, update and draw" {
+    provide { std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let catalog = cat()
+        let panel = wf.app.automations_panel.AutomationsPanel.new()
+        assert panel.state.schedules.is_empty()
+        assert wf.app.automations_panel.AutomationsPanel.values(panel.clone()).hours == "08:00-23:00"
+
+        let agents: Vec<wf.app.quick_ask.AskAgent> = []
+        agents.push(agent("a1", "Agente Uno"))
+        wf.app.automations_panel.AutomationsPanel.set_agents(mut panel, agents.clone())
+        assert panel.state.agents.len() == 1u64
+        match wf.app.automations_panel.AutomationsPanel.open(mut panel, agents.clone()) {
+            .ListSchedules => (),
+            _ => assert false,
+        }
+        assert panel.state.agents.len() == 1u64
+
+        let schedules: Vec<wf.protocol.Schedule> = []
+        schedules.push(task(
+            1i64,
+            "a1".clone(),
+            "c1".clone(),
+            "Ana".clone(),
+            "cron".clone(),
+            0i64,
+            "0 9 * * *".clone(),
+            "resumen".clone(),
+            "draft".clone(),
+            "".clone(),
+            0i64,
+            false,
+        ))
+        wf.app.automations_panel.AutomationsPanel.set_schedules(mut panel, schedules.clone())
+        assert panel.state.schedules.len() == 1u64
+        let recent: Vec<str> = []
+        recent.push("c1".clone())
+        let all_chats: Vec<wf.app.automations_panel.ChatChoice> = []
+        all_chats.push(choice("c1", "Ana"))
+        wf.app.automations_panel.AutomationsPanel.set_chats(mut panel, recent.clone(), all_chats.clone())
+        assert panel.state.chats.len() == 1u64
+
+        match wf.app.automations_panel.AutomationsPanel.update(
+            mut panel,
+            wf.app.automations_panel.AutomationsMsg.ToggleForm {
+                fallback: []
+                default_chat: Option.Some("c1")
+            },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert panel.state.form_open
+        assert panel.state.agent == Option.Some("a1")
+        assert panel.state.chat == Option.Some("c1")
+        let picked = wf.app.automations_panel.AutomationsPanel.choices(panel.clone())
+        assert picked.0 == Option.Some("a1")
+        assert picked.1 == Option.Some("c1")
+
+        wf.app.automations_panel.AutomationsPanel.mark_saving(mut panel)
+        assert wf.app.automations_panel.AutomationsPanel.is_saving(panel.clone())
+        wf.app.automations_panel.AutomationsPanel.set_failure(mut panel, "fallo".clone())
+        assert panel.state.error == Option.Some("fallo")
+        assert !wf.app.automations_panel.AutomationsPanel.is_saving(panel.clone())
+
+        // update Save desde el panel.
+        panel.state.prompt = "tarea".clone()
+        panel.state.kind = .Every
+        panel.state.cron = "0 9 * * *".clone()
+        match wf.app.automations_panel.AutomationsPanel.update(
+            mut panel,
+            wf.app.automations_panel.AutomationsMsg.Save,
+            catalog.clone(),
+        ) {
+            .PutSchedule { request } => {
+                assert request.kind == "cron"
+                assert request.prompt == "tarea"
+            },
+            _ => assert false,
+        }
+        assert panel.state.saving
+        assert wf.app.automations_panel.AutomationsPanel.take_put(
+            mut panel,
+            wf.protocol.SchedulePutResponse { error: "".clone() },
+            catalog.clone(),
+        )
+        assert panel.state.notice == Option.Some("The task is saved.")
+        wf.app.automations_panel.AutomationsPanel.close_form(mut panel)
+        assert panel.state.prompt == "" && !panel.state.form_open
+
+        let pal = wf.app.theme.palette_for_id("whatsapp-dark")
+        let v = ui.View.new<wf.app.automations_panel.AutomationsMsg>(4096u64, 600.0, 1800.0)
+        wf.app.automations_panel.AutomationsPanel.draw(mut v, panel, pal, 1.0, catalog.clone(), 0i64)
+        assert v.node_count() > 15u64
+    }
+}

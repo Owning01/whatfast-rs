@@ -1,0 +1,3479 @@
+namespace wf.app.statuses
+
+// The strip of the statuses of the contacts, the platform that shares one and
+// the viewer of one status (port 1:1 of
+// `crates/whatfast-ui/src/statuses.rs`).
+//
+// The data of the statuses (groups, seen marks, local colors, drafts and the
+// viewer progress) lives in StatusState. Everything that depends on the clock
+// takes an explicit `now_ms: i64` so the transitions are pure and testable;
+// the integration ticks every TICK_MS (80 ms) and polls every STATUS_REFRESH_MS
+// (45 s). Times of the list and the viewer take `tz_offset_min: i32` and the
+// catalog, like the rest of the ported screens.
+//
+// Adaptations to pkg/ui 0.0.23 (which has no absolute positioning and no
+// right click):
+// - The viewer and the confirm dialog sit in the root `stack` over the list
+//   instead of using absolute insets; the nav buttons sit in a centered row
+//   laid over the content stack.
+// - Muting a contact is a small button in the row (the oracle used right
+//   click) and gallery cards wrap into rows of as many columns as the
+//   viewport fits.
+// - The text status/photo/video publishers stay in the memory of the client
+//   with the exact oracle shapes; the oracle had no RPC for a status of the
+//   user, no upload queue/retry RPC, no viewers/"who saw" RPC and no file
+//   picker in the module (GPUI dialog). Upload state is the pure mapping of
+//   Message.status (pending/sent/failed/retry) and publishing actions are
+//   returned to the host as StatusAction.
+// - Expiry is exposed as a pure helper (expires_at_ms or timestamp + 24 h)
+//   because the oracle left it to the sidecar; the host can dispatch
+//   PruneExpired. No font/sticker/attachment editor exists in the oracle.
+
+pub const STATUS_STEP_MS: u64 = 7_000u64
+pub const RETRY_AFTER_MS: u64 = 10_000u64
+pub const FIRST_RETRY_AFTER_MS: u64 = 1_200u64
+pub const FAST_TRIES: u32 = 10u32
+pub const STATUS_REFRESH_MS: u64 = 45_000u64
+pub const TICK_MS: u64 = 80u64
+pub const STATUS_TTL_MS: i64 = 86_400_000i64
+
+pub const RING_SIZE: f32 = 46.0
+pub const VIEWER_AVATAR_SIZE: f32 = 44.0
+pub const RING_BORDER: f32 = 3.0
+pub const RING_CLIP_PADDING: f32 = 1.0
+pub const PHOTO_GAP: f32 = 2.5
+pub const RING_DASH: f32 = 3.4
+pub const RING_DASH_GAP: f32 = 2.4
+pub const RING_GAP: f32 = 10.0
+pub const PROGRESS_HEIGHT: f32 = 3.0
+pub const NAV_SIZE: f32 = 48.0
+pub const VIEWER_CHROME_HEIGHT: f32 = 180.0
+pub const VIEWER_CONTENT_PADDING: f32 = 16.0
+pub const PANEL_GLYPH_SIZE: f32 = 52.0
+pub const PANEL_GLYPH_STROKE: f32 = 5.0
+pub const PANEL_GLYPH_ARC_DEGREES: f32 = 87.0
+pub const PANEL_GLYPH_GAP_DEGREES: f32 = 33.0
+pub const PANEL_GLYPH_FIRST_ARC_DEGREES: f32 = 16.5
+pub const PANEL_GLYPH_DOT_SIZE: f32 = 32.0
+pub const PANEL_TITLE_SIZE: f32 = 30.0
+pub const PANEL_BUTTON_WIDTH: f32 = 60.0
+pub const PANEL_BUTTON_COLUMN_WIDTH: f32 = 100.0
+pub const PANEL_BUTTON_HEIGHT: f32 = 48.0
+pub const PANEL_BUTTON_RADIUS: f32 = 21.0
+pub const PANEL_BUTTON_GAP: f32 = 48.0
+pub const PANEL_BUTTON_ICON_SIZE: f32 = 20.0
+pub const PANEL_BUTTON_LABEL_GAP: f32 = 6.0
+pub const OWN_BADGE_SIZE: f32 = 16.0
+pub const STATUS_ROW_PADDING: f32 = 13.0
+pub const MAX_STATUS_LENGTH: u64 = 700u64
+pub const DEFAULT_STATUS_COLOR: str = "#0f766e"
+pub const STATUS_COLORS: [str; 6] = ["#0f766e", "#1d4ed8", "#7c3aed", "#b91c1c", "#a16207", "#334155"]
+
+pub const ME_SENDER_ID: str = "me@s.whatsapp.net"
+pub const STATUS_CHAT_ID: str = "status@broadcast"
+pub const LOCAL_STATUS_PREFIX: str = "local-status-"
+pub const CONFIRM_DIALOG_WIDTH: f32 = 380.0
+pub const GALLERY_CARD_WIDTH: f32 = 146.0
+pub const GALLERY_CARD_HEIGHT: f32 = 228.0
+pub const GALLERY_CARD_GAP: f32 = 10.0
+
+/// Los textos fijos que no dependen del catalogo (el oraculo los escribe
+/// con i18n; aca las claves reales se traducen con el catalogo).
+pub const TEXT_SHARE_STATUS: str = "Share status"
+pub const TEXT_TEXT_STATUS: str = "Text status"
+pub const TEXT_PHOTO_AND_VIDEO: str = "Photo and video"
+pub const TEXT_SHARE_EXPLANATION: str = "Share photos, videos and text that disappear after 24 hours."
+pub const TEXT_MY_STATUS: str = "My status"
+pub const TEXT_ADD_STATUS_HINT: str = "Click to add a status update"
+pub const TEXT_VIEW_STATUS: str = "View status"
+pub const TEXT_RECENT: str = "RECENT"
+pub const TEXT_NO_STATUSES: str = "No statuses yet"
+pub const TEXT_WRITE_STATUS_PLACEHOLDER: str = "Write a text status…"
+pub const TEXT_POST: str = "Post"
+pub const TEXT_PAUSED: str = "Paused"
+pub const TEXT_RESUME: str = "Resume"
+pub const TEXT_PAUSE: str = "Pause"
+pub const TEXT_SEND: str = "Send"
+pub const TEXT_STATUS: str = "Status"
+pub const TEXT_VIDEO: str = "Video"
+pub const TEXT_AUDIO: str = "Audio"
+pub const TEXT_DOCUMENT: str = "Document"
+pub const TEXT_PHOTO: str = "Photo"
+pub const TEXT_DELETE_STATUS_TITLE: str = "Delete status?"
+pub const TEXT_DELETE_STATUS_BODY: str = "This status update will be deleted for you and your contacts."
+pub const TEXT_CANCEL: str = "Cancel"
+pub const TEXT_DELETE: str = "Delete"
+pub const TEXT_STATUS_DELETED: str = "Status deleted"
+pub const TEXT_STATUS_UNAVAILABLE: str = "Status unavailable"
+pub const TEXT_RECONNECT: str = "Reconnect to WhatsApp before sending"
+pub const TEXT_MUTED_TOAST: str = "Status updates muted for contact"
+pub const TEXT_CHOOSE_PHOTO: str = "Choose a photo for your status"
+pub const TEXT_TODAY_AT: str = "Today at {hour}"
+pub const TEXT_DAY_AT: str = "{day} at {hour}"
+pub const TEXT_STATES: str = "States"
+pub const TEXT_RETRY: str = "Retry"
+pub const TEXT_LOADING: str = "Loading…"
+pub const TEXT_PENDING: str = "Pending"
+pub const TEXT_FAILED: str = "Failed"
+pub const TEXT_SENT: str = "Sent"
+pub const TEXT_TYPE_MESSAGE: str = "Type a message"
+
+/// The status that is open in the viewer.
+@derive(Copy, Eq)
+pub struct StatusViewer {
+    /// The group of the status that is open.
+    pub group_index: u64 = 0u64
+    /// The message of the group that is open.
+    pub message_index: u64 = 0u64
+}
+
+/// The state of one segment of the circular status ring.
+@derive(Copy, Eq)
+pub enum StatusSegment {
+    Seen
+    Unseen
+}
+
+/// The state of the ring of the statuses and of the text composer.
+pub struct StatusStripState {
+    /// The status that is open in the viewer.
+    pub viewer: Option<StatusViewer> = Option.None
+    /// The background of every status that was published locally.
+    pub colors: Map<str, str> = Map.new()
+    /// The time of the newest status that the user already opened, by sender.
+    pub seen: Map<str, i64> = Map.new()
+    /// The color the next text status will have.
+    pub text_color: str = "#0f766e"
+    /// How many times the viewer was opened (the advance task checks it).
+    pub generation: u64 = 0u64
+    /// When the statuses were asked for the last time.
+    pub requested_at_ms: Option<i64> = Option.None
+    /// How many times the strip asked for the statuses without an answer.
+    pub attempts: u32 = 0u32
+    /// Whether the composer of a text status is open in the panel.
+    pub text_composer_open: bool = false
+    /// Incremented when switching between different contacts.
+    pub transition_id: u64 = 0u64
+    /// Direction of the transition: true = forward, false = backward.
+    pub transition_forward: bool = true
+    /// Whether the user is actively focused or preparing to reply to the open status.
+    pub reply_active: bool = false
+    /// Whether the user explicitly paused the open status viewer.
+    pub paused: bool = false
+    /// Milliseconds elapsed on the current status before the active run segment.
+    pub elapsed_ms: u64 = 0u64
+    /// Timestamp when the current unpaused run segment started.
+    pub started_at_ms: Option<i64> = Option.None
+    /// Incremented whenever the active progress bar starts or resumes.
+    pub progress_anim_epoch: u64 = 0u64
+}
+
+/// What a status picture paints.
+@derive(Copy, Eq)
+pub enum StatusPicture {
+    None
+    Thumbnail
+    Photo
+    ThumbnailUnderPhoto
+}
+
+/// Pure upload state derived from Message.status (the oracle has no upload
+/// queue of its own; local statuses are published as Sent in memory).
+@derive(Copy, Eq)
+pub enum StatusUpload {
+    None
+    Pending
+    Sent
+    Failed
+}
+
+/// The events of the statuses screen.
+pub enum StatusMsg {
+    OpenViewer { group_index: u64, sender_id: str, initial_message: Option<u64> }
+    OpenOwnStatus
+    OpenStatusOfChat { chat: wf.protocol.Chat }
+    OpenStatusMessage { message_id: str }
+    CloseViewer
+    MoveViewer { forward: bool }
+    TogglePause
+    Tick
+    RequestStatuses
+    StatusesLoaded { groups: Vec<wf.protocol.StatusGroup> }
+    LoadFailed { error: str }
+    PruneExpired
+    ChoosePhoto
+    ToggleTextComposer
+    TextDraftChanged { text: str }
+    PickColor { color: str }
+    PublishText
+    PublishPhoto { path: str, caption: str }
+    PublishVideo { path: str, file_name: str }
+    ReplyActive
+    ReplyDraftChanged { text: str }
+    SendReply
+    RequestDelete { message_id: str }
+    CancelDelete
+    ConfirmDelete
+    MuteSender { sender_id: str }
+    SetGallery { enabled: bool }
+    RetryUpload { message_id: str }
+    SetMessageStatus { message_id: str, status: wf.protocol.MessageStatus }
+    ClearToast
+    VideoPlay { message_id: str, path: str }
+    VideoSave { message_id: str, path: str }
+    VideoExpand { message_id: str }
+    VideoSeek { message_id: str }
+    VideoMute
+}
+
+/// What the screen asks the host of the application to do.
+pub enum StatusAction {
+    None
+    LoadStatuses
+    ChoosePhoto
+    SaveSeen
+    SaveSettings
+    Published { message_id: str }
+    SendReply { chat_id: str, text: str, reply_to_message_id: str, reply_to_chat_id: str }
+    SendPlainText { text: str }
+    DeleteRemote { message_id: str }
+    RetryUpload { message_id: str }
+    StopVideo
+    VideoPlay { message_id: str, path: str }
+    VideoSave { message_id: str, path: str }
+    VideoExpand { message_id: str }
+    VideoSeek { message_id: str }
+    VideoMute
+}
+
+/// The result of one tick of the advance timer.
+@derive(Copy, Eq)
+pub struct StatusTick {
+    pub keep_running: bool = true
+    pub changed: bool = false
+    pub stop_video: bool = false
+    pub seen_dirty: bool = false
+    pub advanced: bool = false
+}
+
+/// The whole state of the statuses screen.
+pub struct StatusState {
+    pub groups: Vec<wf.protocol.StatusGroup> = []
+    pub strip: StatusStripState
+    /// The contacts whose status updates are muted (settings of the profile).
+    pub muted_senders: Vec<str> = []
+    /// Whether the gallery view is on instead of the strip list.
+    pub gallery: bool = false
+    /// The text of the text status composer.
+    pub text_draft: str = ""
+    /// The text of the reply bar of the viewer.
+    pub reply_draft: str = ""
+    /// The status message waiting for the delete confirmation.
+    pub confirm_delete: Option<str> = Option.None
+    /// Whether the statuses are being loaded (empty list only).
+    pub loading: bool = false
+    /// The last load error, when the request failed.
+    pub error: Option<str> = Option.None
+    /// The info toast waiting to be shown/resolved.
+    pub toast: Option<str> = Option.None
+    /// Whether the seen marks changed since the last flush_seen.
+    pub seen_dirty: bool = false
+    /// Whether the backend is connected (reply validation).
+    pub connected: bool = true
+    /// The chat id that carries the statuses of the account.
+    pub statuses_chat: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+pub fn StatusStripState.new() -> StatusStripState {
+    StatusStripState {
+        colors: Map.new()
+        seen: Map.new()
+        text_color: DEFAULT_STATUS_COLOR.clone()
+    }
+}
+
+pub fn StatusStripState.with_marks(seen: Map<str, i64>) -> StatusStripState {
+    let state = StatusStripState.new()
+    state.seen = seen.clone()
+    state
+}
+
+pub fn StatusState.new() -> StatusState {
+    StatusState {
+        groups: []
+        strip: StatusStripState.new()
+        muted_senders: []
+        gallery: false
+        text_draft: ""
+        reply_draft: ""
+        confirm_delete: Option<str>.None
+        loading: false
+        error: Option<str>.None
+        toast: Option<str>.None
+        seen_dirty: false
+        connected: true
+        statuses_chat: ""
+    }
+}
+
+/// The screen with the marks of the last session read from disk.
+pub fn start() -> StatusState needs { std.sys.Env, std.sys.Fs } {
+    let state = StatusState.new()
+    state.strip = StatusStripState.with_marks(wf.app.status_seen.load())
+    state
+}
+
+/// Writes the seen marks when they changed since the last call.
+pub fn flush_seen(mut state: StatusState) needs { std.sys.Env, std.sys.Fs } {
+    if state.seen_dirty {
+        wf.app.status_seen.save(state.strip.seen.clone())
+        state.seen_dirty = false
+    }
+}
+
+/// Saves the settings touched by the statuses (muted senders / gallery).
+pub fn apply_settings(state: StatusState, settings: wf.model.Settings) -> wf.model.Settings {
+    let out = settings.clone()
+    out.muted_status_senders = state.muted_senders.clone()
+    out.statuses_gallery = state.gallery
+    out
+}
+
+/// Reads the settings the statuses care about (muted senders / gallery).
+pub fn load_settings_from(mut state: StatusState, settings: wf.model.Settings) {
+    state.muted_senders = settings.muted_status_senders.clone()
+    state.gallery = settings.statuses_gallery
+}
+
+/// Resets the progress timer for a newly opened or navigated status.
+pub fn StatusStripState.reset_progress(mut state: StatusStripState, now_ms: i64, paused: bool) {
+    state.paused = paused
+    state.elapsed_ms = 0u64
+    state.started_at_ms = if paused { Option<i64>.None } else { Option<i64>.Some(now_ms) }
+    state.progress_anim_epoch = std.u64.wrapping_add(state.progress_anim_epoch, 1u64)
+}
+
+/// Freezes the elapsed progress at `now_ms` when pausing.
+pub fn StatusStripState.pause_at(mut state: StatusStripState, now_ms: i64) {
+    match state.started_at_ms {
+        .Some(started) => {
+            let delta = if now_ms > started { (now_ms - started).to_u64() } else { 0u64 }
+            let sum = std.u64.saturating_add(state.elapsed_ms, delta)
+            state.elapsed_ms = if sum > STATUS_STEP_MS { STATUS_STEP_MS } else { sum }
+            state.started_at_ms = Option<i64>.None
+        },
+        .None => (),
+    }
+    state.paused = true
+}
+
+/// Resumes the progress timer from the saved elapsed_ms at `now_ms`.
+pub fn StatusStripState.resume_at(mut state: StatusStripState, now_ms: i64) {
+    state.paused = false
+    match state.started_at_ms {
+        .None => {
+            state.started_at_ms = Option<i64>.Some(now_ms)
+            state.progress_anim_epoch = std.u64.wrapping_add(state.progress_anim_epoch, 1u64)
+        },
+        .Some(_) => (),
+    }
+}
+
+/// Total milliseconds elapsed on the current status at `now_ms`.
+pub fn StatusStripState.total_elapsed_ms(state: StatusStripState, now_ms: i64) -> u64 {
+    let running = match state.started_at_ms {
+        .Some(started) => if now_ms > started { (now_ms - started).to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    let sum = std.u64.saturating_add(state.elapsed_ms, running)
+    if sum > STATUS_STEP_MS { STATUS_STEP_MS } else { sum }
+}
+
+/// Normalized [0.0, 1.0] progress fraction of the current status at `now_ms`.
+pub fn StatusStripState.progress_fraction(state: StatusStripState, now_ms: i64) -> f32 {
+    let fraction = state.total_elapsed_ms(now_ms).to_f32() / STATUS_STEP_MS.to_f32()
+    std.f32.clamp(fraction, 0.0, 1.0)
+}
+
+/// Whether the strip has to ask the sidecar for the statuses again.
+pub fn should_request(state: StatusStripState, now_ms: i64) -> bool {
+    let wait = if state.attempts < FAST_TRIES { FIRST_RETRY_AFTER_MS } else { RETRY_AFTER_MS }
+    match state.requested_at_ms {
+        .None => true,
+        .Some(at) => {
+            let delta = if now_ms > at { (now_ms - at).to_u64() } else { 0u64 }
+            delta >= wait
+        },
+    }
+}
+
+/// Whether the advance timer is effectively paused (manual pause, reply focus,
+/// a non-empty reply draft or the open delete confirmation).
+pub fn effective_paused(state: StatusStripState, composer_non_empty: bool, confirm_open: bool) -> bool {
+    state.paused || state.reply_active || composer_non_empty || confirm_open
+}
+
+/// The time of the newest status of one group.
+pub fn newest_status_ms(group: wf.protocol.StatusGroup) -> i64 {
+    let newest: i64 = 0i64
+    for i in 0..group.messages.len() {
+        let stamp = group.messages[i].timestamp_ms
+        if i == 0u64 || stamp > newest {
+            newest = stamp
+        }
+    }
+    newest
+}
+
+/// Marks the statuses of one sender as seen, up to `newest_ms`.
+pub fn mark_seen(mut state: StatusStripState, sender_id: str, newest_ms: i64) {
+    match state.seen.lookup_str(sender_id.clone()) {
+        .Some(mark) => {
+            if mark < newest_ms {
+                state.seen.insert(sender_id.clone(), newest_ms)
+            }
+        },
+        .None => {
+            state.seen.insert(sender_id.clone(), newest_ms)
+        },
+    }
+}
+
+/// Marks the group the viewer moved to as seen (the flush is the host call).
+pub fn mark_viewer_group_seen(mut state: StatusStripState, groups: Vec<wf.protocol.StatusGroup>, group_index: u64) {
+    if group_index >= groups.len() {
+        return
+    }
+    let group = groups[group_index].clone()
+    let sender_id = group.sender_id.clone()
+    let newest = newest_status_ms(group)
+    mark_seen(mut state, sender_id, newest)
+}
+
+/// Whether the status of one sender was already seen.
+pub fn has_seen(state: StatusStripState, sender_id: str) -> bool {
+    match state.seen.lookup_str(sender_id) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Whether the group has a status that the user did not open yet.
+pub fn has_unseen(state: StatusStripState, group: wf.protocol.StatusGroup) -> bool {
+    let newest = newest_status_ms(group.clone())
+    match state.seen.lookup_str(group.sender_id.clone()) {
+        .Some(mark) => mark < newest,
+        .None => true,
+    }
+}
+
+/// Computes the segments of the status ring for a group.
+pub fn status_segments(group: wf.protocol.StatusGroup, last_seen_ms: Option<i64>) -> Vec<StatusSegment> {
+    let out: Vec<StatusSegment> = []
+    if group.messages.is_empty() {
+        out.push(StatusSegment.Unseen)
+        return out
+    }
+    for i in 0..group.messages.len() {
+        let stamp = group.messages[i].timestamp_ms
+        match last_seen_ms {
+            .Some(last_seen) => {
+                if stamp <= last_seen {
+                    out.push(StatusSegment.Seen)
+                } else {
+                    out.push(StatusSegment.Unseen)
+                }
+            },
+            .None => out.push(StatusSegment.Unseen),
+        }
+    }
+    out
+}
+
+/// The letter that stands for a contact in the ring of its status.
+pub fn avatar_label(value: str) -> str {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        return "?"
+    }
+    let n = trimmed.len()
+    let b = trimmed.byte(0u64)
+    let step: u64 = if b < 0x80u8 { 1u64 } else if b < 0xE0u8 { 2u64 } else if b < 0xF0u8 { 3u64 } else { 4u64 }
+    let end = if step <= n { step } else { n }
+    std.text.upper(trimmed[0u64..end])
+}
+
+/// The name that stands for the sender of a group of statuses.
+pub fn sender_label(group: wf.protocol.StatusGroup) -> str {
+    if !group.sender_name.trim().is_empty() {
+        return group.sender_name.clone()
+    }
+    wf.core.phone.format(group.sender_phone_number)
+}
+
+/// Moves the viewer to the next status. Returns whether the viewer stays open.
+pub fn advance_viewer(mut viewer: StatusViewer, groups: Vec<wf.protocol.StatusGroup>) -> bool {
+    if viewer.group_index >= groups.len() {
+        return false
+    }
+    let group = groups[viewer.group_index].clone()
+    if viewer.message_index + 1u64 < group.messages.len() {
+        viewer.message_index = viewer.message_index + 1u64
+        return true
+    }
+    if viewer.group_index + 1u64 < groups.len() {
+        viewer.group_index = viewer.group_index + 1u64
+        viewer.message_index = 0u64
+        return true
+    }
+    false
+}
+
+/// Moves the viewer to the previous status. Returns whether the viewer moved.
+pub fn previous_viewer(mut viewer: StatusViewer, groups: Vec<wf.protocol.StatusGroup>) -> bool {
+    if viewer.message_index > 0u64 {
+        viewer.message_index = viewer.message_index - 1u64
+        return true
+    }
+    if viewer.group_index > 0u64 {
+        let prev_index = viewer.group_index - 1u64
+        let count = if prev_index < groups.len() { groups[prev_index].messages.len() } else { 0u64 }
+        viewer.group_index = prev_index
+        viewer.message_index = if count > 0u64 { count - 1u64 } else { 0u64 }
+        return true
+    }
+    false
+}
+
+/// The chat id that carries the statuses of the account.
+pub fn statuses_chat_id(state: StatusState) -> str {
+    if state.statuses_chat.trim().is_empty() {
+        return STATUS_CHAT_ID.clone()
+    }
+    state.statuses_chat.clone()
+}
+
+/// The capped text of a status: MAX_STATUS_LENGTH Unicode scalars.
+pub fn cap_status_text(text: str) -> str {
+    let out = ""
+    let count: u64 = 0u64
+    for ch in text.chars() {
+        if count < MAX_STATUS_LENGTH {
+            out.push_char(ch)
+            count += 1u64
+        }
+    }
+    out
+}
+
+/// The message of a text status published locally.
+pub fn text_status_message(chat_id: str, text: str, timestamp_ms: i64) -> wf.protocol.Message {
+    let capped = cap_status_text(text)
+    wf.protocol.Message {
+        id: "local-status-${timestamp_ms}"
+        chat_id: chat_id.clone()
+        sender_id: ME_SENDER_ID.clone()
+        sender_name: "You"
+        from_me: true
+        timestamp_ms: timestamp_ms
+        status: wf.protocol.MessageStatus.Sent
+        content: .Some(wf.protocol.Message_Content.Text(wf.protocol.TextContent { text: capped }))
+    }
+}
+
+/// The message of a photo status published locally.
+pub fn photo_status_message(chat_id: str, path: str, timestamp_ms: i64) -> wf.protocol.Message {
+    photo_status_message_with_caption(chat_id, path, "", timestamp_ms)
+}
+
+/// The message of a photo status with a caption published locally.
+pub fn photo_status_message_with_caption(chat_id: str, path: str, caption: str, timestamp_ms: i64) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: "local-status-${timestamp_ms}"
+        chat_id: chat_id.clone()
+        sender_id: ME_SENDER_ID.clone()
+        sender_name: "You"
+        from_me: true
+        timestamp_ms: timestamp_ms
+        status: wf.protocol.MessageStatus.Sent
+        content: .Some(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {
+            caption: caption.clone()
+            mime_type: "image/jpeg"
+            local_path: path.clone()
+            thumbnail_path: path.clone()
+        }))
+    }
+}
+
+/// The message of a video status published locally.
+pub fn video_status_message(chat_id: str, path: str, file_name: str, timestamp_ms: i64) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: "local-status-${timestamp_ms}"
+        chat_id: chat_id.clone()
+        sender_id: ME_SENDER_ID.clone()
+        sender_name: "You"
+        from_me: true
+        timestamp_ms: timestamp_ms
+        status: wf.protocol.MessageStatus.Sent
+        content: .Some(wf.protocol.Message_Content.Attachment(wf.protocol.AttachmentContent {
+            kind: "video"
+            mime_type: "video/mp4"
+            file_name: file_name.clone()
+            local_path: path.clone()
+        }))
+    }
+}
+
+/// The basename of a path, for a video status without an explicit file name.
+pub fn file_name_of_path(path: str) -> str {
+    let last: i64 = -1i64
+    let bytes: [u8] = path
+    for i in 0..bytes.len {
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            last = i.to_i64()
+        }
+    }
+    let name = if last >= 0i64 { path[(last + 1i64).to_u64()..path.len()] } else { path }
+    let trimmed = name.trim()
+    if trimmed.is_empty() { "status.mp4" } else { trimmed.clone() }
+}
+
+/// Sorts the messages of a status group by timestamp and id (insertion sort).
+pub fn sort_status_messages(mut messages: Vec<wf.protocol.Message>) {
+    let i: u64 = 1u64
+    while i < messages.len() {
+        let current = messages[i].clone()
+        let j = i
+        let shifting = true
+        while j > 0u64 && shifting {
+            let prev = messages[j - 1u64].clone()
+            let after = prev.timestamp_ms > current.timestamp_ms
+                || (prev.timestamp_ms == current.timestamp_ms && std.text.cmp(prev.id.clone(), current.id.clone()) == .Greater)
+            if after {
+                messages.swap(j, j - 1u64)
+                j = j - 1u64
+            } else {
+                shifting = false
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Adds one message to the groups of the statuses.
+pub fn add_status_message(mut groups: Vec<wf.protocol.StatusGroup>, move message: wf.protocol.Message) {
+    let sender_id = message.sender_id.clone()
+    let index: i64 = -1i64
+    let i: u64 = 0u64
+    while i < groups.len() && index < 0i64 {
+        if groups[i].sender_id == sender_id {
+            index = i.to_i64()
+        }
+        i += 1u64
+    }
+    if index >= 0i64 {
+        let at = index.to_u64()
+        groups[at].messages.push(message)
+        let sorted_msgs = groups[at].messages.clone()
+        sort_status_messages(mut sorted_msgs)
+        groups[at].messages = sorted_msgs
+        return
+    }
+    let added = wf.protocol.StatusGroup {
+        sender_id: message.sender_id.clone()
+        sender_name: message.sender_name.clone()
+        sender_phone_number: message.sender_phone_number.clone()
+        messages: [message]
+    }
+    let out: Vec<wf.protocol.StatusGroup> = []
+    out.push(added)
+    for i in 0..groups.len() {
+        out.push(groups[i].clone())
+    }
+    groups = out
+}
+
+/// The path of the picture of a message, when it has one.
+pub fn message_image_path(message: wf.protocol.Message) -> Option<str> {
+    match message.content {
+        .Some(.Image(image)) => {
+            let path = if image.thumbnail_path.is_empty() { image.local_path.clone() } else { image.thumbnail_path.clone() }
+            if path.is_empty() { Option<str>.None } else { Option<str>.Some(path) }
+        },
+        _ => Option<str>.None,
+    }
+}
+
+/// The expiry instant of a status message: expires_at_ms or timestamp + 24 h.
+pub fn status_expires_at_ms(message: wf.protocol.Message) -> i64 {
+    if message.expires_at_ms > 0i64 {
+        return message.expires_at_ms
+    }
+    if message.timestamp_ms > 0i64 {
+        return message.timestamp_ms + STATUS_TTL_MS
+    }
+    0i64
+}
+
+/// Whether a status expired at `now_ms` (24 hours by default).
+pub fn status_expired(message: wf.protocol.Message, now_ms: i64) -> bool {
+    if now_ms <= 0i64 {
+        return false
+    }
+    let expires = status_expires_at_ms(message)
+    expires > 0i64 && now_ms >= expires
+}
+
+/// Drops the expired messages and the groups that stay empty.
+pub fn prune_expired(groups: Vec<wf.protocol.StatusGroup>, now_ms: i64) -> Vec<wf.protocol.StatusGroup> {
+    let out: Vec<wf.protocol.StatusGroup> = []
+    for i in 0..groups.len() {
+        let group = groups[i].clone()
+        let kept: Vec<wf.protocol.Message> = []
+        for j in 0..group.messages.len() {
+            let message = group.messages[j].clone()
+            if !status_expired(message, now_ms) {
+                kept.push(message)
+            }
+        }
+        if kept.len() > 0u64 {
+            out.push(wf.protocol.StatusGroup {
+                sender_id: group.sender_id.clone()
+                sender_name: group.sender_name.clone()
+                sender_phone_number: group.sender_phone_number.clone()
+                messages: kept
+            })
+        }
+    }
+    out
+}
+
+/// Deletes one status message from the groups; keeps the non-empty groups.
+pub fn delete_status_from_groups(mut groups: Vec<wf.protocol.StatusGroup>, message_id: str) -> bool {
+    let group_index: i64 = -1i64
+    let message_index: i64 = -1i64
+    let i = 0u64
+    while i < groups.len() && group_index < 0i64 {
+        let j = 0u64
+        while j < groups[i].messages.len() && message_index < 0i64 {
+            if groups[i].messages[j].id == message_id {
+                group_index = i.to_i64()
+                message_index = j.to_i64()
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    if group_index < 0i64 || message_index < 0i64 {
+        return false
+    }
+    let gi = group_index.to_u64()
+    let mi = message_index.to_u64()
+    let kept_msgs: Vec<wf.protocol.Message> = []
+    for j in 0..groups[gi].messages.len() {
+        if j != mi {
+            kept_msgs.push(groups[gi].messages[j].clone())
+        }
+    }
+    groups[gi].messages = kept_msgs
+    let kept_groups: Vec<wf.protocol.StatusGroup> = []
+    for i in 0..groups.len() {
+        if groups[i].messages.len() > 0u64 {
+            kept_groups.push(groups[i].clone())
+        }
+    }
+    groups = kept_groups
+    true
+}
+
+/// Clamps the viewer after the groups changed (delete / prune / reload).
+pub fn sanitize_viewer(mut state: StatusState) {
+    match state.strip.viewer {
+        .None => (),
+        .Some(viewer) => {
+            if state.groups.is_empty() {
+                state.strip.viewer = Option<StatusViewer>.None
+                state.strip.paused = false
+                state.strip.elapsed_ms = 0u64
+                state.strip.started_at_ms = Option<i64>.None
+                return
+            }
+            let gi = if viewer.group_index < state.groups.len() { viewer.group_index } else { state.groups.len() - 1u64 }
+            let count = state.groups[gi].messages.len()
+            if count == 0u64 {
+                state.strip.viewer = Option<StatusViewer>.None
+                state.strip.paused = false
+                state.strip.elapsed_ms = 0u64
+                state.strip.started_at_ms = Option<i64>.None
+                return
+            }
+            let mi = if viewer.message_index >= count { count - 1u64 } else { viewer.message_index }
+            state.strip.viewer = Option<StatusViewer>.Some(StatusViewer { group_index: gi, message_index: mi })
+        },
+    }
+}
+
+/// The upload state of a status message from its protocol status.
+pub fn upload_state_of(message: wf.protocol.Message) -> StatusUpload {
+    match message.status {
+        .Pending => StatusUpload.Pending,
+        .Failed => StatusUpload.Failed,
+        .Sent => StatusUpload.Sent,
+        .Delivered => StatusUpload.Sent,
+        .Read => StatusUpload.Sent,
+        _ => StatusUpload.None,
+    }
+}
+
+/// The label of the upload state of a status message.
+pub fn upload_label(message: wf.protocol.Message, catalog: wf.i18n.Catalog) -> str {
+    match upload_state_of(message) {
+        .Pending => catalog.t(TEXT_PENDING),
+        .Failed => catalog.t(TEXT_FAILED),
+        .Sent => catalog.t(TEXT_SENT),
+        .None => "",
+    }
+}
+
+/// Whether a failed status message can be retried.
+pub fn upload_is_retryable(message: wf.protocol.Message) -> bool {
+    upload_state_of(message) == StatusUpload.Failed
+}
+
+/// The index of the first message newer than the seen mark, or 0.
+pub fn first_unseen_index(messages: Vec<wf.protocol.Message>, last_seen_ms: i64) -> u64 {
+    for i in 0..messages.len() {
+        if messages[i].timestamp_ms > last_seen_ms {
+            return i
+        }
+    }
+    0u64
+}
+
+/// The initial message index when the viewer opens one group.
+pub fn open_viewer_initial_index(
+    group: Option<wf.protocol.StatusGroup>,
+    sender_id: str,
+    seen: Map<str, i64>,
+    initial_message: Option<u64>,
+) -> u64 {
+    let count = match group.clone() {
+        .Some(g) => g.messages.len(),
+        .None => 0u64,
+    }
+    if count == 0u64 {
+        return 0u64
+    }
+    let raw = match initial_message {
+        .Some(index) => index,
+        .None => match group.clone() {
+            .Some(g) => match seen.lookup_str(sender_id.clone()) {
+                .Some(last_seen) => first_unseen_index(g.messages.clone(), last_seen),
+                .None => 0u64,
+            },
+            .None => 0u64,
+        },
+    }
+    if raw < count { raw } else { count - 1u64 }
+}
+
+/// The date locale matching the catalog language.
+pub fn date_locale(catalog: wf.i18n.Catalog) -> wf.core.message_format.DateLocale {
+    match wf.i18n.locale(catalog) {
+        .Es => .EsEs,
+        .Zh => .ZhCn,
+        _ => .EnUs,
+    }
+}
+
+priv fn pad2(value: i64) -> str {
+    if value < 10i64 { "0${value}" } else { "${value}" }
+}
+
+/// The hour of a status in the 24 hour clock, at a known offset.
+pub fn status_hour_at(timestamp_ms: i64, utc_offset_minutes: i32) -> str {
+    let local = timestamp_ms + utc_offset_minutes.to_i64() * 60_000i64
+    let total_minutes = local / 60_000i64
+    let day_minutes = 24i64 * 60i64
+    let minutes = ((total_minutes % day_minutes) + day_minutes) % day_minutes
+    "${pad2(minutes / 60i64)}:${pad2(minutes % 60i64)}"
+}
+
+/// The hour of a status in the 24 hour clock at the given offset.
+pub fn status_hour(timestamp_ms: i64, tz_offset_min: i32) -> str {
+    status_hour_at(timestamp_ms, tz_offset_min)
+}
+
+/// The day and the hour of a status, the way the list writes it.
+pub fn status_time(timestamp_ms: i64, now_ms: i64, tz_offset_min: i32, catalog: wf.i18n.Catalog) -> str {
+    let value = wf.core.message_format.LocalTimestamp.new(timestamp_ms, tz_offset_min)
+    let now = wf.core.message_format.LocalTimestamp.new(now_ms, tz_offset_min)
+    let hour = status_hour(timestamp_ms, tz_offset_min)
+    if wf.core.message_format.day_key(value) == wf.core.message_format.day_key(now) {
+        return catalog.t_args(TEXT_TODAY_AT, [("hour", hour)])
+    }
+    let day = wf.core.message_format.format_day(value, now, date_locale(catalog.clone()))
+    catalog.t_args(TEXT_DAY_AT, [("day", day), ("hour", hour)])
+}
+
+/// What a status picture paints from a path and the embedded thumbnail flag.
+pub fn status_picture(path: Option<str>, has_thumbnail: bool) -> StatusPicture {
+    match path {
+        .Some(_) => if has_thumbnail { StatusPicture.ThumbnailUnderPhoto } else { StatusPicture.Photo },
+        .None => if has_thumbnail { StatusPicture.Thumbnail } else { StatusPicture.None },
+    }
+}
+
+/// The room one status has inside the viewer.
+pub fn status_content_box(viewport_width: f32, viewport_height: f32, scale: f32) -> (f32, f32) {
+    let width = viewport_width - 2.0 * VIEWER_CONTENT_PADDING * scale
+    let height = viewport_height - VIEWER_CHROME_HEIGHT * scale
+    (std.f32.max(width, 1.0), std.f32.max(height, 1.0))
+}
+
+/// The box one status photo takes on screen, capped to the room of the viewer.
+pub fn status_photo_box(
+    width: u32,
+    height: u32,
+    scale: f32,
+    content_width: f32,
+    content_height: f32,
+) -> Option<(f32, f32)> {
+    if width == 0u32 || height == 0u32 {
+        return Option<(f32, f32)>.None
+    }
+    let max_width = std.f32.max(std.f32.min(800.0 * scale, content_width), 1.0)
+    let max_height = std.f32.max(std.f32.min(640.0 * scale, content_height), 1.0)
+    let w = width.to_f32()
+    let h = height.to_f32()
+    let factor = std.f32.min(std.f32.min(max_width / w, max_height / h), 1.0)
+    Option<(f32, f32)>.Some((w * factor, h * factor))
+}
+
+/// The draw size of a status photo, with a sane box when the message had no
+/// dimensions (the oracle let the image measure itself).
+pub fn status_photo_draw_size(
+    width: u32,
+    height: u32,
+    scale: f32,
+    content_width: f32,
+    content_height: f32,
+) -> (f32, f32) {
+    match status_photo_box(width, height, scale, content_width, content_height) {
+        .Some(size) => size,
+        .None => (
+            std.f32.max(std.f32.min(480.0 * scale, content_width), 1.0),
+            std.f32.max(std.f32.min(480.0 * scale, content_height), 1.0),
+        ),
+    }
+}
+
+/// Whether the status shown in the viewer is a video.
+pub fn viewer_is_video(groups: Vec<wf.protocol.StatusGroup>, viewer: StatusViewer) -> bool {
+    if viewer.group_index >= groups.len() {
+        return false
+    }
+    let group = groups[viewer.group_index].clone()
+    if viewer.message_index >= group.messages.len() {
+        return false
+    }
+    let message = group.messages[viewer.message_index].clone()
+    match message.content {
+        .Some(.Attachment(attachment)) => wf.app.attachments.is_video(attachment),
+        _ => false,
+    }
+}
+
+/// Finds one status message in the groups: (group_index, sender_id, message_index).
+pub fn find_status_message(groups: Vec<wf.protocol.StatusGroup>, message_id: str) -> Option<(u64, str, u64)> {
+    let found: Option<(u64, str, u64)> = Option.None
+    let searching = true
+    let gi = 0u64
+    while gi < groups.len() && searching {
+        let group = groups[gi].clone()
+        let mi = 0u64
+        while mi < group.messages.len() && searching {
+            if group.messages[mi].id == message_id {
+                found = Option<(u64, str, u64)>.Some((gi, group.sender_id.clone(), mi))
+            }
+            mi += 1u64
+        }
+        gi += 1u64
+    }
+    found
+}
+
+/// The index of the group of a sender, when it exists.
+pub fn group_index_of_sender(groups: Vec<wf.protocol.StatusGroup>, sender_id: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].sender_id == sender_id {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Whether a group belongs to the user.
+pub fn group_is_own(group: wf.protocol.StatusGroup) -> bool {
+    if group.sender_id == ME_SENDER_ID {
+        return true
+    }
+    for i in 0..group.messages.len() {
+        if group.messages[i].from_me {
+            return true
+        }
+    }
+    false
+}
+
+/// The index of the group of the user, when the user has a status.
+pub fn own_group_index(groups: Vec<wf.protocol.StatusGroup>) -> Option<u64> {
+    for i in 0..groups.len() {
+        if group_is_own(groups[i].clone()) {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// The last message of a group, when it has one.
+pub fn last_message(group: wf.protocol.StatusGroup) -> Option<wf.protocol.Message> {
+    if group.messages.is_empty() {
+        return Option<wf.protocol.Message>.None
+    }
+    group.messages.get_cloned(group.messages.len() - 1u64)
+}
+
+/// The group of the statuses of one chat, when the chat has one.
+pub fn group_of_chat(groups: Vec<wf.protocol.StatusGroup>, chat: wf.protocol.Chat) -> Option<wf.protocol.StatusGroup> {
+    let phone = std.text.trim_matches(chat.phone_number.clone(), "+")
+    let found: Option<wf.protocol.StatusGroup> = Option.None
+    let searching = true
+    let i = 0u64
+    while i < groups.len() && searching {
+        let group = groups[i].clone()
+        let same_phone = !phone.is_empty()
+            && std.text.trim_matches(group.sender_phone_number.clone(), "+") == phone
+        if group.sender_id == chat.transport_jid || same_phone {
+            found = Option.Some(group)
+        }
+        i += 1u64
+    }
+    found
+}
+
+/// Whether the chat has a status that the user did not open yet.
+pub fn has_unseen_status(state: StatusState, chat: wf.protocol.Chat) -> bool {
+    match group_of_chat(state.groups.clone(), chat) {
+        .Some(group) => has_unseen(state.strip.clone(), group),
+        .None => false,
+    }
+}
+
+/// The ring segments of the status of one chat, when the chat has one.
+pub fn status_segments_for_chat(state: StatusState, chat: wf.protocol.Chat) -> Option<Vec<StatusSegment>> {
+    match group_of_chat(state.groups.clone(), chat) {
+        .Some(group) => {
+            let mark = state.strip.seen.lookup_str(group.sender_id.clone())
+            Option<Vec<StatusSegment>>.Some(status_segments(group, mark))
+        },
+        .None => Option<Vec<StatusSegment>>.None,
+    }
+}
+
+/// Opens the viewer of the status of one group.
+pub fn open_viewer(
+    mut state: StatusState,
+    group_index: u64,
+    sender_id: str,
+    initial_message: Option<u64>,
+    now_ms: i64,
+) -> bool {
+    if group_index >= state.groups.len() {
+        return false
+    }
+    let group = state.groups[group_index].clone()
+    let newest = newest_status_ms(group.clone())
+    let index = open_viewer_initial_index(
+        Option<wf.protocol.StatusGroup>.Some(group),
+        sender_id.clone(),
+        state.strip.seen.clone(),
+        initial_message,
+    )
+    state.strip.generation = std.u64.wrapping_add(state.strip.generation, 1u64)
+    state.strip.transition_id = std.u64.wrapping_add(state.strip.transition_id, 1u64)
+    state.strip.transition_forward = true
+    state.strip.viewer = Option<StatusViewer>.Some(StatusViewer { group_index: group_index, message_index: index })
+    state.strip.reset_progress(now_ms, false)
+    mark_seen(mut state.strip, sender_id, newest)
+    state.seen_dirty = true
+    true
+}
+
+/// Opens the viewer of the statuses of one chat, when the chat has one.
+pub fn open_status_of_chat(mut state: StatusState, chat: wf.protocol.Chat, now_ms: i64) -> bool {
+    match group_of_chat(state.groups.clone(), chat) {
+        .Some(group) => {
+            let sender = group.sender_id.clone()
+            match group_index_of_sender(state.groups.clone(), sender.clone()) {
+                .Some(index) => open_viewer(mut state, index, sender, Option<u64>.None, now_ms),
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Closes the viewer and clears the progress and the reply draft.
+pub fn close_viewer(mut state: StatusState) {
+    state.strip.generation = std.u64.wrapping_add(state.strip.generation, 1u64)
+    state.strip.viewer = Option<StatusViewer>.None
+    state.strip.reply_active = false
+    state.strip.paused = false
+    state.strip.elapsed_ms = 0u64
+    state.strip.started_at_ms = Option<i64>.None
+    state.reply_draft = ""
+}
+
+/// Moves the viewer to the next or to the previous status.
+pub fn move_viewer(mut state: StatusState, forward: bool, now_ms: i64) -> bool {
+    let viewer_opt = state.strip.viewer
+    let old_viewer = match viewer_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let old_group = old_viewer.group_index
+    let next_viewer = old_viewer
+    let moved = false
+    if forward {
+        if advance_viewer(mut next_viewer, state.groups.clone()) {
+            state.strip.viewer = Option<StatusViewer>.Some(next_viewer)
+            moved = true
+        } else {
+            state.strip.viewer = Option<StatusViewer>.None
+            moved = false
+        }
+    } else {
+        if previous_viewer(mut next_viewer, state.groups.clone()) {
+            state.strip.viewer = Option<StatusViewer>.Some(next_viewer)
+            moved = true
+        }
+    }
+    let still_open = match state.strip.viewer {
+        .Some(_) => true,
+        .None => false,
+    }
+    if moved {
+        state.strip.reply_active = false
+        match state.strip.viewer {
+            .Some(v) => {
+                if v.group_index != old_group {
+                    mark_viewer_group_seen(mut state.strip, state.groups.clone(), v.group_index)
+                    state.strip.transition_id = std.u64.wrapping_add(state.strip.transition_id, 1u64)
+                    state.strip.transition_forward = forward
+                    state.seen_dirty = true
+                }
+            },
+            .None => (),
+        }
+    }
+    if moved && still_open {
+        state.strip.generation = std.u64.wrapping_add(state.strip.generation, 1u64)
+        state.strip.reset_progress(now_ms, false)
+    } else if !still_open {
+        state.strip.paused = false
+        state.strip.elapsed_ms = 0u64
+        state.strip.started_at_ms = Option<i64>.None
+    }
+    moved
+}
+
+/// Toggles pause/resume on the open status viewer.
+pub fn toggle_pause(mut state: StatusState, now_ms: i64) {
+    match state.strip.viewer {
+        .None => (),
+        .Some(_) => {
+            if state.strip.paused {
+                state.strip.resume_at(now_ms)
+            } else {
+                state.strip.pause_at(now_ms)
+            }
+        },
+    }
+}
+
+/// One tick of the advance timer (port of the oracle spawn_advance tick).
+pub fn tick(mut state: StatusState, generation: u64, now_ms: i64) -> StatusTick {
+    let out = StatusTick {}
+    if state.strip.generation != generation {
+        out.keep_running = false
+        return out
+    }
+    let viewer = match state.strip.viewer {
+        .Some(v) => v,
+        .None => {
+            out.keep_running = false
+            return out
+        },
+    }
+    if viewer_is_video(state.groups.clone(), viewer) {
+        state.strip.started_at_ms = Option<i64>.None
+        return out
+    }
+    let composer_non_empty = !state.reply_draft.trim().is_empty()
+    let confirm_open = match state.confirm_delete {
+        .Some(_) => true,
+        .None => false,
+    }
+    let paused_now = effective_paused(state.strip.clone(), composer_non_empty, confirm_open)
+    if paused_now {
+        match state.strip.started_at_ms {
+            .Some(started) => {
+                let delta = if now_ms > started { (now_ms - started).to_u64() } else { 0u64 }
+                let sum = std.u64.saturating_add(state.strip.elapsed_ms, delta)
+                state.strip.elapsed_ms = if sum > STATUS_STEP_MS { STATUS_STEP_MS } else { sum }
+                state.strip.started_at_ms = Option<i64>.None
+                out.changed = true
+            },
+            .None => (),
+        }
+        return out
+    }
+    match state.strip.started_at_ms {
+        .None => {
+            state.strip.started_at_ms = Option<i64>.Some(now_ms)
+            state.strip.progress_anim_epoch = std.u64.wrapping_add(state.strip.progress_anim_epoch, 1u64)
+            out.changed = true
+            return out
+        },
+        .Some(_) => (),
+    }
+    if state.strip.total_elapsed_ms(now_ms) < STATUS_STEP_MS {
+        return out
+    }
+    let old_group = viewer.group_index
+    let next_viewer = viewer
+    if !advance_viewer(mut next_viewer, state.groups.clone()) {
+        state.strip.viewer = Option<StatusViewer>.None
+        state.strip.paused = false
+        state.strip.elapsed_ms = 0u64
+        state.strip.started_at_ms = Option<i64>.None
+        out.keep_running = false
+        out.stop_video = true
+        out.changed = true
+        return out
+    }
+    if next_viewer.group_index != old_group {
+        mark_viewer_group_seen(mut state.strip, state.groups.clone(), next_viewer.group_index)
+        state.strip.transition_id = std.u64.wrapping_add(state.strip.transition_id, 1u64)
+        state.strip.transition_forward = true
+        out.seen_dirty = true
+        out.advanced = true
+    }
+    state.strip.viewer = Option<StatusViewer>.Some(next_viewer)
+    state.strip.reset_progress(now_ms, false)
+    out.stop_video = true
+    out.changed = true
+    out
+}
+
+/// Finds one message across the groups, with its group and message index.
+pub fn message_location(groups: Vec<wf.protocol.StatusGroup>, message_id: str) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = Option.None
+    let searching = true
+    let gi = 0u64
+    while gi < groups.len() && searching {
+        let group = groups[gi].clone()
+        let mi = 0u64
+        while mi < group.messages.len() && searching {
+            if group.messages[mi].id == message_id {
+                found = Option<(u64, u64)>.Some((gi, mi))
+            }
+            mi += 1u64
+        }
+        gi += 1u64
+    }
+    found
+}
+
+/// Updates one status message in the groups; returns whether it was found.
+pub fn set_message_status(
+    mut state: StatusState,
+    message_id: str,
+    status: wf.protocol.MessageStatus,
+) -> bool {
+    match message_location(state.groups.clone(), message_id) {
+        .Some(location) => {
+            let gi = location.0
+            let mi = location.1
+            state.groups[gi].messages[mi].status = status.clone()
+            true
+        },
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+/// Processes one message of the statuses screen and returns the action the
+/// host has to execute.
+pub fn update(mut state: StatusState, move msg: StatusMsg, now_ms: i64) -> StatusAction {
+    match move msg {
+        .OpenViewer { group_index, sender_id, initial_message } => {
+            if open_viewer(mut state, group_index, sender_id, initial_message, now_ms) {
+                StatusAction.SaveSeen
+            } else {
+                StatusAction.None
+            }
+        },
+        .OpenOwnStatus => {
+            match own_group_index(state.groups.clone()) {
+                .Some(index) => {
+                    if open_viewer(mut state, index, ME_SENDER_ID.clone(), Option<u64>.None, now_ms) {
+                        StatusAction.SaveSeen
+                    } else {
+                        StatusAction.None
+                    }
+                },
+                .None => StatusAction.ChoosePhoto,
+            }
+        },
+        .OpenStatusOfChat { chat } => {
+            if open_status_of_chat(mut state, chat, now_ms) {
+                StatusAction.SaveSeen
+            } else {
+                StatusAction.None
+            }
+        },
+        .OpenStatusMessage { message_id } => {
+            match find_status_message(state.groups.clone(), message_id.clone()) {
+                .Some(found) => {
+                    if open_viewer(mut state, found.0, found.1, Option<u64>.Some(found.2), now_ms) {
+                        StatusAction.SaveSeen
+                    } else {
+                        StatusAction.None
+                    }
+                },
+                .None => {
+                    state.toast = Option<str>.Some(TEXT_STATUS_UNAVAILABLE.clone())
+                    StatusAction.None
+                },
+            }
+        },
+        .CloseViewer => {
+            close_viewer(mut state)
+            StatusAction.None
+        },
+        .MoveViewer { forward } => {
+            let _ = move_viewer(mut state, forward, now_ms)
+            if state.seen_dirty {
+                StatusAction.SaveSeen
+            } else {
+                StatusAction.None
+            }
+        },
+        .TogglePause => {
+            toggle_pause(mut state, now_ms)
+            StatusAction.None
+        },
+        .Tick => {
+            let generation = state.strip.generation
+            let outcome = tick(mut state, generation, now_ms)
+            if outcome.seen_dirty {
+                StatusAction.SaveSeen
+            } else if outcome.stop_video {
+                StatusAction.StopVideo
+            } else {
+                StatusAction.None
+            }
+        },
+        .RequestStatuses => {
+            if !state.groups.is_empty() {
+                return StatusAction.None
+            }
+            if !should_request(state.strip.clone(), now_ms) {
+                return StatusAction.None
+            }
+            state.strip.requested_at_ms = Option<i64>.Some(now_ms)
+            state.strip.attempts = state.strip.attempts + 1u32
+            state.loading = true
+            state.error = Option<str>.None
+            StatusAction.LoadStatuses
+        },
+        .StatusesLoaded { groups } => {
+            state.groups = groups
+            state.loading = false
+            state.error = Option<str>.None
+            sanitize_viewer(mut state)
+            StatusAction.None
+        },
+        .LoadFailed { error } => {
+            state.loading = false
+            state.error = Option<str>.Some(error)
+            StatusAction.None
+        },
+        .PruneExpired => {
+            state.groups = prune_expired(state.groups.clone(), now_ms)
+            sanitize_viewer(mut state)
+            StatusAction.None
+        },
+        .ChoosePhoto => StatusAction.ChoosePhoto,
+        .ToggleTextComposer => {
+            state.strip.text_composer_open = !state.strip.text_composer_open
+            StatusAction.None
+        },
+        .TextDraftChanged { text } => {
+            state.text_draft = text
+            StatusAction.None
+        },
+        .PickColor { color } => {
+            let valid = false
+            for i in 0..STATUS_COLORS.len() {
+                if STATUS_COLORS[i] == color {
+                    valid = true
+                }
+            }
+            if valid {
+                state.strip.text_color = color
+            }
+            StatusAction.None
+        },
+        .PublishText => {
+            let trimmed = state.text_draft.trim()
+            if trimmed.is_empty() {
+                return StatusAction.None
+            }
+            let chat_id = statuses_chat_id(state.clone())
+            let message = text_status_message(chat_id, trimmed, now_ms)
+            let id = message.id.clone()
+            let color = state.strip.text_color.clone()
+            state.strip.colors.insert(id.clone(), color)
+            add_status_message(mut state.groups, move message)
+            StatusAction.Published { message_id: id }
+        },
+        .PublishPhoto { path, caption } => {
+            if path.trim().is_empty() {
+                return StatusAction.None
+            }
+            let chat_id = statuses_chat_id(state.clone())
+            let message = photo_status_message_with_caption(chat_id, path, caption, now_ms)
+            let id = message.id.clone()
+            let color = state.strip.text_color.clone()
+            state.strip.colors.insert(id.clone(), color)
+            add_status_message(mut state.groups, move message)
+            StatusAction.Published { message_id: id }
+        },
+        .PublishVideo { path, file_name } => {
+            if path.trim().is_empty() {
+                return StatusAction.None
+            }
+            let name = if file_name.trim().is_empty() { file_name_of_path(path.clone()) } else { file_name.clone() }
+            let chat_id = statuses_chat_id(state.clone())
+            let message = video_status_message(chat_id, path, name, now_ms)
+            let id = message.id.clone()
+            let color = state.strip.text_color.clone()
+            state.strip.colors.insert(id.clone(), color)
+            add_status_message(mut state.groups, move message)
+            StatusAction.Published { message_id: id }
+        },
+        .ReplyActive => {
+            match state.strip.viewer {
+                .Some(_) => state.strip.reply_active = true,
+                .None => (),
+            }
+            StatusAction.None
+        },
+        .ReplyDraftChanged { text } => {
+            let non_empty = !text.trim().is_empty()
+            state.reply_draft = text
+            if non_empty {
+                state.strip.reply_active = true
+            }
+            StatusAction.None
+        },
+        .SendReply => send_reply(mut state),
+        .RequestDelete { message_id } => {
+            state.confirm_delete = Option<str>.Some(message_id)
+            StatusAction.None
+        },
+        .CancelDelete => {
+            state.confirm_delete = Option<str>.None
+            StatusAction.None
+        },
+        .ConfirmDelete => confirm_delete_status(mut state),
+        .MuteSender { sender_id } => {
+            if state.muted_senders.contains(sender_id.clone()) {
+                return StatusAction.None
+            }
+            state.muted_senders.push(sender_id)
+            state.toast = Option<str>.Some(TEXT_MUTED_TOAST.clone())
+            StatusAction.SaveSettings
+        },
+        .SetGallery { enabled } => {
+            if state.gallery == enabled {
+                return StatusAction.None
+            }
+            state.gallery = enabled
+            StatusAction.SaveSettings
+        },
+        .RetryUpload { message_id } => {
+            if set_message_status(mut state, message_id.clone(), wf.protocol.MessageStatus.Pending) {
+                StatusAction.RetryUpload { message_id: message_id }
+            } else {
+                StatusAction.None
+            }
+        },
+        .SetMessageStatus { message_id, status } => {
+            let _ = set_message_status(mut state, message_id, status)
+            StatusAction.None
+        },
+        .ClearToast => {
+            state.toast = Option<str>.None
+            StatusAction.None
+        },
+        .VideoPlay { message_id, path } => StatusAction.VideoPlay { message_id: message_id, path: path },
+        .VideoSave { message_id, path } => StatusAction.VideoSave { message_id: message_id, path: path },
+        .VideoExpand { message_id } => StatusAction.VideoExpand { message_id: message_id },
+        .VideoSeek { message_id } => StatusAction.VideoSeek { message_id: message_id },
+        .VideoMute => StatusAction.VideoMute,
+    }
+}
+
+/// Sends the reply draft to the author of the open status (port of
+/// reply_to_the_open_status).
+pub fn send_reply(mut state: StatusState) -> StatusAction {
+    let viewer = match state.strip.viewer {
+        .Some(v) => v,
+        .None => return StatusAction.None,
+    }
+    if viewer.group_index >= state.groups.len() {
+        state.strip.viewer = Option<StatusViewer>.None
+        return StatusAction.None
+    }
+    let group = state.groups[viewer.group_index].clone()
+    if viewer.message_index >= group.messages.len() {
+        state.strip.viewer = Option<StatusViewer>.None
+        return StatusAction.None
+    }
+    let message = group.messages[viewer.message_index].clone()
+    let text = state.reply_draft.trim().clone()
+    if text.is_empty() {
+        return StatusAction.None
+    }
+    let author = group.sender_id.clone()
+    let status_id = message.id.clone()
+    if author.is_empty() || author == ME_SENDER_ID || status_id.starts_with(LOCAL_STATUS_PREFIX) {
+        state.reply_draft = ""
+        state.strip.reply_active = false
+        return StatusAction.SendPlainText { text: text }
+    }
+    if !state.connected {
+        state.toast = Option<str>.Some(TEXT_RECONNECT.clone())
+        return StatusAction.None
+    }
+    if text.len() > wf.app.text.MAX_TEXT_BYTES {
+        let length = text.len()
+        state.toast = Option<str>.Some("Message is too long (${length} of ${wf.app.text.MAX_TEXT_BYTES} bytes)")
+        return StatusAction.None
+    }
+    state.toast = Option<str>.None
+    state.strip.reply_active = false
+    state.reply_draft = ""
+    let status_chat = statuses_chat_id(state.clone())
+    StatusAction.SendReply {
+        chat_id: author
+        text: text
+        reply_to_message_id: status_id
+        reply_to_chat_id: status_chat
+    }
+}
+
+/// Deletes the status waiting for confirmation and adjusts the viewer.
+pub fn confirm_delete_status(mut state: StatusState) -> StatusAction {
+    let message_id = match state.confirm_delete.clone() {
+        .Some(id) => id.clone(),
+        .None => return StatusAction.None,
+    }
+    state.confirm_delete = Option<str>.None
+    let mut_groups = state.groups.clone()
+    let removed = delete_status_from_groups(mut mut_groups, message_id.clone())
+    if !removed {
+        return StatusAction.None
+    }
+    state.groups = mut_groups.clone()
+    sanitize_viewer(mut state)
+    state.toast = Option<str>.Some(TEXT_STATUS_DELETED.clone())
+    if message_id.starts_with(LOCAL_STATUS_PREFIX) {
+        StatusAction.None
+    } else {
+        StatusAction.DeleteRemote { message_id: message_id }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Render
+// ---------------------------------------------------------------------------
+
+priv fn white(alpha: f32) -> ui.Color {
+    ui.Color.srgb(255u8, 255u8, 255u8, alpha)
+}
+
+priv fn viewer_dark() -> ui.Color {
+    ui.Color.srgb(0x0bu8, 0x14u8, 0x1au8, 1.0)
+}
+
+/// The background of one status in the viewer and in the gallery cards.
+pub fn viewer_background(state: StatusState, message: wf.protocol.Message) -> ui.Color {
+    match state.strip.colors.lookup_str(message.id.clone()) {
+        .Some(raw) => wf.app.theme.parse_color(raw, viewer_dark()),
+        .None => match message.content {
+            .Some(.Text(_)) => {
+                let bytes: [u8] = message.id
+                let sum: u64 = 0u64
+                for i in 0..bytes.len {
+                    sum = std.u64.wrapping_add(sum, bytes[i].to_u64())
+                }
+                let index = sum % 6u64
+                let raw = if index == 0u64 { STATUS_COLORS[0] }
+                    else if index == 1u64 { STATUS_COLORS[1] }
+                    else if index == 2u64 { STATUS_COLORS[2] }
+                    else if index == 3u64 { STATUS_COLORS[3] }
+                    else if index == 4u64 { STATUS_COLORS[4] }
+                    else { STATUS_COLORS[5] }
+                wf.app.theme.parse_color(raw.clone(), viewer_dark())
+            },
+            _ => viewer_dark(),
+        },
+    }
+}
+
+/// The thickness of the status ring of a given size.
+pub fn ring_thickness(size: f32) -> f32 {
+    RING_BORDER * (size / RING_SIZE)
+}
+
+/// The diameter of the avatar inside a status ring of a given size.
+pub fn ring_avatar_inner_size(size: f32) -> f32 {
+    let thickness = ring_thickness(size)
+    let inner = size - 2.0 * thickness - 2.0 * PHOTO_GAP * (size / RING_SIZE)
+    std.f32.max(inner, 1.0)
+}
+
+/// The angular gap and the arc of every segment of a multi-segment ring,
+/// in degrees (port of the oracle gap sizing).
+pub fn ring_geometry(count: u64) -> (f32, f32) {
+    let c = if count == 0u64 { 1u64 } else { count }
+    let cf = c.to_f32()
+    let gap = if c <= 2u64 { 8.0 }
+        else if c <= 4u64 { 6.0 }
+        else if c <= 8u64 { 5.0 }
+        else if c <= 15u64 { 4.0 }
+        else if c <= 25u64 { 3.0 }
+        else { std.f32.max(60.0 / cf, 1.5) }
+    let arc = (360.0 - gap * cf) / cf
+    (gap, std.f32.max(arc, 0.0))
+}
+
+/// Converts an angle measured clockwise from the top into canvas radians.
+pub fn angle_from_top(degrees: f32) -> f32 {
+    (degrees - 90.0) * std.f32.PI / 180.0
+}
+
+/// Paints the ring of a status group with its seen/unseen segments.
+pub fn paint_ring(mut c: ui.canvas.Ctx, size: f32, segments: Vec<StatusSegment>, pal: wf.app.theme.Palette) {
+    let count = segments.len()
+    if count == 0u64 {
+        return
+    }
+    let thickness = ring_thickness(size)
+    let radius = std.f32.max((size - thickness) * 0.5, 0.5)
+    let center = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+    let muted = pal.fg_muted.with_alpha(0.4)
+    if count == 1u64 {
+        let seg = segments[0]
+        let ink = if seg is .Seen { muted } else { pal.accent }
+        let st = ui.canvas.StrokeStyle { width: thickness, ink: ink, ..ui.canvas.StrokeStyle.plain(ink) }
+        c.arc(center, radius, 0.0, std.f32.TAU, st)
+        return
+    }
+    let geometry = ring_geometry(count)
+    let gap = geometry.0
+    let arc = geometry.1
+    let start = gap * 0.5
+    for i in 0..count {
+        let seg = segments[i]
+        let ink = if seg is .Seen { muted } else { pal.accent }
+        let st = ui.canvas.StrokeStyle { width: thickness, ink: ink, ..ui.canvas.StrokeStyle.plain(ink) }
+        let a0 = start + i.to_f32() * (arc + gap)
+        c.arc(center, radius, angle_from_top(a0), angle_from_top(a0 + arc), st)
+    }
+}
+
+/// Paints the glyph of the share panel: three arcs around a solid dot.
+pub fn paint_status_glyph(mut c: ui.canvas.Ctx, size: f32, ink: ui.Color) {
+    let stroke = PANEL_GLYPH_STROKE * (size / PANEL_GLYPH_SIZE)
+    let radius = std.f32.max((size - stroke) * 0.5, 0.1)
+    let center = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+    let st = ui.canvas.StrokeStyle { width: stroke, ink: ink, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(ink) }
+    for i in 0..3u64 {
+        let start = PANEL_GLYPH_FIRST_ARC_DEGREES + i.to_f32() * 120.0
+        c.arc(center, radius, angle_from_top(start), angle_from_top(start + PANEL_GLYPH_ARC_DEGREES), st)
+    }
+    let dot_diameter = PANEL_GLYPH_DOT_SIZE * (size / PANEL_GLYPH_SIZE)
+    let dr = dot_diameter * 0.5
+    for i in 0..24u64 {
+        let a0 = i.to_f32() * (std.f32.TAU / 24.0)
+        let a1 = (i + 1u64).to_f32() * (std.f32.TAU / 24.0)
+        let p0 = ui.canvas.Pt.new(center.x + std.f32.cos(a0) * dr, center.y + std.f32.sin(a0) * dr)
+        let p1 = ui.canvas.Pt.new(center.x + std.f32.cos(a1) * dr, center.y + std.f32.sin(a1) * dr)
+        c.tri_solid(center, p0, p1, ink, 0u32)
+    }
+}
+
+priv fn glyph_pt(size: f32, x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x * size, y * size)
+}
+
+/// Paints the pencil glyph of the "Text status" panel button.
+pub fn paint_pencil_glyph(mut c: ui.canvas.Ctx, size: f32, ink: ui.Color) {
+    let w = std.f32.max(size * 0.09, 1.0)
+    let st = ui.canvas.StrokeStyle { width: w, ink: ink, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(ink) }
+    c.line(glyph_pt(size, 0.28, 0.72), glyph_pt(size, 0.68, 0.32), st)
+    c.line(glyph_pt(size, 0.68, 0.32), glyph_pt(size, 0.76, 0.40), st)
+    c.line(glyph_pt(size, 0.76, 0.40), glyph_pt(size, 0.36, 0.80), st)
+    c.line(glyph_pt(size, 0.36, 0.80), glyph_pt(size, 0.22, 0.84), st)
+    c.line(glyph_pt(size, 0.22, 0.84), glyph_pt(size, 0.28, 0.72), st)
+    c.line(glyph_pt(size, 0.60, 0.40), glyph_pt(size, 0.68, 0.48), st)
+}
+
+/// Paints the camera glyph of the "Photo and video" panel button.
+pub fn paint_camera_glyph(mut c: ui.canvas.Ctx, size: f32, ink: ui.Color) {
+    let w = std.f32.max(size * 0.09, 1.0)
+    let st = ui.canvas.StrokeStyle { width: w, ink: ink, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(ink) }
+    c.line(glyph_pt(size, 0.12, 0.36), glyph_pt(size, 0.88, 0.36), st)
+    c.line(glyph_pt(size, 0.12, 0.36), glyph_pt(size, 0.12, 0.82), st)
+    c.line(glyph_pt(size, 0.88, 0.36), glyph_pt(size, 0.88, 0.82), st)
+    c.line(glyph_pt(size, 0.12, 0.82), glyph_pt(size, 0.88, 0.82), st)
+    c.line(glyph_pt(size, 0.34, 0.36), glyph_pt(size, 0.42, 0.22), st)
+    c.line(glyph_pt(size, 0.42, 0.22), glyph_pt(size, 0.58, 0.22), st)
+    c.line(glyph_pt(size, 0.58, 0.22), glyph_pt(size, 0.66, 0.36), st)
+    c.arc(glyph_pt(size, 0.50, 0.58), size * 0.16, 0.0, std.f32.TAU, st)
+}
+
+/// Draws the ring and the avatar of a status group.
+pub fn status_avatar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    group: wf.protocol.StatusGroup,
+    segments: Vec<StatusSegment>,
+    image: ui.ImageId,
+    size: f32,
+    pal: wf.app.theme.Palette,
+) {
+    let name = sender_label(group.clone())
+    let seed = group.sender_id.clone()
+    let inner = ring_avatar_inner_size(size)
+    let paint_segments = segments.clone()
+    v.stack(key, ui.Box {
+        w: .Fixed { pt: size }
+        h: .Fixed { pt: size }
+    }, { mut v =>
+        v.canvas_static("ring", ui.Size { w: size, h: size }, { mut c =>
+            paint_ring(mut c, size, paint_segments.clone(), pal)
+        })
+        v.row("avatar", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+        }, { mut v =>
+            wf.app.uix.avatar_circle(mut v, "face", seed.clone(), name.clone(), inner, pal.is_dark, image)
+        })
+    })
+}
+
+priv fn avatar_image_of(avatars: Map<str, ui.ImageId>, group: wf.protocol.StatusGroup) -> ui.ImageId {
+    match avatars.lookup_str(group.sender_id.clone()) {
+        .Some(id) => id,
+        .None => match avatars.lookup_str(group.sender_phone_number.clone()) {
+            .Some(id) => id,
+            .None => ui.ImageId.none(),
+        },
+    }
+}
+
+priv fn image_of(images: Map<str, ui.ImageId>, message_id: str) -> Option<ui.ImageId> {
+    match images.lookup_str(message_id) {
+        .Some(id) => Option<ui.ImageId>.Some(id),
+        .None => Option<ui.ImageId>.None,
+    }
+}
+
+/// Draws the whole statuses screen: header, share panel, list or gallery,
+/// the viewer over everything and the delete confirmation.
+pub fn draw(
+    mut v: ui.View<StatusMsg>,
+    state: StatusState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    tz_offset_min: i32,
+    catalog: wf.i18n.Catalog,
+    avatars: Map<str, ui.ImageId>,
+    images: Map<str, ui.ImageId>,
+    playback: Option<wf.app.video.VideoPlayback>,
+    now_ms: i64,
+) {
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.stack("statuses-root", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: root_st
+    }, { mut v =>
+        v.row("statuses-body", ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: 0.0
+        }, { mut v =>
+            draw_panel(mut v, state.clone(), pal, scale, catalog.clone())
+            v.col("statuses-main", ui.Box {
+                w: .Fill
+                h: .Fill
+                gap: 0.0
+            }, { mut v =>
+                draw_header(mut v, state.clone(), pal, scale, catalog.clone())
+                if state.strip.viewer.is_none() {
+                    draw_toast(mut v, state.clone(), pal, scale, catalog.clone())
+                }
+                if state.gallery {
+                    draw_gallery(
+                        mut v,
+                        state.clone(),
+                        avatars.clone(),
+                        images.clone(),
+                        pal,
+                        scale,
+                        tz_offset_min,
+                        catalog.clone(),
+                        now_ms,
+                    )
+                } else {
+                    draw_list(
+                        mut v,
+                        state.clone(),
+                        avatars.clone(),
+                        pal,
+                        scale,
+                        tz_offset_min,
+                        catalog.clone(),
+                        now_ms,
+                    )
+                }
+            })
+        })
+        if state.strip.viewer.is_some() {
+            draw_viewer(
+                mut v,
+                state.clone(),
+                pal,
+                scale,
+                tz_offset_min,
+                catalog.clone(),
+                avatars.clone(),
+                images.clone(),
+                playback.clone(),
+                now_ms,
+            )
+        }
+        if state.confirm_delete.is_some() {
+            draw_confirm_delete(mut v, pal, scale, catalog.clone())
+        }
+    })
+}
+
+/// The header of the states panel: title, gallery toggle and the add button.
+priv fn draw_header(
+    mut v: ui.View<StatusMsg>,
+    state: StatusState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let title_st = v.style(wf.app.theme.bold_style(24.0 * scale, pal.fg))
+    let toggle_msg = StatusMsg.SetGallery { enabled: !state.gallery }
+    v.row("statuses-header", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 8.0 * scale
+        pad: ui.Insets.xy(19.0 * scale, 16.0 * scale)
+        align: .Center
+        style: v.style(ui.Style { bg: .Some(pal.bg_panel) })
+    }, { mut v =>
+        v.col("statuses-title-wrap", ui.Box { w: .Fill, h: .Hug }, { mut v =>
+            v.text("statuses-title", catalog.t(TEXT_STATES), title_st)
+        })
+        wf.app.uix.icon_btn(
+            mut v,
+            "statuses-gallery-toggle",
+            32.0 * scale,
+            18.0 * scale,
+            .Image,
+            if state.gallery { pal.accent } else { pal.fg_muted },
+            Option<ui.Color>.None,
+            pal.bg_hover,
+            16.0 * scale,
+            toggle_msg,
+        )
+        wf.app.uix.icon_btn(
+            mut v,
+            "statuses-add",
+            26.0 * scale,
+            15.0 * scale,
+            .Plus,
+            pal.fg,
+            Option<ui.Color>.Some(pal.bg_elevated),
+            pal.bg_hover,
+            13.0 * scale,
+            StatusMsg.ChoosePhoto,
+        )
+    })
+}
+
+/// The share panel on the left: glyph, title, subtitle and the two starters
+/// (or the text composer when it is open).
+priv fn draw_panel(
+    mut v: ui.View<StatusMsg>,
+    state: StatusState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let panel_st = v.style(ui.Style { bg: .Some(pal.bg_panel) })
+    let glyph_size = PANEL_GLYPH_SIZE * scale
+    let title_st = v.style(ui.Style {
+        font: ui.Font.aligned(PANEL_TITLE_SIZE * scale, ui.FACE_REGULAR, .Center)
+        color: .Some(pal.fg)
+    })
+    let subtitle_st = v.style(ui.Style {
+        font: ui.Font.aligned(15.0 * scale, ui.FACE_REGULAR, .Center)
+        color: .Some(pal.fg_muted)
+    })
+    v.col("statuses-panel", ui.Box {
+        w: .Fixed { pt: 300.0 * scale }
+        h: .Fill
+        gap: 16.0 * scale
+        pad: ui.Insets.all(16.0 * scale)
+        align: .Center
+        style: panel_st
+    }, { mut v =>
+        if state.strip.text_composer_open {
+            draw_text_composer(mut v, state.clone(), pal, scale, catalog.clone())
+        } else {
+            v.canvas_static("panel-glyph", ui.Size { w: glyph_size, h: glyph_size }, { mut c =>
+                paint_status_glyph(mut c, glyph_size, pal.fg)
+            })
+            v.text_box("panel-title", catalog.t(TEXT_SHARE_STATUS), .Fill, .Hug, title_st)
+            v.text_box("panel-subtitle", catalog.t(TEXT_SHARE_EXPLANATION), .Fill, .Hug, subtitle_st)
+            v.row("panel-actions", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: PANEL_BUTTON_GAP * scale
+                justify: .Center
+                align: .Start
+            }, { mut v =>
+                draw_panel_button(
+                    mut v,
+                    "panel-text",
+                    catalog.t(TEXT_TEXT_STATUS),
+                    0u8,
+                    pal,
+                    scale,
+                    StatusMsg.ToggleTextComposer,
+                )
+                draw_panel_button(
+                    mut v,
+                    "panel-photo",
+                    catalog.t(TEXT_PHOTO_AND_VIDEO),
+                    1u8,
+                    pal,
+                    scale,
+                    StatusMsg.ChoosePhoto,
+                )
+            })
+        }
+    })
+}
+
+priv fn draw_panel_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    glyph: u8,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    move msg: Msg,
+) {
+    let btn_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        hover_bg: .Some(pal.bg_hover)
+        pressed_bg: .Some(pal.bg_active)
+        radius: PANEL_BUTTON_RADIUS * scale
+    })
+    let glyph_size = PANEL_BUTTON_ICON_SIZE * scale
+    let ink = pal.fg
+    let label_st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0 * scale, ui.FACE_REGULAR, .Center)
+        color: .Some(pal.fg_muted)
+    })
+    v.col(key, ui.Box {
+        w: .Fixed { pt: PANEL_BUTTON_COLUMN_WIDTH * scale }
+        h: .Hug
+        gap: PANEL_BUTTON_LABEL_GAP * scale
+        align: .Center
+    }, { mut v =>
+        v.row("btn", ui.Box {
+            w: .Fixed { pt: PANEL_BUTTON_WIDTH * scale }
+            h: .Fixed { pt: PANEL_BUTTON_HEIGHT * scale }
+            align: .Center
+            justify: .Center
+            style: btn_st
+        }, { mut v =>
+            v.on_click(move msg)
+            v.canvas_static("glyph", ui.Size { w: glyph_size, h: glyph_size }, { mut c =>
+                if glyph == 0u8 {
+                    paint_pencil_glyph(mut c, glyph_size, ink)
+                } else {
+                    paint_camera_glyph(mut c, glyph_size, ink)
+                }
+            })
+        })
+        v.text_box("label", label, .Fixed { pt: PANEL_BUTTON_COLUMN_WIDTH * scale }, .Hug, label_st)
+    })
+}
+
+/// The text status composer: preview, field, background swatches and post.
+priv fn draw_text_composer(
+    mut v: ui.View<StatusMsg>,
+    state: StatusState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let preview_w = 260.0 * scale
+    let preview_h = 120.0 * scale
+    let bg = wf.app.theme.parse_color(state.strip.text_color.clone(), pal.accent)
+    let preview_st = v.style(ui.Style {
+        bg: .Some(bg)
+        radius: 12.0 * scale
+    })
+    let text_st = v.style(ui.Style {
+        font: ui.Font.aligned(18.0 * scale, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(white(1.0))
+    })
+    let draft = state.text_draft.clone()
+    let preview = if draft.trim().is_empty() {
+        catalog.t(TEXT_WRITE_STATUS_PLACEHOLDER)
+    } else {
+        draft.trim().clone()
+    }
+    let title_st = v.style(wf.app.theme.semi_style(15.0 * scale, pal.fg))
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.xy(10.0 * scale, 6.0 * scale)
+        color: .Some(pal.fg)
+        font: ui.Font.sized(13.5 * scale, ui.FACE_REGULAR)
+    })
+    let spec = ui.FieldSpec {
+        w: .Fixed { pt: preview_w }
+        h: .Fixed { pt: 36.0 * scale }
+        font: .Some(ui.Font.sized(13.5 * scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+    let selected_color = state.strip.text_color.clone()
+    v.col("text-composer", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 12.0 * scale
+        align: .Center
+    }, { mut v =>
+        v.text("composer-title", catalog.t(TEXT_TEXT_STATUS), title_st)
+        v.col("composer-preview", ui.Box {
+            w: .Fixed { pt: preview_w }
+            h: .Fixed { pt: preview_h }
+            pad: ui.Insets.all(12.0 * scale)
+            align: .Center
+            justify: .Center
+            style: preview_st
+        }, { mut v =>
+            v.text_box("composer-preview-text", preview.clone(), .Fill, .Hug, text_st)
+        })
+        v.field("status-text-field", catalog.t(TEXT_WRITE_STATUS_PLACEHOLDER), draft.clone(), spec) { move value =>
+            StatusMsg.TextDraftChanged { text: move value }
+        }
+        v.row("composer-swatches", ui.Box {
+            w: .Hug
+            h: .Hug
+            gap: 10.0 * scale
+            align: .Center
+        }, { mut v =>
+            for i in 0..6u64 {
+                let raw = STATUS_COLORS[i]
+                let color = wf.app.theme.parse_color(raw.clone(), pal.accent)
+                let is_selected = selected_color == raw
+                let sw_st = v.style(ui.Style {
+                    bg: .Some(color)
+                    border: if is_selected { .Some(white(1.0)) } else { .Some(pal.border) }
+                    border_w: if is_selected { 2.0 * scale } else { 1.0 }
+                    radius: 13.0 * scale
+                })
+                let pick = StatusMsg.PickColor { color: raw.clone() }
+                v.row("swatch-${i}", ui.Box {
+                    w: .Fixed { pt: 26.0 * scale }
+                    h: .Fixed { pt: 26.0 * scale }
+                    style: sw_st
+                }, { mut v =>
+                    v.on_click(pick)
+                })
+            }
+        })
+        v.row("composer-actions", ui.Box {
+            w: .Hug
+            h: .Hug
+            gap: 8.0 * scale
+            align: .Center
+        }, { mut v =>
+            wf.app.uix.action_btn(
+                mut v,
+                "composer-cancel",
+                catalog.t(TEXT_CANCEL),
+                false,
+                false,
+                pal,
+                scale,
+                StatusMsg.ToggleTextComposer,
+            )
+            wf.app.uix.action_btn(
+                mut v,
+                "composer-post",
+                catalog.t(TEXT_POST),
+                true,
+                draft.trim().is_empty(),
+                pal,
+                scale,
+                StatusMsg.PublishText,
+            )
+        })
+    })
+}
+
+/// The banner that shows the info toast (resolved through the catalog).
+priv fn draw_toast(
+    mut v: ui.View<StatusMsg>,
+    state: StatusState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    match state.toast.clone() {
+        .None => (),
+        .Some(key) => {
+            let text = catalog.t(key)
+            let st = v.style(ui.Style {
+                bg: .Some(pal.bg_elevated)
+                border: .Some(pal.border_strong)
+                border_w: 1.0
+                radius: 10.0 * scale
+            })
+            let txt = v.style(wf.app.theme.text_style(12.5 * scale, pal.fg))
+            v.row("status-toast-wrap", ui.Box {
+                w: .Fill
+                h: .Hug
+                pad: ui.Insets.xy(16.0 * scale, 8.0 * scale)
+                justify: .Center
+            }, { mut v =>
+                v.row("status-toast", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    pad: ui.Insets.xy(14.0 * scale, 8.0 * scale)
+                    style: st
+                }, { mut v =>
+                    v.on_click(StatusMsg.ClearToast)
+                    v.text("status-toast-text", text.clone(), txt)
+                })
+            })
+        },
+    }
+}
+
+/// The list of recent status updates plus the user's own row.
+priv fn draw_list(
+    mut v: ui.View<StatusMsg>,
+    state: StatusState,
+    avatars: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    tz_offset_min: i32,
+    catalog: wf.i18n.Catalog,
+    now_ms: i64,
+) {
+    let groups = state.groups.clone()
+    let own_index = own_group_index(groups.clone())
+    let visible: Vec<u64> = []
+    for i in 0..groups.len() {
+        let group = groups[i].clone()
+        let muted = state.muted_senders.contains(group.sender_id.clone())
+        if !muted && !group_is_own(group.clone()) && !group.messages.is_empty() {
+            visible.push(i)
+        }
+    }
+    let loading = state.loading
+    let error = state.error.clone()
+    let list_st = v.style(ui.Style { bg: .Some(pal.bg_panel) })
+    v.scroll("statuses-list", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: list_st
+    }, { mut v =>
+        v.col("statuses-list-col", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 0.0
+        }, { mut v =>
+            draw_own_row(
+                mut v,
+                state.clone(),
+                own_index,
+                avatars.clone(),
+                pal,
+                scale,
+                tz_offset_min,
+                catalog.clone(),
+                now_ms,
+            )
+            if loading && groups.is_empty() {
+                let loading_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.fg_muted))
+                v.row("statuses-loading", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    pad: ui.Insets.xy(19.0 * scale, 24.0 * scale)
+                }, { mut v =>
+                    v.text("txt", catalog.t(TEXT_LOADING), loading_st)
+                })
+                return
+            }
+            match error.clone() {
+                .Some(message) => {
+                    if groups.is_empty() {
+                        let err_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.danger))
+                        v.col("statuses-error", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            gap: 10.0 * scale
+                            pad: ui.Insets.xy(19.0 * scale, 24.0 * scale)
+                        }, { mut v =>
+                            v.text("statuses-error-text", message.clone(), err_st)
+                            wf.app.uix.action_btn(
+                                mut v,
+                                "statuses-retry",
+                                catalog.t(TEXT_RETRY),
+                                true,
+                                false,
+                                pal,
+                                scale,
+                                StatusMsg.RequestStatuses,
+                            )
+                        })
+                        return
+                    }
+                },
+                .None => (),
+            }
+            if visible.is_empty() {
+                let empty_st = v.style(ui.Style {
+                    font: ui.Font.aligned(13.0 * scale, ui.FACE_REGULAR, .Center)
+                    color: .Some(pal.fg_muted)
+                })
+                let icon_size = 34.0 * scale
+                let ink = pal.fg_muted
+                v.col("statuses-empty", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 10.0 * scale
+                    pad: ui.Insets.xy(19.0 * scale, 32.0 * scale)
+                    align: .Center
+                }, { mut v =>
+                    v.canvas_static("empty-icon", ui.Size { w: icon_size, h: icon_size }, { mut c =>
+                        wf.app.icons.paint_at(mut c, icon_size * 0.5, icon_size * 0.5, icon_size, .Statuses, ink, 1.7)
+                    })
+                    v.text("empty-text", catalog.t(TEXT_NO_STATUSES), empty_st)
+                })
+                return
+            }
+            let recent_st = v.style(wf.app.theme.semi_style(11.5 * scale, pal.fg_muted))
+            v.row("statuses-recent", ui.Box {
+                w: .Fill
+                h: .Hug
+                pad: ui.Insets { left: 19.0 * scale, top: 45.0 * scale, right: 19.0 * scale, bottom: 22.0 * scale }
+            }, { mut v =>
+                v.text("recent-label", catalog.t(TEXT_RECENT), recent_st)
+            })
+            for k in 0..visible.len() {
+                let gi = visible[k]
+                let group = groups[gi].clone()
+                draw_status_row(
+                    mut v,
+                    "status-row-${gi}",
+                    state.clone(),
+                    gi,
+                    group,
+                    avatars.clone(),
+                    pal,
+                    scale,
+                    tz_offset_min,
+                    catalog.clone(),
+                    now_ms,
+                )
+            }
+        })
+    })
+}
+
+/// The user's own status row at the top of the list.
+priv fn draw_own_row(
+    mut v: ui.View<StatusMsg>,
+    state: StatusState,
+    own_index: Option<u64>,
+    avatars: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    tz_offset_min: i32,
+    catalog: wf.i18n.Catalog,
+    now_ms: i64,
+) {
+    let own_message: Option<wf.protocol.Message> = Option.None
+    let own_group: Option<wf.protocol.StatusGroup> = Option.None
+    let own_image = ui.ImageId.none()
+    match own_index {
+        .Some(index) => {
+            let group = state.groups[index].clone()
+            own_image = avatar_image_of(avatars.clone(), group.clone())
+            own_message = last_message(group.clone())
+            own_group = Option<wf.protocol.StatusGroup>.Some(group)
+        },
+        .None => (),
+    }
+    let row_st = v.style(ui.Style {
+        bg: .Some(pal.bg_panel)
+        hover_bg: .Some(pal.bg_hover)
+    })
+    let name_st = v.style(wf.app.theme.semi_style(13.5 * scale, pal.fg))
+    let sub_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_muted))
+    let ring_size = RING_SIZE * scale
+    let own_group_paint = match own_group.clone() {
+        .Some(group) => group.clone(),
+        .None => wf.protocol.StatusGroup {
+            sender_id: ME_SENDER_ID.clone()
+            sender_name: "You"
+            sender_phone_number: ""
+            messages: []
+        },
+    }
+    let badge_st = v.style(ui.Style {
+        bg: .Some(pal.accent)
+        radius: OWN_BADGE_SIZE * 0.5 * scale
+    })
+    v.row("status-own-row", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 12.0 * scale
+        pad: ui.Insets.xy(19.0 * scale, STATUS_ROW_PADDING * scale)
+        align: .Center
+        style: row_st
+    }, { mut v =>
+        v.on_click(StatusMsg.OpenOwnStatus)
+        v.stack("own-avatar", ui.Box {
+            w: .Fixed { pt: ring_size }
+            h: .Fixed { pt: ring_size }
+        }, { mut v =>
+            let paint_segments = vec_of_segments(StatusSegment.Unseen, 1u64)
+            let label = sender_label(own_group_paint.clone())
+            let seed = own_group_paint.sender_id.clone()
+            let inner = ring_avatar_inner_size(ring_size)
+            v.canvas_static("ring", ui.Size { w: ring_size, h: ring_size }, { mut c =>
+                paint_ring(mut c, ring_size, paint_segments.clone(), pal)
+            })
+            v.row("face-wrap", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+            }, { mut v =>
+                wf.app.uix.avatar_circle(mut v, "face", seed.clone(), label.clone(), inner, pal.is_dark, own_image)
+            })
+            v.row("badge-wrap", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .End
+                justify: .End
+            }, { mut v =>
+                let badge = OWN_BADGE_SIZE * scale
+                v.row("badge", ui.Box {
+                    w: .Fixed { pt: badge }
+                    h: .Fixed { pt: badge }
+                    align: .Center
+                    justify: .Center
+                    style: badge_st
+                }, { mut v =>
+                    let icon_size = badge * 0.62
+                    v.canvas_static("plus", ui.Size { w: icon_size, h: icon_size }, { mut c =>
+                        let st = ui.canvas.StrokeStyle {
+                            width: std.f32.max(icon_size * 0.16, 1.0)
+                            ink: white(1.0)
+                            caps: ui.CAP_ROUND
+                            ..ui.canvas.StrokeStyle.plain(white(1.0))
+                        }
+                        c.line(ui.canvas.Pt.new(icon_size * 0.15, icon_size * 0.5), ui.canvas.Pt.new(icon_size * 0.85, icon_size * 0.5), st)
+                        c.line(ui.canvas.Pt.new(icon_size * 0.5, icon_size * 0.15), ui.canvas.Pt.new(icon_size * 0.5, icon_size * 0.85), st)
+                    })
+                })
+            })
+        })
+        v.col("own-text", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 2.0 * scale
+        }, { mut v =>
+            v.text("own-name", catalog.t(TEXT_MY_STATUS), name_st)
+            match own_message.clone() {
+                .Some(message) => {
+                    let when = status_time(message.timestamp_ms, now_ms, tz_offset_min, catalog.clone())
+                    v.text("own-time", when, sub_st)
+                },
+                .None => {
+                    v.text("own-hint", catalog.t(TEXT_ADD_STATUS_HINT), sub_st)
+                },
+            }
+        })
+        match own_message.clone() {
+            .Some(message) => {
+                wf.app.uix.action_btn(
+                    mut v,
+                    "own-view",
+                    catalog.t(TEXT_VIEW_STATUS),
+                    false,
+                    false,
+                    pal,
+                    scale,
+                    StatusMsg.OpenOwnStatus,
+                )
+                wf.app.uix.icon_btn(
+                    mut v,
+                    "own-delete",
+                    std.f32.max(26.0 * scale, 22.0),
+                    16.0 * scale,
+                    .Trash,
+                    pal.fg_muted,
+                    Option<ui.Color>.None,
+                    pal.bg_hover,
+                    13.0 * scale,
+                    StatusMsg.RequestDelete { message_id: message.id.clone() },
+                )
+            },
+            .None => (),
+        }
+    })
+}
+
+priv fn vec_of_segments(seg: StatusSegment, count: u64) -> Vec<StatusSegment> {
+    let out: Vec<StatusSegment> = []
+    for _ in 0..count {
+        out.push(seg)
+    }
+    out
+}
+
+/// One contact row of the statuses list.
+priv fn draw_status_row(
+    mut v: ui.View<StatusMsg>,
+    key: str,
+    state: StatusState,
+    group_index: u64,
+    group: wf.protocol.StatusGroup,
+    avatars: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    tz_offset_min: i32,
+    catalog: wf.i18n.Catalog,
+    now_ms: i64,
+) {
+    let sender_id = group.sender_id.clone()
+    let mark = state.strip.seen.lookup_str(sender_id.clone())
+    let segments = status_segments(group.clone(), mark)
+    let image = avatar_image_of(avatars.clone(), group.clone())
+    let name = sender_label(group.clone())
+    let newest = newest_status_ms(group.clone())
+    let last = last_message(group.clone())
+    let when = status_time(newest, now_ms, tz_offset_min, catalog.clone())
+    let row_st = v.style(ui.Style {
+        bg: .Some(pal.bg_panel)
+        hover_bg: .Some(pal.bg_hover)
+    })
+    let name_st = v.style(wf.app.theme.semi_style(13.5 * scale, pal.fg))
+    let time_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_muted))
+    let ring_size = RING_SIZE * scale
+    let open_msg = StatusMsg.OpenViewer {
+        group_index: group_index
+        sender_id: sender_id.clone()
+        initial_message: Option<u64>.None
+    }
+    let group_for_avatar = group.clone()
+    v.row(key.clone(), ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 12.0 * scale
+        pad: ui.Insets.xy(19.0 * scale, STATUS_ROW_PADDING * scale)
+        align: .Center
+        style: row_st
+    }, { mut v =>
+        v.on_click(open_msg)
+        status_avatar(mut v, "avatar", group_for_avatar.clone(), segments.clone(), image, ring_size, pal)
+        v.col("row-text", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 2.0 * scale
+        }, { mut v =>
+            v.text("row-name", name.clone(), name_st)
+            v.row("row-meta", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 6.0 * scale
+                align: .Center
+            }, { mut v =>
+                v.text("row-time", when.clone(), time_st)
+                match last.clone() {
+                    .Some(message) => {
+                        match upload_state_of(message.clone()) {
+                            .Pending => {
+                                let up_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+                                v.text("row-upload", upload_label(message.clone(), catalog.clone()), up_st)
+                            },
+                            .Failed => {
+                                let up_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.danger))
+                                v.text("row-upload", upload_label(message.clone(), catalog.clone()), up_st)
+                            },
+                            _ => (),
+                        }
+                    },
+                    .None => (),
+                }
+            })
+        })
+        wf.app.uix.icon_btn(
+            mut v,
+            "row-mute",
+            std.f32.max(28.0 * scale, 22.0),
+            15.0 * scale,
+            .Mute,
+            pal.fg_muted,
+            Option<ui.Color>.None,
+            pal.bg_hover,
+            14.0 * scale,
+            StatusMsg.MuteSender { sender_id: sender_id.clone() },
+        )
+    })
+}
+
+/// The gallery: one row of cards per author, wrapping by viewport width.
+priv fn draw_gallery(
+    mut v: ui.View<StatusMsg>,
+    state: StatusState,
+    avatars: Map<str, ui.ImageId>,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    tz_offset_min: i32,
+    catalog: wf.i18n.Catalog,
+    now_ms: i64,
+) {
+    let groups = state.groups.clone()
+    let visible: Vec<u64> = []
+    for i in 0..groups.len() {
+        let group = groups[i].clone()
+        let muted = state.muted_senders.contains(group.sender_id.clone())
+        if !muted && !group.messages.is_empty() {
+            visible.push(i)
+        }
+    }
+    let vp = v.vp()
+    let card_w = GALLERY_CARD_WIDTH * scale
+    let gap = GALLERY_CARD_GAP * scale
+    let available = std.f32.max(vp.w - 332.0 * scale - 32.0 * scale, card_w)
+    let raw_cols = std.f32.floor((available + gap) / (card_w + gap))
+    let cols = if raw_cols < 1.0 { 1u64 } else if raw_cols > 12.0 { 12u64 } else { raw_cols.to_u64() }
+    v.scroll("statuses-gallery", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: v.style(ui.Style { bg: .Some(pal.bg_panel) })
+    }, { mut v =>
+        v.col("gallery-col", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 14.0 * scale
+            pad: ui.Insets.xy(16.0 * scale, 14.0 * scale)
+        }, { mut v =>
+            if visible.is_empty() {
+                let empty_st = v.style(ui.Style {
+                    font: ui.Font.aligned(13.0 * scale, ui.FACE_REGULAR, .Center)
+                    color: .Some(pal.fg_muted)
+                })
+                let icon_size = 34.0 * scale
+                let ink = pal.fg_muted
+                v.col("gallery-empty", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 10.0 * scale
+                    pad: ui.Insets.xy(16.0 * scale, 32.0 * scale)
+                    align: .Center
+                }, { mut v =>
+                    v.canvas_static("empty-icon", ui.Size { w: icon_size, h: icon_size }, { mut c =>
+                        wf.app.icons.paint_at(mut c, icon_size * 0.5, icon_size * 0.5, icon_size, .Statuses, ink, 1.7)
+                    })
+                    v.text("empty-text", catalog.t(TEXT_NO_STATUSES), empty_st)
+                })
+                return
+            }
+            for k in 0..visible.len() {
+                let gi = visible[k]
+                let group = groups[gi].clone()
+                let sender_id = group.sender_id.clone()
+                let name = sender_label(group.clone())
+                let mark = state.strip.seen.lookup_str(sender_id.clone())
+                let segments = status_segments(group.clone(), mark)
+                let unseen = has_unseen(state.strip.clone(), group.clone())
+                let newest = newest_status_ms(group.clone())
+                let when = status_time(newest, now_ms, tz_offset_min, catalog.clone())
+                let avatar_img = avatar_image_of(avatars.clone(), group.clone())
+                let avatar_size = 34.0 * scale
+                let name_st = v.style(wf.app.theme.semi_style(13.5 * scale, pal.fg))
+                let time_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_muted))
+                let dot_st = v.style(ui.Style {
+                    bg: .Some(pal.accent)
+                    radius: 3.5 * scale
+                })
+                let header_open = StatusMsg.OpenViewer {
+                    group_index: gi
+                    sender_id: sender_id.clone()
+                    initial_message: Option<u64>.None
+                }
+                let header_group = group.clone()
+                let header_segments = segments.clone()
+                v.row("gallery-author-${gi}", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 10.0 * scale
+                    align: .Center
+                }, { mut v =>
+                    v.on_click(header_open)
+                    status_avatar(
+                        mut v,
+                        "author-avatar",
+                        header_group.clone(),
+                        header_segments.clone(),
+                        avatar_img,
+                        avatar_size,
+                        pal,
+                    )
+                    v.col("author-text", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: 1.0 * scale
+                    }, { mut v =>
+                        v.row("author-name-row", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            gap: 6.0 * scale
+                            align: .Center
+                        }, { mut v =>
+                            v.text("author-name", name.clone(), name_st)
+                            if unseen {
+                                v.rect("unseen-dot", ui.Box {
+                                    w: .Fixed { pt: 7.0 * scale }
+                                    h: .Fixed { pt: 7.0 * scale }
+                                    style: dot_st
+                                })
+                            }
+                        })
+                        v.text("author-time", when.clone(), time_st)
+                    })
+                })
+                let count = group.messages.len()
+                let rows = (count + cols - 1u64) / cols
+                for row_ix in 0..rows {
+                    let start = row_ix * cols
+                    let end = if start + cols < count { start + cols } else { count }
+                    v.row("gallery-cards-${gi}-${row_ix}", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: gap
+                        align: .Start
+                    }, { mut v =>
+                        for mi in start..end {
+                            let message = group.messages[mi].clone()
+                            draw_gallery_card(
+                                mut v,
+                                "gallery-card-${gi}-${mi}",
+                                state.clone(),
+                                group.clone(),
+                                gi,
+                                mi,
+                                message,
+                                unseen,
+                                images.clone(),
+                                pal,
+                                scale,
+                                tz_offset_min,
+                                catalog.clone(),
+                                now_ms,
+                            )
+                        }
+                    })
+                }
+            }
+        })
+    })
+}
+
+priv fn draw_gallery_card(
+    mut v: ui.View<StatusMsg>,
+    key: str,
+    state: StatusState,
+    group: wf.protocol.StatusGroup,
+    group_index: u64,
+    message_index: u64,
+    message: wf.protocol.Message,
+    unseen: bool,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    tz_offset_min: i32,
+    catalog: wf.i18n.Catalog,
+    now_ms: i64,
+) {
+    let card_w = GALLERY_CARD_WIDTH * scale
+    let card_h = GALLERY_CARD_HEIGHT * scale
+    let card_st = v.style(ui.Style {
+        bg: .Some(if pal.is_dark { pal.bg_elevated } else { pal.bg_input })
+        border: .Some(if unseen { pal.accent } else { pal.border })
+        border_w: if unseen { 2.0 * scale } else { 1.0 }
+        radius: 12.0 * scale
+    })
+    let open_msg = StatusMsg.OpenViewer {
+        group_index: group_index
+        sender_id: group.sender_id.clone()
+        initial_message: Option<u64>.Some(message_index)
+    }
+    let is_video_msg = match message.content.clone() {
+        .Some(.Attachment(attachment)) => wf.app.attachments.is_video(attachment),
+        _ => false,
+    }
+    let is_text = matches_text(message.clone())
+    let caption = match message.content.clone() {
+        .Some(.Image(image)) => image.caption.clone(),
+        .Some(.Attachment(attachment)) => attachment.caption.clone(),
+        .Some(.Text(text_content)) => text_content.text.clone(),
+        _ => "".clone(),
+    }
+    let hour = status_hour(message.timestamp_ms, tz_offset_min)
+    let image_opt = image_of(images.clone(), message.id.clone())
+    let bg_ink = if is_text {
+        viewer_background(state.clone(), message.clone())
+    } else {
+        ui.Color.srgb(0x1fu8, 0x2cu8, 0x33u8, 1.0)
+    }
+    let cover_st = v.style(ui.Style {
+        bg: .Some(bg_ink)
+        radius: 10.0 * scale
+        clip_children: true
+    })
+    let white_title = v.style(ui.Style {
+        font: ui.Font.aligned(12.0 * scale, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(white(1.0))
+    })
+    let white_small = v.style(ui.Style {
+        font: ui.Font.aligned(11.0 * scale, ui.FACE_REGULAR, .Center)
+        color: .Some(white(0.85))
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.aligned(11.5 * scale, ui.FACE_REGULAR, .Right)
+        color: .Some(white(0.9))
+    })
+    let caption_st = v.style(ui.Style {
+        font: ui.Font.aligned(11.5 * scale, ui.FACE_REGULAR, .Left)
+        color: .Some(if is_text { white(1.0) } else { pal.fg })
+    })
+    let text_fallback = if caption.trim().is_empty() {
+        catalog.t(TEXT_STATUS)
+    } else {
+        wf.app.uix.ellipsize_chars(caption.trim().clone(), 28u64)
+    }
+    let _ = (tz_offset_min, catalog.clone(), now_ms, group.clone())
+    v.col(key.clone(), ui.Box {
+        w: .Fixed { pt: card_w }
+        h: .Fixed { pt: card_h }
+        gap: 6.0 * scale
+        pad: ui.Insets.all(6.0 * scale)
+        style: card_st
+    }, { mut v =>
+        v.on_click(open_msg)
+        v.col("cover", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+            style: cover_st
+        }, { mut v =>
+            match image_opt {
+                .Some(image_id) => {
+                    let img_h = card_w - 12.0 * scale
+                    v.row("cover-img-wrap", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        align: .Center
+                        justify: .Center
+                    }, { mut v =>
+                        v.image("cover-img", ui.Size { w: card_w - 12.0 * scale, h: std.f32.max(img_h, 1.0) }, image_id)
+                    })
+                },
+                .None => {
+                    if is_video_msg {
+                        v.col("video-fallback", ui.Box {
+                            w: .Fill
+                            h: .Fill
+                            gap: 4.0 * scale
+                            align: .Center
+                            justify: .Center
+                        }, { mut v =>
+                            let play_size = 34.0 * scale
+                            v.canvas_static("play", ui.Size { w: play_size, h: play_size }, { mut c =>
+                                wf.app.icons.paint_at(mut c, play_size * 0.5, play_size * 0.5, play_size, .Play, white(1.0), 1.7)
+                            })
+                            v.text("video-label", catalog.t(TEXT_VIDEO), white_small)
+                        })
+                    } else {
+                        v.col("text-fallback", ui.Box {
+                            w: .Fill
+                            h: .Fill
+                            gap: 8.0 * scale
+                            pad: ui.Insets.all(8.0 * scale)
+                            align: .Center
+                            justify: .Center
+                        }, { mut v =>
+                            let icon_size = 30.0 * scale
+                            let ink = white(0.75)
+                            v.canvas_static("text-icon", ui.Size { w: icon_size, h: icon_size }, { mut c =>
+                                wf.app.icons.paint_at(mut c, icon_size * 0.5, icon_size * 0.5, icon_size, .Image, ink, 1.7)
+                            })
+                            v.text_box("text-fallback-label", text_fallback.clone(), .Fill, .Hug, white_title)
+                        })
+                    }
+                },
+            }
+        })
+        v.col("card-meta", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 2.0 * scale
+            pad: ui.Insets.xy(6.0 * scale, 2.0 * scale)
+        }, { mut v =>
+            if !caption.trim().is_empty() && !is_text {
+                let cap = wf.app.uix.ellipsize_chars(caption.trim().clone(), 28u64)
+                v.text("card-caption", cap, caption_st)
+            }
+            v.row("card-hour-row", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .End
+            }, { mut v =>
+                v.row("card-hour-pill", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    pad: ui.Insets.xy(8.0 * scale, 3.0 * scale)
+                    style: v.style(ui.Style {
+                        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.53))
+                        radius: 6.0 * scale
+                    })
+                }, { mut v =>
+                    v.text("hour", hour.clone(), meta_st)
+                })
+            })
+        })
+    })
+}
+
+/// Whether the message carries plain text (for the hash-colored backgrounds).
+pub fn matches_text(message: wf.protocol.Message) -> bool {
+    match message.content {
+        .Some(.Text(_)) => true,
+        _ => false,
+    }
+}
+
+priv fn viewer_round_btn<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: wf.app.icons.Icon,
+    icon_size: f32,
+    scale: f32,
+    move msg: Msg,
+) {
+    let box_size = 32.0 * scale
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.35))
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.2))
+        radius: 16.0 * scale
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: box_size }
+        h: .Fixed { pt: box_size }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        v.on_click(move msg)
+        wf.app.uix.icon_view(mut v, "ic", icon_size, icon, white(1.0), 1.8)
+    })
+}
+
+priv fn viewer_nav_btn<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: wf.app.icons.Icon,
+    scale: f32,
+    move msg: Msg,
+) {
+    let side = NAV_SIZE * scale
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.33))
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.2))
+        radius: side * 0.5
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: side }
+        h: .Fixed { pt: side }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        v.on_click(move msg)
+        wf.app.uix.icon_view(mut v, "ic", 28.0 * scale, icon, white(1.0), 1.8)
+    })
+}
+
+priv fn draw_viewer_progress(
+    mut v: ui.View<StatusMsg>,
+    state: StatusState,
+    group: wf.protocol.StatusGroup,
+    is_video: bool,
+    scale: f32,
+    now_ms: i64,
+) {
+    let current = match state.strip.viewer {
+        .Some(viewer) => viewer.message_index,
+        .None => 0u64,
+    }
+    let count = if group.messages.is_empty() { 1u64 } else { group.messages.len() }
+    let vp = v.vp()
+    let bar_w = std.f32.max(std.f32.min(520.0 * scale, vp.w - 32.0 * scale), 1.0)
+    let gap = 4.0 * scale
+    let seg_w = std.f32.max((bar_w - gap * (count - 1u64).to_f32()) / count.to_f32(), 1.0)
+    let track_st = v.style(ui.Style {
+        bg: .Some(white(0.27))
+        radius: 2.0 * scale
+    })
+    let done_st = v.style(ui.Style {
+        bg: .Some(white(0.87))
+        radius: 2.0 * scale
+    })
+    let current_st = v.style(ui.Style {
+        bg: .Some(white(1.0))
+        radius: 2.0 * scale
+    })
+    let height = PROGRESS_HEIGHT * scale
+    let fraction_now = if is_video { 1.0 } else { state.strip.progress_fraction(now_ms) }
+    v.row("viewer-progress", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: gap
+        pad: ui.Insets.xy(16.0 * scale, 12.0 * scale)
+        align: .Center
+        justify: .Center
+    }, { mut v =>
+        for i in 0..count {
+            let fraction = if i < current { 1.0 } else if i > current { 0.0 } else { fraction_now }
+            let fill_st = if i < current { done_st } else { current_st }
+            let fill_w = std.f32.max(seg_w * std.f32.clamp(fraction, 0.0, 1.0), 0.5)
+            v.stack("viewer-seg-${i}", ui.Box {
+                w: .Fixed { pt: seg_w }
+                h: .Fixed { pt: height }
+            }, { mut v =>
+                v.rect("track", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    style: track_st
+                })
+                if fraction > 0.0 {
+                    v.rect("fill", ui.Box {
+                        w: .Fixed { pt: fill_w }
+                        h: .Fill
+                        style: fill_st
+                    })
+                }
+            })
+        }
+    })
+}
+
+/// The viewer of one status: progress segments, author header, content,
+/// prev/next navs, reply bar and key shortcuts.
+priv fn draw_viewer(
+    mut v: ui.View<StatusMsg>,
+    state: StatusState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    tz_offset_min: i32,
+    catalog: wf.i18n.Catalog,
+    avatars: Map<str, ui.ImageId>,
+    images: Map<str, ui.ImageId>,
+    playback: Option<wf.app.video.VideoPlayback>,
+    now_ms: i64,
+) {
+    let viewer = match state.strip.viewer {
+        .Some(value) => value,
+        .None => return,
+    }
+    if viewer.group_index >= state.groups.len() {
+        return
+    }
+    let group = state.groups[viewer.group_index].clone()
+    if viewer.message_index >= group.messages.len() {
+        return
+    }
+    let message = group.messages[viewer.message_index].clone()
+    let is_own = group_is_own(group.clone())
+    let is_video = match message.content.clone() {
+        .Some(.Attachment(attachment)) => wf.app.attachments.is_video(attachment),
+        _ => false,
+    }
+    let composer_non_empty = !state.reply_draft.trim().is_empty()
+    let confirm_open = state.confirm_delete.is_some()
+    let paused_now = effective_paused(state.strip.clone(), composer_non_empty, confirm_open)
+    let bg = viewer_background(state.clone(), message.clone())
+    let bg_st = v.style(ui.Style { bg: .Some(bg) })
+    let vp = v.vp()
+    let content_w = std.f32.max(vp.w - 2.0 * VIEWER_CONTENT_PADDING * scale, 1.0)
+    let content_h = std.f32.max(vp.h - VIEWER_CHROME_HEIGHT * scale, 1.0)
+    let sender_id = group.sender_id.clone()
+    let name = sender_label(group.clone())
+    let name_text = if name.trim().is_empty() { catalog.t(TEXT_STATUS) } else { name.clone() }
+    let hour = status_hour(message.timestamp_ms, tz_offset_min)
+    let avatar_img = avatar_image_of(avatars.clone(), group.clone())
+    let can_navigate = state.groups.len() > 1u64 || group.messages.len() > 1u64
+    let avatar_side = VIEWER_AVATAR_SIZE * scale
+    let ring_stroke = RING_BORDER * scale
+    let face_side = std.f32.max((VIEWER_AVATAR_SIZE - 2.0 * RING_BORDER) * scale, 1.0)
+    let name_st = v.style(ui.Style {
+        font: ui.Font.aligned(13.5 * scale, ui.FACE_SEMIBOLD, .Left)
+        color: .Some(white(1.0))
+    })
+    let hour_st = v.style(ui.Style {
+        font: ui.Font.aligned(11.5 * scale, ui.FACE_REGULAR, .Left)
+        color: .Some(white(0.667))
+    })
+    let paused_badge_st = v.style(ui.Style {
+        bg: .Some(white(0.15))
+        radius: 4.0 * scale
+        pad: ui.Insets.xy(6.0 * scale, 2.0 * scale)
+    })
+    let paused_txt_st = v.style(ui.Style {
+        font: ui.Font.aligned(10.0 * scale, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(white(1.0))
+    })
+    let reply_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.25)) })
+    let reply_input_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.35))
+        border: .Some(white(0.25))
+        border_w: 1.0
+        radius: 18.0 * scale
+        pad: ui.Insets.xy(12.0 * scale, 6.0 * scale)
+        color: .Some(white(1.0))
+        font: ui.Font.sized(13.0 * scale, ui.FACE_REGULAR)
+    })
+    let reply_spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 34.0 * scale }
+        font: .Some(ui.Font.sized(13.0 * scale, ui.FACE_REGULAR))
+        style: reply_input_st
+    }
+    let pause_msg = StatusMsg.TogglePause
+    let trash_msg = StatusMsg.RequestDelete { message_id: message.id.clone() }
+    let close_msg = StatusMsg.CloseViewer
+    let group_for_progress = group.clone()
+    let message_for_content = message.clone()
+    let reply_draft = state.reply_draft.clone()
+    let reply_empty = reply_draft.trim().is_empty()
+    let reply_placeholder = catalog.t(TEXT_TYPE_MESSAGE)
+    let group_for_avatar = group.clone()
+    v.stack("status-viewer", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: bg_st
+    }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, close_msg)
+        v.key(ui.KeyIn.Left, ui.Mods {}, StatusMsg.MoveViewer { forward: false })
+        v.key(ui.KeyIn.Right, ui.Mods {}, StatusMsg.MoveViewer { forward: true })
+        v.key(ui.KeyIn.Space, ui.Mods {}, pause_msg)
+        v.col("viewer-col", ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: 0.0
+        }, { mut v =>
+            draw_viewer_progress(mut v, state.clone(), group_for_progress.clone(), is_video, scale, now_ms)
+            v.row("viewer-header", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 10.0 * scale
+                pad: ui.Insets.xy(16.0 * scale, 12.0 * scale)
+                align: .Center
+            }, { mut v =>
+                v.stack("viewer-avatar", ui.Box {
+                    w: .Fixed { pt: avatar_side }
+                    h: .Fixed { pt: avatar_side }
+                }, { mut v =>
+                    v.canvas_static("ring", ui.Size { w: avatar_side, h: avatar_side }, { mut c =>
+                        let ink = ui.Color.srgb(0x25u8, 0xd3u8, 0x66u8, 1.0)
+                        let radius = std.f32.max((avatar_side - ring_stroke) * 0.5, 0.5)
+                        let center = ui.canvas.Pt.new(avatar_side * 0.5, avatar_side * 0.5)
+                        let st = ui.canvas.StrokeStyle { width: ring_stroke, ink: ink, ..ui.canvas.StrokeStyle.plain(ink) }
+                        c.arc(center, radius, 0.0, std.f32.TAU, st)
+                    })
+                    v.row("avatar", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        align: .Center
+                        justify: .Center
+                    }, { mut v =>
+                        wf.app.uix.avatar_circle(
+                            mut v,
+                            "face",
+                            sender_id.clone(),
+                            name_text.clone(),
+                            face_side,
+                            pal.is_dark,
+                            avatar_img,
+                        )
+                    })
+                })
+                v.col("viewer-head-text", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 2.0 * scale
+                }, { mut v =>
+                    v.text("viewer-name", name_text.clone(), name_st)
+                    v.row("viewer-meta", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: 8.0 * scale
+                        align: .Center
+                    }, { mut v =>
+                        v.text("viewer-hour", hour.clone(), hour_st)
+                        if paused_now && !is_video {
+                            v.row("viewer-paused-badge", ui.Box {
+                                w: .Hug
+                                h: .Hug
+                                style: paused_badge_st
+                            }, { mut v =>
+                                v.text("viewer-paused", catalog.t(TEXT_PAUSED), paused_txt_st)
+                            })
+                        }
+                    })
+                })
+                viewer_round_btn(
+                    mut v,
+                    "viewer-pause",
+                    if paused_now { .Play } else { .Pause },
+                    17.0 * scale,
+                    scale,
+                    StatusMsg.TogglePause,
+                )
+                if is_own {
+                    viewer_round_btn(mut v, "viewer-delete", .Trash, 18.0 * scale, scale, StatusMsg.RequestDelete { message_id: message_for_content.id.clone() })
+                }
+                viewer_round_btn(mut v, "viewer-close", .Close, 22.0 * scale, scale, StatusMsg.CloseViewer)
+            })
+            v.stack("viewer-content-stack", ui.Box {
+                w: .Fill
+                h: .Fill
+            }, { mut v =>
+                v.col("viewer-content", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    gap: 8.0 * scale
+                    pad: ui.Insets.all(VIEWER_CONTENT_PADDING * scale)
+                    align: .Center
+                    justify: .Center
+                }, { mut v =>
+                    if !is_video {
+                        v.on_click(StatusMsg.TogglePause)
+                    }
+                    draw_message_content(
+                        mut v,
+                        message_for_content.clone(),
+                        content_w,
+                        content_h,
+                        is_video,
+                        images.clone(),
+                        pal,
+                        scale,
+                        catalog.clone(),
+                        playback.clone(),
+                    )
+                })
+                if can_navigate {
+                    v.row("viewer-nav", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        align: .Center
+                        justify: .SpaceBetween
+                        pad: ui.Insets.xy(8.0 * scale, 0.0)
+                    }, { mut v =>
+                        viewer_nav_btn(mut v, "viewer-prev", .ChevronLeft, scale, StatusMsg.MoveViewer { forward: false })
+                        viewer_nav_btn(mut v, "viewer-next", .ChevronRight, scale, StatusMsg.MoveViewer { forward: true })
+                    })
+                }
+            })
+            if !is_own {
+                v.row("viewer-reply", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 8.0 * scale
+                    pad: ui.Insets.xy(16.0 * scale, 12.0 * scale)
+                    align: .Center
+                    style: reply_st
+                }, { mut v =>
+                    v.field("status-reply-field", reply_placeholder.clone(), reply_draft.clone(), reply_spec) { move value =>
+                        StatusMsg.ReplyDraftChanged { text: move value }
+                    }
+                    wf.app.uix.action_btn(
+                        mut v,
+                        "status-reply-send",
+                        catalog.t(TEXT_SEND),
+                        true,
+                        reply_empty,
+                        pal,
+                        scale,
+                        StatusMsg.SendReply,
+                    )
+                })
+            }
+            draw_toast(mut v, state.clone(), pal, scale, catalog.clone())
+        })
+    })
+}
+
+priv fn draw_caption<Msg>(mut v: ui.View<Msg>, key: str, caption: str, content_w: f32, scale: f32) {
+    if caption.trim().is_empty() {
+        return
+    }
+    let max_w = std.f32.max(std.f32.min(600.0 * scale, content_w), 1.0)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.6))
+        radius: 12.0 * scale
+        pad: ui.Insets.xy(16.0 * scale, 8.0 * scale)
+        font: ui.Font.aligned(15.0 * scale, ui.FACE_REGULAR, .Center)
+        color: .Some(white(1.0))
+    })
+    v.text_box(key, caption.trim().clone(), .Fixed { pt: max_w }, .Hug, st)
+}
+
+/// The content of the status that is open: text, photo, video or attachment.
+priv fn draw_message_content(
+    mut v: ui.View<StatusMsg>,
+    message: wf.protocol.Message,
+    content_w: f32,
+    content_h: f32,
+    is_video: bool,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    playback: Option<wf.app.video.VideoPlayback>,
+) {
+    match message.content.clone() {
+        .Some(.Text(text_content)) => {
+            let text_w = std.f32.max(std.f32.min(680.0 * scale, content_w), 1.0)
+            let st = v.style(ui.Style {
+                font: ui.Font.aligned(26.0 * scale, ui.FACE_BOLD, .Center)
+                color: .Some(white(1.0))
+            })
+            let body = if text_content.text.trim().is_empty() {
+                catalog.t(TEXT_STATUS_UNAVAILABLE)
+            } else {
+                text_content.text.clone()
+            }
+            v.text_box("status-text", body, .Fixed { pt: text_w }, .Hug, st)
+        },
+        .Some(.Image(image)) => {
+            let image_id = image_of(images.clone(), message.id.clone())
+            match image_id {
+                .Some(id) => {
+                    let size = status_photo_draw_size(image.width, image.height, scale, content_w, content_h * 0.82)
+                    let wrap_st = v.style(ui.Style { radius: 12.0 * scale, clip_children: true })
+                    v.row("status-photo-wrap", ui.Box {
+                        w: .Fixed { pt: size.0 }
+                        h: .Fixed { pt: size.1 }
+                        style: wrap_st
+                    }, { mut v =>
+                        v.image("status-photo", ui.Size { w: size.0, h: size.1 }, id)
+                    })
+                },
+                .None => {
+                    let icon_size = 44.0 * scale
+                    let ink = white(0.8)
+                    v.col("status-photo-placeholder", ui.Box {
+                        w: .Hug
+                        h: .Hug
+                        gap: 8.0 * scale
+                        pad: ui.Insets.all(24.0 * scale)
+                        align: .Center
+                        justify: .Center
+                    }, { mut v =>
+                        v.canvas_static("ph-icon", ui.Size { w: icon_size, h: icon_size }, { mut c =>
+                            wf.app.icons.paint_at(mut c, icon_size * 0.5, icon_size * 0.5, icon_size, .Image, ink, 1.7)
+                        })
+                    })
+                },
+            }
+            draw_caption(mut v, "status-caption", image.caption.clone(), content_w, scale)
+        },
+        .Some(.Attachment(attachment)) => {
+            let caption = attachment.caption.clone()
+            if is_video {
+                let path = attachment.local_path.clone()
+                let id = message.id.clone()
+                wf.app.video.render_status_video(
+                    mut v,
+                    "status-video",
+                    attachment.clone(),
+                    pal,
+                    scale,
+                    catalog.clone(),
+                    playback.clone(),
+                    false,
+                    false,
+                    content_w,
+                    std.f32.max(content_h * 0.82, 1.0),
+                    Option<StatusMsg>.Some(StatusMsg.VideoPlay { message_id: id.clone(), path: path.clone() }),
+                    Option<StatusMsg>.Some(StatusMsg.VideoSave { message_id: id.clone(), path: path.clone() }),
+                    Option<StatusMsg>.Some(StatusMsg.VideoExpand { message_id: id.clone() }),
+                    Option<StatusMsg>.Some(StatusMsg.VideoSeek { message_id: id.clone() }),
+                    Option<StatusMsg>.Some(StatusMsg.VideoMute),
+                )
+                draw_caption(mut v, "status-video-caption", caption.clone(), content_w, scale)
+            } else {
+                let label = if attachment.file_name.trim().is_empty() {
+                    catalog.t(TEXT_DOCUMENT)
+                } else {
+                    attachment.file_name.clone()
+                }
+                draw_caption(mut v, "status-attachment-caption", label, content_w, scale)
+                draw_caption(mut v, "status-attachment-extra", caption.clone(), content_w, scale)
+            }
+        },
+        _ => {
+            let st = v.style(ui.Style {
+                font: ui.Font.aligned(18.0 * scale, ui.FACE_REGULAR, .Center)
+                color: .Some(white(0.8))
+            })
+            let max_w = std.f32.max(std.f32.min(480.0 * scale, content_w), 1.0)
+            v.text_box("status-unavailable", catalog.t(TEXT_STATUS_UNAVAILABLE), .Fixed { pt: max_w }, .Hug, st)
+        },
+    }
+}
+
+/// The delete confirmation modal (port of render_confirm_delete_status).
+priv fn draw_confirm_delete(
+    mut v: ui.View<StatusMsg>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let vp = v.vp()
+    let card_w = std.f32.min(CONFIRM_DIALOG_WIDTH * scale, std.f32.max(vp.w * 0.92, 200.0))
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.53)) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_panel)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 12.0 * scale
+        pad: ui.Insets.all(16.0 * scale)
+    })
+    let title_st = v.style(wf.app.theme.bold_style(14.0 * scale, pal.fg))
+    let body_st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0 * scale, ui.FACE_REGULAR, .Left)
+        color: .Some(pal.fg_muted)
+    })
+    v.stack("status-confirm-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        style: backdrop_st
+    }, { mut v =>
+        v.col("status-confirm-card", ui.Box {
+            w: .Fixed { pt: card_w }
+            h: .Hug
+            gap: 12.0 * scale
+            style: card_st
+        }, { mut v =>
+            v.text("confirm-title", catalog.t(TEXT_DELETE_STATUS_TITLE), title_st)
+            v.text_box("confirm-body", catalog.t(TEXT_DELETE_STATUS_BODY), .Fill, .Hug, body_st)
+            v.row("confirm-actions", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 8.0 * scale
+                justify: .End
+                align: .Center
+            }, { mut v =>
+                wf.app.uix.action_btn(
+                    mut v,
+                    "confirm-cancel",
+                    catalog.t(TEXT_CANCEL),
+                    false,
+                    false,
+                    pal,
+                    scale,
+                    StatusMsg.CancelDelete,
+                )
+                wf.app.uix.action_btn(
+                    mut v,
+                    "confirm-delete",
+                    catalog.t(TEXT_DELETE),
+                    false,
+                    true,
+                    pal,
+                    scale,
+                    StatusMsg.ConfirmDelete,
+                )
+            })
+        })
+    })
+}

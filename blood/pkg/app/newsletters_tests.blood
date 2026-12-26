@@ -1,0 +1,681 @@
+namespace wf.app.newsletters_tests
+
+// Tests de wf.app.newsletters: constantes y etiquetas, seleccion, jid local
+// y determinismo, vista previa, fechas/locale, update (suscribir, crear,
+// mutear, seleccionar, refrescar, desuscribir) y smoke render en ui.View con
+// tema claro y oscuro.
+
+priv fn cat() -> wf.i18n.Catalog {
+    wf.i18n.Catalog.fallback()
+}
+
+priv fn nl(jid: str, name: str, subscribed_at_ms: i64, muted: bool) -> wf.protocol.Newsletter {
+    wf.protocol.Newsletter {
+        jid: jid.clone()
+        name: name.clone()
+        subscribed_at_ms: subscribed_at_ms
+        muted: muted
+    }
+}
+
+priv fn text_msg(id: str, text: str, timestamp_ms: i64) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        timestamp_ms: timestamp_ms
+        content: Option.Some(wf.protocol.Message_Content.Text(
+            wf.protocol.TextContent { text: text.clone() },
+        ))
+    }
+}
+
+priv fn image_msg(
+    id: str,
+    timestamp_ms: i64,
+    thumbnail_path: str,
+    local_path: str,
+    caption: str,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        timestamp_ms: timestamp_ms
+        content: Option.Some(wf.protocol.Message_Content.Image(
+            wf.protocol.ImageContent {
+                caption: caption.clone()
+                local_path: local_path.clone()
+                thumbnail_path: thumbnail_path.clone()
+                width: 640u32
+                height: 480u32
+                mime_type: "image/jpeg"
+            },
+        ))
+    }
+}
+
+priv fn sample_state() -> wf.app.newsletters.NewsletterPanelState {
+    let state = wf.app.newsletters.NewsletterPanelState.new()
+    state.newsletters.push(nl("a@newsletter", "Whatfast Sports", 1_700_000_000_000i64, false))
+    state.newsletters.push(nl("b@newsletter", "Whatfast Tech", 1_700_001_000_000i64, true))
+    state.selected = Option<str>.Some("b@newsletter")
+    let posts: Vec<wf.protocol.Message> = []
+    posts.push(text_msg("p1", "Nuevo chip", 1_700_001_000_000i64))
+    posts.push(image_msg(
+        "p2",
+        1_700_001_100_000i64,
+        "cache/thumb.jpg",
+        "cache/full.jpg",
+        "Foto del canal",
+    ))
+    state.posts.insert("b@newsletter", posts)
+    state.local.insert("local-42@newsletter", "Canal local de prueba")
+    state.now_ms = 1_700_002_000_000i64
+    state
+}
+
+test "newsletters: constants, avatar_label, subtitle and selection match the oracle" {
+    assert wf.app.newsletters.HEADER_AVATAR_SIZE == 41.0
+    assert wf.app.newsletters.SUGGESTED_CHANNELS.len() == 4u64
+    assert wf.app.newsletters.SUGGESTED_CHANNELS[0u64].0 == "Whatfast Sports"
+    assert wf.app.newsletters.SUGGESTED_CHANNELS[0u64].1 == "42K"
+    assert wf.app.newsletters.SUGGESTED_CHANNELS[1u64].0 == "Whatfast Tech"
+    assert wf.app.newsletters.SUGGESTED_CHANNELS[1u64].1 == "2M"
+    assert wf.app.newsletters.SUGGESTED_CHANNELS[2u64].0 == "Whatfast Music"
+    assert wf.app.newsletters.SUGGESTED_CHANNELS[2u64].1 == "234M"
+    assert wf.app.newsletters.SUGGESTED_CHANNELS[3u64].0 == "Whatfast Cinema"
+    assert wf.app.newsletters.SUGGESTED_CHANNELS[3u64].1 == "1M"
+    assert wf.app.newsletters.TEXT_LOADING_POSTS == "Loading channel posts…"
+    assert wf.app.newsletters.POST_IMAGE_MAX_SIZE == 320.0
+    assert wf.app.newsletters.DIALOG_WIDTH == 420.0
+
+    // avatarLabel: primera letra en mayuscula, o "C" si no hay nada.
+    assert wf.app.newsletters.avatar_label("Whatfast Sports") == "W"
+    assert wf.app.newsletters.avatar_label("  whatfast tech  ") == "W"
+    assert wf.app.newsletters.avatar_label("") == "C"
+    assert wf.app.newsletters.avatar_label("   ") == "C"
+    assert wf.app.newsletters.avatar_label("1 canal") == "1"
+    assert wf.app.newsletters.avatar_label("ábaco") == "Á"
+    assert wf.app.newsletters.avatar_label("ñandú") == "Ñ"
+    assert wf.app.newsletters.avatar_label("🎵 música") == "🎵"
+
+    let c = cat()
+    let plain = nl("a@newsletter", "Uno", 0i64, false)
+    let muted = nl("b@newsletter", "Dos", 0i64, true)
+    assert wf.app.newsletters.channel_subtitle(plain.clone(), c.clone()) == "Channel"
+    assert wf.app.newsletters.channel_subtitle(muted.clone(), c.clone()) == "Channel · muted"
+    assert wf.app.newsletters.channel_subtitle(plain.clone(), c.clone()) == c.t("Channel")
+    assert wf.app.newsletters.channel_subtitle(muted.clone(), c.clone()) == c.t("Channel · muted")
+
+    let list: Vec<wf.protocol.Newsletter> = []
+    list.push(plain.clone())
+    list.push(muted.clone())
+    match wf.app.newsletters.selected_newsletter(list.clone(), Option<str>.Some("b@newsletter")) {
+        Option.Some(found) => assert found.muted && found.name == "Dos",
+        Option.None => assert false,
+    }
+    match wf.app.newsletters.selected_newsletter(list.clone(), Option<str>.Some("a@newsletter")) {
+        Option.Some(found) => assert !found.muted && found.name == "Uno",
+        Option.None => assert false,
+    }
+    assert wf.app.newsletters.selected_newsletter(list.clone(), Option<str>.Some("missing@newsletter")) is .None
+    assert wf.app.newsletters.selected_newsletter(list.clone(), Option<str>.None) is .None
+    assert wf.app.newsletters.selected_newsletter([], Option<str>.Some("a@newsletter")) is .None
+}
+
+test "newsletters: local jid, channel preview and message time" {
+    assert wf.app.newsletters.local_channel_jid(0i64) == "local-0@newsletter"
+    assert wf.app.newsletters.local_channel_jid(1_712_880_000_000i64) == "local-1712880000000@newsletter"
+    assert wf.app.newsletters.local_channel_jid(-5i64) == "local--5@newsletter"
+    // Deterministico: el mismo instante da el mismo jid.
+    let first = wf.app.newsletters.local_channel_jid(1_700_000_000_123i64)
+    let second = wf.app.newsletters.local_channel_jid(1_700_000_000_123i64)
+    assert first == second
+    assert first != wf.app.newsletters.local_channel_jid(1_700_000_000_124i64)
+
+    let c = cat()
+    let channel = nl("a@newsletter", "Canal", 0i64, false)
+    let muted_channel = nl("a@newsletter", "Canal", 0i64, true)
+    let none: Vec<wf.protocol.Message> = []
+    assert wf.app.newsletters.channel_preview(none.clone(), channel.clone(), c.clone()) == "Channel"
+    assert wf.app.newsletters.channel_preview(none.clone(), muted_channel.clone(), c.clone()) == "Channel · muted"
+
+    // La vista previa es el ultimo post por timestamp, en una sola linea.
+    let posts: Vec<wf.protocol.Message> = []
+    posts.push(text_msg("m1", "  viejo\n  mensaje ", 100i64))
+    posts.push(text_msg("m2", "nuevo\tpost", 300i64))
+    posts.push(text_msg("m3", "medio", 200i64))
+    assert wf.app.newsletters.channel_preview(posts.clone(), channel.clone(), c.clone()) == "nuevo post"
+    // En empate gana el ultimo, como max_by_key de Rust.
+    let tied: Vec<wf.protocol.Message> = []
+    tied.push(text_msg("t1", "primero", 500i64))
+    tied.push(text_msg("t2", "segundo", 500i64))
+    assert wf.app.newsletters.channel_preview(tied.clone(), channel.clone(), c.clone()) == "segundo"
+    // El ultimo post sin texto cae a la etiqueta del canal, aunque otro tenga texto.
+    let blank: Vec<wf.protocol.Message> = []
+    blank.push(text_msg("b1", "con texto", 100i64))
+    blank.push(text_msg("b2", "   ", 200i64))
+    assert wf.app.newsletters.channel_preview(blank.clone(), channel.clone(), c.clone()) == "Channel"
+    // Una imagen usa su caption como texto del mensaje.
+    let with_image: Vec<wf.protocol.Message> = []
+    with_image.push(image_msg("i1", 50i64, "t.jpg", "f.jpg", "Mi foto"))
+    assert wf.app.newsletters.channel_preview(with_image.clone(), channel.clone(), c.clone()) == "Mi foto"
+
+    // La vista previa desde el estado busca los posts del canal.
+    let state = wf.app.newsletters.NewsletterPanelState.new()
+    wf.app.newsletters.set_newsletter_messages(mut state, "a@newsletter", posts.clone())
+    assert wf.app.newsletters.channel_preview_in_state(state.clone(), channel.clone(), c.clone()) == "nuevo post"
+    let empty_muted = nl("m@newsletter", "Mudo", 0i64, true)
+    assert wf.app.newsletters.channel_preview_in_state(state.clone(), empty_muted.clone(), c.clone()) == "Channel · muted"
+
+    // Locale de fechas segun el catalogo.
+    assert wf.app.newsletters.date_locale(c.clone()) == wf.core.message_format.DateLocale.EnUs
+    let es = cat()
+    wf.i18n.set_locale(mut es, .Es)
+    assert wf.app.newsletters.date_locale(es.clone()) == wf.core.message_format.DateLocale.EsEs
+    let zh = cat()
+    wf.i18n.set_locale(mut zh, .Zh)
+    assert wf.app.newsletters.date_locale(zh.clone()) == wf.core.message_format.DateLocale.ZhCn
+
+    // formatTime: 1_700_000_000_000 es 2023-11-14 22:13:20 UTC.
+    let ts = 1_700_000_000_000i64
+    assert wf.app.newsletters.message_time_at_offset(0i64, 0, c.clone()) == ""
+    assert wf.app.newsletters.message_time_at_offset(ts, 0, c.clone()) == "10:13 PM"
+    assert wf.app.newsletters.message_time_at_offset(ts, 60, c.clone()) == "11:13 PM"
+    assert wf.app.newsletters.message_time_at_offset(ts, 0, es.clone()) == "22:13"
+    assert wf.app.newsletters.message_time_at_offset(ts, 0, zh.clone()) == "22:13"
+
+    // message_time pide la zona al sistema para el instante del mensaje.
+    provide { wf.platform.WinPlatform } {
+        let offset = wf.platform.local_time.local_offset_minutes(ts)
+        assert wf.app.newsletters.message_time(ts, c.clone())
+            == wf.app.newsletters.message_time_at_offset(ts, offset, c.clone())
+    }
+}
+
+test "newsletters: update subscribe, create local, mute, select, refresh and unsubscribe" {
+    let state = wf.app.newsletters.NewsletterPanelState.new()
+    assert !state.subscribe_open
+    assert !state.create_open
+    assert !state.requested
+    assert state.local.len() == 0u64
+    assert state.newsletters.is_empty()
+    assert state.selected is .None
+    assert !state.loading
+    assert state.error is .None
+
+    // Dialogo de seguir y clave recortada.
+    match wf.app.newsletters.update(mut state, wf.app.newsletters.NewsletterMsg.OpenSubscribe) {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.subscribe_open
+    let _ = wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.InviteChanged { text: "  abc123  " },
+    )
+    assert state.invite_key == "  abc123  "
+    match wf.app.newsletters.update(mut state, wf.app.newsletters.NewsletterMsg.ConfirmSubscribe) {
+        .Subscribe { key } => assert key == "abc123",
+        _ => assert false,
+    }
+    assert !state.subscribe_open
+    // Clave vacia: no suscribe y el dialogo queda abierto.
+    let _ = wf.app.newsletters.update(mut state, wf.app.newsletters.NewsletterMsg.OpenSubscribe)
+    let _ = wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.InviteChanged { text: "   " },
+    )
+    match wf.app.newsletters.update(mut state, wf.app.newsletters.NewsletterMsg.ConfirmSubscribe) {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.subscribe_open
+    let _ = wf.app.newsletters.update(mut state, wf.app.newsletters.NewsletterMsg.CloseSubscribe)
+    assert !state.subscribe_open
+
+    // Crear un canal local con update.
+    let stamp = 1_700_002_000_000i64
+    let _ = wf.app.newsletters.update(mut state, wf.app.newsletters.NewsletterMsg.OpenCreate)
+    assert state.create_open
+    let _ = wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.NameChanged { text: "  Mi canal  " },
+    )
+    let _ = wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.DescriptionChanged { text: "  Solo local  " },
+    )
+    let expected_jid = wf.app.newsletters.local_channel_jid(stamp)
+    match wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.ConfirmCreate { timestamp_ms: stamp },
+    ) {
+        .CreatedLocal { jid } => assert jid == expected_jid,
+        _ => assert false,
+    }
+    assert !state.create_open
+    assert state.newsletters.len() == 1u64
+    assert state.newsletters[0u64].jid == expected_jid
+    assert state.newsletters[0u64].name == "Mi canal"
+    assert state.newsletters[0u64].subscribed_at_ms == stamp
+    assert !state.newsletters[0u64].muted
+    match state.local.lookup_str(expected_jid.clone()) {
+        Option.Some(description) => assert description == "Solo local",
+        Option.None => assert false,
+    }
+    // El origen no abre el canal que crea.
+    assert state.selected is .None
+
+    // Nombre vacio: no crea y el dialogo sigue abierto.
+    let _ = wf.app.newsletters.update(mut state, wf.app.newsletters.NewsletterMsg.OpenCreate)
+    let _ = wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.NameChanged { text: "   " },
+    )
+    match wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.ConfirmCreate { timestamp_ms: stamp + 1i64 },
+    ) {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.create_open
+    assert state.newsletters.len() == 1u64
+    let _ = wf.app.newsletters.update(mut state, wf.app.newsletters.NewsletterMsg.CloseCreate)
+    assert !state.create_open
+
+    // create_local_channel usa el reloj del sistema con std.sys.Clock.Test.
+    provide { std.sys.Clock.Test } {
+        let timed = wf.app.newsletters.NewsletterPanelState.new()
+        std.sys.Clock.Test.advance(std.time.millis(1_700_003_000_000i64))
+        let jid = match wf.app.newsletters.create_local_channel(
+            mut timed,
+            "Reloj",
+            "desc",
+        ) {
+            Option.Some(value) => value,
+            Option.None => "".clone(),
+        }
+        assert jid == wf.app.newsletters.local_channel_jid(1_700_003_000_000i64)
+        assert timed.newsletters.len() == 1u64
+        assert timed.newsletters[0u64].name == "Reloj"
+    }
+
+    // Mutear y desmutear; solo afecta al canal indicado.
+    state.newsletters.push(nl("b@newsletter", "Otro", 10i64, false))
+    let _ = wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.ToggleMute { jid: expected_jid.clone() },
+    )
+    assert state.newsletters[0u64].muted
+    assert !state.newsletters[1u64].muted
+    let _ = wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.ToggleMute { jid: expected_jid.clone() },
+    )
+    assert !state.newsletters[0u64].muted
+    let _ = wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.ToggleMute { jid: "nope@newsletter".clone() },
+    )
+    assert !state.newsletters[0u64].muted
+    assert !state.newsletters[1u64].muted
+
+    // Seleccionar abre el canal, limpia sus posts y pide los del backend.
+    wf.app.newsletters.set_newsletter_messages(
+        mut state,
+        "b@newsletter",
+        [text_msg("viejo", "post viejo", 5i64)],
+    )
+    match wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.Select { jid: "b@newsletter".clone() },
+    ) {
+        .LoadPosts { jid } => assert jid == "b@newsletter",
+        _ => assert false,
+    }
+    assert state.selected is .Some("b@newsletter")
+    assert wf.app.newsletters.selected_posts(state.clone()).is_empty()
+    let loaded_posts: Vec<wf.protocol.Message> = []
+    loaded_posts.push(text_msg("n1", "Post nuevo", 100i64))
+    let _ = wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.PostsLoaded {
+            jid: "b@newsletter"
+            posts: loaded_posts.clone()
+        },
+    )
+    assert wf.app.newsletters.selected_posts(state.clone()).len() == 1u64
+    assert wf.app.newsletters.selected_posts(state.clone())[0u64].id == "n1"
+
+    // Suscripcion exitosa: agrega, reemplaza y abre el canal.
+    match wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.SubscribeSucceeded {
+            newsletter: nl("b@newsletter", "Otro renombrado", 20i64, false)
+        },
+    ) {
+        .LoadPosts { jid } => assert jid == "b@newsletter",
+        _ => assert false,
+    }
+    assert state.selected is .Some("b@newsletter")
+    assert state.newsletters.len() == 2u64
+    let mut_found = false
+    for i in 0..state.newsletters.len() {
+        if state.newsletters[i].jid == "b@newsletter" {
+            assert state.newsletters[i].name == "Otro renombrado"
+            mut_found = true
+        }
+    }
+    assert mut_found
+
+    // Baja: la accion pide al backend; la respuesta quita y limpia si estaba abierto.
+    match wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.Unsubscribe { jid: "b@newsletter".clone() },
+    ) {
+        .Unsubscribe { jid } => assert jid == "b@newsletter",
+        _ => assert false,
+    }
+    let _ = wf.app.newsletters.update(
+        mut state,
+        wf.app.newsletters.NewsletterMsg.Unsubscribed { jid: "b@newsletter".clone() },
+    )
+    assert state.newsletters.len() == 1u64
+    assert state.selected is .None
+
+    // Carga: ensure_loaded pide una sola vez; Loaded y LoadFailed manejan loading/error.
+    let load = wf.app.newsletters.NewsletterPanelState.new()
+    match wf.app.newsletters.update(mut load, wf.app.newsletters.NewsletterMsg.EnsureLoaded) {
+        .LoadNewsletters => (),
+        _ => assert false,
+    }
+    assert load.requested
+    assert load.loading
+    match wf.app.newsletters.update(mut load, wf.app.newsletters.NewsletterMsg.EnsureLoaded) {
+        .None => (),
+        _ => assert false,
+    }
+    match wf.app.newsletters.update(mut load, wf.app.newsletters.NewsletterMsg.Refresh) {
+        .LoadNewsletters => (),
+        _ => assert false,
+    }
+    assert load.loading
+    let loaded: Vec<wf.protocol.Newsletter> = []
+    loaded.push(nl("x@newsletter", "X", 1i64, false))
+    let _ = wf.app.newsletters.update(
+        mut load,
+        wf.app.newsletters.NewsletterMsg.Loaded { newsletters: loaded.clone() },
+    )
+    assert !load.loading
+    assert load.error is .None
+    assert load.newsletters.len() == 1u64
+    match wf.app.newsletters.update(mut load, wf.app.newsletters.NewsletterMsg.EnsureLoaded) {
+        .None => (),
+        _ => assert false,
+    }
+    let _ = wf.app.newsletters.update(
+        mut load,
+        wf.app.newsletters.NewsletterMsg.LoadFailed { error: "offline".clone() },
+    )
+    assert load.error is .Some("offline")
+    assert !load.loading
+    match wf.app.newsletters.update(mut load, wf.app.newsletters.NewsletterMsg.Refresh) {
+        .LoadNewsletters => (),
+        _ => assert false,
+    }
+    assert load.error is .None
+    assert load.loading
+
+    // Busqueda y helpers de estado.
+    let _ = wf.app.newsletters.update(
+        mut load,
+        wf.app.newsletters.NewsletterMsg.SearchChanged { text: "  xyz ".clone() },
+    )
+    assert wf.app.newsletters.search_query(load.clone()) == "  xyz "
+    wf.app.newsletters.open_create(mut load)
+    assert load.create_open
+    let all: Vec<wf.protocol.Newsletter> = []
+    all.push(nl("a@newsletter", "Whatfast Sports", 0i64, false))
+    all.push(nl("b@newsletter", "Whatfast Tech", 0i64, false))
+    all.push(nl("c@newsletter", "Whatfast Music", 0i64, false))
+    assert wf.app.newsletters.visible_newsletters(all.clone(), "").len() == 3u64
+    assert wf.app.newsletters.visible_newsletters(all.clone(), "   ").len() == 3u64
+    let sports = wf.app.newsletters.visible_newsletters(all.clone(), " SPORTS ")
+    assert sports.len() == 1u64
+    assert sports[0u64].jid == "a@newsletter"
+    assert wf.app.newsletters.visible_newsletters(all.clone(), "whatfast").len() == 3u64
+    assert wf.app.newsletters.visible_newsletters(all.clone(), "zzz").is_empty()
+}
+
+test "newsletters: smoke draw dark and light with list, posts, states and dialogs" {
+    let c = cat()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+    let images: Map<str, ui.ImageId> = Map.new()
+    let state = sample_state()
+
+    // Panel oscuro con canal abierto, posts de texto e imagen y badge muted.
+    let v = ui.View.new<wf.app.newsletters.NewsletterMsg>(4096u64, 360.0, 720.0)
+    wf.app.newsletters.draw(
+        mut v,
+        state.clone(),
+        images.clone(),
+        dark,
+        1.0,
+        0i32,
+        c.clone(),
+    )
+    let dark_nodes = v.node_count()
+    assert dark_nodes > 20u64
+
+    // Tema claro y escala distinta.
+    let v_light = ui.View.new<wf.app.newsletters.NewsletterMsg>(4096u64, 360.0, 720.0)
+    wf.app.newsletters.draw(
+        mut v_light,
+        state.clone(),
+        images.clone(),
+        light,
+        1.25,
+        60i32,
+        c.clone(),
+    )
+    assert v_light.node_count() > 20u64
+
+    // Estado inicial vacio (sin canal abierto) y con textos vacios.
+    let empty = wf.app.newsletters.NewsletterPanelState.new()
+    let v_empty = ui.View.new<wf.app.newsletters.NewsletterMsg>(2048u64, 360.0, 720.0)
+    wf.app.newsletters.draw(
+        mut v_empty,
+        empty.clone(),
+        images.clone(),
+        dark,
+        1.0,
+        0i32,
+        c.clone(),
+    )
+    assert v_empty.node_count() > 3u64
+
+    // Cargando, error y canal sin publicaciones.
+    let loading = wf.app.newsletters.NewsletterPanelState.new()
+    loading.loading = true
+    let v_loading = ui.View.new<wf.app.newsletters.NewsletterMsg>(1024u64, 360.0, 720.0)
+    wf.app.newsletters.draw(
+        mut v_loading,
+        loading.clone(),
+        images.clone(),
+        dark,
+        1.0,
+        0i32,
+        c.clone(),
+    )
+    assert v_loading.node_count() > 1u64
+
+    let failed = wf.app.newsletters.NewsletterPanelState.new()
+    failed.error = Option.Some("boom".clone())
+    let v_failed = ui.View.new<wf.app.newsletters.NewsletterMsg>(1024u64, 360.0, 720.0)
+    wf.app.newsletters.draw(
+        mut v_failed,
+        failed.clone(),
+        images.clone(),
+        light,
+        1.0,
+        0i32,
+        c.clone(),
+    )
+    assert v_failed.node_count() > 1u64
+
+    let no_posts = wf.app.newsletters.NewsletterPanelState.new()
+    no_posts.newsletters.push(nl("a@newsletter", "Canal local", 0i64, false))
+    no_posts.selected = Option<str>.Some("a@newsletter")
+    no_posts.local.insert("a@newsletter", "Descripcion".clone())
+    let v_no_posts = ui.View.new<wf.app.newsletters.NewsletterMsg>(1024u64, 360.0, 720.0)
+    wf.app.newsletters.draw(
+        mut v_no_posts,
+        no_posts.clone(),
+        images.clone(),
+        dark,
+        1.0,
+        0i32,
+        c.clone(),
+    )
+    assert v_no_posts.node_count() > 5u64
+
+    // Dialogos abiertos (seguir y crear).
+    let sub = wf.app.newsletters.NewsletterPanelState.new()
+    sub.subscribe_open = true
+    sub.invite_key = "https://whatsapp.com/channel/abc".clone()
+    let v_sub = ui.View.new<wf.app.newsletters.NewsletterMsg>(4096u64, 360.0, 720.0)
+    wf.app.newsletters.draw(
+        mut v_sub,
+        sub.clone(),
+        images.clone(),
+        dark,
+        1.0,
+        0i32,
+        c.clone(),
+    )
+    assert v_sub.node_count() > 8u64
+
+    let create = wf.app.newsletters.NewsletterPanelState.new()
+    create.create_open = true
+    create.channel_name = "Mi canal".clone()
+    create.description = "Solo memoria".clone()
+    create.now_ms = 1_700_000_000_000i64
+    let v_create = ui.View.new<wf.app.newsletters.NewsletterMsg>(4096u64, 360.0, 720.0)
+    wf.app.newsletters.draw(
+        mut v_create,
+        create.clone(),
+        images.clone(),
+        light,
+        1.0,
+        0i32,
+        c.clone(),
+    )
+    assert v_create.node_count() > 8u64
+
+    // Lista lateral con busqueda, badge local, sugerencias y pie.
+    let list_state = sample_state()
+    list_state.search = "tech".clone()
+    list_state.local.insert("b@newsletter", "Local tech".clone())
+    let v_list = ui.View.new<wf.app.newsletters.NewsletterMsg>(4096u64, 340.0, 720.0)
+    wf.app.newsletters.draw_list(
+        mut v_list,
+        list_state.clone(),
+        dark,
+        1.0,
+        0i32,
+        c.clone(),
+    )
+    assert v_list.node_count() > 20u64
+
+    let v_list_all = ui.View.new<wf.app.newsletters.NewsletterMsg>(4096u64, 340.0, 720.0)
+    wf.app.newsletters.draw_list(
+        mut v_list_all,
+        state.clone(),
+        light,
+        1.0,
+        0i32,
+        c.clone(),
+    )
+    assert v_list_all.node_count() > 30u64
+
+    let v_search = ui.View.new<wf.app.newsletters.NewsletterMsg>(1024u64, 340.0, 80.0)
+    wf.app.newsletters.draw_search_field(
+        mut v_search,
+        list_state.clone(),
+        dark,
+        1.0,
+        c.clone(),
+    )
+    assert v_search.node_count() > 2u64
+
+    let v_footer = ui.View.new<wf.app.newsletters.NewsletterMsg>(1024u64, 340.0, 80.0)
+    wf.app.newsletters.draw_list_footer(mut v_footer, dark, 1.0, c.clone())
+    assert v_footer.node_count() > 3u64
+}
+
+test "newsletters: state helpers and remote list messages" {
+    // add_newsletter reemplaza por jid y remove_newsletter informa si estaba.
+    let state = wf.app.newsletters.NewsletterPanelState.new()
+    wf.app.newsletters.add_newsletter(mut state, nl("a@newsletter", "Uno", 1i64, false))
+    wf.app.newsletters.add_newsletter(mut state, nl("b@newsletter", "Dos", 2i64, false))
+    wf.app.newsletters.add_newsletter(mut state, nl("a@newsletter", "Uno nuevo", 3i64, true))
+    assert state.newsletters.len() == 2u64
+    assert state.newsletters[1u64].jid == "a@newsletter"
+    assert state.newsletters[1u64].name == "Uno nuevo"
+    assert state.newsletters[1u64].muted
+    assert wf.app.newsletters.remove_newsletter(mut state, "a@newsletter")
+    assert !wf.app.newsletters.remove_newsletter(mut state, "a@newsletter")
+    assert state.newsletters.len() == 1u64
+
+    // ensure_loaded con canales existentes no pide nada.
+    let with_list = wf.app.newsletters.NewsletterPanelState.new()
+    wf.app.newsletters.add_newsletter(mut with_list, nl("a@newsletter", "Uno", 1i64, false))
+    assert !wf.app.newsletters.ensure_loaded(mut with_list)
+    assert !with_list.requested
+
+    // toggle_mute devuelve si encontro el canal.
+    assert wf.app.newsletters.toggle_mute(mut with_list, "a@newsletter")
+    assert with_list.newsletters[0u64].muted
+    assert !wf.app.newsletters.toggle_mute(mut with_list, "missing@newsletter")
+
+    // subscribe directo con clave vacia o valida.
+    let dialog = wf.app.newsletters.NewsletterPanelState.new()
+    dialog.subscribe_open = true
+    assert wf.app.newsletters.subscribe(mut dialog, "  ") is .None
+    assert dialog.subscribe_open
+    match wf.app.newsletters.subscribe(mut dialog, "  key  ") {
+        Option.Some(value) => assert value == "key",
+        Option.None => assert false,
+    }
+    assert !dialog.subscribe_open
+
+    // create_local_channel_at no pisa la seleccion y guarda la descripcion recortada.
+    let local = wf.app.newsletters.NewsletterPanelState.new()
+    local.create_open = true
+    local.selected = Option<str>.Some("otro@newsletter")
+    match wf.app.newsletters.create_local_channel_at(
+        mut local,
+        "  Local  ",
+        "  desc  ",
+        123i64,
+    ) {
+        Option.Some(jid) => assert jid == "local-123@newsletter",
+        Option.None => assert false,
+    }
+    assert local.selected is .Some("otro@newsletter")
+    assert !local.create_open
+    assert local.newsletters[0u64].name == "Local"
+    match local.local.lookup_str("local-123@newsletter") {
+        Option.Some(value) => assert value == "desc",
+        Option.None => assert false,
+    }
+    match wf.app.newsletters.create_local_channel_at(mut local, "  ", "", 124i64) {
+        Option.None => (),
+        Option.Some(_) => assert false,
+    }
+    assert local.newsletters.len() == 1u64
+
+    // newsletter_messages devuelve vacio para un canal desconocido.
+    assert wf.app.newsletters.newsletter_messages(local.clone(), "x@newsletter").is_empty()
+    assert wf.app.newsletters.selected_posts(local.clone()).is_empty()
+}

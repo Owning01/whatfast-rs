@@ -1,0 +1,953 @@
+namespace wf.app.autoreply_panel_tests
+
+// Tests de wf.app.autoreply_panel: constantes, etiquetas, duraciones,
+// plantillas, helpers de reglas, update (config, reglas CRUD, away,
+// validaciones, errores), persistencia real en agents.db y smoke render en
+// ui.View.
+
+priv fn cat() -> wf.i18n.Catalog {
+    wf.i18n.Catalog.fallback()
+}
+
+priv fn sample_rule(
+    id: i64,
+    enabled: bool,
+    priority: i64,
+    name: str,
+    triggers: str,
+    mode: wf.auto.MatchMode,
+    reply: str,
+    cooldown: i64,
+) -> wf.auto.AutoReplyRule {
+    wf.auto.AutoReplyRule {
+        id: id
+        enabled: enabled
+        priority: priority
+        name: name.clone()
+        triggers: triggers.clone()
+        match_mode: mode
+        reply_text: reply.clone()
+        cooldown_secs: cooldown
+        created_ms: 0i64
+    }
+}
+
+priv fn repeat_char(ch: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(ch.clone())
+    }
+    out
+}
+
+test "autoreply_panel: constants, templates and labels match the oracle" {
+    assert wf.app.autoreply_panel.DELAYS.len() == 3u64
+    assert wf.app.autoreply_panel.DELAYS[0u64] == 1u8
+    assert wf.app.autoreply_panel.DELAYS[1u64] == 2u8
+    assert wf.app.autoreply_panel.DELAYS[2u64] == 5u8
+    assert wf.app.autoreply_panel.AWAY_COOLDOWNS.len() == 4u64
+    assert wf.app.autoreply_panel.AWAY_COOLDOWNS[0u64] == 900i64
+    assert wf.app.autoreply_panel.AWAY_COOLDOWNS[1u64] == 3_600i64
+    assert wf.app.autoreply_panel.AWAY_COOLDOWNS[2u64] == 21_600i64
+    assert wf.app.autoreply_panel.AWAY_COOLDOWNS[3u64] == 86_400i64
+    assert wf.app.autoreply_panel.RULE_COOLDOWNS.len() == 4u64
+    assert wf.app.autoreply_panel.RULE_COOLDOWNS[0u64] == 60i64
+    assert wf.app.autoreply_panel.RULE_COOLDOWNS[1u64] == 300i64
+    assert wf.app.autoreply_panel.RULE_COOLDOWNS[2u64] == 1_800i64
+    assert wf.app.autoreply_panel.RULE_COOLDOWNS[3u64] == 21_600i64
+
+    let templates = wf.app.autoreply_panel.TEMPLATES
+    assert templates.len() == 4u64
+    assert templates[0u64].0 == "Hours"
+    assert templates[0u64].1 == "hours,horario,horario de atencion,abren,when are you open,open"
+    assert templates[0u64].2 == "We are open Monday to Friday, from 9:00 to 18:00."
+    assert templates[1u64].0 == "Prices"
+    assert templates[1u64].1 == "price,prices,precio,precios,cuanto sale,cuanto cuesta,how much"
+    assert templates[1u64].2 == "The prices are on our website. Tell us which product you are interested in and we will send you the list."
+    assert templates[2u64].0 == "Location"
+    assert templates[2u64].1 == "location,direccion,donde estan,where are you,address"
+    assert templates[2u64].2 == "We are at 123 Main Street. You can also find us on the map of our profile."
+    assert templates[3u64].0 == "Away"
+    assert templates[3u64].1 == "away,ausencia,out of office,no estoy"
+    assert templates[3u64].2 == "Thanks for writing. I am away right now and will answer as soon as I am back."
+
+    let catalog = cat()
+    assert wf.app.autoreply_panel.match_mode_label(.Contains, catalog.clone()) == "Contains"
+    assert wf.app.autoreply_panel.match_mode_label(.Exact, catalog.clone()) == "Exact"
+    assert wf.app.autoreply_panel.match_mode_label(.StartsWith, catalog.clone()) == "Starts with"
+    assert wf.app.autoreply_panel.away_schedule_label(.Always, catalog.clone()) == "Always"
+    assert wf.app.autoreply_panel.away_schedule_label(.OutsideWindow, catalog.clone()) == "Outside hours"
+    assert wf.app.autoreply_panel.away_schedule_label(.InsideWindow, catalog.clone()) == "During hours"
+
+    assert wf.app.autoreply_panel.duration_label(60i64, catalog.clone()) == "1 min"
+    assert wf.app.autoreply_panel.duration_label(300i64, catalog.clone()) == "5 min"
+    assert wf.app.autoreply_panel.duration_label(900i64, catalog.clone()) == "15 min"
+    assert wf.app.autoreply_panel.duration_label(1_800i64, catalog.clone()) == "30 min"
+    assert wf.app.autoreply_panel.duration_label(3_599i64, catalog.clone()) == "59 min"
+    assert wf.app.autoreply_panel.duration_label(3_600i64, catalog.clone()) == "1 h"
+    assert wf.app.autoreply_panel.duration_label(21_600i64, catalog.clone()) == "6 h"
+    assert wf.app.autoreply_panel.duration_label(86_400i64, catalog.clone()) == "24 h"
+}
+
+test "autoreply_panel: triggers, short text, chips and skip reasons" {
+    assert wf.app.autoreply_panel.first_trigger("  hours , price") == "hours"
+    assert wf.app.autoreply_panel.first_trigger("\n\n  hours\nprice") == "hours"
+    assert wf.app.autoreply_panel.first_trigger(",,,\n ,") == ""
+    assert wf.app.autoreply_panel.first_trigger("") == ""
+    let long = repeat_char("a", 60u64)
+    let cut = wf.app.autoreply_panel.first_trigger(long.clone())
+    assert std.text.char_count(cut.clone()) == 48u64
+    assert cut == repeat_char("a", 48u64)
+
+    assert wf.app.autoreply_panel.short_text("  hola \n  mundo\tcruel ", 96u64) == "hola mundo cruel"
+    assert wf.app.autoreply_panel.short_text("   ", 96u64) == ""
+    assert wf.app.autoreply_panel.short_text("", 96u64) == ""
+    assert wf.app.autoreply_panel.short_text("abcdef", 6u64) == "abcdef"
+    let short = wf.app.autoreply_panel.short_text("abcdef", 4u64)
+    assert short == "abcd…"
+    let unicode = wf.app.autoreply_panel.short_text("ñandú café", 5u64)
+    assert unicode == "ñand ú…" || unicode == "ñandú…"
+    // La cuenta es por caracteres, no por bytes.
+    let emoji = wf.app.autoreply_panel.short_text("😀😀😀", 2u64)
+    assert emoji == "😀😀…"
+
+    let rule = sample_rule(1i64, true, 0i64, "R", "a, b, c, d, e", .Contains, "hola", 300i64)
+    let chips = wf.app.autoreply_panel.trigger_chips(rule.clone(), 4u64)
+    assert chips.len() == 4u64
+    assert chips[0u64] == "a" && chips[1u64] == "b" && chips[2u64] == "c" && chips[3u64] == "d"
+    let rule_two = sample_rule(2i64, true, 0i64, "R", "uno, dos", .Contains, "hola", 300i64)
+    let two = wf.app.autoreply_panel.trigger_chips(rule_two, 4u64)
+    assert two.len() == 2u64
+    assert two[1u64] == "dos"
+
+    let catalog = cat()
+    assert wf.app.autoreply_panel.skip_reason(.Disabled, catalog.clone()) == "Automatic replies are off."
+    assert wf.app.autoreply_panel.skip_reason(.EmptyText, catalog.clone()) == "The message has no text to match."
+    assert wf.app.autoreply_panel.skip_reason(.ScopeExcluded, catalog.clone()) == "This chat is outside the scope of the replies."
+    assert wf.app.autoreply_panel.skip_reason(.Archived, catalog.clone()) == "This chat is archived."
+    assert wf.app.autoreply_panel.skip_reason(.Muted, catalog.clone()) == "This chat is muted."
+    assert wf.app.autoreply_panel.skip_reason(.OutsideSchedule, catalog.clone()) == "The general message only goes out at the hours you set."
+    assert wf.app.autoreply_panel.skip_reason(.NoMatch, catalog.clone()) == "No rule matches and there is no general message."
+    assert wf.app.autoreply_panel.skip_reason(.OnCooldown, catalog.clone()) == "The rule is still in its cooldown for this chat."
+
+    assert wf.app.autoreply_panel.minute_of_day(0i64, 0i32) == 0u16
+    assert wf.app.autoreply_panel.minute_of_day(3_600_000i64, 0i32) == 60u16
+    assert wf.app.autoreply_panel.minute_of_day(0i64, 60i32) == 60u16
+    assert wf.app.autoreply_panel.minute_of_day(0i64, -180i32) == 1260u16
+    assert wf.app.autoreply_panel.minute_of_day(86_400_000i64, 0i32) == 0u16
+}
+
+test "autoreply_panel: state defaults, config updates, away message and validation" {
+    provide { std.sys.Stdio.Capture } {
+        let catalog = cat()
+        let state = wf.app.autoreply_panel.AutoreplyState.new()
+        assert !state.config.enabled
+        assert state.config.scope == wf.auto.AutoReplyScope.Direct
+        assert state.config.skip_archived
+        assert state.config.skip_muted
+        assert state.config.quote_reply
+        assert state.config.delay_secs == 2u8
+        assert state.config.away_enabled == false
+        assert state.config.away_schedule == wf.auto.AwaySchedule.Always
+        assert state.config.away_window == "09:00-18:00"
+        assert state.config.away_cooldown_secs == 21_600i64
+        assert state.draft_mode == wf.auto.MatchMode.Contains
+        assert state.draft_cooldown == 300i64
+        assert state.away_message == ""
+        assert state.away_hours == "09:00-18:00"
+        assert state.trigger == ""
+        assert state.reply == ""
+        assert state.tester == ""
+        assert !state.form_open
+        assert state.editing == Option.None
+        assert !state.saved_message
+        assert state.error == Option.None
+        assert wf.app.autoreply_panel.status(state.clone(), catalog.clone()) == "Off"
+
+        let action = wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetEnabled { enabled: true },
+            catalog.clone(),
+        )
+        match action {
+            .SaveConfig { config } => assert config.enabled,
+            _ => assert false,
+        }
+        assert state.config.enabled
+        assert wf.app.autoreply_panel.status(state.clone(), catalog.clone()) == "Active · 0 rules"
+
+        let action_scope = wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetScope { scope: wf.auto.AutoReplyScope.All },
+            catalog.clone(),
+        )
+        match action_scope {
+            .SaveConfig { config } => assert config.scope == wf.auto.AutoReplyScope.All,
+            _ => assert false,
+        }
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetSkipArchived { enabled: false },
+            catalog.clone(),
+        ) {
+            .SaveConfig { config } => assert !config.skip_archived,
+            _ => assert false,
+        }
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetSkipMuted { enabled: false },
+            catalog.clone(),
+        ) {
+            .SaveConfig { config } => assert !config.skip_muted,
+            _ => assert false,
+        }
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetQuoteReply { enabled: false },
+            catalog.clone(),
+        ) {
+            .SaveConfig { config } => assert !config.quote_reply,
+            _ => assert false,
+        }
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetDelay { seconds: 5u8 },
+            catalog.clone(),
+        ) {
+            .SaveConfig { config } => assert config.delay_secs == 5u8,
+            _ => assert false,
+        }
+        assert state.config.delay_secs == 5u8
+
+        // El mensaje general y su horario.
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetAwayEnabled { enabled: true },
+            catalog.clone(),
+        ) {
+            .SaveConfig { config } => assert config.away_enabled,
+            _ => assert false,
+        }
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetAwaySchedule { schedule: wf.auto.AwaySchedule.OutsideWindow },
+            catalog.clone(),
+        ) {
+            .SaveConfig { config } => assert config.away_schedule == wf.auto.AwaySchedule.OutsideWindow,
+            _ => assert false,
+        }
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetAwayCooldown { seconds: 3_600i64 },
+            catalog.clone(),
+        ) {
+            .SaveConfig { config } => assert config.away_cooldown_secs == 3_600i64,
+            _ => assert false,
+        }
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetAwayMessage { text: "Hola {nombre}" },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.away_message == "Hola {nombre}"
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetAwayHours { text: "25:00-26:00" },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SaveAwayMessage,
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.error == Option.Some("The hours look like 09:00-18:00.")
+        assert state.config.away_message == ""
+        assert !state.saved_message
+
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetAwayHours { text: " 09:00-18:00 " },
+            catalog.clone(),
+        )
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SaveAwayMessage,
+            catalog.clone(),
+        ) {
+            .SaveConfig { config } => {
+                assert config.away_message == "Hola {nombre}"
+                assert config.away_window == "09:00-18:00"
+            },
+            _ => assert false,
+        }
+        assert state.config.away_message == "Hola {nombre}"
+        assert state.config.away_window == "09:00-18:00"
+        assert !state.saved_message
+        assert state.error == Option.None
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.Persisted { away: true },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.saved_message
+        assert state.error == Option.None
+
+        // Un horario vacio deja la ventana anterior y no falla.
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetAwayHours { text: "   " },
+            catalog.clone(),
+        )
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SaveAwayMessage,
+            catalog.clone(),
+        ) {
+            .SaveConfig { config } => assert config.away_window == "09:00-18:00",
+            _ => assert false,
+        }
+        assert !state.saved_message
+    }
+}
+
+test "autoreply_panel: rules CRUD, editing, order and toggles" {
+    provide { std.sys.Stdio.Capture } {
+        let catalog = cat()
+        let state = wf.app.autoreply_panel.AutoreplyState.new()
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetEnabled { enabled: true },
+            catalog.clone(),
+        )
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.StartForm,
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.form_open
+        assert state.editing == Option.None
+        assert state.draft_mode == wf.auto.MatchMode.Contains
+        assert state.draft_cooldown == 300i64
+        assert state.trigger == ""
+        assert state.reply == ""
+
+        // Validacion: hace falta disparador y respuesta.
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SubmitForm,
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.error == Option.Some("A rule needs a trigger and a reply.")
+        assert state.form_open
+        assert state.rules.is_empty()
+
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetTrigger { text: "  hours, price " },
+            catalog.clone(),
+        )
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetReply { text: " We are open " },
+            catalog.clone(),
+        )
+        let created = wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SubmitForm,
+            catalog.clone(),
+        )
+        match created {
+            .UpsertRule { rule } => {
+                assert rule.id == 0i64
+                assert rule.name == "hours"
+                assert rule.triggers == "hours, price"
+                assert rule.reply_text == "We are open"
+                assert rule.match_mode == wf.auto.MatchMode.Contains
+                assert rule.cooldown_secs == 300i64
+                assert rule.priority == 0i64
+                assert rule.enabled
+                assert rule.created_ms == 0i64
+            },
+            _ => assert false,
+        }
+        assert state.rules.len() == 1u64
+        assert state.rules[0u64].id == 1i64
+        assert state.rules[0u64].name == "hours"
+        assert !state.form_open
+        assert state.editing == Option.None
+        assert state.trigger == ""
+        assert state.reply == ""
+        assert state.error == Option.None
+        assert wf.app.autoreply_panel.status(state.clone(), catalog.clone()) == "Active · 1 rules"
+
+        // Plantilla de un clic.
+        let templated = wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.ApplyTemplate { index: 1u64 },
+            catalog.clone(),
+        )
+        match templated {
+            .UpsertRule { rule } => {
+                assert rule.id == 0i64
+                assert rule.name == "Prices"
+                assert rule.triggers == "price,prices,precio,precios,cuanto sale,cuanto cuesta,how much"
+                assert rule.reply_text == "The prices are on our website. Tell us which product you are interested in and we will send you the list."
+                assert rule.match_mode == wf.auto.MatchMode.Contains
+                assert rule.cooldown_secs == 300i64
+                assert rule.priority == 1i64
+                assert rule.enabled
+            },
+            _ => assert false,
+        }
+        assert state.rules.len() == 2u64
+        assert state.rules[1u64].id == 2i64
+        assert state.rules[1u64].priority == 1i64
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.ApplyTemplate { index: 9u64 },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.rules.len() == 2u64
+
+        // Editar la primera regla conserva id, prioridad, enabled y nombre.
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.EditRule { id: 1i64 },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.form_open
+        assert state.editing == Option.Some(1i64)
+        assert state.trigger == "hours, price"
+        assert state.reply == "We are open"
+        assert state.draft_mode == wf.auto.MatchMode.Contains
+        assert state.draft_cooldown == 300i64
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetDraftMode { mode: wf.auto.MatchMode.Exact },
+            catalog.clone(),
+        )
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetDraftCooldown { seconds: 60i64 },
+            catalog.clone(),
+        )
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetReply { text: "Nueva respuesta" },
+            catalog.clone(),
+        )
+        let edited = wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SubmitForm,
+            catalog.clone(),
+        )
+        match edited {
+            .UpsertRule { rule } => {
+                assert rule.id == 1i64
+                assert rule.name == "hours"
+                assert rule.reply_text == "Nueva respuesta"
+                assert rule.match_mode == wf.auto.MatchMode.Exact
+                assert rule.cooldown_secs == 60i64
+                assert rule.priority == 0i64
+                assert rule.enabled
+            },
+            _ => assert false,
+        }
+        assert state.rules.len() == 2u64
+        assert state.rules[0u64].reply_text == "Nueva respuesta"
+
+        // Apagar una regla cambia su estado y el encabezado.
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetRuleEnabled { id: 1i64, enabled: false },
+            catalog.clone(),
+        ) {
+            .SetRuleEnabled { id, enabled } => {
+                assert id == 1i64
+                assert !enabled
+            },
+            _ => assert false,
+        }
+        match wf.app.autoreply_panel.find_rule(state.clone(), 1i64) {
+            .Some(rule) => assert !rule.enabled,
+            .None => assert false,
+        }
+        assert wf.app.autoreply_panel.status(state.clone(), catalog.clone()) == "Active · 1 rules"
+
+        // Tercera regla y reordenamiento.
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.StartForm,
+            catalog.clone(),
+        )
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetTrigger { text: "c" },
+            catalog.clone(),
+        )
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetReply { text: "r3" },
+            catalog.clone(),
+        )
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SubmitForm,
+            catalog.clone(),
+        )
+        assert state.rules.len() == 3u64
+        assert state.rules[2u64].id == 3i64
+        assert state.rules[2u64].priority == 2i64
+        let moved = wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.MoveRule { id: 3i64, up: true },
+            catalog.clone(),
+        )
+        match moved {
+            .SwapRulePriority { first, second } => {
+                assert first.id == 3i64
+                assert first.priority == 1i64
+                assert second.id == 2i64
+                assert second.priority == 2i64
+            },
+            _ => assert false,
+        }
+        assert state.rules[0u64].id == 1i64
+        assert state.rules[1u64].id == 3i64
+        assert state.rules[2u64].id == 2i64
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.MoveRule { id: 1i64, up: true },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.MoveRule { id: 2i64, up: false },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.MoveRule { id: 99i64, up: true },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        let moved_back = wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.MoveRule { id: 3i64, up: false },
+            catalog.clone(),
+        )
+        match moved_back {
+            .SwapRulePriority { first, second } => {
+                assert first.id == 3i64
+                assert first.priority == 2i64
+                assert second.id == 2i64
+                assert second.priority == 1i64
+            },
+            _ => assert false,
+        }
+        assert state.rules[0u64].id == 1i64
+        assert state.rules[1u64].id == 2i64
+        assert state.rules[2u64].id == 3i64
+
+        // Borrar la regla que se edita cierra el formulario.
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.EditRule { id: 2i64 },
+            catalog.clone(),
+        )
+        assert state.form_open && state.editing == Option.Some(2i64)
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.DeleteRule { id: 2i64 },
+            catalog.clone(),
+        ) {
+            .DeleteRule { id } => assert id == 2i64,
+            _ => assert false,
+        }
+        assert state.rules.len() == 2u64
+        assert state.editing == Option.None
+        assert !state.form_open
+        match wf.app.autoreply_panel.find_rule(state.clone(), 2i64) {
+            .Some(_) => assert false,
+            .None => (),
+        }
+
+        // Cancelar limpia el formulario.
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.EditRule { id: 1i64 },
+            catalog.clone(),
+        )
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.CancelForm,
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert !state.form_open
+        assert state.editing == Option.None
+        assert state.trigger == ""
+        assert state.reply == ""
+        // Editar un id que no existe no abre el formulario.
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.EditRule { id: 77i64 },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert !state.form_open
+    }
+}
+
+test "autoreply_panel: loaded, reloaded, failed errors and error messages" {
+    provide { std.sys.Stdio.Capture } {
+        let catalog = cat()
+        let state = wf.app.autoreply_panel.AutoreplyState.new()
+        state.away_message = "viejo"
+        let cfg = wf.auto.AutoReplyConfig.default()
+        cfg.enabled = true
+        cfg.away_message = "Fuera de horario"
+        cfg.away_window = "10:00-12:00"
+        let rules: Vec<wf.auto.AutoReplyRule> = []
+        rules.push(sample_rule(7i64, true, 0i64, "Hours", "hours", .Contains, "Abrimos", 300i64))
+        match wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.Loaded { config: cfg.clone(), rules: rules.clone() },
+            catalog.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert state.config.enabled
+        assert state.config.away_message == "Fuera de horario"
+        assert state.away_message == "Fuera de horario"
+        assert state.away_hours == "10:00-12:00"
+        assert state.rules.len() == 1u64
+        assert state.error == Option.None
+
+        // Un away_message vacio no pisa el campo; away_hours si se sincroniza.
+        let cfg_empty = wf.auto.AutoReplyConfig.default()
+        cfg_empty.away_window = "08:00-09:00"
+        wf.app.autoreply_panel.apply_snapshot(
+            mut state,
+            wf.app.autoreply_panel.AutoreplySnapshot { config: cfg_empty.clone(), rules: [] },
+        )
+        assert state.away_message == "Fuera de horario"
+        assert state.away_hours == "08:00-09:00"
+
+        // Reloaded no toca los campos.
+        state.away_message = "editado"
+        state.away_hours = "01:00-02:00"
+        state.trigger = "trig"
+        let reloaded_rules: Vec<wf.auto.AutoReplyRule> = []
+        reloaded_rules.push(sample_rule(9i64, false, 2i64, "Otra", "otra", .Exact, "ok", 60i64))
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.Reloaded { config: cfg.clone(), rules: reloaded_rules },
+            catalog.clone(),
+        )
+        assert state.rules.len() == 1u64
+        assert state.rules[0u64].id == 9i64
+        assert state.away_message == "editado"
+        assert state.away_hours == "01:00-02:00"
+        assert state.trigger == "trig"
+
+        let kinds: [wf.app.autoreply_panel.AutoreplyErrorKind; 8] = [
+            wf.app.autoreply_panel.AutoreplyErrorKind.LoadConfig,
+            wf.app.autoreply_panel.AutoreplyErrorKind.LoadRules,
+            wf.app.autoreply_panel.AutoreplyErrorKind.OpenDb,
+            wf.app.autoreply_panel.AutoreplyErrorKind.SaveConfig,
+            wf.app.autoreply_panel.AutoreplyErrorKind.EnableRule,
+            wf.app.autoreply_panel.AutoreplyErrorKind.DeleteRule,
+            wf.app.autoreply_panel.AutoreplyErrorKind.MoveRule,
+            wf.app.autoreply_panel.AutoreplyErrorKind.SaveRule,
+        ]
+        let expected: [str; 8] = [
+            "The automatic replies could not be read: Try again.",
+            "The rules could not be read: Try again.",
+            "The automatic replies could not be opened: Try again.",
+            "The change could not be saved: Try again.",
+            "The rule could not be changed: Try again.",
+            "The rule could not be deleted: Try again.",
+            "The order could not be changed: Try again.",
+            "The rule could not be saved: Try again.",
+        ]
+        for i in 0..kinds.len() {
+            let msg = wf.app.autoreply_panel.error_message(kinds[i], "detalle", catalog.clone())
+            assert msg == expected[i]
+        }
+        wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.Failed {
+                kind: wf.app.autoreply_panel.AutoreplyErrorKind.SaveRule
+                detail: "sql"
+            },
+            catalog.clone(),
+        )
+        assert state.error == Option.Some("The rule could not be saved: Try again.")
+    }
+}
+
+test "autoreply_panel: persistence adapter reads and writes agents.db" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-autoreply-panel")?;
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", dir.clone())
+        let catalog = cat()
+
+        let initial = match wf.app.autoreply_panel.load_snapshot() {
+            Result.Ok(snapshot) => snapshot,
+            Result.Err(_) => return,
+        }
+        assert !initial.config.enabled
+        assert initial.rules.is_empty()
+
+        let state = wf.app.autoreply_panel.AutoreplyState.new()
+        wf.app.autoreply_panel.apply_snapshot(
+            mut state,
+            wf.app.autoreply_panel.AutoreplySnapshot {
+                config: initial.config.clone()
+                rules: initial.rules.clone()
+            },
+        )
+        assert !state.config.enabled
+
+        // Guardar configuracion.
+        let save_cfg = wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetEnabled { enabled: true },
+            catalog.clone(),
+        )
+        match wf.app.autoreply_panel.execute_action(save_cfg, 0i64) {
+            Result.Ok(_) => (),
+            Result.Err(_) => assert false,
+        }
+        let after_cfg = match wf.app.autoreply_panel.load_snapshot() {
+            Result.Ok(value) => value,
+            Result.Err(_) => return,
+        }
+        assert after_cfg.config.enabled
+
+        // Plantilla Hours -> regla nueva.
+        let template_action = wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.ApplyTemplate { index: 0u64 },
+            catalog.clone(),
+        )
+        match wf.app.autoreply_panel.execute_action(template_action, 12_345i64) {
+            Result.Ok(_) => (),
+            Result.Err(_) => assert false,
+        }
+        let after_rule = match wf.app.autoreply_panel.load_snapshot() {
+            Result.Ok(value) => value,
+            Result.Err(_) => return,
+        }
+        assert after_rule.rules.len() == 1u64
+        assert after_rule.rules[0u64].id > 0i64
+        assert after_rule.rules[0u64].name == "Hours"
+        assert after_rule.rules[0u64].created_ms == 12_345i64
+        let first_id = after_rule.rules[0u64].id
+
+        // Encender/apagar la regla.
+        let toggle = wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.SetRuleEnabled { id: first_id, enabled: false },
+            catalog.clone(),
+        )
+        match wf.app.autoreply_panel.execute_action(toggle, 0i64) {
+            Result.Ok(_) => (),
+            Result.Err(_) => assert false,
+        }
+        let after_toggle = match wf.app.autoreply_panel.load_snapshot() {
+            Result.Ok(value) => value,
+            Result.Err(_) => return,
+        }
+        assert !after_toggle.rules[0u64].enabled
+
+        // Editar la regla con upsert conserva su id.
+        let edit_rule = sample_rule(first_id, false, 0i64, "Hours", "hours", .Exact, "Nuevo texto", 60i64)
+        match wf.app.autoreply_panel.execute_action(
+            wf.app.autoreply_panel.AutoreplyAction.UpsertRule { rule: edit_rule },
+            0i64,
+        ) {
+            Result.Ok(_) => (),
+            Result.Err(_) => assert false,
+        }
+        let after_edit = match wf.app.autoreply_panel.load_snapshot() {
+            Result.Ok(value) => value,
+            Result.Err(_) => return,
+        }
+        assert after_edit.rules.len() == 1u64
+        assert after_edit.rules[0u64].reply_text == "Nuevo texto"
+        assert after_edit.rules[0u64].match_mode == wf.auto.MatchMode.Exact
+        assert after_edit.rules[0u64].cooldown_secs == 60i64
+
+        // Segunda regla y reordenamiento por SwapRulePriority.
+        let template2 = wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.ApplyTemplate { index: 1u64 },
+            catalog.clone(),
+        )
+        match wf.app.autoreply_panel.execute_action(template2, 20_000i64) {
+            Result.Ok(_) => (),
+            Result.Err(_) => assert false,
+        }
+        let two = match wf.app.autoreply_panel.load_snapshot() {
+            Result.Ok(value) => value,
+            Result.Err(_) => return,
+        }
+        assert two.rules.len() == 2u64
+        let second_id = two.rules[1u64].id
+        let swap = wf.app.autoreply_panel.update(
+            mut state,
+            wf.app.autoreply_panel.AutoreplyMsg.MoveRule { id: second_id, up: true },
+            catalog.clone(),
+        )
+        match wf.app.autoreply_panel.execute_action(swap, 0i64) {
+            Result.Ok(_) => (),
+            Result.Err(_) => assert false,
+        }
+        let swapped = match wf.app.autoreply_panel.load_snapshot() {
+            Result.Ok(value) => value,
+            Result.Err(_) => return,
+        }
+        assert swapped.rules.len() == 2u64
+        assert swapped.rules[0u64].name == "Prices"
+        assert swapped.rules[1u64].name == "Hours"
+
+        // Borrar una regla.
+        match wf.app.autoreply_panel.execute_action(
+            wf.app.autoreply_panel.AutoreplyAction.DeleteRule { id: second_id },
+            0i64,
+        ) {
+            Result.Ok(_) => (),
+            Result.Err(_) => assert false,
+        }
+        let deleted = match wf.app.autoreply_panel.load_snapshot() {
+            Result.Ok(value) => value,
+            Result.Err(_) => return,
+        }
+        assert deleted.rules.len() == 1u64
+        assert deleted.rules[0u64].id == first_id
+    }
+}
+
+test "autoreply_panel: smoke draw of rules, away, form, tester, empty and error states" {
+    let catalog = cat()
+    let pal = wf.app.theme.palette_for_id("whatsapp-dark")
+    let base = wf.app.autoreply_panel.AutoreplyState.new()
+    let v = ui.View.new<wf.app.autoreply_panel.AutoreplyMsg>(4096u64, 600.0, 1800.0)
+    wf.app.autoreply_panel.draw(mut v, base.clone(), pal, 1.0, catalog.clone(), 1_000_000i64, 0i32)
+    let empty_nodes = v.node_count()
+    assert empty_nodes > 30u64
+
+    // Con away encendido, reglas, formulario abierto, error y probador.
+    let state = wf.app.autoreply_panel.AutoreplyState.new()
+    state.config.enabled = true
+    state.config.away_enabled = true
+    state.config.away_schedule = wf.auto.AwaySchedule.OutsideWindow
+    state.away_message = "Hola {nombre}"
+    state.error = Option.Some("algo fallo")
+    state.rules.push(sample_rule(1i64, true, 0i64, "Hours", "hours, horario", .Contains, "Abrimos de 9 a 18", 300i64))
+    state.rules.push(sample_rule(2i64, false, 1i64, "", "price", .Exact, "", 60i64))
+    state.form_open = true
+    state.editing = Option.Some(1i64)
+    state.draft_mode = wf.auto.MatchMode.StartsWith
+    state.trigger = "hours"
+    state.reply = "Abrimos"
+    let full = ui.View.new<wf.app.autoreply_panel.AutoreplyMsg>(4096u64, 600.0, 2400.0)
+    wf.app.autoreply_panel.draw(mut full, state.clone(), pal, 1.0, catalog.clone(), 3_600_000i64, 60i32)
+    assert full.node_count() > empty_nodes
+
+    // Probador vacio vs con respuesta de regla vs sin coincidencia.
+    let probe_empty = wf.app.autoreply_panel.AutoreplyState.new()
+    probe_empty.config.enabled = true
+    probe_empty.rules.push(sample_rule(1i64, true, 0i64, "Hours", "hours", .Contains, "Abrimos de 9 a 18", 300i64))
+    let v0 = ui.View.new<wf.app.autoreply_panel.AutoreplyMsg>(4096u64, 600.0, 1200.0)
+    wf.app.autoreply_panel.draw(mut v0, probe_empty.clone(), pal, 1.0, catalog.clone(), 3_600_000i64, 0i32)
+    let count0 = v0.node_count()
+    probe_empty.tester = "hours".clone()
+    let v1 = ui.View.new<wf.app.autoreply_panel.AutoreplyMsg>(4096u64, 600.0, 1200.0)
+    wf.app.autoreply_panel.draw(mut v1, probe_empty.clone(), pal, 1.0, catalog.clone(), 3_600_000i64, 0i32)
+    assert v1.node_count() > count0
+    probe_empty.tester = "no coincide".clone()
+    let v2 = ui.View.new<wf.app.autoreply_panel.AutoreplyMsg>(4096u64, 600.0, 1200.0)
+    wf.app.autoreply_panel.draw(mut v2, probe_empty.clone(), pal, 1.0, catalog.clone(), 3_600_000i64, 0i32)
+    assert v2.node_count() > count0
+
+    // Probador apagado: razon "Automatic replies are off."
+    let off = wf.app.autoreply_panel.AutoreplyState.new()
+    off.tester = "hola".clone()
+    let v3 = ui.View.new<wf.app.autoreply_panel.AutoreplyMsg>(4096u64, 600.0, 1200.0)
+    wf.app.autoreply_panel.draw(mut v3, off.clone(), pal, 1.0, catalog.clone(), 0i64, 0i32)
+    assert v3.node_count() > 30u64
+
+    // Away encendido pero sin mensaje: sin burbuja; y tema claro.
+    let light_pal = wf.app.theme.palette_for_id("whatsapp-light")
+    let v4 = ui.View.new<wf.app.autoreply_panel.AutoreplyMsg>(4096u64, 600.0, 1600.0)
+    wf.app.autoreply_panel.draw(mut v4, state.clone(), light_pal, 1.25, catalog.clone(), 3_600_000i64, -120i32)
+    assert v4.node_count() > 30u64
+
+    // Panel wrapper: new, status, update y draw.
+    provide { std.sys.Stdio.Capture } {
+        let panel = wf.app.autoreply_panel.AutoreplyPanel.new()
+        assert wf.app.autoreply_panel.AutoreplyPanel.status(panel.clone(), catalog.clone()) == "Off"
+        match wf.app.autoreply_panel.AutoreplyPanel.update(
+            mut panel,
+            wf.app.autoreply_panel.AutoreplyMsg.SetEnabled { enabled: true },
+            catalog.clone(),
+        ) {
+            .SaveConfig { config } => assert config.enabled,
+            _ => assert false,
+        }
+        assert wf.app.autoreply_panel.AutoreplyPanel.status(panel.clone(), catalog.clone()) == "Active · 0 rules"
+        let v5 = ui.View.new<wf.app.autoreply_panel.AutoreplyMsg>(4096u64, 600.0, 1600.0)
+        wf.app.autoreply_panel.AutoreplyPanel.draw(
+            mut v5,
+            panel,
+            pal,
+            1.0,
+            catalog.clone(),
+            0i64,
+            0i32,
+        )
+        assert v5.node_count() > 30u64
+    }
+}

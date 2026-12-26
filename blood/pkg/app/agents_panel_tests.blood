@@ -1,0 +1,1282 @@
+namespace wf.app.agents_panel_tests
+
+// Tests de wf.app.agents_panel: constantes, funciones puras, update, los
+// adaptadores de agents.db, la bandeja de borradores y smoke render de ui.View.
+
+priv fn cat() -> wf.i18n.Catalog {
+    wf.i18n.Catalog.fallback()
+}
+
+priv fn codex_spec() -> wf.agents.spec.ClientSpec {
+    wf.agents.by_id("codex") ?? wf.agents.all()[0].clone()
+}
+
+priv fn claude_spec() -> wf.agents.spec.ClientSpec {
+    wf.agents.by_id("claude-code") ?? wf.agents.all()[0].clone()
+}
+
+priv fn cursor_spec() -> wf.agents.spec.ClientSpec {
+    wf.agents.by_id("cursor") ?? wf.agents.all()[0].clone()
+}
+
+priv fn seed_env(dir: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("WHATFAST_DATA_DIR", dir.clone())
+    std.sys.Env.Test.set("LOCALAPPDATA", dir.clone())
+    std.sys.Env.Test.set("APPDATA", dir.clone())
+    std.sys.Env.Test.set("HOME", dir.clone())
+    std.sys.Env.Test.set("USERPROFILE", dir.clone())
+    std.sys.Env.Test.set("XDG_DATA_HOME", dir.clone())
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", dir.clone())
+    std.sys.Env.Test.set("PATH", dir.clone())
+    std.sys.Env.Test.set("PATHEXT", ".EXE;.CMD;.BAT")
+}
+
+priv fn sample_grant() -> wf.auto.Grant {
+    wf.auto.Grant {
+        scope: .Send
+        chats: wf.auto.ChatFilter.List { chats: ["c1", "c2"] }
+        per_hour: 45u16
+        window: Option.Some(wf.auto.Window { start_min: 540u16, end_min: 1020u16 })
+        humanize: false
+    }
+}
+
+priv fn sample_panel() -> wf.app.agents_panel.AgentsPanel {
+    let panel = wf.app.agents_panel.AgentsPanel.new()
+    let codex = codex_spec()
+    let claude = claude_spec()
+    panel.state.clients.push(wf.app.agents_panel.ClientRow {
+        spec: claude
+        installed: true
+        connected: false
+    })
+    panel.state.clients.push(wf.app.agents_panel.ClientRow {
+        spec: codex
+        installed: false
+        connected: true
+        config_path: Option.Some("/tmp/codex.json")
+    })
+    panel.state.connected.push(wf.auto.AgentRow {
+        id: "codex"
+        client: "codex"
+        grant: sample_grant()
+        created_ms: 100i64
+        revoked_ms: Option.None
+    })
+    panel.state.connected.push(wf.auto.AgentRow {
+        id: "revoked"
+        client: "revoked"
+        grant: wf.auto.Grant.default()
+        created_ms: 50i64
+        revoked_ms: Option.Some(60i64)
+    })
+    panel.state.selected = Option.Some("codex")
+    panel.state.edit = sample_grant()
+    panel.state.mode = .Chosen
+    let checked: Vec<str> = ["c1", "c2"]
+    panel.state.checked = checked
+    panel.per_hour_field = "45"
+    panel.hours_field = "09:00-17:00"
+    panel
+}
+
+priv fn draft_of(
+    id: i64,
+    agent: str,
+    chat: str,
+    text: str,
+    reason: Option<str>,
+    confidence: Option<f64>,
+    state: wf.auto.DraftState,
+) -> wf.auto.Draft {
+    wf.auto.Draft {
+        id: id
+        agent_id: agent.clone()
+        chat_id: chat.clone()
+        text: text.clone()
+        reason: reason.clone()
+        confidence: confidence
+        state: state
+        at_ms: 1_700_000_000_000i64
+    }
+}
+
+priv fn draft_state_is(
+    path: str,
+    id: i64,
+    wanted: wf.auto.DraftState,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = wf.auto.open(path)?
+    defer wf.auto.close(move db)
+    match wf.auto.draft(mut db, id)? {
+        .Some(draft) => draft.state == wanted,
+        .None => false
+    }
+}
+
+priv fn seed_reload_profile(path: str) -> (i64, i64, i64, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = wf.auto.open(path)?
+    defer wf.auto.close(move db)
+    let grant = wf.auto.Grant {
+        scope: .Draft
+        chats: wf.auto.ChatFilter.List { chats: ["c1", "c2"] }
+        per_hour: 30u16
+        window: Option.Some(wf.auto.Window { start_min: 540u16, end_min: 1020u16 })
+        humanize: false
+    }
+    wf.auto.connect_agent(mut db, "codex", "codex", grant, "tok-a", 100i64)?
+    wf.auto.connect_agent(mut db, "pi", "pi", wf.auto.Grant.default(), "tok-b", 200i64)?
+    wf.auto.revoke(mut db, "pi", 300i64)?
+    let p1 = wf.auto.create_draft(mut db, wf.auto.Draft { agent_id: "codex", chat_id: "c1", text: "uno" })?
+    let p2 = wf.auto.create_draft(mut db, wf.auto.Draft { agent_id: "codex", chat_id: "c1", text: "dos" })?
+    let ap = wf.auto.create_draft(mut db, wf.auto.Draft {
+        agent_id: "codex", chat_id: "c2", text: "aprobado", state: .Approved
+    })?
+    let fl = wf.auto.create_draft(mut db, wf.auto.Draft {
+        agent_id: "codex", chat_id: "c2", text: "fallo", state: .Failed
+    })?
+    let _ds = wf.auto.create_draft(mut db, wf.auto.Draft {
+        agent_id: "codex", chat_id: "c2", text: "descartado", state: .Discarded
+    })?
+    wf.auto.log_call(mut db, wf.auto.Call {
+        agent_id: "codex", tool: "read_chat", chat_id: Option.Some("c1"),
+        ok: true, ms: 12i64, bytes: 34i64
+    }, 1_000i64)?
+    wf.auto.log_call(mut db, wf.auto.Call {
+        agent_id: "codex", tool: "send_text", chat_id: Option.None,
+        ok: false, ms: 5i64, bytes: 0i64, detail: Option.Some("timeout")
+    }, 2_000i64)?
+    wf.auto.log_call(mut db, wf.auto.Call {
+        agent_id: "pi", tool: "other", ok: true, ms: 1i64, bytes: 1i64
+    }, 3_000i64)?
+    (p1, p2, ap, fl)
+}
+
+priv fn revoke_agent(path: str, id: str, at_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = wf.auto.open(path)?
+    defer wf.auto.close(move db)
+    wf.auto.revoke(mut db, id, at_ms)?
+}
+
+priv fn seed_five_drafts(path: str) -> (i64, i64, i64, i64, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = wf.auto.open(path)?
+    defer wf.auto.close(move db)
+    let d1 = wf.auto.create_draft(mut db, wf.auto.Draft { agent_id: "codex", chat_id: "chat1", text: "uno" })?
+    let d2 = wf.auto.create_draft(mut db, wf.auto.Draft { agent_id: "codex", chat_id: "chat2", text: "dos" })?
+    let d3 = wf.auto.create_draft(mut db, wf.auto.Draft { agent_id: "codex", chat_id: "chat3", text: "tres" })?
+    let d4 = wf.auto.create_draft(mut db, wf.auto.Draft { agent_id: "codex", chat_id: "chat4", text: "cuatro" })?
+    let d5 = wf.auto.create_draft(mut db, wf.auto.Draft { agent_id: "codex", chat_id: "chat5", text: "cinco" })?
+    (d1, d2, d3, d4, d5)
+}
+
+priv fn add_draft(path: str, chat: str, text: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = wf.auto.open(path)?
+    defer wf.auto.close(move db)
+    wf.auto.create_draft(mut db, wf.auto.Draft { agent_id: "codex", chat_id: chat.clone(), text: text.clone() })?
+}
+
+priv fn seed_agent(path: str, id: str, grant: wf.auto.Grant, token: str, at_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = wf.auto.open(path)?
+    defer wf.auto.close(move db)
+    wf.auto.connect_agent(mut db, id.clone(), id, grant, token, at_ms)?
+}
+
+priv fn agents_at(path: str) -> Vec<wf.auto.AgentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = wf.auto.open(path)?
+    defer wf.auto.close(move db)
+    wf.auto.list_agents(mut db)?
+}
+
+test "agents_panel: constants, preview, confidence, labels and filters" {
+    assert wf.app.agents_panel.AGENTS_DB == "agents.db"
+    assert wf.app.agents_panel.DRAFT_LIMIT == 50u32
+    assert wf.app.agents_panel.NUMBER_FIELD_WIDTH == 96.0
+    assert wf.app.agents_panel.CHAT_ROW_HEIGHT == 30.0
+    assert wf.app.agents_panel.CHAT_LIST_HEIGHT == 180.0
+    assert wf.app.agents_panel.TICK_SIZE == 15.0
+    assert wf.app.agents_panel.PREVIEW_CHARS == 150u64
+    assert wf.app.agents_panel.TEXT_OK == "OK"
+    assert wf.app.agents_panel.TEXT_ERR == "ERR"
+    assert wf.app.agents_panel.TEXT_NO_CHAT == "-"
+    assert wf.app.agents_panel.TEXT_LOADING == "Loading…"
+    assert wf.app.agents_panel.chat_row_height(2.0) == 60.0
+    assert wf.app.agents_panel.chat_list_height(1.5) == 270.0
+    assert wf.app.agents_panel.tick_size(2.0) == 30.0
+
+    let c = cat()
+    let codex = codex_spec()
+    assert wf.app.agents_panel.agent_name(codex.id.clone()) == codex.name.clone()
+    assert wf.app.agents_panel.agent_name("no-such-agent") == "no-such-agent"
+
+    let call_empty = wf.auto.Call { ms: 42i64, bytes: 10i64, detail: Option.None }
+    assert wf.app.agents_panel.audit_detail(call_empty) == "42 ms · 10 B"
+    let call_blank = wf.auto.Call { ms: 7i64, bytes: 8i64, detail: Option.Some("") }
+    assert wf.app.agents_panel.audit_detail(call_blank) == "7 ms · 8 B"
+    let call_detail = wf.auto.Call { ms: 9i64, bytes: 0i64, detail: Option.Some("denied") }
+    assert wf.app.agents_panel.audit_detail(call_detail) == "9 ms · denied"
+
+    let store = wf.model.Store.new()
+    store.upsert_chat(wf.protocol.Chat { id: "c1", title: "Familia" })
+    assert wf.app.agents_panel.audit_chat_label(store, Option.Some("c1")) == "Familia"
+    assert wf.app.agents_panel.audit_chat_label(store, Option.Some("c9")) == "c9"
+    assert wf.app.agents_panel.audit_chat_label(store, Option.None) == "-"
+
+    assert wf.app.agents_panel.scope_hint(.Read, c.clone()) == "It reads the chats and nothing else."
+    assert wf.app.agents_panel.scope_hint(.Draft, c.clone()) == "It reads and leaves drafts for you to approve."
+    assert wf.app.agents_panel.scope_hint(.Send, c.clone()) == "It reads, drafts and sends on its own."
+    assert wf.app.agents_panel.mode_hint(.All, c.clone()) == "Every chat, groups included."
+    assert wf.app.agents_panel.mode_hint(.Direct, c.clone()) == "Every chat except the groups."
+    assert wf.app.agents_panel.mode_hint(.Chosen, c.clone()) == "Only the chats you tick."
+
+    let connected_row = wf.app.agents_panel.ClientRow {
+        spec: codex.clone()
+        installed: false
+        connected: true
+    }
+    assert wf.app.agents_panel.client_status_label(connected_row, c.clone()) == "Connected"
+    let installed_row = wf.app.agents_panel.ClientRow {
+        spec: codex.clone()
+        installed: true
+        connected: false
+    }
+    assert wf.app.agents_panel.client_status_label(installed_row, c.clone()) == "Detected on this machine"
+    let missing_row = wf.app.agents_panel.ClientRow {
+        spec: codex.clone()
+        installed: false
+        connected: false
+    }
+    assert wf.app.agents_panel.client_status_label(missing_row, c.clone()) == "Not installed"
+
+    // mode_of / chats_of: All and Chosen round-trip; Direct closes to an empty list.
+    let (all_mode, all_list) = wf.app.agents_panel.mode_of(wf.auto.ChatFilter.All)
+    assert all_mode == .All
+    assert all_list.is_empty()
+    let typed: Vec<str> = ["b", "a", "b"]
+    let (listed_mode, listed) = wf.app.agents_panel.mode_of(wf.auto.ChatFilter.List { chats: typed })
+    assert listed_mode == .Chosen
+    assert listed.len() == 2u64
+    assert listed[0] == "a"
+    assert listed[1] == "b"
+    let empty_checked: Vec<str> = []
+    let from_all = wf.app.agents_panel.chats_of(.All, empty_checked.clone())
+    assert from_all.to_json() == "{\"allow\":null,\"groups\":true}"
+    assert from_all.allows("c1", true)
+    let chosen_checked: Vec<str> = ["z", "a", "z"]
+    let from_chosen = wf.app.agents_panel.chats_of(.Chosen, chosen_checked)
+    assert from_chosen.to_json() == "{\"allow\":[\"a\",\"z\"],\"groups\":true}"
+    assert from_chosen.allows("a", false)
+    assert !from_chosen.allows("b", false)
+    let (rt_mode, rt_list) = wf.app.agents_panel.mode_of(from_chosen)
+    assert rt_mode == .Chosen
+    assert rt_list.len() == 2u64
+    assert rt_list[0] == "a"
+    assert rt_list[1] == "z"
+    let from_chosen_empty = wf.app.agents_panel.chats_of(.Chosen, empty_checked)
+    assert from_chosen_empty.to_json() == "{\"allow\":[],\"groups\":true}"
+    assert !from_chosen_empty.allows("a", false)
+    // wf.auto.ChatFilter no guarda la bandera groups: Direct cierra en vez de abrir a grupos.
+    let direct = wf.app.agents_panel.chats_of(.Direct, rt_list)
+    assert direct.to_json() == "{\"allow\":[],\"groups\":true}"
+    assert !direct.allows("a", false)
+    assert !direct.allows("group-1", true)
+    let (direct_mode, direct_list) = wf.app.agents_panel.mode_of(direct)
+    assert direct_mode == .Chosen
+    assert direct_list.is_empty()
+
+    // draft_preview
+    assert wf.app.agents_panel.draft_preview("  hola \n  mundo\tcruel ") == "hola mundo cruel"
+    assert wf.app.agents_panel.draft_preview("") == ""
+    assert wf.app.agents_panel.draft_preview("   ") == ""
+    let exact: str = ""
+    for _ in 0..150u64 {
+        exact.push("a")
+    }
+    assert wf.app.agents_panel.draft_preview(exact.clone()) == exact
+    let longer: str = ""
+    for _ in 0..170u64 {
+        longer.push("b")
+    }
+    let cut = wf.app.agents_panel.draft_preview(longer)
+    assert std.text.char_count(cut.clone()) == 151u64
+    assert cut.ends_with("…")
+    let accented: str = ""
+    for _ in 0..151u64 {
+        accented.push("é")
+    }
+    let unicode_cut = wf.app.agents_panel.draft_preview(accented)
+    assert std.text.char_count(unicode_cut.clone()) == 151u64
+    assert unicode_cut.ends_with("…")
+
+    // confidence_label
+    assert wf.app.agents_panel.confidence_label(Option.None, c.clone()) == "No confidence"
+    assert wf.app.agents_panel.confidence_label(Option.Some(0.0), c.clone()) == "Confidence 0%"
+    assert wf.app.agents_panel.confidence_label(Option.Some(0.5), c.clone()) == "Confidence 50%"
+    assert wf.app.agents_panel.confidence_label(Option.Some(0.756), c.clone()) == "Confidence 76%"
+    assert wf.app.agents_panel.confidence_label(Option.Some(1.0), c.clone()) == "Confidence 100%"
+    assert wf.app.agents_panel.confidence_label(Option.Some(2.4), c.clone()) == "Confidence 100%"
+    assert wf.app.agents_panel.confidence_label(Option.Some(-0.5), c.clone()) == "Confidence 0%"
+    assert wf.app.agents_panel.confidence_label(Option.Some(std.f64.NAN), c.clone()) == "Confidence NaN%"
+
+    // parse_hours
+    match wf.app.agents_panel.parse_hours("", c.clone()) {
+        Result.Ok(value) => assert value.is_none(),
+        Result.Err(_) => assert false
+    }
+    match wf.app.agents_panel.parse_hours("   ", c.clone()) {
+        Result.Ok(value) => assert value.is_none(),
+        Result.Err(_) => assert false
+    }
+    match wf.app.agents_panel.parse_hours(" 08:00-23:00 ", c.clone()) {
+        Result.Ok(Option.Some(window)) => assert window.to_str() == "08:00-23:00",
+        _ => assert false
+    }
+    match wf.app.agents_panel.parse_hours("22:30-06:15", c.clone()) {
+        Result.Ok(Option.Some(window)) => {
+            assert window.start_min == 1350u16
+            assert window.end_min == 375u16
+        },
+        _ => assert false
+    }
+    let hours_err = c.t("The working hours look like 08:00-23:00.")
+    for bad in ["08:00", "08:00-", "25:00-26:00", "24:01-01:00", "08:60-09:00", "ocho-nueve"] {
+        match wf.app.agents_panel.parse_hours(bad.clone(), c.clone()) {
+            Result.Err(message) => assert message == hours_err,
+            Result.Ok(_) => assert false
+        }
+    }
+}
+
+test "agents_panel: time_label writes Today and Yesterday at HH:MM" {
+    provide { wf.platform.WinPlatform } {
+        let c = cat()
+        let ts = 1_700_000_000_000i64
+        let now = ts + 3_600_000i64
+        let off = wf.platform.local_time.local_offset_minutes(ts)
+        let now_off = wf.platform.local_time.local_offset_minutes(now)
+        let value = wf.core.message_format.LocalTimestamp.new(ts, off)
+        let now_ts = wf.core.message_format.LocalTimestamp.new(now, now_off)
+        let day = wf.core.message_format.format_day(value, now_ts, .EnUs)
+        let time = wf.core.message_format.format_time(value, .EnUs)
+        let expected = c.t_args("{day} at {time}", [("day", day.clone()), ("time", time.clone())])
+        assert wf.app.agents_panel.time_label(ts, now, c.clone()) == expected
+        assert expected.starts_with("Today at ")
+        let later = ts + 86_400_000i64
+        let later_off = wf.platform.local_time.local_offset_minutes(later)
+        let later_ts = wf.core.message_format.LocalTimestamp.new(later, later_off)
+        let day2 = wf.core.message_format.format_day(value, later_ts, .EnUs)
+        assert day2 == "Yesterday"
+        let yesterday = wf.app.agents_panel.time_label(ts, later, c.clone())
+        assert yesterday.starts_with("Yesterday at ")
+    }
+}
+
+test "agents_panel: select, state helpers and update guards" {
+    let c = cat()
+    let panel = sample_panel()
+    // state helpers
+    assert panel.state.connected.len() == 2u64
+    assert panel.state.agent("codex").is_some()
+    assert panel.state.agent("revoked").is_none()
+    assert panel.state.is_connected("codex")
+    assert !panel.state.is_connected("revoked")
+    assert panel.state.is_connected("pi") == false
+    assert panel.state.client("codex").is_some()
+    assert panel.state.client("nope").is_none()
+    panel.state.sends.push(wf.app.agents_panel.PendingSend {
+        draft_id: 9i64
+        chat_id: "c1".clone()
+        text: "hola".clone()
+    })
+    assert panel.state.is_sending(9i64)
+    assert !panel.state.is_sending(10i64)
+
+    // note / fail
+    panel.note("listo".clone())
+    assert panel.state.notice == Option.Some("listo")
+    assert panel.state.error.is_none()
+    panel.fail("mal".clone())
+    assert panel.state.error == Option.Some("mal")
+    assert panel.state.notice.is_none()
+
+    // Select known connected agent takes its grant and writes both fields.
+    let selected = wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.Select { id: "codex".clone() },
+        c.clone(),
+    )
+    assert selected is .None
+    assert panel.state.selected == Option.Some("codex")
+    assert panel.state.edit.scope == .Send
+    assert panel.state.edit.per_hour == 45u16
+    assert panel.state.edit.humanize == false
+    assert panel.state.mode == .Chosen
+    assert panel.state.checked.len() == 2u64
+    assert panel.per_hour_field == "45"
+    assert panel.hours_field == "09:00-17:00"
+
+    // Select revoked row or unknown id falls back to Grant.default.
+    wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.Select { id: "revoked".clone() },
+        c.clone(),
+    )
+    assert panel.state.selected == Option.Some("revoked")
+    assert panel.state.edit.scope == .Read
+    assert panel.state.edit.per_hour == 20u16
+    assert panel.state.edit.humanize == true
+    assert panel.state.edit.window == Option.Some(wf.auto.Window.prudent())
+    assert panel.state.mode == .Chosen
+    assert panel.state.checked.is_empty()
+    assert panel.per_hour_field == "20"
+    assert panel.hours_field == "08:00-23:00"
+
+    wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.Select { id: "ghost".clone() },
+        c.clone(),
+    )
+    assert panel.state.selected == Option.Some("ghost")
+    assert panel.state.edit.scope == .Read
+    assert panel.state.edit.per_hour == 20u16
+    assert panel.state.edit.humanize == true
+    assert panel.state.edit.window == Option.Some(wf.auto.Window.prudent())
+    assert panel.state.edit.chats.to_json() == "{\"allow\":[],\"groups\":true}"
+    // A stale selection's scope/mode messages are ignored.
+    let _ = wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.SelectScope { id: "codex".clone(), scope: .Send },
+        c.clone(),
+    )
+    assert panel.state.edit.scope == .Read
+    let _ = wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.SelectMode { id: "codex".clone(), mode: .All },
+        c.clone(),
+    )
+    assert panel.state.mode == .Chosen
+    // Matching id applies both.
+    wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.SelectScope { id: "ghost".clone(), scope: .Draft },
+        c.clone(),
+    )
+    assert panel.state.edit.scope == .Draft
+    wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.SelectMode { id: "ghost".clone(), mode: .All },
+        c.clone(),
+    )
+    assert panel.state.mode == .All
+
+    // ToggleChat keeps the list sorted/unique and follows with Chosen when the chat is the selected agent.
+    wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.Select { id: "codex".clone() },
+        c.clone(),
+    )
+    assert panel.state.checked.len() == 2u64
+    wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.ToggleChat { chat_id: "c1".clone() },
+        c.clone(),
+    )
+    assert panel.state.checked.len() == 1u64
+    assert panel.state.checked[0] == "c2"
+    assert panel.state.mode == .Chosen
+    wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.ToggleChat { chat_id: "c2".clone() },
+        c.clone(),
+    )
+    assert panel.state.checked.is_empty()
+    assert panel.state.mode == .Chosen
+    // Set mode to All and tick a chat that is not the selected agent: mode stays All.
+    wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.SelectMode { id: "codex".clone(), mode: .All },
+        c.clone(),
+    )
+    wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.ToggleChat { chat_id: "otro".clone() },
+        c.clone(),
+    )
+    assert panel.state.checked.len() == 1u64
+    assert panel.state.checked[0] == "otro"
+    assert panel.state.mode == .All
+    // Ticking the selected agent's own id flips the mode to Chosen when the list is non-empty.
+    wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.ToggleChat { chat_id: "codex".clone() },
+        c.clone(),
+    )
+    assert panel.state.checked.len() == 2u64
+    assert panel.state.checked[0] == "codex"
+    assert panel.state.checked[1] == "otro"
+    assert panel.state.mode == .Chosen
+
+    // Direct field updates.
+    wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.SetHumanize { humanize: true },
+        c.clone(),
+    )
+    assert panel.state.edit.humanize == true
+    wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.PerHourChanged { text: " 33 ".clone() },
+        c.clone(),
+    )
+    assert panel.per_hour_field == " 33 "
+    wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.HoursChanged { text: "10:00-12:00".clone() },
+        c.clone(),
+    )
+    assert panel.hours_field == "10:00-12:00"
+    assert wf.app.agents_panel.selected_is(panel.state.clone(), "codex")
+    assert !wf.app.agents_panel.selected_is(panel.state.clone(), "otro")
+    assert !wf.app.agents_panel.selected_is(wf.app.agents_panel.AgentsState.new(), "codex")
+    assert !wf.app.agents_panel.checked_has(panel.state.checked.clone(), "nada")
+}
+
+test "agents_panel: save validates fields and builds the grant" {
+    let c = cat()
+    // build_grant for another id returns the prudent default without touching the fields.
+    let mismatch = sample_panel()
+    mismatch.per_hour_field = "not-a-number".clone()
+    match wf.app.agents_panel.build_grant(mismatch, "otro".clone(), c.clone()) {
+        Result.Ok(grant) => {
+            assert grant.scope == .Read
+            assert grant.per_hour == 20u16
+            assert grant.humanize == true
+            assert grant.window == Option.Some(wf.auto.Window.prudent())
+            assert grant.chats.to_json() == "{\"allow\":[],\"groups\":true}"
+        },
+        Result.Err(_) => assert false
+    }
+
+    // update Save without a selection emits nothing.
+    let blank = wf.app.agents_panel.AgentsPanel.new()
+    match wf.app.agents_panel.update(mut blank, wf.app.agents_panel.AgentsMsg.Save, c.clone()) {
+        .None => (),
+        _ => assert false
+    }
+
+    let panel = sample_panel()
+    let hour_err = c.t("The hour ceiling has to be a number.")
+    // Non-numeric and overflowing ceilings.
+    panel.per_hour_field = "abc".clone()
+    match wf.app.agents_panel.update(mut panel, wf.app.agents_panel.AgentsMsg.Save, c.clone()) {
+        .None => (),
+        _ => assert false
+    }
+    assert panel.state.error == Option.Some(hour_err.clone())
+    assert panel.state.notice.is_none()
+    panel.per_hour_field = "70000".clone()
+    match wf.app.agents_panel.update(mut panel, wf.app.agents_panel.AgentsMsg.Save, c.clone()) {
+        .None => (),
+        _ => assert false
+    }
+    assert panel.state.error == Option.Some(hour_err.clone())
+    panel.per_hour_field = "-1".clone()
+    let _ = wf.app.agents_panel.update(mut panel, wf.app.agents_panel.AgentsMsg.Save, c.clone())
+    assert panel.state.error == Option.Some(hour_err.clone())
+
+    // Invalid hours.
+    panel.per_hour_field = "12".clone()
+    panel.hours_field = "08:00".clone()
+    let _ = wf.app.agents_panel.update(mut panel, wf.app.agents_panel.AgentsMsg.Save, c.clone())
+    assert panel.state.error == Option.Some(c.t("The working hours look like 08:00-23:00."))
+
+    // Valid save returns SaveGrant with the edited values.
+    panel.state.error = Option.None
+    panel.note("limpio".clone()) // notice Some
+    panel.state.error = Option.None
+    panel.state.edit.scope = .Draft
+    panel.state.edit.humanize = true
+    panel.state.mode = .Chosen
+    let checked: Vec<str> = ["b", "a", "b"]
+    panel.state.checked = checked
+    panel.per_hour_field = " 12 ".clone()
+    panel.hours_field = " 09:30-18:00 ".clone()
+    match wf.app.agents_panel.update(mut panel, wf.app.agents_panel.AgentsMsg.Save, c.clone()) {
+        .SaveGrant { id, grant } => {
+            assert id == "codex"
+            assert grant.scope == .Draft
+            assert grant.per_hour == 12u16
+            assert grant.humanize == true
+            assert grant.window == Option.Some(wf.auto.Window { start_min: 570u16, end_min: 1080u16 })
+            assert grant.chats.to_json() == "{\"allow\":[\"a\",\"b\"],\"groups\":true}"
+        },
+        _ => assert false
+    }
+    // Empty hours means every hour.
+    panel.hours_field = "  ".clone()
+    panel.state.mode = .All
+    match wf.app.agents_panel.update(mut panel, wf.app.agents_panel.AgentsMsg.Save, c.clone()) {
+        .SaveGrant { grant, .. } => {
+            assert grant.window.is_none()
+            assert grant.chats.to_json() == "{\"allow\":null,\"groups\":true}"
+        },
+        _ => assert false
+    }
+}
+
+test "agents_panel: update forwards external actions" {
+    let c = cat()
+    let panel = sample_panel()
+    match wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.Connect { id: "codex".clone() },
+        c.clone(),
+    ) {
+        .Connect { id } => assert id == "codex",
+        _ => assert false
+    }
+    match wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.Disconnect { id: "codex".clone() },
+        c.clone(),
+    ) {
+        .Disconnect { id } => assert id == "codex",
+        _ => assert false
+    }
+    match wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.WriteServer { id: "codex".clone() },
+        c.clone(),
+    ) {
+        .WriteServer { id } => assert id == "codex",
+        _ => assert false
+    }
+    match wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.PickConfig { id: "codex".clone() },
+        c.clone(),
+    ) {
+        .PickConfig { id } => assert id == "codex",
+        _ => assert false
+    }
+    match wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.SendDraft {
+            draft_id: 7i64,
+            chat_id: "c1".clone(),
+            text: "hola".clone()
+        },
+        c.clone(),
+    ) {
+        .SendDraft { draft_id, chat_id, text } => {
+            assert draft_id == 7i64
+            assert chat_id == "c1"
+            assert text == "hola"
+        },
+        _ => assert false
+    }
+    match wf.app.agents_panel.update(
+        mut panel,
+        wf.app.agents_panel.AgentsMsg.DiscardDraft { draft_id: 8i64 },
+        c.clone(),
+    ) {
+        .DiscardDraft { draft_id } => assert draft_id == 8i64,
+        _ => assert false
+    }
+}
+
+test "agents_panel: reload reads clients, agents, drafts and audit from the profile" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-panel")?;
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        seed_env(dir.clone())
+        let c = cat()
+        let path = wf.app.agents_panel.database_path()
+        assert path == std.path.join(dir.clone(), "agents.db")
+
+        let clients = wf.app.agents_panel.scan_clients()
+        let specs = wf.agents.all()
+        assert clients.len() == specs.len()
+        for i in 0..specs.len() {
+            assert clients[i].spec.id == specs[i].id
+            assert !clients[i].connected
+        }
+
+        let nested = std.path.join(std.path.join(dir.clone(), "nested"), "agents.db")
+        match wf.app.agents_panel.open_database(nested.clone()) {
+            Result.Ok(db) => wf.auto.close(move db),
+            Result.Err(_) => assert false
+        }
+        let nested_stat = std.sys.Fs.stat(nested.clone())?
+        assert nested_stat.kind is .File
+
+        let (p1, p2, ap, fl) = seed_reload_profile(path.clone())?
+
+        let panel = wf.app.agents_panel.AgentsPanel.new()
+        panel.reload(c.clone())
+        assert panel.state.notice.is_none()
+        assert panel.state.error.is_none()
+        assert !panel.state.loading
+        assert panel.state.clients.len() == specs.len()
+        assert panel.state.connected.len() == 2u64
+        match panel.state.client("codex") {
+            .Some(row) => assert row.connected,
+            .None => assert false
+        }
+        match panel.state.client("pi") {
+            .Some(row) => assert !row.connected,
+            .None => assert false
+        }
+        assert panel.state.selected == Option.Some("codex")
+        assert panel.state.edit.scope == .Draft
+        assert panel.state.edit.per_hour == 30u16
+        assert panel.state.edit.humanize == false
+        assert panel.state.mode == .Chosen
+        assert panel.state.checked.len() == 2u64
+        assert panel.state.checked[0] == "c1"
+        assert panel.state.checked[1] == "c2"
+        assert panel.per_hour_field == "30"
+        assert panel.hours_field == "09:00-17:00"
+
+        // Tray order: proposed (newest id first), approved, failed; discarded is excluded.
+        assert panel.state.drafts.len() == 4u64
+        assert panel.state.drafts[0].id == p2
+        assert panel.state.drafts[0].state == .Proposed
+        assert panel.state.drafts[1].id == p1
+        assert panel.state.drafts[1].state == .Proposed
+        assert panel.state.drafts[2].id == ap
+        assert panel.state.drafts[2].state == .Approved
+        assert panel.state.drafts[3].id == fl
+        assert panel.state.drafts[3].state == .Failed
+
+        // Audit: newest call first and the hourly send counter stays at 0.
+        assert panel.state.audit_calls.len() == 2u64
+        assert panel.state.audit_calls[0].tool == "send_text"
+        assert panel.state.audit_calls[0].ok == false
+        assert panel.state.audit_calls[1].tool == "read_chat"
+        assert panel.state.audit_hourly_sends == 0u32
+
+        panel.state.drafts = []
+        panel.reload_drafts(c.clone())
+        assert panel.state.drafts.len() == 4u64
+        panel.reload_audit("nobody".clone())
+        assert panel.state.audit_calls.is_empty()
+        assert panel.state.audit_hourly_sends == 0u32
+
+        // An unknown selection falls back to the first live connected agent.
+        panel.state.selected = Option.Some("ghost".clone())
+        panel.reload(c.clone())
+        assert panel.state.selected == Option.Some("codex")
+
+        // With no live agent left, selection lands on an installed/first client, never "ghost".
+        revoke_agent(path.clone(), "codex".clone(), 400i64)?
+        panel.state.selected = Option.Some("ghost".clone())
+        panel.reload(c.clone())
+        match panel.state.selected.clone() {
+            .Some(id) => assert id != "ghost" && wf.agents.by_id(id).is_some(),
+            .None => assert false
+        }
+        match panel.state.client("codex") {
+            .Some(row) => assert !row.connected,
+            .None => assert false
+        }
+    }
+}
+
+test "agents_panel: mark_sending, responses, fail_send and discard_draft" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-panel-send")?;
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        seed_env(dir.clone())
+        let c = cat()
+        let path = wf.app.agents_panel.database_path()
+        let (d1, d2, d3, d4, d5) = seed_five_drafts(path.clone())?
+
+        let panel = wf.app.agents_panel.AgentsPanel.new()
+        assert panel.mark_sending("chat1".clone(), "uno".clone(), d1, c.clone())
+        assert panel.state.sends.len() == 1u64
+        assert panel.state.is_sending(d1)
+        assert !panel.state.is_sending(d2)
+        assert panel.state.error.is_none()
+        assert panel.state.notice.is_none()
+        assert draft_state_is(path.clone(), d1, .Sending)?
+        // A second approval does not send the same draft again.
+        assert !panel.mark_sending("chat1".clone(), "uno".clone(), d1, c.clone())
+        assert panel.state.sends.len() == 1u64
+        assert !panel.mark_sending("chat1".clone(), "nada".clone(), 9999i64, c.clone())
+        assert panel.state.sends.len() == 1u64
+
+        // Successful response closes the draft as Sent and clears it from the tray.
+        let pending_ok = wf.app.rpc.PendingRequest.SendText {
+            chat_id: "chat1".clone()
+            draft_text: "uno".clone()
+            reply_to_message_id: Option.None
+            mentions: []
+            draft_id: Option.Some(d1)
+        }
+        let ok_response = wf.protocol.RpcResponse {
+            result: Option.Some(wf.protocol.RpcResponse_Result.SendText(wf.protocol.SendTextResponse {}))
+        }
+        match panel.take_send_response(pending_ok, ok_response, c.clone()) {
+            Option.Some(sent) => assert sent,
+            Option.None => assert false
+        }
+        assert panel.state.sends.is_empty()
+        assert panel.state.notice == Option.Some("The draft was sent.")
+        assert panel.state.error.is_none()
+        assert draft_state_is(path.clone(), d1, .Sent)?
+        let mut_present = false
+        for row in panel.state.drafts.clone() {
+            if row.id == d1 {
+                mut_present = true
+            }
+        }
+        assert !mut_present
+
+        // Error response marks it Failed with the localized error.
+        assert panel.mark_sending("chat2".clone(), "dos".clone(), d2, c.clone())
+        let pending_err = wf.app.rpc.PendingRequest.SendText {
+            chat_id: "chat2".clone()
+            draft_text: "dos".clone()
+            reply_to_message_id: Option.None
+            mentions: []
+            draft_id: Option.Some(d2)
+        }
+        let err_response = wf.protocol.RpcResponse {
+            result: Option.Some(wf.protocol.RpcResponse_Result.Error(wf.protocol.RpcError {
+                message: "boom".clone()
+            }))
+        }
+        match panel.take_send_response(pending_err, err_response, c.clone()) {
+            Option.Some(sent) => assert !sent,
+            Option.None => assert false
+        }
+        let expected_err = c.t_args(
+            "The draft could not be sent: {error}",
+            [("error", c.t("Try again."))],
+        )
+        assert panel.state.error == Option.Some(expected_err)
+        assert panel.state.notice.is_none()
+        assert draft_state_is(path.clone(), d2, .Failed)?
+        let found_failed = false
+        for row in panel.state.drafts.clone() {
+            if row.id == d2 && row.state == .Failed {
+                found_failed = true
+            }
+        }
+        assert found_failed
+
+        // A composer request does not touch the tray.
+        match panel.take_send_response(
+            wf.app.rpc.PendingRequest.Hello,
+            wf.protocol.RpcResponse {},
+            c.clone(),
+        ) {
+            Option.None => (),
+            _ => assert false
+        }
+
+        // A send without draft id matches by chat and text.
+        assert panel.mark_sending("chat3".clone(), "tres".clone(), d3, c.clone())
+        let pending_wrong = wf.app.rpc.PendingRequest.SendText {
+            chat_id: "chat3".clone()
+            draft_text: "otro".clone()
+            reply_to_message_id: Option.None
+            mentions: []
+            draft_id: Option.None
+        }
+        match panel.take_send_response(pending_wrong, wf.protocol.RpcResponse {}, c.clone()) {
+            Option.None => (),
+            _ => assert false
+        }
+        assert panel.state.is_sending(d3)
+        let pending_text = wf.app.rpc.PendingRequest.SendText {
+            chat_id: "chat3".clone()
+            draft_text: "tres".clone()
+            reply_to_message_id: Option.None
+            mentions: []
+            draft_id: Option.None
+        }
+        let text_ok = wf.protocol.RpcResponse {
+            result: Option.Some(wf.protocol.RpcResponse_Result.SendText(wf.protocol.SendTextResponse {}))
+        }
+        match panel.take_send_response(pending_text, text_ok, c.clone()) {
+            Option.Some(sent) => assert sent,
+            Option.None => assert false
+        }
+        assert draft_state_is(path.clone(), d3, .Sent)?
+        assert panel.state.notice == Option.Some("The draft was sent.")
+
+        // fail_send closes with Failed and the timeout message.
+        assert panel.mark_sending("chat4".clone(), "cuatro".clone(), d4, c.clone())
+        assert !panel.fail_send(Option.Some(d4 + 100i64), "chat4".clone(), "cuatro".clone(), c.clone())
+        // With a draft id, the row is taken by id even if chat/text differ.
+        assert panel.fail_send(Option.Some(d4), "otro-chat".clone(), "otro-texto".clone(), c.clone())
+        assert panel.state.error == Option.Some("The draft could not be sent in time.")
+        assert draft_state_is(path.clone(), d4, .Failed)?
+        assert panel.state.sends.is_empty()
+        assert panel.mark_sending("chat5".clone(), "cinco".clone(), d5, c.clone())
+        assert panel.fail_send(Option.None, "chat5".clone(), "cinco".clone(), c.clone())
+        assert draft_state_is(path.clone(), d5, .Failed)?
+
+        // discard_draft marks Discarded and refuses a draft no longer in the tray.
+        let d6 = add_draft(path.clone(), "chat6".clone(), "seis".clone())?
+        panel.reload_drafts(c.clone())
+        panel.discard_draft(d6, c.clone())
+        assert panel.state.notice == Option.Some("The draft is discarded.")
+        assert panel.state.error.is_none()
+        assert draft_state_is(path.clone(), d6, .Discarded)?
+        panel.discard_draft(d6, c.clone())
+        assert panel.state.error == Option.Some("That draft is not in the tray anymore.")
+        assert panel.state.notice.is_none()
+    }
+}
+
+test "agents_panel: save_grant persists the edited permissions" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-panel-save")?;
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        seed_env(dir.clone())
+        let c = cat()
+        let path = wf.app.agents_panel.database_path()
+        seed_agent(path.clone(), "codex".clone(), wf.auto.Grant.default(), "tok".clone(), 100i64)?
+        let panel = wf.app.agents_panel.AgentsPanel.new()
+        panel.reload(c.clone())
+        assert panel.state.selected == Option.Some("codex")
+
+        panel.per_hour_field = "abc".clone()
+        panel.save_grant(c.clone())
+        assert panel.state.error == Option.Some("The hour ceiling has to be a number.")
+        panel.per_hour_field = "12".clone()
+        panel.hours_field = "8-9-10".clone()
+        panel.save_grant(c.clone())
+        assert panel.state.error == Option.Some("The working hours look like 08:00-23:00.")
+
+        panel.state.edit.scope = .Send
+        panel.state.edit.humanize = false
+        panel.state.mode = .Chosen
+        let checked: Vec<str> = ["c9", "c1"]
+        panel.state.checked = checked
+        panel.per_hour_field = " 7 ".clone()
+        panel.hours_field = " 10:00-11:30 ".clone()
+        panel.save_grant(c.clone())
+        assert panel.state.error.is_none()
+        assert panel.state.notice == Option.Some("The permissions are saved.")
+        assert panel.state.selected == Option.Some("codex")
+        assert panel.per_hour_field == "7"
+        assert panel.hours_field == "10:00-11:30"
+
+        let rows = agents_at(path.clone())?
+        assert rows.len() == 1u64
+        let grant = rows[0].grant.clone()
+        assert grant.scope == .Send
+        assert grant.per_hour == 7u16
+        assert grant.humanize == false
+        assert grant.window == Option.Some(wf.auto.Window { start_min: 600u16, end_min: 690u16 })
+        assert grant.chats.to_json() == "{\"allow\":[\"c1\",\"c9\"],\"groups\":true}"
+
+        // No selection: nothing is written nor reported.
+        let blank = wf.app.agents_panel.AgentsPanel.new()
+        blank.save_grant(c.clone())
+        assert blank.state.error.is_none()
+        assert blank.state.notice.is_none()
+    }
+}
+
+test "agents_panel: connect, write_server, apply_picked_config and disconnect" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.Stdio.Capture,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.sys.Clock.Test
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-panel-connect")?;
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        seed_env(dir.clone())
+        let cursor = cursor_spec()
+        let c = cat()
+        let path = wf.app.agents_panel.database_path()
+        // Cursor's default config lives at ~/.cursor/mcp.json; make its folder first.
+        std.sys.Fs.make_dir_all(std.path.join(dir.clone(), ".cursor"))?
+        assert wf.app.agents_panel.now_ms() >= 0i64
+
+        let panel = wf.app.agents_panel.AgentsPanel.new()
+        panel.connect("no-such-agent".clone(), c.clone())
+        assert panel.state.error == Option.Some("This build does not know that agent.")
+
+        panel.state.selected = Option.Some(cursor.id.clone())
+        panel.state.edit = wf.auto.Grant.default()
+        panel.state.mode = .Chosen
+        let checked: Vec<str> = ["chat-a"]
+        panel.state.checked = checked
+        panel.per_hour_field = "15".clone()
+        panel.hours_field = "09:00-18:00".clone()
+        panel.connect(cursor.id.clone(), c.clone())
+        assert panel.state.error.is_none()
+        assert panel.state.notice.is_some()
+        assert panel.state.is_connected(cursor.id.clone())
+        assert panel.state.selected == Option.Some(cursor.id.clone())
+        match panel.state.client(cursor.id.clone()) {
+            .Some(row) => {
+                assert row.connected
+                assert row.installed
+                assert row.config_path.is_some()
+            },
+            .None => assert false
+        }
+
+        let agents = agents_at(path.clone())?
+        assert agents.len() == 1u64
+        assert agents[0].id == cursor.id.clone()
+        assert agents[0].revoked_ms.is_none()
+        let grant = agents[0].grant.clone()
+        assert grant.scope == .Read
+        assert grant.per_hour == 15u16
+        assert grant.humanize == true
+        assert grant.window == Option.Some(wf.auto.Window { start_min: 540u16, end_min: 1080u16 })
+        assert grant.chats.to_json() == "{\"allow\":[\"chat-a\"],\"groups\":true}"
+        let token_file = "${cursor.id}.token"
+        let token_path = std.path.join(
+            std.path.join(std.path.join(dir.clone(), "Whatfast"), "agents"),
+            token_file.clone(),
+        )
+        assert wf.agents.detect.path_exists(token_path.clone())
+
+        // Write the server again in the detected config.
+        panel.write_server(cursor.id.clone(), c.clone())
+        assert panel.state.error.is_none()
+        assert panel.state.notice.is_some()
+        panel.write_server("no-such-agent".clone(), c.clone())
+        assert panel.state.error == Option.Some("This build does not know that agent.")
+
+        // Pick a config file by hand: register there and remember the path.
+        let picked = std.path.join(dir.clone(), "picked.json")
+        panel.apply_picked_config(cursor.id.clone(), picked.clone(), c.clone())
+        assert panel.state.error.is_none()
+        assert panel.state.notice.is_some()
+        let picked_text = std.sys.Fs.read_text(picked.clone())?
+        assert picked_text.contains("whatfast")
+        assert wf.agents.write.saved_path(cursor.id.clone()) == Option.Some(picked.clone())
+        panel.apply_picked_config("no-such-agent".clone(), picked.clone(), c.clone())
+        assert panel.state.error == Option.Some("This build does not know that agent.")
+
+        // Reload sees the saved file as the config path.
+        panel.reload(c.clone())
+        match panel.state.client(cursor.id.clone()) {
+            .Some(row) => assert row.config_path == Option.Some(picked.clone()),
+            .None => assert false
+        }
+
+        // A directory as the picked file fails writing the configuration.
+        panel.apply_picked_config(cursor.id.clone(), dir.clone(), c.clone())
+        assert panel.state.error.is_some()
+        assert panel.state.notice.is_none()
+
+        // Disconnect revokes the row, removes the token and cleans the saved config.
+        panel.disconnect(cursor.id.clone(), c.clone())
+        assert panel.state.error.is_none()
+        assert panel.state.notice == Option.Some(c.t_args(
+            "{name} is disconnected.",
+            [("name", cursor.name.clone())],
+        ))
+        assert !panel.state.is_connected(cursor.id.clone())
+        assert !wf.agents.detect.path_exists(token_path.clone())
+        let agents2 = agents_at(path.clone())?
+        assert agents2.len() == 1u64
+        assert agents2[0].revoked_ms.is_some()
+        // The saved config was unregistered by the disconnect.
+        assert !std.sys.Fs.read_text(picked.clone())?.contains("whatfast")
+
+        // An unknown agent still revokes nothing and reloads cleanly.
+        panel.state.error = Option.None
+        panel.disconnect("ghost".clone(), c.clone())
+        assert panel.state.error.is_none()
+        assert panel.state.notice == Option.Some(c.t_args(
+            "{name} is disconnected.",
+            [("name", "ghost".clone())],
+        ))
+    }
+}
+
+test "agents_panel: actions report an unreadable program path" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-panel-proc")?;
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        seed_env(dir.clone())
+        let c = cat()
+        let cursor = cursor_spec()
+        let panel = wf.app.agents_panel.AgentsPanel.new()
+        panel.connect(cursor.id.clone(), c.clone())
+        let connect_err = c.t_args(
+            "The path of this program could not be read: {error}",
+            [("error", c.t("Try again."))],
+        )
+        assert panel.state.error == Option.Some(connect_err)
+        panel.state.error = Option.None
+        panel.write_server(cursor.id.clone(), c.clone())
+        assert panel.state.error == Option.Some("The path of this program could not be read.")
+        panel.state.error = Option.None
+        let picked = std.path.join(dir.clone(), "picked.json")
+        panel.apply_picked_config(cursor.id.clone(), picked, c.clone())
+        assert panel.state.error == Option.Some("The path of this program could not be read.")
+    }
+}
+
+test "agents_panel: profile open failures surface localized errors" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Process.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-agents-panel-err")?;
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        seed_env(dir.clone())
+        let blocked = std.path.join(dir.clone(), "blocked")
+        std.sys.Fs.write(blocked.clone(), std.bytes.of_str("x"))?
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", blocked)
+        let c = cat()
+        let open_err = c.t_args(
+            "The drawer of the agents could not be opened: {error}",
+            [("error", c.t("Try again."))],
+        )
+        let write_err = c.t_args(
+            "The drawer of the agents could not be written: {error}",
+            [("error", c.t("Try again."))],
+        )
+        let panel = wf.app.agents_panel.AgentsPanel.new()
+        panel.reload(c.clone())
+        assert panel.state.error == Option.Some(open_err.clone())
+        assert panel.state.selected.is_some()
+        assert panel.state.connected.is_empty()
+
+        assert !panel.mark_sending("c1".clone(), "hola".clone(), 1i64, c.clone())
+        assert panel.state.error == Option.Some(write_err)
+        assert panel.state.notice.is_none()
+
+        panel.discard_draft(1i64, c.clone())
+        assert panel.state.error == Option.Some(open_err.clone())
+        assert panel.state.notice.is_none()
+
+        panel.per_hour_field = "20".clone()
+        panel.hours_field = "".clone()
+        panel.save_grant(c.clone())
+        assert panel.state.error == Option.Some(open_err.clone())
+
+        let drafts: Vec<wf.auto.Draft> = []
+        drafts.push(wf.auto.Draft { id: 7i64, agent_id: "codex", chat_id: "c", text: "x" })
+        panel.state.drafts = drafts
+        panel.reload_drafts(c.clone())
+        assert panel.state.drafts.len() == 1u64
+        panel.reload_audit("codex".clone())
+        assert panel.state.audit_calls.is_empty()
+        assert !panel.fail_send(Option.Some(1i64), "c1".clone(), "hola".clone(), c.clone())
+
+        // connect with a valid spec fails opening the drawer after writing token.
+        std.sys.Env.Test.set("LOCALAPPDATA", dir.clone())
+        let cursor = cursor_spec()
+        panel.connect(cursor.id.clone(), c.clone())
+        // Token may fail or DB open fails; either way an error with user_error is reported.
+        match panel.state.error.clone() {
+            .Some(message) => assert message.contains("Try again."),
+            .None => assert false
+        }
+        panel.disconnect(cursor.id.clone(), c.clone())
+        // Disconnect on a blocked profile reports the open error.
+        assert panel.state.error.is_some()
+    }
+}
+
+test "agents_panel: draw renders list, permissions, audit, drafts and empty states" {
+    provide { wf.platform.WinPlatform } {
+        let c = cat()
+        let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+        let light = wf.app.theme.palette_for_id("whatsapp-light")
+        let store = wf.model.Store.new()
+        store.upsert_chat(wf.protocol.Chat { id: "c1", title: "Familia", kind: .Group })
+        store.upsert_chat(wf.protocol.Chat { id: "c2", title: "Trabajo", kind: .Direct })
+        store.upsert_chat(wf.protocol.Chat { id: "c3", title: "Amigos", kind: .Group })
+        let now = 1_700_000_000_000i64
+
+        // Empty state: list header, "knows no harness" and empty tray.
+        let empty = wf.app.agents_panel.AgentsPanel.new()
+        let v0 = ui.View.new<wf.app.agents_panel.AgentsMsg>(512u64, 960.0, 640.0)
+        wf.app.agents_panel.draw(mut v0, empty, store, dark, 1.0, now, c.clone())
+        assert v0.node_count() > 8u64
+
+        // List with clients + selected connected codex, permissions, picker, audit and drafts.
+        let panel = sample_panel()
+        let long_text: str = ""
+        for _ in 0..170u64 {
+            long_text.push("x")
+        }
+        panel.state.drafts.push(draft_of(5i64, "codex", "c1", long_text, Option.Some("motivo largo"), Option.Some(0.82), .Approved))
+        panel.state.drafts.push(draft_of(4i64, "codex", "c2", "Borrador propuesto", Option.None, Option.None, .Proposed))
+        panel.state.drafts.push(draft_of(3i64, "no-such-agent", "c9", "fallo", Option.Some("red caida"), Option.Some(0.5), .Failed))
+        panel.state.sends.push(wf.app.agents_panel.PendingSend {
+            draft_id: 5i64
+            chat_id: "c1".clone()
+            text: "x".clone()
+        })
+        panel.state.audit_calls.push(wf.auto.Call {
+            agent_id: "codex"
+            tool: "read_chat"
+            chat_id: Option.Some("c1")
+            ok: true
+            ms: 12i64
+            bytes: 34i64
+        })
+        panel.state.audit_calls.push(wf.auto.Call {
+            agent_id: "codex"
+            tool: "send_text"
+            chat_id: Option.None
+            ok: false
+            ms: 5i64
+            bytes: 0i64
+            detail: Option.Some("timeout")
+        })
+        panel.state.audit_hourly_sends = 3u32
+        panel.state.notice = Option.Some("Todo listo.".clone())
+        let v1 = ui.View.new<wf.app.agents_panel.AgentsMsg>(1024u64, 1280.0, 900.0)
+        wf.app.agents_panel.draw(mut v1, panel.clone(), store, dark, 1.0, now, c.clone())
+        assert v1.node_count() > 60u64
+
+        // Light + scaled, error banner, All mode (no picker), installed client.
+        let panel2 = panel.clone()
+        panel2.state.notice = Option.None
+        panel2.state.error = Option.Some("Fallo de prueba".clone())
+        panel2.state.mode = .All
+        panel2.state.clients[0].installed = true
+        let v2 = ui.View.new<wf.app.agents_panel.AgentsMsg>(1024u64, 1280.0, 900.0)
+        wf.app.agents_panel.draw(mut v2, panel2, store, light, 1.25, now, c.clone())
+        assert v2.node_count() > 60u64
+
+        // Unknown selected id: header without row, Direct mode, empty drafts.
+        let panel3 = wf.app.agents_panel.AgentsPanel.new()
+        panel3.state.clients.push(wf.app.agents_panel.ClientRow {
+            spec: codex_spec()
+            installed: false
+            connected: false
+            config_path: Option.Some("/ruta/codex.toml".clone())
+        })
+        panel3.state.selected = Option.Some("ghost".clone())
+        panel3.state.mode = .Direct
+        panel3.state.edit = wf.auto.Grant.default()
+        panel3.per_hour_field = "20".clone()
+        panel3.hours_field = "".clone()
+        let v3 = ui.View.new<wf.app.agents_panel.AgentsMsg>(1024u64, 1280.0, 900.0)
+        wf.app.agents_panel.draw(mut v3, panel3, store, dark, 1.0, now, c.clone())
+        assert v3.node_count() > 20u64
+
+        // Loading flag does not break the draw; no selected agent draws only the tray.
+        let panel4 = wf.app.agents_panel.AgentsPanel.new()
+        panel4.state.loading = true
+        panel4.state.error = Option.Some("Cargando".clone())
+        panel4.state.clients.push(wf.app.agents_panel.ClientRow { spec: claude_spec() })
+        let v4 = ui.View.new<wf.app.agents_panel.AgentsMsg>(512u64, 640.0, 480.0)
+        wf.app.agents_panel.draw(mut v4, panel4, store, dark, 1.0, now, c.clone())
+        assert v4.node_count() > 8u64
+    }
+}

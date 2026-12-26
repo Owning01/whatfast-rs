@@ -1,0 +1,1444 @@
+namespace wf.app.automations_panel
+
+// Las automatizaciones del perfil: las tareas del temporizador
+// (port 1:1 de crates/whatfast-ui/src/automations_panel.rs).
+//
+// Una tarea es un prompt, un chat y un turno: cuando llega el turno, el
+// backend le pregunta al harness de la tarea sin ventana y hace con la
+// respuesta lo que la tarea dice. La pantalla vive debajo de la bandeja de
+// los borradores, porque las dos son el trabajo que los agentes hacen
+// mientras el usuario no mira.
+//
+// Los turnos pertenecen al backend: el sabe el offset de la zona de la
+// maquina y la ventana de horas de cada tarea. La pantalla solo interpreta
+// el instante que el usuario escribio para una tarea que corre una vez, y
+// lo interpreta con el mismo offset del sistema que escribe el resto de la
+// interfaz.
+//
+// Adaptaciones documentadas:
+// - GPUI Entity/InputState/RefCell se reemplazan por el estado puro
+//   AutomationsState (con los cuatro campos de texto del formulario),
+//   AutomationsMsg, update y AutomationsAction. AutomationsPanel es un
+//   contenedor fino que delega en las funciones libres.
+// - Las RequestState/InputState multilinea con auto_grow y clean_on_escape
+//   se dibujan con v.field (FieldSpec no tiene multilinea, placeholder ni
+//   auto_grow). Los placeholders se usan como texto del campo.
+// - El render usa ui.View/ui.kit 0.0.23: no hay flex_wrap (las filas de
+//   botones y chats no envuelven), no hay uniform_list ni scrollbar propia
+//   (la lista de chats usa v.scroll con max_h = CHAT_LIST_HEIGHT * scale),
+//   no hay Icon Check (el chat elegido se marca con fondo y color de acento)
+//   y .truncate() se omite: el texto se dibuja completo.
+// - El transporte RPC (app.request) se reemplaza por AutomationsAction:
+//   ListSchedules, PutSchedule, PauseSchedule, RemoveSchedule. El llamador
+//   envia la peticion y contesta con PutAnswered/PauseAnswered/
+//   RemoveAnswered/RequestFailed (o Failed).
+// - headless_agents() se llama en el shell (open / SetAgents); el boton
+//   "New task" manda ToggleForm con el default_chat guardado.
+// - app.store y app.recent_chat_ids se reemplazan por ChatChoice en el
+//   estado: SetChats / set_chats(recent_ids, all_chats) aplican el mismo
+//   filtro que chat_choices del oraculo.
+// - whatfast_agents::by_id se reemplaza por wf.agents.by_id con
+//   spec.name (mismo fallback al id).
+
+/// El alto de una fila de la lista de chats, antes de la escala.
+pub const CHAT_ROW_HEIGHT: f32 = 26.0
+
+/// El alto de la lista de chats del formulario, antes de la escala.
+pub const CHAT_LIST_HEIGHT: f32 = 132.0
+
+/// El preview mas largo de un prompt, en caracteres.
+pub const PREVIEW_CHARS: u64 = 120u64
+
+/// La ventana de horas de una tarea nueva: la prudente del perfil.
+pub const WINDOW_DEFAULT: str = "08:00-23:00"
+
+/// El ejemplo del campo del cron.
+pub const CRON_PLACEHOLDER: str = "0 9 * * *"
+
+/// El ejemplo del campo del instante de una tarea que corre una vez.
+pub const AT_PLACEHOLDER: str = "2026-10-26 09:00"
+
+/// Cuantos chats ofrece el formulario cuando el historial de la ventana
+/// esta vacio.
+pub const MAX_FORM_CHATS: u64 = 40u64
+
+/// Si una tarea corre una vez o cada tanto.
+@derive(Copy, Eq, std.Show)
+pub enum TaskKind {
+    /// Un instante.
+    Once
+    /// Un cron de cinco campos.
+    Every
+}
+
+/// El nombre que lee el backend.
+pub fn TaskKind.wire(kind: TaskKind) -> str {
+    match kind {
+        .Once => "once",
+        .Every => "cron",
+    }
+}
+
+pub fn TaskKind.default() -> TaskKind {
+    TaskKind.Once
+}
+
+/// Que hace una tarea con la respuesta del agente.
+@derive(Copy, Eq, std.Show)
+pub enum TaskOutput {
+    /// Solo lee, para un resumen.
+    Read
+    /// Deja un borrador para el usuario.
+    Draft
+    /// Envia la respuesta.
+    Send
+}
+
+/// El nombre que lee el backend.
+pub fn TaskOutput.wire(output: TaskOutput) -> str {
+    match output {
+        .Read => "read",
+        .Draft => "draft",
+        .Send => "send",
+    }
+}
+
+pub fn TaskOutput.default() -> TaskOutput {
+    TaskOutput.Draft
+}
+
+/// Los valores que tienen los campos del formulario.
+pub struct FormValues {
+    /// La expresion de una tarea que corre cada tanto.
+    pub cron: str = ""
+    /// El instante de una tarea que corre una vez, tal como lo escribio el
+    /// usuario.
+    pub at: str = ""
+    /// El prompt de la tarea.
+    pub prompt: str = ""
+    /// La ventana de horas.
+    pub hours: str = ""
+}
+
+/// Un chat que ofrece el formulario (id y titulo para la fila).
+pub struct ChatChoice {
+    pub id: str = ""
+    pub title: str = ""
+}
+
+/// El estado de la pantalla de las automatizaciones.
+pub struct AutomationsState {
+    /// Las tareas del perfil.
+    pub schedules: Vec<wf.protocol.Schedule> = []
+    /// Los agentes que pueden correr una tarea.
+    pub agents: Vec<wf.app.quick_ask.AskAgent> = []
+    /// La linea del resultado de la ultima accion.
+    pub notice: Option<str> = Option<str>.None
+    /// La linea del ultimo error.
+    pub error: Option<str> = Option<str>.None
+    /// Si el formulario de una tarea nueva esta abierto.
+    pub form_open: bool = false
+    /// El agente de la tarea que se escribe.
+    pub agent: Option<str> = Option<str>.None
+    /// El chat de la tarea que se escribe.
+    pub chat: Option<str> = Option<str>.None
+    /// El tipo de la tarea que se escribe.
+    pub kind: TaskKind = TaskKind.Once
+    /// La salida de la tarea que se escribe.
+    pub output: TaskOutput = TaskOutput.Draft
+    /// Si una tarea va en camino al backend.
+    pub saving: bool = false
+    /// Los chats que ofrece el formulario.
+    pub chats: Vec<ChatChoice> = []
+    /// El chat seleccionado de la ventana, como respaldo al abrir.
+    pub default_chat: Option<str> = Option<str>.None
+    /// La expresion de una tarea que corre cada tanto (InputState cron).
+    pub cron: str = ""
+    /// El instante de una tarea que corre una vez (InputState at).
+    pub at: str = ""
+    /// El prompt de la tarea (InputState prompt).
+    pub prompt: str = ""
+    /// La ventana de horas de la tarea (InputState hours).
+    pub hours: str = WINDOW_DEFAULT
+}
+
+/// La pantalla de las automatizaciones y el formulario de una tarea nueva.
+pub struct AutomationsPanel {
+    /// El estado de la pantalla.
+    pub state: AutomationsState = AutomationsState {}
+}
+
+pub fn AutomationsPanel.new() -> AutomationsPanel {
+    AutomationsPanel { state: AutomationsState {} }
+}
+
+/// Un evento de la pantalla.
+pub enum AutomationsMsg {
+    SetSchedules { schedules: Vec<wf.protocol.Schedule> }
+    SetAgents { agents: Vec<wf.app.quick_ask.AskAgent> }
+    SetChats { recent: Vec<str>, all: Vec<ChatChoice> }
+    SetDefaultChat { chat: Option<str> }
+    SetAgent { agent: str }
+    SetChat { chat: str }
+    SetKind { kind: TaskKind }
+    SetOutput { output: TaskOutput }
+    SetCron { text: str }
+    SetAt { text: str }
+    SetPrompt { text: str }
+    SetHours { text: str }
+    ToggleForm { fallback: Vec<wf.app.quick_ask.AskAgent>, default_chat: Option<str> }
+    CloseForm
+    Save
+    PauseTask { id: i64, paused: bool }
+    RemoveTask { id: i64 }
+    Load
+    PutAnswered { response: wf.protocol.SchedulePutResponse }
+    PauseAnswered { response: wf.protocol.SchedulePauseResponse }
+    RemoveAnswered { response: wf.protocol.ScheduleRemoveResponse }
+    RequestFailed { pending: wf.app.rpc.PendingRequest, message: str }
+    Failed { message: str }
+}
+
+/// Lo que hay que pedirle al backend despues de update.
+pub enum AutomationsAction {
+    None
+    ListSchedules
+    PutSchedule { request: wf.protocol.SchedulePutRequest }
+    PauseSchedule { id: i64, paused: bool }
+    RemoveSchedule { id: i64 }
+}
+
+// ---------------------------------------------------------------------------
+// Metodos del oraculo como funciones puras sobre el estado
+// ---------------------------------------------------------------------------
+
+/// Pone la respuesta del backend en la pantalla.
+pub fn set_schedules(mut state: AutomationsState, schedules: [wf.protocol.Schedule]) {
+    let items: Vec<wf.protocol.Schedule> = []
+    for i in 0..schedules.len() {
+        items.push(schedules[i].clone())
+    }
+    state.schedules = items
+    state.error = Option.None
+}
+
+/// Pone los agentes que pueden correr una tarea en la pantalla.
+pub fn set_agents(mut state: AutomationsState, agents: [wf.app.quick_ask.AskAgent]) {
+    let items: Vec<wf.app.quick_ask.AskAgent> = []
+    for i in 0..agents.len() {
+        items.push(agents[i].clone())
+    }
+    state.agents = items
+}
+
+/// Los chats que ofrece el formulario: primero los de esta ventana.
+///
+/// Una tarea es sobre una conversacion que el usuario ya tiene, asi que la
+/// lista de los chats de la ventana es la que importa. En una ventana que
+/// nunca abrio un chat, la lista cae a las primeras conversaciones del
+/// perfil.
+pub fn chat_choices(recent_ids: [str], all_chats: [ChatChoice]) -> Vec<ChatChoice> {
+    let out: Vec<ChatChoice> = []
+    for i in 0..recent_ids.len() {
+        let id = recent_ids[i].clone()
+        let found: Option<ChatChoice> = Option.None
+        for j in 0..all_chats.len() {
+            if all_chats[j].id == id {
+                found = Option.Some(all_chats[j].clone())
+                break
+            }
+        }
+        match found {
+            .Some(choice) => out.push(choice),
+            .None => (),
+        }
+    }
+    if !out.is_empty() {
+        return out
+    }
+    let limit: u64 = if all_chats.len() > MAX_FORM_CHATS {
+        MAX_FORM_CHATS
+    } else {
+        all_chats.len()
+    }
+    for i in 0..limit {
+        out.push(all_chats[i].clone())
+    }
+    out
+}
+
+pub fn set_chats(mut state: AutomationsState, recent: [str], all: [ChatChoice]) {
+    state.chats = chat_choices(recent, all)
+}
+
+/// Marca la linea del ultimo error.
+pub fn set_failure(mut state: AutomationsState, message: str) {
+    state.error = Option.Some(message.clone())
+    state.notice = Option.None
+    state.saving = false
+}
+
+/// Lee los valores de los campos del formulario.
+pub fn values(state: AutomationsState) -> FormValues {
+    FormValues {
+        cron: state.cron.trim().clone()
+        at: state.at.trim().clone()
+        prompt: state.prompt.trim().clone()
+        hours: state.hours.trim().clone()
+    }
+}
+
+/// El agente, el chat, el tipo y la salida que tiene el formulario.
+pub fn choices(state: AutomationsState) -> (Option<str>, Option<str>, TaskKind, TaskOutput) {
+    (state.agent.clone(), state.chat.clone(), state.kind, state.output)
+}
+
+/// Registra que una tarea va en camino al backend.
+pub fn mark_saving(mut state: AutomationsState) {
+    state.saving = true
+    state.error = Option.None
+    state.notice = Option.None
+}
+
+/// Si una tarea va en camino al backend.
+pub fn is_saving(state: AutomationsState) -> bool {
+    state.saving
+}
+
+/// Abre o cierra el formulario de una tarea nueva.
+///
+/// `fallback` es la lista de agentes que pueden correr una tarea, para la
+/// primera vez que se abre el formulario antes de que la pantalla lea el
+/// perfil.
+pub fn toggle_form(
+    mut state: AutomationsState,
+    fallback: [wf.app.quick_ask.AskAgent],
+    default_chat: Option<str>,
+) {
+    state.form_open = !state.form_open
+    // Un formulario cerrado mientras un guardado estaba en vuelo dejo
+    // `saving` puesto: el boton quedaba deshabilitado en cada apertura
+    // posterior, sin un guardado que contestar.
+    state.saving = false
+    if !state.form_open {
+        return
+    }
+    state.error = Option.None
+    state.notice = Option.None
+    if state.agents.is_empty() {
+        let items: Vec<wf.app.quick_ask.AskAgent> = []
+        for i in 0..fallback.len() {
+            items.push(fallback[i].clone())
+        }
+        state.agents = items
+    }
+    let known = false
+    match state.agent.clone() {
+        .Some(id) => {
+            for i in 0..state.agents.len() {
+                if state.agents[i].id == id {
+                    known = true
+                    break
+                }
+            }
+        },
+        .None => (),
+    }
+    if !known {
+        state.agent = if state.agents.is_empty() {
+            Option<str>.None
+        } else {
+            Option.Some(state.agents[0u64].id.clone())
+        }
+    }
+    match default_chat.clone() {
+        .Some(value) => state.default_chat = Option.Some(value),
+        .None => (),
+    }
+    if state.chat.is_none() {
+        state.chat = default_chat.clone()
+    }
+}
+
+/// Cierra el formulario y vacia el prompt de la tarea que se guardo.
+pub fn close_form(mut state: AutomationsState) {
+    state.form_open = false
+    state.saving = false
+    state.prompt = ""
+}
+
+/// Toma la respuesta de un guardado.
+///
+/// Devuelve si la tarea quedo guardada, para que el llamador recargue la
+/// lista.
+pub fn take_put(
+    mut state: AutomationsState,
+    response: wf.protocol.SchedulePutResponse,
+    catalog: wf.i18n.Catalog,
+) -> bool needs { std.sys.Stdio } {
+    state.saving = false
+    if !response.error.is_empty() {
+        let shown = wf.app.helpers.user_error(response.error.clone(), catalog.clone())
+        state.error = Option.Some(catalog.t_args(
+            "The task could not be saved: {error}",
+            [("error", shown)],
+        ))
+        state.notice = Option.None
+        return false
+    }
+    state.error = Option.None
+    state.notice = Option.Some(catalog.t("The task is saved."))
+    true
+}
+
+/// Toma la respuesta de una pausa.
+///
+/// Devuelve si la lista cambio, para que el llamador la vuelva a leer.
+pub fn take_pause(
+    mut state: AutomationsState,
+    response: wf.protocol.SchedulePauseResponse,
+    catalog: wf.i18n.Catalog,
+) -> bool needs { std.sys.Stdio } {
+    if !response.error.is_empty() {
+        let shown = wf.app.helpers.user_error(response.error.clone(), catalog.clone())
+        state.error = Option.Some(catalog.t_args(
+            "The task could not be paused: {error}",
+            [("error", shown)],
+        ))
+        state.notice = Option.None
+        return false
+    }
+    let paused = match response.schedule {
+        .Some(schedule) => schedule.paused,
+        .None => false,
+    }
+    state.notice = Option.Some(if paused {
+        catalog.t("The task is paused.")
+    } else {
+        catalog.t("The task runs again.")
+    })
+    state.error = Option.None
+    true
+}
+
+/// Toma la respuesta de una eliminacion.
+pub fn take_remove(
+    mut state: AutomationsState,
+    response: wf.protocol.ScheduleRemoveResponse,
+    catalog: wf.i18n.Catalog,
+) {
+    if response.removed {
+        state.notice = Option.Some(catalog.t("The task is removed."))
+        state.error = Option.None
+    } else {
+        state.error = Option.Some(catalog.t("That task is not in the profile anymore."))
+        state.notice = Option.None
+    }
+}
+
+/// Muestra el error de una peticion de esta pantalla.
+///
+/// Devuelve si la peticion pertenecia a la pantalla.
+pub fn take_error(
+    mut state: AutomationsState,
+    pending: wf.app.rpc.PendingRequest,
+    message: str,
+    catalog: wf.i18n.Catalog,
+) -> bool needs { std.sys.Stdio } {
+    let key = match pending {
+        .Schedules => "The automations could not be read: {error}",
+        .SchedulePut => "The task could not be saved: {error}",
+        .SchedulePause { .. } => "The task could not be paused: {error}",
+        .ScheduleRemove { .. } => "The task could not be removed: {error}",
+        _ => return false,
+    }
+    let shown = wf.app.helpers.user_error(message.clone(), catalog.clone())
+    let text = catalog.t_args(key, [("error", shown)])
+    state.error = Option.Some(text)
+    state.notice = Option.None
+    state.saving = false
+    true
+}
+
+/// Guarda la tarea del formulario.
+pub fn save(
+    mut state: AutomationsState,
+    catalog: wf.i18n.Catalog,
+) -> AutomationsAction needs { wf.platform.WinPlatform } {
+    let choice = choices(state.clone())
+    let agent = match choice.0.clone() {
+        .Some(value) => value,
+        .None => {
+            set_failure(mut state, catalog.t("Choose an agent with a headless mode first."))
+            return AutomationsAction.None
+        },
+    }
+    let chat = match choice.1.clone() {
+        .Some(value) => value,
+        .None => {
+            set_failure(mut state, catalog.t("Choose the chat of the task."))
+            return AutomationsAction.None
+        },
+    }
+    let form = values(state.clone())
+    if form.prompt.is_empty() {
+        set_failure(mut state, catalog.t("The task needs a prompt."))
+        return AutomationsAction.None
+    }
+    let parsed_at: Option<i64> = if choice.2 == TaskKind.Once {
+        parse_local_instant(form.at.clone())
+    } else {
+        Option.Some(0i64)
+    }
+    let at_ms: i64 = match parsed_at {
+        .Some(value) => value,
+        .None => {
+            set_failure(mut state, catalog.t("It looks like 2026-10-26 09:00."))
+            return AutomationsAction.None
+        },
+    }
+    let cron: str = if choice.2 == TaskKind.Once {
+        ""
+    } else {
+        form.cron.clone()
+    }
+    mark_saving(mut state)
+    AutomationsAction.PutSchedule {
+        request: wf.protocol.SchedulePutRequest {
+            id: 0i64
+            agent_id: agent
+            chat_id: chat
+            kind: choice.2.wire()
+            at_ms: at_ms
+            cron: cron
+            prompt: form.prompt.clone()
+            output: choice.3.wire()
+            window: form.hours.clone()
+        }
+    }
+}
+
+/// Pausa una tarea, o la deja correr de nuevo.
+pub fn set_paused(id: i64, paused: bool) -> AutomationsAction {
+    AutomationsAction.PauseSchedule { id: id, paused: paused }
+}
+
+/// Elimina una tarea para siempre.
+pub fn remove(id: i64) -> AutomationsAction {
+    AutomationsAction.RemoveSchedule { id: id }
+}
+
+/// Lee las tareas del perfil.
+pub fn load() -> AutomationsAction {
+    AutomationsAction.ListSchedules
+}
+
+/// Lee las tareas y los agentes que pueden correr una.
+pub fn open(
+    mut state: AutomationsState,
+    agents: [wf.app.quick_ask.AskAgent],
+) -> AutomationsAction {
+    set_agents(mut state, agents)
+    AutomationsAction.ListSchedules
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+/// Aplica un evento y devuelve la accion que debe correr la app.
+pub fn update(
+    mut state: AutomationsState,
+    move msg: AutomationsMsg,
+    catalog: wf.i18n.Catalog,
+) -> AutomationsAction needs { std.sys.Stdio, wf.platform.WinPlatform } {
+    match move msg {
+        .SetSchedules { schedules } => {
+            set_schedules(mut state, schedules)
+            AutomationsAction.None
+        },
+        .SetAgents { agents } => {
+            set_agents(mut state, agents)
+            AutomationsAction.None
+        },
+        .SetChats { recent, all } => {
+            set_chats(mut state, recent, all)
+            AutomationsAction.None
+        },
+        .SetDefaultChat { chat } => {
+            state.default_chat = chat
+            AutomationsAction.None
+        },
+        .SetAgent { agent } => {
+            state.agent = Option.Some(agent)
+            AutomationsAction.None
+        },
+        .SetChat { chat } => {
+            state.chat = Option.Some(chat)
+            AutomationsAction.None
+        },
+        .SetKind { kind } => {
+            state.kind = kind
+            AutomationsAction.None
+        },
+        .SetOutput { output } => {
+            state.output = output
+            AutomationsAction.None
+        },
+        .SetCron { text } => {
+            state.cron = text
+            AutomationsAction.None
+        },
+        .SetAt { text } => {
+            state.at = text
+            AutomationsAction.None
+        },
+        .SetPrompt { text } => {
+            state.prompt = text
+            AutomationsAction.None
+        },
+        .SetHours { text } => {
+            state.hours = text
+            AutomationsAction.None
+        },
+        .ToggleForm { fallback, default_chat } => {
+            toggle_form(mut state, fallback, default_chat)
+            AutomationsAction.None
+        },
+        .CloseForm => {
+            close_form(mut state)
+            AutomationsAction.None
+        },
+        .Save => save(mut state, catalog.clone()),
+        .PauseTask { id, paused } => set_paused(id, paused),
+        .RemoveTask { id } => remove(id),
+        .Load => load(),
+        .PutAnswered { response } => {
+            if take_put(mut state, response, catalog.clone()) {
+                close_form(mut state)
+                AutomationsAction.ListSchedules
+            } else {
+                AutomationsAction.None
+            }
+        },
+        .PauseAnswered { response } => {
+            if take_pause(mut state, response, catalog.clone()) {
+                AutomationsAction.ListSchedules
+            } else {
+                AutomationsAction.None
+            }
+        },
+        .RemoveAnswered { response } => {
+            take_remove(mut state, response, catalog.clone())
+            AutomationsAction.ListSchedules
+        },
+        .RequestFailed { pending, message } => {
+            let _ = take_error(mut state, pending, message, catalog.clone())
+            AutomationsAction.None
+        },
+        .Failed { message } => {
+            set_failure(mut state, message)
+            AutomationsAction.None
+        },
+    }
+}
+
+pub fn AutomationsPanel.update(
+    mut panel: AutomationsPanel,
+    move msg: AutomationsMsg,
+    catalog: wf.i18n.Catalog,
+) -> AutomationsAction needs { std.sys.Stdio, wf.platform.WinPlatform } {
+    update(mut panel.state, move msg, catalog)
+}
+
+pub fn AutomationsPanel.set_schedules(
+    mut panel: AutomationsPanel,
+    schedules: [wf.protocol.Schedule],
+) {
+    set_schedules(mut panel.state, schedules)
+}
+
+pub fn AutomationsPanel.set_agents(
+    mut panel: AutomationsPanel,
+    agents: [wf.app.quick_ask.AskAgent],
+) {
+    set_agents(mut panel.state, agents)
+}
+
+pub fn AutomationsPanel.set_chats(
+    mut panel: AutomationsPanel,
+    recent: [str],
+    all: [ChatChoice],
+) {
+    set_chats(mut panel.state, recent, all)
+}
+
+pub fn AutomationsPanel.set_failure(mut panel: AutomationsPanel, message: str) {
+    set_failure(mut panel.state, message)
+}
+
+pub fn AutomationsPanel.values(panel: AutomationsPanel) -> FormValues {
+    values(panel.state)
+}
+
+pub fn AutomationsPanel.choices(panel: AutomationsPanel) -> (Option<str>, Option<str>, TaskKind, TaskOutput) {
+    choices(panel.state)
+}
+
+pub fn AutomationsPanel.mark_saving(mut panel: AutomationsPanel) {
+    mark_saving(mut panel.state)
+}
+
+pub fn AutomationsPanel.is_saving(panel: AutomationsPanel) -> bool {
+    is_saving(panel.state)
+}
+
+pub fn AutomationsPanel.toggle_form(
+    mut panel: AutomationsPanel,
+    fallback: [wf.app.quick_ask.AskAgent],
+    default_chat: Option<str>,
+) {
+    toggle_form(mut panel.state, fallback, default_chat)
+}
+
+pub fn AutomationsPanel.close_form(mut panel: AutomationsPanel) {
+    close_form(mut panel.state)
+}
+
+pub fn AutomationsPanel.take_put(
+    mut panel: AutomationsPanel,
+    response: wf.protocol.SchedulePutResponse,
+    catalog: wf.i18n.Catalog,
+) -> bool needs { std.sys.Stdio } {
+    take_put(mut panel.state, response, catalog)
+}
+
+pub fn AutomationsPanel.take_pause(
+    mut panel: AutomationsPanel,
+    response: wf.protocol.SchedulePauseResponse,
+    catalog: wf.i18n.Catalog,
+) -> bool needs { std.sys.Stdio } {
+    take_pause(mut panel.state, response, catalog)
+}
+
+pub fn AutomationsPanel.take_remove(
+    mut panel: AutomationsPanel,
+    response: wf.protocol.ScheduleRemoveResponse,
+    catalog: wf.i18n.Catalog,
+) {
+    take_remove(mut panel.state, response, catalog)
+}
+
+pub fn AutomationsPanel.take_error(
+    mut panel: AutomationsPanel,
+    pending: wf.app.rpc.PendingRequest,
+    message: str,
+    catalog: wf.i18n.Catalog,
+) -> bool needs { std.sys.Stdio } {
+    take_error(mut panel.state, pending, message, catalog)
+}
+
+pub fn AutomationsPanel.save(
+    mut panel: AutomationsPanel,
+    catalog: wf.i18n.Catalog,
+) -> AutomationsAction needs { wf.platform.WinPlatform } {
+    save(mut panel.state, catalog)
+}
+
+pub fn AutomationsPanel.open(
+    mut panel: AutomationsPanel,
+    agents: [wf.app.quick_ask.AskAgent],
+) -> AutomationsAction {
+    open(mut panel.state, agents)
+}
+
+// ---------------------------------------------------------------------------
+// Etiquetas y fechas
+// ---------------------------------------------------------------------------
+
+/// Cuando se dispara una tarea, como la escribe la fila.
+pub fn task_when(
+    task: wf.protocol.Schedule,
+    now: i64,
+    catalog: wf.i18n.Catalog,
+) -> str needs { wf.platform.WinPlatform } {
+    if task.kind == "cron" {
+        return catalog.t_args("Every {cron}", [("cron", task.cron.clone())])
+    }
+    if task.at_ms <= 0i64 {
+        return catalog.t("No turn left")
+    }
+    time_label(task.at_ms, now, catalog)
+}
+
+/// Que hace una tarea con la respuesta, como la escribe la fila.
+pub fn output_label(output: str, catalog: wf.i18n.Catalog) -> str {
+    if output == "read" {
+        catalog.t("Read")
+    } else if output == "send" {
+        catalog.t("Send")
+    } else {
+        catalog.t("Draft")
+    }
+}
+
+/// El prompt de una tarea, cortado al lugar de la fila.
+pub fn prompt_preview(prompt: str) -> str {
+    let flat = std.text.join(prompt.split_whitespace(), " ")
+    if std.text.char_count(flat.clone()) <= PREVIEW_CHARS {
+        return flat
+    }
+    let cut = ""
+    let count: u64 = 0u64
+    for ch in flat.chars() {
+        if count >= PREVIEW_CHARS {
+            break
+        }
+        cut.push_char(ch)
+        count += 1u64
+    }
+    cut.push("…")
+    cut
+}
+
+/// La etiqueta de un instante: hoy a las 09:00, ayer a las 18:00, o la fecha.
+pub fn time_label(
+    timestamp_ms: i64,
+    now_ms: i64,
+    catalog: wf.i18n.Catalog,
+) -> str needs { wf.platform.WinPlatform } {
+    let offset = wf.platform.local_time.local_offset_minutes(timestamp_ms)
+    let now_offset = wf.platform.local_time.local_offset_minutes(now_ms)
+    let value = wf.core.message_format.LocalTimestamp.new(timestamp_ms, offset)
+    let now = wf.core.message_format.LocalTimestamp.new(now_ms, now_offset)
+    let day = wf.core.message_format.format_day(value, now, .EnUs)
+    let time = wf.core.message_format.format_time(value, .EnUs)
+    catalog.t_args("{day} at {time}", [("day", day), ("time", time)])
+}
+
+/// Los milisegundos del epoch del reloj de pared.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 {
+        return 0i64
+    }
+    ns / 1_000_000i64
+}
+
+/// Los milisegundos del epoch de un `AAAA-MM-DD HH:MM` local.
+///
+/// Ninguno cuando el texto no es una fecha, o cuando la fecha no existe.
+pub fn parse_local_instant(text: str) -> Option<i64> needs { wf.platform.WinPlatform } {
+    let trimmed = text.trim()
+    let pair = try {
+        std.text.split_once(trimmed, " ")?
+    } catch {
+        _ => return Option<i64>.None,
+    }
+    let date = pair.before
+    let clock = pair.after
+    let date_parts = date.split("-")
+    if date_parts.len() != 3u64 {
+        return Option<i64>.None
+    }
+    let year = try {
+        std.num.parse_i64(date_parts[0u64].trim())?
+    } catch {
+        _ => return Option<i64>.None,
+    }
+    let month = try {
+        std.num.parse_i64(date_parts[1u64].trim())?
+    } catch {
+        _ => return Option<i64>.None,
+    }
+    let day = try {
+        std.num.parse_i64(date_parts[2u64].trim())?
+    } catch {
+        _ => return Option<i64>.None,
+    }
+    if year < 1970i64 || year > 9999i64 {
+        return Option<i64>.None
+    }
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > days_in_month(year, month) {
+        return Option<i64>.None
+    }
+    let clock_pair = try {
+        std.text.split_once(clock, ":")?
+    } catch {
+        _ => return Option<i64>.None,
+    }
+    let hours = try {
+        std.num.parse_i64(clock_pair.before.trim())?
+    } catch {
+        _ => return Option<i64>.None,
+    }
+    let minutes = try {
+        std.num.parse_i64(clock_pair.after.trim())?
+    } catch {
+        _ => return Option<i64>.None,
+    }
+    if hours < 0i64 || hours > 23i64 || minutes < 0i64 || minutes > 59i64 {
+        return Option<i64>.None
+    }
+    // El reloj de pared que escribio el usuario, leido como si la zona fuera
+    // UTC.
+    let naive = days_from_civil(year, month, day) * 86_400_000i64
+        + hours * 3_600_000i64
+        + minutes * 60_000i64
+    // El offset pertenece al instante, y el instante es lo que el offset
+    // mueve: la primera pasada pregunta con el reloj de pared, la segunda con
+    // el instante que salio. Un paso alcanza para cada zona menos la hora del
+    // cambio, y ahi la primera pasada es la de la hora anterior.
+    let guess = naive - wf.platform.local_time.local_offset_minutes(naive).to_i64() * 60_000i64
+    let offset = wf.platform.local_time.local_offset_minutes(guess).to_i64()
+    Option<i64>.Some(naive - offset * 60_000i64)
+}
+
+/// Los dias que tiene cada mes de un anio.
+pub fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2i64 {
+        let leap = (year % 4i64 == 0i64 && year % 100i64 != 0i64) || year % 400i64 == 0i64
+        if leap {
+            29i64
+        } else {
+            28i64
+        }
+    } else if month == 4i64 || month == 6i64 || month == 9i64 || month == 11i64 {
+        30i64
+    } else {
+        31i64
+    }
+}
+
+/// Los dias desde 1970-01-01 de una fecha del calendario.
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let shifted_year = if month <= 2i64 { year - 1i64 } else { year }
+    let era = std.i64.div_floor(shifted_year, 400i64)
+    let year_of_era = shifted_year - era * 400i64
+    let month_of_year = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let day_of_year = (153i64 * month_of_year + 2i64) / 5i64 + day - 1i64
+    let day_of_era = year_of_era * 365i64 + year_of_era / 4i64 - year_of_era / 100i64 + day_of_year
+    era * 146_097i64 + day_of_era - 719_468i64
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo (ui.View)
+// ---------------------------------------------------------------------------
+
+priv fn kit_theme(pal: wf.app.theme.Palette) -> ui.tokens.Theme {
+    if pal.is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+}
+
+priv fn field_spec(
+    mut v: ui.View<AutomationsMsg>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) -> ui.FieldSpec {
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 6.0 * scale
+        color: .Some(pal.fg)
+        font: ui.Font.sized(12.5 * scale, ui.FACE_REGULAR)
+    })
+    ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 30.0 * scale }
+        font: .Some(ui.Font.sized(12.5 * scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+}
+
+priv fn draw_chat_choice(
+    mut v: ui.View<AutomationsMsg>,
+    choice: ChatChoice,
+    index: u64,
+    chosen: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let row_st = v.style(ui.Style {
+        bg: if chosen { .Some(pal.accent.with_alpha(0.14)) } else { .None }
+        hover_bg: .Some(pal.bg_hover)
+        pressed_bg: .Some(pal.bg_active)
+        radius: 4.0 * scale
+        pad: ui.Insets.xy(8.0 * scale, 0.0)
+    })
+    let title = if choice.title.trim().is_empty() {
+        choice.id.clone()
+    } else {
+        choice.title.clone()
+    }
+    let txt_st = v.style(wf.app.theme.text_style(
+        11.5 * scale,
+        if chosen { pal.accent } else { pal.fg_muted },
+    ))
+    let id = choice.id.clone()
+    v.col("automation-chat-${index}", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: CHAT_ROW_HEIGHT * scale }
+        justify: .Center
+        style: row_st
+    }, { mut v =>
+        v.on_click(AutomationsMsg.SetChat { chat: id.clone() })
+        v.text("title", title.clone(), txt_st)
+    })
+}
+
+priv fn draw_form(
+    mut v: ui.View<AutomationsMsg>,
+    state: AutomationsState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    theme: ui.tokens.Theme,
+) {
+    let form_st = v.style(ui.Style {
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.all(12.0 * scale)
+    })
+    let label_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let hint_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let chat_list_st = v.style(ui.Style {
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 6.0 * scale
+        pad: ui.Insets.xy(2.0 * scale, 2.0 * scale)
+    })
+    let spec = field_spec(mut v, pal, scale)
+    let agents = state.agents.clone()
+    let chats = state.chats.clone()
+    let saving = state.saving
+    let agents_empty = agents.is_empty()
+    let kind = state.kind
+    let output = state.output
+    let kinds: [TaskKind; 2] = [TaskKind.Once, TaskKind.Every]
+    let output_kinds: [TaskOutput; 3] = [TaskOutput.Read, TaskOutput.Draft, TaskOutput.Send]
+    v.col("automations-form", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * scale, style: form_st }, { mut v =>
+        v.text("agent-label", catalog.t("Agent"), label_st)
+        if agents_empty {
+            v.text(
+                "agent-empty",
+                catalog.t("Choose an agent with a headless mode first."),
+                hint_st,
+            )
+        } else {
+            v.row("agent-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
+                for i in 0..agents.len() {
+                    let choice = agents[i].clone()
+                    let selected = match state.agent.clone() {
+                        .Some(id) => id == choice.id,
+                        .None => false,
+                    }
+                    ui.kit.button(
+                        mut v,
+                        "automation-agent-${i}",
+                        choice.name.clone(),
+                        ui.kit.ButtonStyle {
+                            kind: if selected { .Primary } else { .Secondary }
+                            size: .Sm
+                            radius: 6.0
+                        },
+                        theme,
+                        AutomationsMsg.SetAgent { agent: choice.id.clone() },
+                    )
+                }
+            })
+        }
+        v.text("chat-label", catalog.t("Chat"), label_st)
+        v.scroll("automations-chat-picker", ui.Box {
+            w: .Fill
+            h: .Hug
+            max_h: CHAT_LIST_HEIGHT * scale
+            gap: 1.0 * scale
+            style: chat_list_st
+        }, { mut v =>
+            for i in 0..chats.len() {
+                let choice = chats[i].clone()
+                let chosen = match state.chat.clone() {
+                    .Some(id) => id == choice.id,
+                    .None => false,
+                }
+                draw_chat_choice(mut v, choice, i, chosen, pal, scale)
+            }
+        })
+        v.row("automations-kind-output", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 16.0 * scale
+            align: .End
+        }, { mut v =>
+            v.col("automations-kind", ui.Box { w: .Hug, h: .Hug, gap: 4.0 * scale }, { mut v =>
+                v.text("kind-label", catalog.t("Type"), label_st)
+                v.row("kind-row", ui.Box { w: .Hug, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
+                    for i in 0..kinds.len() {
+                        let value = kinds[i]
+                        let active = kind == value
+                        let label = match value {
+                            .Once => catalog.t("Once"),
+                            .Every => catalog.t("Every"),
+                        }
+                        ui.kit.button(
+                            mut v,
+                            "automation-kind-${i}",
+                            label.clone(),
+                            ui.kit.ButtonStyle {
+                                kind: if active { .Primary } else { .Secondary }
+                                size: .Sm
+                                radius: 6.0
+                            },
+                            theme,
+                            AutomationsMsg.SetKind { kind: value },
+                        )
+                    }
+                })
+            })
+            v.col("automations-output", ui.Box { w: .Hug, h: .Hug, gap: 4.0 * scale }, { mut v =>
+                v.text("output-label", catalog.t("Output"), label_st)
+                v.row("output-row", ui.Box { w: .Hug, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
+                    for i in 0..output_kinds.len() {
+                        let value = output_kinds[i]
+                        let active = output == value
+                        let label = match value {
+                            .Read => catalog.t("Read"),
+                            .Draft => catalog.t("Draft"),
+                            .Send => catalog.t("Send"),
+                        }
+                        ui.kit.button(
+                            mut v,
+                            "automation-output-${i}",
+                            label.clone(),
+                            ui.kit.ButtonStyle {
+                                kind: if active { .Primary } else { .Secondary }
+                                size: .Sm
+                                radius: 6.0
+                            },
+                            theme,
+                            AutomationsMsg.SetOutput { output: value },
+                        )
+                    }
+                })
+            })
+        })
+        if kind == TaskKind.Once {
+            v.col("automations-when-once", ui.Box {
+                w: .Fixed { pt: 220.0 * scale }
+                h: .Hug
+                gap: 4.0 * scale
+            }, { mut v =>
+                v.text("at-label", catalog.t("At"), label_st)
+                v.field(
+                    "automation-at",
+                    AT_PLACEHOLDER.clone(),
+                    state.at.clone(),
+                    spec,
+                ) { move value =>
+                    AutomationsMsg.SetAt { text: move value }
+                }
+                v.text("at-hint", catalog.t("It looks like 2026-10-26 09:00."), hint_st)
+            })
+        } else {
+            v.col("automations-when-every", ui.Box {
+                w: .Fixed { pt: 220.0 * scale }
+                h: .Hug
+                gap: 4.0 * scale
+            }, { mut v =>
+                v.text("cron-label", catalog.t("Cron"), label_st)
+                v.field(
+                    "automation-cron",
+                    CRON_PLACEHOLDER.clone(),
+                    state.cron.clone(),
+                    spec,
+                ) { move value =>
+                    AutomationsMsg.SetCron { text: move value }
+                }
+                v.text(
+                    "cron-hint",
+                    catalog.t("min hour day month weekday · for example 0 9 * * *"),
+                    hint_st,
+                )
+            })
+        }
+        v.text("prompt-label", catalog.t("Prompt"), label_st)
+        v.field(
+            "automation-prompt",
+            catalog.t("What the agent should do"),
+            state.prompt.clone(),
+            spec,
+        ) { move value =>
+            AutomationsMsg.SetPrompt { text: move value }
+        }
+        v.row("automations-window-row", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0 * scale
+            align: .End
+        }, { mut v =>
+            v.col("automations-window-col", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 4.0 * scale
+            }, { mut v =>
+                v.text("window-label", catalog.t("Window"), label_st)
+                v.field(
+                    "automation-hours",
+                    WINDOW_DEFAULT.clone(),
+                    state.hours.clone(),
+                    spec,
+                ) { move value =>
+                    AutomationsMsg.SetHours { text: move value }
+                }
+                v.text(
+                    "window-hint",
+                    catalog.t("Leave it empty for every hour."),
+                    hint_st,
+                )
+            })
+            ui.kit.button(
+                mut v,
+                "automation-save",
+                catalog.t("Save task"),
+                ui.kit.ButtonStyle {
+                    kind: .Primary
+                    size: .Sm
+                    radius: 6.0
+                    disabled: saving || agents_empty
+                },
+                theme,
+                AutomationsMsg.Save,
+            )
+            ui.kit.button(
+                mut v,
+                "automation-cancel",
+                catalog.t("Cancel"),
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
+                theme,
+                AutomationsMsg.CloseForm,
+            )
+        })
+    })
+}
+
+priv fn draw_task(
+    mut v: ui.View<AutomationsMsg>,
+    task: wf.protocol.Schedule,
+    index: u64,
+    now: i64,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    theme: ui.tokens.Theme,
+) needs { wf.platform.WinPlatform } {
+    let agent = match wf.agents.by_id(task.agent_id.clone()) {
+        .Some(spec) => spec.name.clone(),
+        .None => task.agent_id.clone(),
+    }
+    let chat = if task.chat_title.trim().is_empty() {
+        task.chat_id.clone()
+    } else {
+        task.chat_title.clone()
+    }
+    let when = task_when(task.clone(), now, catalog.clone())
+    let output = output_label(task.output.clone(), catalog.clone())
+    let window = if task.window.trim().is_empty() {
+        catalog.t("Any hour")
+    } else {
+        task.window.clone()
+    }
+    let next = if task.next_at_ms > 0i64 {
+        let moment = time_label(task.next_at_ms, now, catalog.clone())
+        catalog.t_args("Next turn {when}", [("when", moment)])
+    } else {
+        catalog.t("No turn left")
+    }
+    let state_label = if task.paused {
+        catalog.t("Paused")
+    } else {
+        catalog.t("Running")
+    }
+    let state_color = if task.paused { pal.fg_muted } else { pal.accent }
+    let id = task.id
+    let paused = task.paused
+    let title = "${agent} · ${chat}"
+    let details = "${when} · ${output} · ${window}"
+    let preview = prompt_preview(task.prompt.clone())
+    let card_st = v.style(ui.Style {
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.xy(10.0 * scale, 8.0 * scale)
+    })
+    let title_st = v.style(wf.app.theme.semi_style(13.0 * scale, pal.fg))
+    let state_st = v.style(wf.app.theme.text_style(11.5 * scale, state_color))
+    let muted_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let pause_label = if paused { catalog.t("Resume") } else { catalog.t("Pause") }
+    v.col("automation-task-${index}", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 3.0 * scale
+        style: card_st
+    }, { mut v =>
+        v.row("automation-task-head", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0 * scale
+            align: .Center
+            justify: .SpaceBetween
+        }, { mut v =>
+            v.text("title", title.clone(), title_st)
+            v.text("state", state_label.clone(), state_st)
+        })
+        v.text("details", details.clone(), muted_st)
+        v.text("preview", preview.clone(), muted_st)
+        v.row("automation-task-actions", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0 * scale
+            align: .Center
+            justify: .SpaceBetween
+        }, { mut v =>
+            v.text("next", next.clone(), muted_st)
+            v.row("automation-task-buttons", ui.Box {
+                w: .Hug
+                h: .Hug
+                gap: 6.0 * scale
+                align: .Center
+            }, { mut v =>
+                ui.kit.button(
+                    mut v,
+                    "automation-pause-${index}",
+                    pause_label.clone(),
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
+                    theme,
+                    AutomationsMsg.PauseTask { id: id, paused: !paused },
+                )
+                ui.kit.button(
+                    mut v,
+                    "automation-remove-${index}",
+                    catalog.t("Delete"),
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
+                    theme,
+                    AutomationsMsg.RemoveTask { id: id },
+                )
+            })
+        })
+    })
+}
+
+/// El dibujo de la seccion entera: su cabeza, el formulario y las tareas.
+pub fn draw(
+    mut v: ui.View<AutomationsMsg>,
+    state: AutomationsState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    now: i64,
+) needs { wf.platform.WinPlatform } {
+    let theme = kit_theme(pal)
+    let snapshot = state.clone()
+    let tasks = snapshot.schedules.clone()
+    let count: u64 = tasks.len()
+    let count_label = catalog.t_args("{count} tasks", [("count", "${count}")])
+    let default_chat = snapshot.default_chat.clone()
+    v.col("automations-panel", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 8.0 * scale
+    }, { mut v =>
+        let title_st = v.style(ui.Style {
+            font: ui.Font.sized(16.0 * scale, ui.FACE_SEMIBOLD)
+            color: .Some(pal.fg)
+        })
+        let muted_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_muted))
+        let danger_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.danger))
+        let accent_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.accent))
+        v.row("automations-header", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0 * scale
+            align: .Center
+            justify: .SpaceBetween
+        }, { mut v =>
+            v.col("automations-title-wrap", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 2.0 * scale
+            }, { mut v =>
+                v.text("automations-title", catalog.t("Automations"), title_st)
+                v.text("automations-count", count_label.clone(), muted_st)
+            })
+            ui.kit.button(
+                mut v,
+                "automation-new",
+                catalog.t("New task"),
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
+                theme,
+                AutomationsMsg.ToggleForm {
+                    fallback: []
+                    default_chat: default_chat.clone()
+                },
+            )
+        })
+        match snapshot.error.clone() {
+            .Some(message) => {
+                v.text("automations-error", message.clone(), danger_st)
+            },
+            .None => (),
+        }
+        match snapshot.notice.clone() {
+            .Some(message) => {
+                v.text("automations-notice", message.clone(), accent_st)
+            },
+            .None => (),
+        }
+        if snapshot.form_open {
+            draw_form(mut v, snapshot.clone(), pal, scale, catalog.clone(), theme)
+        }
+        if tasks.is_empty() {
+            let empty_st = v.style(ui.Style {
+                border: .Some(pal.border)
+                border_w: 1.0
+                radius: 8.0 * scale
+                pad: ui.Insets.all(12.0 * scale)
+            })
+            v.col("automations-empty", ui.Box {
+                w: .Fill
+                h: .Hug
+                style: empty_st
+            }, { mut v =>
+                v.text(
+                    "label",
+                    catalog.t("No task yet. A task asks the agent on its own, at the hour you set."),
+                    muted_st,
+                )
+            })
+        } else {
+            for i in 0..tasks.len() {
+                draw_task(
+                    mut v,
+                    tasks[i].clone(),
+                    i,
+                    now,
+                    pal,
+                    scale,
+                    catalog.clone(),
+                    theme,
+                )
+            }
+        }
+    })
+}
+
+pub fn AutomationsPanel.draw(
+    mut v: ui.View<AutomationsMsg>,
+    panel: AutomationsPanel,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    now: i64,
+) needs { wf.platform.WinPlatform } {
+    draw(mut v, panel.state, pal, scale, catalog, now)
+}

@@ -1,0 +1,2712 @@
+/// La pantalla de los agentes y la bandeja de los borradores que dejan
+/// (port de `crates/whatfast-ui/src/agents_panel.rs`).
+///
+/// El catalogo de los harness vive en `wf.agents`: este modulo le pregunta que
+/// harnesses tiene esta maquina, lee los agentes conectados y los borradores
+/// de `agents.db` (via `wf.auto`) y los dibuja con `ui.View`.
+///
+/// Adaptaciones documentadas para ui 0.0.23 (sin GPUI):
+/// - `AgentsState` guarda el estado puro; `AgentsPanel` envuelve el estado y
+///   los dos campos de texto (techo por hora y horario) que en el oraculo son
+///   `InputState`.
+/// - La base `Db` de `wf.auto` es `linear`: no se puede guardar en el estado.
+///   Cada accion abre y cierra `agents.db` (las funciones abren, leen o
+///   escriben y cierran con `wf.auto.close`).
+/// - Los clicks de GPUI se modelan con `AgentsMsg` y `update`, que devuelve
+///   un `AgentsAction` para las acciones que tocan disco o red.
+/// - Los scroll handles y la lista virtualizada (`uniform_list`) se dibujan
+///   con `v.scroll` y una columna de filas.
+/// - `config_path` se calcula al escanear los clientes (en el oraculo se
+///   recalcula dentro de `render_agent_header`).
+/// - `wf.auto` no tiene `sends_since` (ni `Call.at_ms`): el contador de
+///   envios por hora queda en 0 y se documenta en el reporte.
+/// - `wf.auto.ChatFilter` no tiene la bandera `groups`: `ChatsMode.Direct` no
+///   se puede representar en disco; `chats_of(Direct)` cierra la puerta
+///   (`List { chats: [] }`) en vez de abrirla a los grupos.
+/// - `pick_config` dependia del dialogo de archivos de GPUI; se conserva la
+///   parte posterior (registrar en el archivo elegido) como
+///   `AgentsPanel.apply_picked_config`.
+/// - El panel de automatizaciones que el oraculo encola debajo de los
+///   borradores (`app.automations_panel`) no pertenece a este modulo y no se
+///   dibuja aca.
+namespace wf.app.agents_panel
+
+// ---------------------------------------------------------------------------
+// Constantes (1:1 con el oraculo)
+// ---------------------------------------------------------------------------
+
+/// El nombre de la base de los agentes dentro de la carpeta del perfil.
+pub const AGENTS_DB: str = "agents.db"
+
+/// Cuantos borradores de cada estado pide la bandeja.
+pub const DRAFT_LIMIT: u32 = 50u32
+
+/// El ancho del campo del techo de horas, antes de la escala.
+pub const NUMBER_FIELD_WIDTH: f32 = 96.0
+
+/// El alto de una fila de la lista de chats, antes de la escala.
+pub const CHAT_ROW_HEIGHT: f32 = 30.0
+
+/// El alto de la lista de chats, antes de la escala.
+pub const CHAT_LIST_HEIGHT: f32 = 180.0
+
+/// El lado del tick de un chat del permiso, antes de la escala.
+pub const TICK_SIZE: f32 = 15.0
+
+/// El largo de la vista previa de un borrador, en caracteres.
+pub const PREVIEW_CHARS: u64 = 150u64
+
+/// Textos del oraculo que no pasan por i18n.
+pub const TEXT_OK: str = "OK"
+pub const TEXT_ERR: str = "ERR"
+pub const TEXT_NO_CHAT: str = "-"
+pub const TEXT_LOADING: str = "Loading…"
+
+/// Los chats que cubre un permiso, como los ofrece la pantalla.
+@derive(Copy, Eq)
+pub enum ChatsMode {
+    /// Todos los chats, grupos incluidos.
+    All
+    /// Todos los chats menos los grupos.
+    Direct
+    /// Solo los chats que el usuario tildo.
+    Chosen
+}
+
+/// Un harness del catalogo, con lo que esta maquina respondio.
+pub struct ClientRow {
+    /// El spec del harness.
+    pub spec: wf.agents.spec.ClientSpec
+    /// Si el harness existe en esta maquina.
+    pub installed: bool = false
+    /// Si el perfil ya tiene una fila viva para el.
+    pub connected: bool = false
+    /// El archivo de configuracion que se usa o el que se detecto.
+    pub config_path: Option<str> = Option.None
+}
+
+/// Un envio de la bandeja que espera la respuesta del backend.
+pub struct PendingSend {
+    /// La fila de `drafts` que cierra.
+    pub draft_id: i64
+    /// El chat al que va.
+    pub chat_id: str
+    /// El texto que envia; la respuesta lo nombra para encontrar la fila.
+    pub text: str
+}
+
+/// El estado de la pantalla de los agentes.
+pub struct AgentsState {
+    /// Los harnesses del catalogo.
+    pub clients: Vec<ClientRow> = []
+    /// Los agentes que el perfil ya conecto.
+    pub connected: Vec<wf.auto.AgentRow> = []
+    /// Los borradores que esperan al usuario, los mas nuevos primero.
+    pub drafts: Vec<wf.auto.Draft> = []
+    /// El harness cuyos permisos estan en pantalla.
+    pub selected: Option<str> = Option.None
+    /// El permiso que se esta editando.
+    pub edit: wf.auto.Grant = wf.auto.Grant.default()
+    /// Que chats cubre la edicion.
+    pub mode: ChatsMode = .All
+    /// Los chats tildados en [[ChatsMode.Chosen]], ordenados y sin repetir
+    /// (el BTreeSet del oraculo).
+    pub checked: Vec<str> = []
+    /// La linea del resultado de la ultima accion.
+    pub notice: Option<str> = Option.None
+    /// La linea del ultimo error.
+    pub error: Option<str> = Option.None
+    /// Los envios de borradores en vuelo.
+    pub sends: Vec<PendingSend> = []
+    /// Las llamadas de herramienta recientes del harness elegido.
+    pub audit_calls: Vec<wf.auto.Call> = []
+    /// Los envios de mensaje exitosos de la ultima hora del harness elegido.
+    pub audit_hourly_sends: u32 = 0u32
+    /// Si la pantalla esta cargando (adaptacion para el estado de carga).
+    pub loading: bool = false
+}
+
+// ---------------------------------------------------------------------------
+/// El estado de una pantalla que nunca se abrio.
+pub fn AgentsState.new() -> AgentsState {
+    AgentsState {}
+}
+
+/// La fila viva de un agente, cuando el perfil tiene una.
+pub fn AgentsState.agent(state: AgentsState, id: str) -> Option<wf.auto.AgentRow> {
+    for row in state.connected.clone() {
+        if row.id == id && row.revoked_ms.is_none() {
+            return .Some(row.clone())
+        }
+    }
+    Option<wf.auto.AgentRow>.None
+}
+
+/// Si el agente esta conectado.
+pub fn AgentsState.is_connected(state: AgentsState, id: str) -> bool {
+    state.agent(id).is_some()
+}
+
+/// La fila de un harness del catalogo.
+pub fn AgentsState.client(state: AgentsState, id: str) -> Option<ClientRow> {
+    for row in state.clients.clone() {
+        if row.spec.id == id {
+            return .Some(row.clone())
+        }
+    }
+    Option<ClientRow>.None
+}
+
+/// Si un borrador va en camino al backend.
+pub fn AgentsState.is_sending(state: AgentsState, draft_id: i64) -> bool {
+    for send in state.sends.clone() {
+        if send.draft_id == draft_id {
+            return true
+        }
+    }
+    false
+}
+
+/// La pantalla de los agentes y la bandeja de los borradores.
+pub struct AgentsPanel {
+    /// El estado de la pantalla.
+    pub state: AgentsState = AgentsState {}
+    /// El valor del campo del techo de horas del permiso que se edita.
+    pub per_hour_field: str = ""
+    /// El valor del campo del horario del permiso que se edita.
+    pub hours_field: str = ""
+}
+
+/// Los eventos de la ventana que cambian la pantalla de agentes.
+pub enum AgentsMsg {
+    Select { id: str }
+    SelectScope { id: str, scope: wf.auto.Scope }
+    SelectMode { id: str, mode: ChatsMode }
+    ToggleChat { chat_id: str }
+    SetHumanize { humanize: bool }
+    PerHourChanged { text: str }
+    HoursChanged { text: str }
+    Save
+    Connect { id: str }
+    Disconnect { id: str }
+    WriteServer { id: str }
+    PickConfig { id: str }
+    SendDraft { draft_id: i64, chat_id: str, text: str }
+    DiscardDraft { draft_id: i64 }
+}
+
+/// Lo que el panel le pide a la aplicacion que ejecute.
+pub enum AgentsAction {
+    None
+    Connect { id: str }
+    Disconnect { id: str }
+    WriteServer { id: str }
+    PickConfig { id: str }
+    SaveGrant { id: str, grant: wf.auto.Grant }
+    SendDraft { draft_id: i64, chat_id: str, text: str }
+    DiscardDraft { draft_id: i64 }
+}
+
+// ---------------------------------------------------------------------------
+// Funciones puras (1:1 con el oraculo)
+// ---------------------------------------------------------------------------
+
+/// El ancho de una columna de la lista de chats.
+pub fn chat_row_height(scale: f32) -> f32 {
+    CHAT_ROW_HEIGHT * scale
+}
+
+/// El alto de la lista de chats.
+pub fn chat_list_height(scale: f32) -> f32 {
+    CHAT_LIST_HEIGHT * scale
+}
+
+/// El lado del tick de un chat.
+pub fn tick_size(scale: f32) -> f32 {
+    TICK_SIZE * scale
+}
+
+/// El modo y los chats tildados de un permiso.
+pub fn mode_of(chats: wf.auto.ChatFilter) -> (ChatsMode, Vec<str>) {
+    match chats {
+        .All => (ChatsMode.All, []),
+        .List { chats } => (ChatsMode.Chosen, sorted_unique(chats)),
+    }
+}
+
+/// Los chats que cubre un permiso, desde el modo de la pantalla.
+pub fn chats_of(mode: ChatsMode, checked: Vec<str>) -> wf.auto.ChatFilter {
+    match mode {
+        .All => wf.auto.ChatFilter.All,
+        // El ChatFilter portado en wf.auto no guarda la bandera groups: no
+        // se puede escribir "todos menos los grupos". Se cierra la puerta en
+        // vez de abrirla a los grupos (ver reporte).
+        .Direct => wf.auto.ChatFilter.List { chats: [] },
+        .Chosen => wf.auto.ChatFilter.List { chats: sorted_unique(checked) },
+    }
+}
+
+/// Las dos lineas del texto de un borrador, cortadas al espacio de la fila.
+pub fn draft_preview(text: str) -> str {
+    let flat = std.text.join(text.split_whitespace(), " ")
+    if std.text.char_count(flat.clone()) <= PREVIEW_CHARS {
+        return flat
+    }
+    let cut = ""
+    let count = 0u64
+    for ch in flat.chars() {
+        if count >= PREVIEW_CHARS {
+            break
+        }
+        cut.push_char(ch)
+        count += 1u64
+    }
+    cut.push("…")
+    cut
+}
+
+/// La confianza de un borrador, como la muestra la fila.
+pub fn confidence_label(value: Option<f64>, catalog: wf.i18n.Catalog) -> str {
+    match value {
+        .Some(v) => {
+            let shown = "NaN"
+            if !std.f64.is_nan(v) {
+                let clamped = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+                let percent = std.f64.round(clamped * 100.0).to_u64()
+                shown = "${percent}"
+            }
+            catalog.t_args("Confidence {value}%", [("value", shown)])
+        },
+        .None => catalog.t("No confidence"),
+    }
+}
+
+/// El momento de un borrador, como lo escribe la bandeja.
+pub fn time_label(
+    timestamp_ms: i64,
+    now_ms: i64,
+    catalog: wf.i18n.Catalog,
+) -> str needs { wf.platform.WinPlatform } {
+    let offset = wf.platform.local_time.local_offset_minutes(timestamp_ms)
+    let now_offset = wf.platform.local_time.local_offset_minutes(now_ms)
+    let value = wf.core.message_format.LocalTimestamp.new(timestamp_ms, offset)
+    let now = wf.core.message_format.LocalTimestamp.new(now_ms, now_offset)
+    let day = wf.core.message_format.format_day(value, now, .EnUs)
+    let time = wf.core.message_format.format_time(value, .EnUs)
+    catalog.t_args("{day} at {time}", [("day", day), ("time", time)])
+}
+
+/// Las horas del campo, o la linea de error de la pantalla.
+///
+/// Un campo vacio significa "toda hora": el placeholder del campo lo dice.
+pub fn parse_hours(
+    text: str,
+    catalog: wf.i18n.Catalog,
+) -> Result<Option<wf.auto.Window>, str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return Result.Ok(Option<wf.auto.Window>.None)
+    }
+    match wf.auto.Window.parse(trimmed.clone()) {
+        .Some(window) => Result.Ok(Option.Some(window)),
+        .None => Result.Err(catalog.t("The working hours look like 08:00-23:00.")),
+    }
+}
+
+/// La pista corta junto a las tres tarjetas del alcance.
+pub fn scope_hint(scope: wf.auto.Scope, catalog: wf.i18n.Catalog) -> str {
+    match scope {
+        .Read => catalog.t("It reads the chats and nothing else."),
+        .Draft => catalog.t("It reads and leaves drafts for you to approve."),
+        .Send => catalog.t("It reads, drafts and sends on its own."),
+    }
+}
+
+/// La pista corta junto a las tres opciones de chats.
+pub fn mode_hint(mode: ChatsMode, catalog: wf.i18n.Catalog) -> str {
+    match mode {
+        .All => catalog.t("Every chat, groups included."),
+        .Direct => catalog.t("Every chat except the groups."),
+        .Chosen => catalog.t("Only the chats you tick."),
+    }
+}
+
+/// El estado legible de un harness: conectado, detectado o ausente.
+pub fn client_status_label(row: ClientRow, catalog: wf.i18n.Catalog) -> str {
+    if row.connected {
+        return catalog.t("Connected")
+    }
+    if row.installed {
+        return catalog.t("Detected on this machine")
+    }
+    catalog.t("Not installed")
+}
+
+/// El nombre del agente de un borrador.
+pub fn agent_name(agent_id: str) -> str {
+    match wf.agents.by_id(agent_id.clone()) {
+        .Some(spec) => spec.name.clone(),
+        .None => agent_id.clone(),
+    }
+}
+
+/// El chat de una llamada del registro: su titulo, el id o `-`.
+pub fn audit_chat_label(store: wf.model.Store, chat_id: Option<str>) -> str {
+    let wanted = chat_id.clone()
+    match wanted {
+        .Some(cid) => match store.chat_by_id(cid.clone()) {
+            .Some(chat) => chat.title.clone(),
+            .None => cid.clone(),
+        },
+        .None => "-",
+    }
+}
+
+/// El detalle de una llamada: milisegundos y bytes o el detalle guardado.
+pub fn audit_detail(call: wf.auto.Call) -> str {
+    let detail = match call.detail.clone() {
+        .Some(value) => value,
+        .None => "",
+    }
+    if detail.is_empty() {
+        "${call.ms} ms · ${call.bytes} B"
+    } else {
+        "${call.ms} ms · ${detail}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers internos de listas y texto
+// ---------------------------------------------------------------------------
+
+/// Copia ordenada y sin repetidos de una lista de ids (BTreeSet del oraculo).
+pub fn sorted_unique(items: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = []
+    for i in 0..items.len() {
+        let value = items[i].clone()
+        let out: Vec<str> = []
+        let placed = false
+        for j in 0..sorted.len() {
+            let cur = sorted[j].clone()
+            let ord = std.text.cmp(cur.clone(), value.clone())
+            if !placed && ord == .Equal {
+                placed = true
+                out.push(cur.clone())
+            } else if !placed && ord == .Greater {
+                out.push(value.clone())
+                out.push(cur.clone())
+                placed = true
+            } else {
+                out.push(cur.clone())
+            }
+        }
+        if !placed {
+            out.push(value.clone())
+        }
+        sorted = out
+    }
+    sorted
+}
+
+/// Si la lista ordenada contiene el id.
+pub fn checked_has(checked: Vec<str>, id: str) -> bool {
+    for i in 0..checked.len() {
+        if checked[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Agrega o quita un id de la lista ordenada y sin repetir.
+pub fn checked_toggle(checked: Vec<str>, id: str) -> Vec<str> {
+    if checked_has(checked.clone(), id.clone()) {
+        let out: Vec<str> = []
+        for i in 0..checked.len() {
+            let cur = checked[i].clone()
+            if cur != id {
+                out.push(cur)
+            }
+        }
+        return out
+    }
+    let out: Vec<str> = []
+    let placed = false
+    for i in 0..checked.len() {
+        let cur = checked[i].clone()
+        if !placed && std.text.cmp(id.clone(), cur.clone()) == .Less {
+            out.push(id.clone())
+            placed = true
+        }
+        out.push(cur)
+    }
+    if !placed {
+        out.push(id.clone())
+    }
+    out
+}
+
+/// Si el agente elegido es `id`.
+pub fn selected_is(state: AgentsState, id: str) -> bool {
+    match state.selected.clone() {
+        .Some(current) => current == id,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Base de datos (adaptador via wf.auto)
+// ---------------------------------------------------------------------------
+
+/// La direccion de la base de los agentes en el perfil.
+pub fn database_path() -> str needs { std.sys.Env } {
+    std.path.join(wf.model.data_dir(), AGENTS_DB)
+}
+
+/// Abre la base de los agentes, creando la carpeta del perfil si hace falta.
+pub fn open_database(path: str) -> Result<wf.auto.Db, str> needs { std.sys.Fs } {
+    match wf.platform.path_parent(path.clone()) {
+        .Some(parent) => {
+            let made: Result<(), str> = try {
+                std.sys.Fs.make_dir_all(parent.clone())?
+                .Ok(())
+            } catch {
+                _ => .Err("${parent}: could not create the folder")
+            }
+            made?
+        },
+        .None => (),
+    }
+    let opened: Result<wf.auto.Db, str> = try {
+        .Ok(wf.auto.open(path.clone())?)
+    } catch {
+        e => .Err("${path}: ${e}")
+    }
+    opened
+}
+
+/// El instante actual, en milisegundos de la epoca.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 {
+        return 0i64
+    }
+    ns / 1_000_000i64
+}
+
+/// Los harnesses del catalogo con lo que esta maquina respondio.
+pub fn scan_clients() -> Vec<ClientRow> needs { std.sys.Env, std.sys.Fs } {
+    let rows: Vec<ClientRow> = []
+    for spec in wf.agents.all() {
+        let saved = wf.agents.write.saved_path(spec.id.clone())
+        let saved_exists = match saved.clone() {
+            .Some(path) => wf.agents.detect.path_exists(path),
+            .None => false,
+        }
+        let installed = wf.agents.detect.installed(spec.clone()) || saved_exists
+        let config_path: Option<str> = match saved.clone() {
+            .Some(path) => .Some(path),
+            .None => {
+                let found = wf.agents.detect.find(spec.clone())
+                match found.file {
+                    .Some(file) => .Some(file),
+                    .None => found.bin,
+                }
+            },
+        }
+        rows.push(ClientRow {
+            spec: spec.clone()
+            installed: installed
+            connected: false
+            config_path: config_path
+        })
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+/// Crea la pantalla con los dos campos de texto vacios.
+pub fn AgentsPanel.new() -> AgentsPanel {
+    AgentsPanel {}
+}
+
+/// El valor del campo del techo de horas.
+pub fn AgentsPanel.ceiling_field(panel: AgentsPanel) -> str {
+    panel.per_hour_field.clone()
+}
+
+/// El valor del campo del horario.
+pub fn AgentsPanel.hours_field(panel: AgentsPanel) -> str {
+    panel.hours_field.clone()
+}
+
+/// Pone la linea del resultado de la ultima accion.
+pub fn AgentsPanel.note(mut panel: AgentsPanel, message: str) {
+    panel.state.notice = .Some(message.clone())
+    panel.state.error = Option<str>.None
+}
+
+/// Pone la linea del ultimo error.
+pub fn AgentsPanel.fail(mut panel: AgentsPanel, message: str) {
+    panel.state.error = .Some(message.clone())
+    panel.state.notice = Option<str>.None
+}
+
+/// Pone los permisos de un harness en la pantalla.
+pub fn AgentsPanel.select(mut panel: AgentsPanel, id: str) {
+    let grant = match panel.state.agent(id.clone()) {
+        .Some(row) => row.grant.clone(),
+        .None => wf.auto.Grant.default(),
+    }
+    let (mode, checked) = mode_of(grant.chats.clone())
+    panel.state.selected = .Some(id.clone())
+    panel.state.edit = grant.clone()
+    panel.state.mode = mode
+    panel.state.checked = checked
+    panel.per_hour_field = "${grant.per_hour}"
+    panel.hours_field = match grant.window {
+        .Some(window) => window.to_str(),
+        .None => "",
+    }
+}
+
+/// Lee el catalogo, los agentes conectados y los borradores del perfil.
+pub fn AgentsPanel.reload(
+    mut panel: AgentsPanel,
+    catalog: wf.i18n.Catalog,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    panel.state.clients = scan_clients()
+    panel.state.notice = Option<str>.None
+    panel.state.error = Option<str>.None
+    panel.state.loading = false
+    let path = database_path()
+    match open_database(path) {
+        .Ok(db) => {
+            let listed: Result<Vec<wf.auto.AgentRow>, str> = try {
+                .Ok(wf.auto.list_agents(mut db)?)
+            } catch {
+                e => .Err("${e}")
+            }
+            match listed {
+                .Ok(rows) => panel.state.connected = rows,
+                .Err(error) => {
+                    panel.state.connected = []
+                    panel.fail(catalog.t_args(
+                        "The agents of this profile could not be read: {error}",
+                        [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+                    ))
+                },
+            }
+            let (drafts, draft_error) = read_drafts(mut db, catalog.clone())
+            wf.auto.close(move db)
+            panel.state.drafts = drafts
+            match draft_error {
+                .Some(message) => panel.state.error = .Some(message),
+                .None => (),
+            }
+        },
+        .Err(error) => {
+            panel.state.connected = []
+            panel.fail(catalog.t_args(
+                "The drawer of the agents could not be opened: {error}",
+                [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+            ))
+        },
+    }
+    mark_connected_clients(mut panel)
+    let selection: Option<str> = Option.None
+    match panel.state.selected.clone() {
+        .Some(id) => {
+            if wf.agents.by_id(id.clone()).is_some() {
+                selection = .Some(id)
+            }
+        },
+        .None => (),
+    }
+    if selection.is_none() {
+        for row in panel.state.connected.clone() {
+            if row.revoked_ms.is_none() {
+                selection = .Some(row.id.clone())
+                break
+            }
+        }
+    }
+    if selection.is_none() {
+        for row in panel.state.clients.clone() {
+            if row.installed {
+                selection = .Some(row.spec.id.clone())
+                break
+            }
+        }
+    }
+    if selection.is_none() && !panel.state.clients.is_empty() {
+        selection = .Some(panel.state.clients[0].spec.id.clone())
+    }
+    match selection {
+        .Some(id) => {
+            panel.select(id.clone())
+            panel.reload_audit(id)
+        },
+        .None => (),
+    }
+}
+
+/// Lee la bandeja de borradores otra vez.
+pub fn AgentsPanel.reload_drafts(
+    mut panel: AgentsPanel,
+    catalog: wf.i18n.Catalog,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match open_database(database_path()) {
+        .Ok(db) => {
+            let (drafts, draft_error) = read_drafts(mut db, catalog.clone())
+            wf.auto.close(move db)
+            panel.state.drafts = drafts
+            match draft_error {
+                .Some(message) => panel.state.error = .Some(message),
+                .None => (),
+            }
+        },
+        // Como el oraculo cuando la base no estaba abierta: no pisa lo
+        // que ya se muestra.
+        .Err(_) => (),
+    }
+}
+
+/// Lee las llamadas recientes del registro de un agente.
+pub fn AgentsPanel.reload_audit(
+    mut panel: AgentsPanel,
+    id: str,
+) needs { std.sys.Env, std.sys.Fs } {
+    match open_database(database_path()) {
+        .Ok(db) => {
+            let calls: Vec<wf.auto.Call> = try {
+                wf.auto.list_calls(mut db, id.clone(), 25u32)?
+            } catch {
+                _ => []
+            }
+            wf.auto.close(move db)
+            panel.state.audit_calls = calls
+            // wf.auto no tiene sends_since: el contador queda en cero.
+            panel.state.audit_hourly_sends = 0u32
+        },
+        .Err(_) => (),
+    }
+}
+
+/// Registra que un borrador va en camino al backend.
+///
+/// La fila pasa a `sending` en disco tambien, para que una segunda
+/// aprobacion no lo envie de nuevo. El estado de la maquina no deja que
+/// `proposed` salte a `sending`: primero va por `approved`.
+pub fn AgentsPanel.mark_sending(
+    mut panel: AgentsPanel,
+    chat_id: str,
+    text: str,
+    draft_id: i64,
+    catalog: wf.i18n.Catalog,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match open_database(database_path()) {
+        .Ok(db) => {
+            let moved: Result<bool, str> = try {
+                let approved = wf.auto.set_draft_state(mut db, draft_id, .Approved)?
+                if !approved {
+                    .Ok(false)
+                } else {
+                    .Ok(wf.auto.set_draft_state(mut db, draft_id, .Sending)?)
+                }
+            } catch {
+                e => .Err("${e}")
+            }
+            wf.auto.close(move db)
+            match moved {
+                .Ok(true) => (),
+                // La fila ya va en camino o esta cerrada: este click no
+                // la envia de nuevo.
+                .Ok(false) => return false,
+                .Err(error) => {
+                    panel.fail(catalog.t_args(
+                        "The drawer of the agents could not be written: {error}",
+                        [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+                    ))
+                    return false
+                },
+            }
+        },
+        .Err(error) => {
+            panel.fail(catalog.t_args(
+                "The drawer of the agents could not be written: {error}",
+                [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+            ))
+            return false
+        },
+    }
+    let kept: Vec<PendingSend> = []
+    for i in 0..panel.state.sends.len() {
+        let send = panel.state.sends[i].clone()
+        if send.draft_id != draft_id {
+            kept.push(send)
+        }
+    }
+    kept.push(PendingSend {
+        draft_id: draft_id
+        chat_id: chat_id.clone()
+        text: text.clone()
+    })
+    panel.state.sends = kept
+    panel.state.error = Option<str>.None
+    panel.state.notice = Option<str>.None
+    true
+}
+
+/// Cierra la fila de un borrador con la respuesta del backend.
+///
+/// `None` es una respuesta del compositor que la bandeja no toca.
+/// `Some(true)` es un borrador que salio; `Some(false)` es uno que fallo.
+pub fn AgentsPanel.take_send_response(
+    mut panel: AgentsPanel,
+    pending: wf.app.rpc.PendingRequest,
+    response: wf.protocol.RpcResponse,
+    catalog: wf.i18n.Catalog,
+) -> Option<bool> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let send = match pending {
+        .SendText { chat_id, draft_text, draft_id, .. } => {
+            match panel.take_send(draft_id, chat_id, draft_text) {
+                .Some(found) => found,
+                .None => return Option<bool>.None,
+            }
+        },
+        _ => return Option<bool>.None,
+    }
+    let sent = false
+    match response.result.clone() {
+        .Some(.Error(error)) => {
+            panel.fail(catalog.t_args(
+                "The draft could not be sent: {error}",
+                [("error", wf.app.helpers.user_error(error.message.clone(), catalog.clone()))],
+            ))
+            sent = false
+        },
+        _ => {
+            panel.note(catalog.t("The draft was sent."))
+            sent = true
+        },
+    }
+    panel.close_send(send, sent, catalog.clone())
+    Option.Some(sent)
+}
+
+/// Marca como fallido un borrador que vencio, asi la respuesta no llega.
+pub fn AgentsPanel.fail_send(
+    mut panel: AgentsPanel,
+    draft_id: Option<i64>,
+    chat_id: str,
+    text: str,
+    catalog: wf.i18n.Catalog,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let send = match panel.take_send(draft_id, chat_id, text) {
+        .Some(found) => found,
+        .None => return false,
+    }
+    panel.fail(catalog.t("The draft could not be sent in time."))
+    panel.close_send(send, false, catalog.clone())
+    true
+}
+
+/// Saca la fila de un envio en vuelo. Un envio de borrador lleva el id de
+/// su fila: dos borradores con el mismo texto en el mismo chat son envios
+/// distintos.
+pub fn AgentsPanel.take_send(
+    mut panel: AgentsPanel,
+    draft_id: Option<i64>,
+    chat_id: str,
+    text: str,
+) -> Option<PendingSend> {
+    let index: Option<u64> = match find_send_index(panel.state.sends.clone(), draft_id, chat_id, text) {
+        .Some(found) => .Some(found),
+        .None => Option<u64>.None,
+    }
+    match index {
+        .None => Option<PendingSend>.None,
+        .Some(at) => {
+            let kept: Vec<PendingSend> = []
+            let found: Option<PendingSend> = .None
+            for i in 0..panel.state.sends.len() {
+                if i == at {
+                    found = .Some(panel.state.sends[i].clone())
+                } else {
+                    kept.push(panel.state.sends[i].clone())
+                }
+            }
+            panel.state.sends = kept
+            found
+        },
+    }
+}
+
+/// Escribe el final de un envio en la bandeja y en la base.
+pub fn AgentsPanel.close_send(
+    mut panel: AgentsPanel,
+    send: PendingSend,
+    sent: bool,
+    catalog: wf.i18n.Catalog,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let wanted = if sent {
+        wf.auto.DraftState.Sent
+    } else {
+        wf.auto.DraftState.Failed
+    }
+    match open_database(database_path()) {
+        .Ok(db) => {
+            let written: Result<bool, str> = try {
+                .Ok(wf.auto.set_draft_state(mut db, send.draft_id, wanted)?)
+            } catch {
+                e => .Err("${e}")
+            }
+            wf.auto.close(move db)
+            match written {
+                .Ok(_) => (),
+                .Err(error) => {
+                    panel.fail(catalog.t_args(
+                        "The drawer of the agents could not be written: {error}",
+                        [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+                    ))
+                },
+            }
+        },
+        .Err(error) => {
+            panel.fail(catalog.t_args(
+                "The drawer of the agents could not be written: {error}",
+                [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+            ))
+        },
+    }
+    panel.reload_drafts(catalog.clone())
+}
+
+/// Conecta un harness: el token, la fila del perfil y la configuracion.
+pub fn AgentsPanel.connect(
+    mut panel: AgentsPanel,
+    id: str,
+    catalog: wf.i18n.Catalog,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let spec = match wf.agents.by_id(id.clone()) {
+        .Some(value) => value,
+        .None => {
+            panel.fail(catalog.t("This build does not know that agent."))
+            return
+        },
+    }
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        e => {
+            panel.fail(catalog.t_args(
+                "The path of this program could not be read: {error}",
+                [("error", wf.app.helpers.user_error("${e}", catalog.clone()))],
+            ))
+            return
+        },
+    }
+    let token = try {
+        wf.agents.token.Token.generate()?
+    } catch {
+        e => {
+            panel.fail(catalog.t_args(
+                "The token of the agent could not be made: {error}",
+                [("error", wf.app.helpers.user_error("${e}", catalog.clone()))],
+            ))
+            return
+        },
+    }
+    let grant = match build_grant(panel, spec.id.clone(), catalog.clone()) {
+        .Ok(value) => value,
+        .Err(message) => {
+            panel.fail(message)
+            return
+        },
+    }
+    let _written = try {
+        wf.agents.token.write(spec.id.clone(), token.clone())?
+    } catch {
+        e => {
+            panel.fail(catalog.t_args(
+                "The token of the agent could not be written: {error}",
+                [("error", wf.app.helpers.user_error("${e}", catalog.clone()))],
+            ))
+            return
+        },
+    }
+    let path = database_path()
+    match open_database(path) {
+        .Ok(db) => {
+            let saved: Result<(), str> = try {
+                wf.auto.connect_agent(
+                    mut db,
+                    spec.id.clone(),
+                    spec.id.clone(),
+                    grant.clone(),
+                    wf.agents.token.Token.as_str(token.clone()),
+                    now_ms(),
+                )?
+                .Ok(())
+            } catch {
+                e => .Err("${e}")
+            }
+            wf.auto.close(move db)
+            match saved {
+                .Ok(_) => (),
+                .Err(error) => {
+                    panel.fail(catalog.t_args(
+                        "The agent could not be saved in the profile: {error}",
+                        [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+                    ))
+                    return
+                },
+            }
+        },
+        .Err(error) => {
+            panel.fail(catalog.t_args(
+                "The drawer of the agents could not be opened: {error}",
+                [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+            ))
+            return
+        },
+    }
+    let command = wf.agents.McpCommand.new(exe.clone(), spec.id.clone())
+    let report: Result<wf.agents.Report, str> = try {
+        .Ok(wf.agents.write.register(spec.clone(), command.clone())?)
+    } catch {
+        e => .Err("${e}")
+    }
+    panel.reload(catalog.clone())
+    panel.select(spec.id.clone())
+    match report {
+        .Ok(done) => panel.note(catalog.t_args(
+            "{name} is connected. The server is registered in {target}.",
+            [("name", spec.name.clone()), ("target", done.target.clone())],
+        )),
+        .Err(error) => panel.fail(catalog.t_args(
+            "{name} is connected, but its configuration could not be written: {error}",
+            [
+                ("name", spec.name.clone()),
+                ("error", wf.app.helpers.user_error(error, catalog.clone())),
+            ],
+        )),
+    }
+}
+
+/// Escribe el servidor de un harness otra vez, en el archivo de la ficha
+/// o en el que el usuario eligio.
+pub fn AgentsPanel.write_server(
+    mut panel: AgentsPanel,
+    id: str,
+    catalog: wf.i18n.Catalog,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let spec = match wf.agents.by_id(id.clone()) {
+        .Some(value) => value,
+        .None => {
+            panel.fail(catalog.t("This build does not know that agent."))
+            return
+        },
+    }
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        _ => {
+            panel.fail(catalog.t("The path of this program could not be read."))
+            return
+        },
+    }
+    let command = wf.agents.McpCommand.new(exe.clone(), spec.id.clone())
+    let report: Result<wf.agents.Report, str> = try {
+        .Ok(wf.agents.write.register(spec.clone(), command.clone())?)
+    } catch {
+        e => .Err("${e}")
+    }
+    panel.reload(catalog.clone())
+    match report {
+        .Ok(done) => panel.note(catalog.t_args(
+            "The server is registered in {target}.",
+            [("target", done.target.clone())],
+        )),
+        .Err(error) => panel.fail(catalog.t_args(
+            "The configuration could not be written: {error}",
+            [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+        )),
+    }
+}
+
+/// Registra el servidor en el archivo de configuracion que el usuario
+/// eligio y recuerda el archivo para la proxima conexion.
+pub fn AgentsPanel.apply_picked_config(
+    mut panel: AgentsPanel,
+    id: str,
+    path: str,
+    catalog: wf.i18n.Catalog,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let spec = match wf.agents.by_id(id.clone()) {
+        .Some(value) => value,
+        .None => {
+            panel.fail(catalog.t("This build does not know that agent."))
+            return
+        },
+    }
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        _ => {
+            panel.fail(catalog.t("The path of this program could not be read."))
+            return
+        },
+    }
+    let command = wf.agents.McpCommand.new(exe.clone(), spec.id.clone())
+    let report: Result<wf.agents.Report, str> = try {
+        let done = wf.agents.write.register_at(spec.clone(), command.clone(), path.clone())?
+        let _saved = wf.agents.write.save_path(spec.id.clone(), path.clone())?
+        .Ok(done)
+    } catch {
+        e => .Err("${e}")
+    }
+    panel.reload(catalog.clone())
+    match report {
+        .Ok(done) => panel.note(catalog.t_args(
+            "The server is registered in {target}.",
+            [("target", done.target.clone())],
+        )),
+        .Err(error) => panel.fail(catalog.t_args(
+            "The configuration could not be written: {error}",
+            [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+        )),
+    }
+}
+
+/// Desconecta un harness: la fila del perfil y el token.
+pub fn AgentsPanel.disconnect(
+    mut panel: AgentsPanel,
+    id: str,
+    catalog: wf.i18n.Catalog,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let name = match wf.agents.by_id(id.clone()) {
+        .Some(spec) => spec.name.clone(),
+        .None => id.clone(),
+    }
+    let failed = false
+    match open_database(database_path()) {
+        .Ok(db) => {
+            let revoked: Result<(), str> = try {
+                wf.auto.revoke(mut db, id.clone(), now_ms())?
+                .Ok(())
+            } catch {
+                e => .Err("${e}")
+            }
+            wf.auto.close(move db)
+            match revoked {
+                .Ok(_) => (),
+                .Err(error) => {
+                    panel.fail(catalog.t_args(
+                        "{name} could not be disconnected: {error}",
+                        [
+                            ("name", name.clone()),
+                            ("error", wf.app.helpers.user_error(error, catalog.clone())),
+                        ],
+                    ))
+                    failed = true
+                },
+            }
+        },
+        .Err(error) => {
+            panel.fail(catalog.t_args(
+                "The drawer of the agents could not be opened: {error}",
+                [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+            ))
+            failed = true
+        },
+    }
+    let _revoked = try {
+        wf.agents.token.revoke(id.clone())?
+    } catch {
+        e => {
+            panel.fail(catalog.t_args(
+                "The token of {name} could not be removed: {error}",
+                [
+                    ("name", name.clone()),
+                    ("error", wf.app.helpers.user_error("${e}", catalog.clone())),
+                ],
+            ))
+            failed = true
+        },
+    }
+    match wf.agents.by_id(id.clone()) {
+        .Some(spec) => {
+            let skip = match spec.method.clone() {
+                .Cli { .. } => true,
+                .JsonArg { .. } => true,
+                _ => false,
+            }
+            if !skip {
+                let exe_opt: Option<str> = try {
+                    Option.Some(std.sys.Process.self_path()?)
+                } catch {
+                    _ => Option.None
+                }
+                match exe_opt {
+                    .Some(exe) => {
+                        let command = wf.agents.McpCommand.new(exe, spec.id.clone())
+                        let _ = try {
+                            wf.agents.write.unregister(spec.clone(), command.clone())?
+                            true
+                        } catch {
+                            _ => false
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    panel.reload(catalog.clone())
+    if !failed {
+        panel.note(catalog.t_args("{name} is disconnected.", [("name", name.clone())]))
+    }
+}
+
+/// Guarda los permisos del agente en pantalla.
+pub fn AgentsPanel.save_grant(
+    mut panel: AgentsPanel,
+    catalog: wf.i18n.Catalog,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let id = match panel.state.selected.clone() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let grant = match build_grant(panel, id.clone(), catalog.clone()) {
+        .Ok(value) => value,
+        .Err(message) => {
+            panel.fail(message)
+            return
+        },
+    }
+    match open_database(database_path()) {
+        .Err(error) => {
+            panel.fail(catalog.t_args(
+                "The drawer of the agents could not be opened: {error}",
+                [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+            ))
+        },
+        .Ok(db) => {
+            let saved: Result<(), str> = try {
+                wf.auto.set_grant(mut db, id.clone(), grant.clone())?
+                .Ok(())
+            } catch {
+                e => .Err("${e}")
+            }
+            wf.auto.close(move db)
+            match saved {
+                .Ok(_) => {
+                    panel.reload(catalog.clone())
+                    panel.select(id.clone())
+                    panel.note(catalog.t("The permissions are saved."))
+                },
+                .Err(error) => {
+                    panel.fail(catalog.t_args(
+                        "The permissions could not be saved: {error}",
+                        [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+                    ))
+                },
+            }
+        },
+    }
+}
+
+/// Descarta un borrador de la bandeja.
+pub fn AgentsPanel.discard_draft(
+    mut panel: AgentsPanel,
+    draft_id: i64,
+    catalog: wf.i18n.Catalog,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match open_database(database_path()) {
+        .Err(error) => {
+            panel.fail(catalog.t_args(
+                "The drawer of the agents could not be opened: {error}",
+                [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+            ))
+        },
+        .Ok(db) => {
+            let written: Result<bool, str> = try {
+                .Ok(wf.auto.set_draft_state(mut db, draft_id, .Discarded)?)
+            } catch {
+                e => .Err("${e}")
+            }
+            wf.auto.close(move db)
+            match written {
+                .Ok(true) => {
+                    panel.reload_drafts(catalog.clone())
+                    panel.note(catalog.t("The draft is discarded."))
+                },
+                .Ok(false) => {
+                    panel.fail(catalog.t("That draft is not in the tray anymore."))
+                },
+                .Err(error) => {
+                    panel.fail(catalog.t_args(
+                        "The draft could not be discarded: {error}",
+                        [("error", wf.app.helpers.user_error(error, catalog.clone()))],
+                    ))
+                },
+            }
+        },
+    }
+}
+
+/// Construye el permiso con los campos del formulario cuando `id` esta
+/// elegido, o cae al default prudente cuando otro harness esta en pantalla.
+pub fn build_grant(
+    panel: AgentsPanel,
+    id: str,
+    catalog: wf.i18n.Catalog,
+) -> Result<wf.auto.Grant, str> {
+    if !selected_is(panel.state.clone(), id.clone()) {
+        return Result.Ok(wf.auto.Grant.default())
+    }
+    let per_text = panel.per_hour_field.trim()
+    let parsed = try {
+        std.num.parse_u64(per_text.clone())?
+    } catch {
+        _ => return Result.Err(catalog.t("The hour ceiling has to be a number.")),
+    }
+    if parsed > 65_535u64 {
+        return Result.Err(catalog.t("The hour ceiling has to be a number."))
+    }
+    let window_hours = match parse_hours(panel.hours_field.clone(), catalog.clone()) {
+        .Ok(value) => value,
+        .Err(message) => return Result.Err(message),
+    }
+    Result.Ok(wf.auto.Grant {
+        scope: panel.state.edit.scope
+        chats: chats_of(panel.state.mode, panel.state.checked.clone())
+        per_hour: parsed.to_u16()
+        window: window_hours
+        humanize: panel.state.edit.humanize
+    })
+}
+
+/// Procesa un evento del panel y devuelve la accion externa que corresponde.
+pub fn update(
+    mut panel: AgentsPanel,
+    move msg: AgentsMsg,
+    catalog: wf.i18n.Catalog,
+) -> AgentsAction {
+    match move msg {
+        .Select { id } => {
+            panel.select(id)
+            AgentsAction.None
+        },
+        .SelectScope { id, scope } => {
+            if selected_is(panel.state.clone(), id) {
+                panel.state.edit.scope = scope
+            }
+            AgentsAction.None
+        },
+        .SelectMode { id, mode } => {
+            if selected_is(panel.state.clone(), id) {
+                panel.state.mode = mode
+            }
+            AgentsAction.None
+        },
+        .ToggleChat { chat_id } => {
+            panel.state.checked = checked_toggle(panel.state.checked.clone(), chat_id.clone())
+            // Como el oraculo: el modo sigue a la lista cuando el chat
+            // tildado es el agente elegido y la lista no queda vacia.
+            if selected_is(panel.state.clone(), chat_id.clone()) && !panel.state.checked.is_empty() {
+                panel.state.mode = .Chosen
+            }
+            AgentsAction.None
+        },
+        .SetHumanize { humanize } => {
+            panel.state.edit.humanize = humanize
+            AgentsAction.None
+        },
+        .PerHourChanged { text } => {
+            panel.per_hour_field = text
+            AgentsAction.None
+        },
+        .HoursChanged { text } => {
+            panel.hours_field = text
+            AgentsAction.None
+        },
+        .Save => {
+            let id = match panel.state.selected.clone() {
+                .Some(value) => value,
+                .None => return AgentsAction.None,
+            }
+            match build_grant(panel, id.clone(), catalog.clone()) {
+                .Ok(grant) => AgentsAction.SaveGrant { id: id, grant: grant },
+                .Err(message) => {
+                    panel.fail(message)
+                    AgentsAction.None
+                },
+            }
+        },
+        .Connect { id } => AgentsAction.Connect { id: id },
+        .Disconnect { id } => AgentsAction.Disconnect { id: id },
+        .WriteServer { id } => AgentsAction.WriteServer { id: id },
+        .PickConfig { id } => AgentsAction.PickConfig { id: id },
+        .SendDraft { draft_id, chat_id, text } => AgentsAction.SendDraft {
+            draft_id: draft_id
+            chat_id: chat_id
+            text: text
+        },
+        .DiscardDraft { draft_id } => AgentsAction.DiscardDraft { draft_id: draft_id },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers privados de la base
+// ---------------------------------------------------------------------------
+
+priv fn read_drafts(
+    mut db: wf.auto.Db,
+    catalog: wf.i18n.Catalog,
+) -> (Vec<wf.auto.Draft>, Option<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let drafts: Vec<wf.auto.Draft> = []
+    let error: Option<str> = Option.None
+    for wanted in [
+        wf.auto.DraftState.Proposed,
+        wf.auto.DraftState.Approved,
+        wf.auto.DraftState.Failed,
+    ] {
+        let listed: Result<Vec<wf.auto.Draft>, str> = try {
+            .Ok(wf.auto.list_drafts(mut db, wanted, DRAFT_LIMIT)?)
+        } catch {
+            e => .Err("${e}")
+        }
+        match listed {
+            .Ok(rows) => {
+                for i in 0..rows.len() {
+                    drafts.push(rows[i].clone())
+                }
+            },
+            .Err(detail) => {
+                error = .Some(catalog.t_args(
+                    "The drafts of this profile could not be read: {error}",
+                    [("error", wf.app.helpers.user_error(detail, catalog.clone()))],
+                ))
+            },
+        }
+    }
+    (drafts, error)
+}
+
+priv fn mark_connected_clients(mut panel: AgentsPanel) {
+    let updated: Vec<ClientRow> = []
+    for i in 0..panel.state.clients.len() {
+        let row = panel.state.clients[i].clone()
+        let is_connected = false
+        for agent in panel.state.connected.clone() {
+            if agent.revoked_ms.is_none() && agent.id == row.spec.id {
+                is_connected = true
+            }
+        }
+        row.connected = is_connected
+        updated.push(row)
+    }
+    panel.state.clients = updated
+}
+
+priv fn find_send_index(
+    sends: Vec<PendingSend>,
+    draft_id: Option<i64>,
+    chat_id: str,
+    text: str,
+) -> Option<u64> {
+    for i in 0..sends.len() {
+        let send = sends[i].clone()
+        let matches = match draft_id {
+            .Some(id) => send.draft_id == id,
+            .None => send.chat_id == chat_id && send.text == text,
+        }
+        if matches {
+            return .Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+
+// ---------------------------------------------------------------------------
+// Dibujo (ui.View)
+// ---------------------------------------------------------------------------
+
+/// Dibuja la pantalla completa de agentes: la columna de harnesses a la
+/// izquierda y el panel de permisos, registro y borradores a la derecha.
+pub fn draw(
+    mut v: ui.View<AgentsMsg>,
+    panel: AgentsPanel,
+    store: wf.model.Store,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    now_ms: i64,
+    catalog: wf.i18n.Catalog,
+) needs { wf.platform.WinPlatform } {
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.row("agents-root", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: root_st
+    }, { mut v =>
+        v.col("agents-list-column", ui.Box {
+            w: .Fixed { pt: wf.app.theme.CHAT_LIST_WIDTH * scale },
+            h: .Fill,
+            gap: 0.0
+        }, { mut v =>
+            draw_list(mut v, panel.state.clone(), pal, scale, catalog.clone())
+        })
+        wf.app.uix.divider_v(mut v, "agents-list-divider", pal.border)
+        v.col("agents-pane-column", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 0.0
+        }, { mut v =>
+            v.scroll("agents-panel", ui.Box {
+                w: .Fill,
+                h: .Fill
+            }, { mut v =>
+                draw_panel(mut v, panel.clone(), store, pal, scale, now_ms, catalog.clone())
+            })
+        })
+    })
+}
+
+/// Dibuja la columna de harnesses del catalogo (reemplaza la de chats).
+priv fn draw_list(
+    mut v: ui.View<AgentsMsg>,
+    state: AgentsState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let title_st = v.style(wf.app.theme.bold_style(24.0 * scale, pal.fg))
+    let sub_st = v.style(wf.app.theme.text_style(12.5 * scale, pal.fg_muted))
+    v.col("agents-list", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0
+    }, { mut v =>
+        v.col("agents-list-header", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 4.0 * scale,
+            pad: ui.Insets.xy(12.0 * scale, 8.0 * scale)
+        }, { mut v =>
+            v.text("title", catalog.t("Agents"), title_st)
+            v.text(
+                "subtitle",
+                catalog.t("Connect an AI harness to this WhatsApp account with one click."),
+                sub_st,
+            )
+        })
+        if state.clients.is_empty() {
+            v.col("agents-list-empty", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                pad: ui.Insets.xy(12.0 * scale, 8.0 * scale)
+            }, { mut v =>
+                v.text(
+                    "empty",
+                    catalog.t("This build knows no agent harness."),
+                    sub_st,
+                )
+            })
+        }
+        let rows = state.clients.clone()
+        for i in 0..rows.len() {
+            let row = rows[i].clone()
+            let selected = selected_is(state.clone(), row.spec.id.clone())
+            draw_client_row(mut v, row, selected, i, pal, scale, catalog.clone())
+        }
+    })
+}
+
+/// Una fila de la columna: el harness, su estado y su boton.
+priv fn draw_client_row(
+    mut v: ui.View<AgentsMsg>,
+    row: ClientRow,
+    selected: bool,
+    index: u64,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let theme: ui.tokens.Theme = if pal.is_dark { .Dark } else { .Light }
+    let connected = row.connected
+    let installed = row.installed
+    let id = row.spec.id.clone()
+    let name = row.spec.name.clone()
+    let status = client_status_label(row.clone(), catalog.clone())
+    let row_st = v.style(ui.Style {
+        bg: if selected { .Some(pal.bg_elevated) } else { .None },
+        hover_bg: .Some(pal.bg_hover),
+        pressed_bg: .Some(pal.bg_active)
+    })
+    let avatar_st = v.style(ui.Style {
+        bg: .Some(pal.bg_hover),
+        radius: 999.0 * scale
+    })
+    let name_st = v.style(wf.app.theme.semi_style(12.5 * scale, pal.fg))
+    let state_st = v.style(wf.app.theme.text_style(
+        11.0 * scale,
+        if connected { pal.accent } else { pal.fg_muted },
+    ))
+    v.row("agent-row-${index}", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 12.0 * scale,
+        pad: ui.Insets.xy(12.0 * scale, 8.0 * scale),
+        align: .Center,
+        style: row_st
+    }, { mut v =>
+        v.on_click(AgentsMsg.Select { id: id.clone() })
+        v.row("agent-avatar-${index}", ui.Box {
+            w: .Fixed { pt: 32.0 * scale },
+            h: .Fixed { pt: 32.0 * scale },
+            align: .Center,
+            justify: .Center,
+            style: avatar_st
+        }, { mut v =>
+            wf.app.uix.icon_view(mut v, "glyph", 18.0 * scale, .Agents, pal.fg_muted, 1.7)
+        })
+        v.col("agent-info-${index}", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 2.0 * scale
+        }, { mut v =>
+            v.text("name", wf.app.uix.ellipsize_chars(name.clone(), 20u64), name_st)
+            v.text("state", status.clone(), state_st)
+        })
+        if connected {
+            ui.kit.button(
+                mut v,
+                "agent-disconnect-${index}",
+                catalog.t("Disconnect"),
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 * scale },
+                theme,
+                AgentsMsg.Disconnect { id: id.clone() },
+            )
+        } else {
+            ui.kit.button(
+                mut v,
+                "agent-connect-${index}",
+                catalog.t("Connect"),
+                ui.kit.ButtonStyle {
+                    kind: .Primary,
+                    size: .Sm,
+                    radius: 6.0 * scale,
+                    disabled: !installed
+                },
+                theme,
+                AgentsMsg.Connect { id: id.clone() },
+            )
+        }
+    })
+}
+
+/// Dibuja la columna derecha: ficha, permisos, registro y bandeja.
+priv fn draw_panel(
+    mut v: ui.View<AgentsMsg>,
+    panel: AgentsPanel,
+    store: wf.model.Store,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    now_ms: i64,
+    catalog: wf.i18n.Catalog,
+) needs { wf.platform.WinPlatform } {
+    v.col("agents-pane", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 16.0 * scale,
+        pad: ui.Insets {
+            left: 16.0 * scale,
+            top: 16.0 * scale,
+            right: 16.0 * scale,
+            bottom: 24.0 * scale
+        }
+    }, { mut v =>
+        match panel.state.selected.clone() {
+            .Some(id) => {
+                draw_agent_header(mut v, panel.clone(), id.clone(), pal, scale, catalog.clone())
+                let theme: ui.tokens.Theme = if pal.is_dark { .Dark } else { .Light }
+                draw_permissions(mut v, panel.clone(), id.clone(), store, pal, scale, catalog.clone(), theme)
+                draw_audit(mut v, panel.clone(), id.clone(), store, pal, scale, catalog.clone())
+            },
+            .None => ()
+        }
+        draw_drafts(mut v, panel.state.clone(), store, pal, scale, now_ms, catalog.clone())
+    })
+}
+
+/// La ficha del harness elegido: estado, ruta de config, banner y botones.
+priv fn draw_agent_header(
+    mut v: ui.View<AgentsMsg>,
+    panel: AgentsPanel,
+    id: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let theme: ui.tokens.Theme = if pal.is_dark { .Dark } else { .Light }
+    let state = panel.state.clone()
+    let connected = state.is_connected(id.clone())
+    let row = state.client(id.clone())
+    let name = match row.clone() {
+        .Some(value) => value.spec.name.clone(),
+        .None => id.clone()
+    }
+    let installed = match row.clone() {
+        .Some(value) => value.installed,
+        .None => false
+    }
+    let config_path = match row.clone() {
+        .Some(value) => value.config_path.clone(),
+        .None => Option<str>.None
+    }
+    let error = state.error.clone()
+    let notice = state.notice.clone()
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated.with_alpha(0.35)),
+        border: .Some(if connected { pal.accent.with_alpha(0.45) } else { pal.border }),
+        border_w: 1.0,
+        radius: 12.0 * scale,
+        pad: ui.Insets.all(16.0 * scale)
+    })
+    let dot_st = v.style(ui.Style {
+        bg: .Some(if connected {
+            pal.accent
+        } else if installed {
+            pal.fg.with_alpha(0.55)
+        } else {
+            pal.fg_muted.with_alpha(0.4)
+        }),
+        radius: 999.0
+    })
+    let name_st = v.style(wf.app.theme.bold_style(21.0 * scale, pal.fg))
+    let sub_st = v.style(wf.app.theme.text_style(12.5 * scale, pal.fg_muted))
+    let status_color = if connected {
+        pal.accent
+    } else if installed {
+        pal.fg
+    } else {
+        pal.fg_muted
+    }
+    let status_bg = if connected {
+        pal.accent.with_alpha(0.14)
+    } else if installed {
+        pal.bg_elevated.with_alpha(0.8)
+    } else {
+        pal.bg_hover.with_alpha(0.5)
+    }
+    let status_label = if connected {
+        catalog.t("Connected")
+    } else if installed {
+        catalog.t("Detected on this machine")
+    } else {
+        catalog.t("Not installed")
+    }
+    let badge_st = v.style(ui.Style {
+        bg: .Some(status_bg),
+        border: .Some(if connected {
+            pal.accent.with_alpha(0.35)
+        } else {
+            pal.border
+        }),
+        border_w: 1.0,
+        radius: 999.0,
+        pad: ui.Insets.xy(10.0 * scale, 4.0 * scale)
+    })
+    let badge_txt = v.style(wf.app.theme.semi_style(11.0 * scale, status_color))
+    let subtitle = if connected {
+        catalog.t("The harness reads and writes through the server of Whatfast.")
+    } else {
+        catalog.t("One click writes the server of Whatfast in the configuration of the harness.")
+    }
+    v.col("agent-header-${id}", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 12.0 * scale,
+        style: card_st
+    }, { mut v =>
+        v.row("agent-header-top", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 12.0 * scale,
+            align: .Start,
+            justify: .SpaceBetween
+        }, { mut v =>
+            v.col("agent-header-info", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 4.0 * scale
+            }, { mut v =>
+                v.row("agent-header-title-row", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 8.0 * scale,
+                    align: .Center
+                }, { mut v =>
+                    v.rect("dot", ui.Box {
+                        w: .Fixed { pt: 10.0 * scale },
+                        h: .Fixed { pt: 10.0 * scale },
+                        style: dot_st
+                    })
+                    v.text("name", name.clone(), name_st)
+                })
+                v.text("subtitle", subtitle.clone(), sub_st)
+            })
+            v.row("agent-header-badge", ui.Box {
+                w: .Hug,
+                h: .Hug,
+                gap: 6.0 * scale,
+                align: .Center,
+                style: badge_st
+            }, { mut v =>
+                v.text("status", status_label.clone(), badge_txt)
+            })
+        })
+        match config_path.clone() {
+            .Some(path) => {
+                let path_box = v.style(ui.Style {
+                    bg: .Some(pal.bg_panel.with_alpha(0.65)),
+                    border: .Some(pal.border.with_alpha(0.7)),
+                    border_w: 1.0,
+                    radius: 8.0 * scale,
+                    pad: ui.Insets.xy(10.0 * scale, 6.0 * scale)
+                })
+                let path_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+                v.row("agent-config-path", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 8.0 * scale,
+                    align: .Center,
+                    style: path_box
+                }, { mut v =>
+                    wf.app.uix.icon_view(mut v, "file-icon", 13.0 * scale, .Document, pal.fg_muted, 1.7)
+                    v.text_box("path", path.clone(), .Fill, .Hug, path_st)
+                })
+            },
+            .None => ()
+        }
+        match error.clone() {
+            .Some(message) => {
+                draw_banner(mut v, "agent-header-error", message.clone(), true, pal, scale)
+            },
+            .None => ()
+        }
+        match notice.clone() {
+            .Some(message) => {
+                draw_banner(mut v, "agent-header-notice", message.clone(), false, pal, scale)
+            },
+            .None => ()
+        }
+        wf.app.uix.divider_h(mut v, "agent-header-divider", pal.border.with_alpha(0.6))
+        v.row("agent-header-actions", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 8.0 * scale,
+            align: .Center
+        }, { mut v =>
+            if connected {
+                ui.kit.button(
+                    mut v,
+                    "agent-panel-disconnect",
+                    catalog.t("Disconnect"),
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 * scale },
+                    theme,
+                    AgentsMsg.Disconnect { id: id.clone() },
+                )
+            } else {
+                ui.kit.button(
+                    mut v,
+                    "agent-panel-connect",
+                    catalog.t("Connect"),
+                    ui.kit.ButtonStyle {
+                        kind: .Primary,
+                        size: .Sm,
+                        radius: 6.0 * scale,
+                        disabled: !installed
+                    },
+                    theme,
+                    AgentsMsg.Connect { id: id.clone() },
+                )
+            }
+            v.spacer("agent-header-spacer", .Fill, .Hug)
+            ui.kit.button(
+                mut v,
+                "agent-panel-pick-config",
+                catalog.t("Choose config file…"),
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 * scale },
+                theme,
+                AgentsMsg.PickConfig { id: id.clone() },
+            )
+            if connected {
+                ui.kit.button(
+                    mut v,
+                    "agent-panel-write-server",
+                    catalog.t("Write server again"),
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 * scale },
+                    theme,
+                    AgentsMsg.WriteServer { id: id.clone() },
+                )
+            }
+        })
+    })
+}
+
+/// Una linea de error (danger) o de aviso (accent) de la ficha.
+priv fn draw_banner(
+    mut v: ui.View<AgentsMsg>,
+    key: str,
+    message: str,
+    is_error: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let tone = if is_error { pal.danger } else { pal.accent }
+    let banner_st = v.style(ui.Style {
+        bg: .Some(tone.with_alpha(0.12)),
+        border: .Some(tone.with_alpha(0.4)),
+        border_w: 1.0,
+        radius: 12.0 * scale,
+        pad: ui.Insets.xy(12.0 * scale, 8.0 * scale)
+    })
+    let msg_st = v.style(wf.app.theme.text_style(11.0 * scale, tone))
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 8.0 * scale,
+        align: .Center,
+        style: banner_st
+    }, { mut v =>
+        if is_error {
+            wf.app.uix.icon_view(mut v, "icon", 14.0 * scale, .Info, tone, 1.8)
+        } else {
+            wf.app.uix.icon_view(mut v, "icon", 14.0 * scale, .Check, tone, 1.8)
+        }
+        v.text_box("message", message.clone(), .Fill, .Hug, msg_st)
+    })
+}
+
+/// Las tarjetas de permisos: alcance, chats, limites, ritmo y guardar.
+priv fn draw_permissions(
+    mut v: ui.View<AgentsMsg>,
+    panel: AgentsPanel,
+    id: str,
+    store: wf.model.Store,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    theme: ui.tokens.Theme,
+) {
+    let state = panel.state.clone()
+    let connected = state.is_connected(id.clone())
+    let mode = state.mode
+    let edit = state.edit.clone()
+    let checked_count = state.checked.len()
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated.with_alpha(0.22)),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 12.0 * scale,
+        pad: ui.Insets.all(14.0 * scale)
+    })
+    let label_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let section_st = v.style(wf.app.theme.semi_style(11.0 * scale, pal.fg_muted))
+    let chats_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated.with_alpha(0.22)),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 12.0 * scale,
+        pad: ui.Insets.all(14.0 * scale)
+    })
+    let count_badge_st = v.style(ui.Style {
+        bg: .Some(pal.accent.with_alpha(0.14)),
+        radius: 999.0,
+        pad: ui.Insets.xy(8.0 * scale, 2.0 * scale)
+    })
+    let count_st = v.style(wf.app.theme.semi_style(11.0 * scale, pal.accent))
+    v.col("agent-permissions", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 12.0 * scale
+    }, { mut v =>
+        v.col("agent-scope-card", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 8.0 * scale,
+            style: card_st
+        }, { mut v =>
+            v.row("agent-permissions-head", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                align: .Center,
+                justify: .SpaceBetween
+            }, { mut v =>
+                v.text("permissions-label", catalog.t("PERMISSIONS"), section_st)
+                v.text("scope-label", catalog.t("Scope"), label_st)
+            })
+            draw_scope_row(mut v, id.clone(), edit.scope, pal, scale, catalog.clone())
+        })
+        v.row("agent-permissions-grid", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 12.0 * scale,
+            align: .Start
+        }, { mut v =>
+            v.col("agent-chats-card", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 10.0 * scale,
+                style: chats_st
+            }, { mut v =>
+                v.row("agent-chats-head", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    align: .Center,
+                    justify: .SpaceBetween
+                }, { mut v =>
+                    v.text("label", catalog.t("Chats"), label_st)
+                    if mode == ChatsMode.Chosen {
+                        let count_text = catalog.t_args(
+                            "{count} chats",
+                            [("count", "${checked_count}")],
+                        )
+                        v.row("agent-chats-count", ui.Box {
+                            w: .Hug,
+                            h: .Hug,
+                            style: count_badge_st
+                        }, { mut v =>
+                            v.text("count", count_text.clone(), count_st)
+                        })
+                    }
+                })
+                draw_mode_row(mut v, id.clone(), mode, pal, scale, catalog.clone())
+                if mode == ChatsMode.Chosen {
+                    draw_chat_picker(mut v, panel.clone(), store, pal, scale, catalog.clone())
+                }
+            })
+            v.col("agent-guardrails-card", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: 12.0 * scale,
+                style: card_st
+            }, { mut v =>
+                v.row("agent-guardrails-row", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 12.0 * scale,
+                    align: .Start
+                }, { mut v =>
+                    v.col("agent-per-hour-wrap", ui.Box {
+                        w: .Hug,
+                        h: .Hug,
+                        gap: 4.0 * scale
+                    }, { mut v =>
+                        v.text("label", catalog.t("Messages per hour"), label_st)
+                        let per_spec = draw_field_spec(
+                            mut v,
+                            .Fixed { pt: NUMBER_FIELD_WIDTH * scale },
+                            pal,
+                            scale,
+                        )
+                        v.field(
+                            "agent-per-hour",
+                            "",
+                            panel.per_hour_field.clone(),
+                            per_spec,
+                        ) { move value =>
+                            AgentsMsg.PerHourChanged { text: move value }
+                        }
+                    })
+                    v.col("agent-hours-wrap", ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        gap: 4.0 * scale
+                    }, { mut v =>
+                        v.text("label", catalog.t("Working hours"), label_st)
+                        let hours_spec = draw_field_spec(mut v, .Fill, pal, scale)
+                        v.field(
+                            "agent-hours",
+                            "",
+                            panel.hours_field.clone(),
+                            hours_spec,
+                        ) { move value =>
+                            AgentsMsg.HoursChanged { text: move value }
+                        }
+                        v.text(
+                            "hint",
+                            catalog.t("Leave it empty for every hour."),
+                            label_st,
+                        )
+                    })
+                })
+                v.col("agent-pace", ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 6.0 * scale
+                }, { mut v =>
+                    v.text("label", catalog.t("Pace"), label_st)
+                    let pace_st = v.style(ui.Style {
+                        bg: .Some(pal.bg_app.with_alpha(0.6)),
+                        border: .Some(pal.border),
+                        border_w: 1.0,
+                        radius: 8.0 * scale,
+                        pad: ui.Insets.all(3.0 * scale)
+                    })
+                    v.row("agent-pace-row", ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        gap: 3.0 * scale,
+                        style: pace_st
+                    }, { mut v =>
+                        let human_bg: Option<ui.Color> = if edit.humanize {
+                            .Some(pal.accent.with_alpha(0.16))
+                        } else {
+                            Option<ui.Color>.None
+                        }
+                        let human_st = v.style(ui.Style {
+                            bg: human_bg,
+                            hover_bg: .Some(pal.bg_hover),
+                            radius: 6.0 * scale,
+                            pad: ui.Insets.xy(8.0 * scale, 5.0 * scale)
+                        })
+                        let human_txt = v.style(if edit.humanize {
+                            wf.app.theme.semi_style(11.0 * scale, pal.accent)
+                        } else {
+                            wf.app.theme.text_style(11.0 * scale, pal.fg_muted)
+                        })
+                        v.row("agent-pace-human", ui.Box {
+                            w: .Fill,
+                            h: .Hug,
+                            align: .Center,
+                            justify: .Center,
+                            style: human_st
+                        }, { mut v =>
+                            v.on_click(AgentsMsg.SetHumanize { humanize: true })
+                            v.text("label", catalog.t("Human pace"), human_txt)
+                        })
+                        let instant_bg: Option<ui.Color> = if !edit.humanize {
+                            .Some(pal.accent.with_alpha(0.16))
+                        } else {
+                            Option<ui.Color>.None
+                        }
+                        let instant_st = v.style(ui.Style {
+                            bg: instant_bg,
+                            hover_bg: .Some(pal.bg_hover),
+                            radius: 6.0 * scale,
+                            pad: ui.Insets.xy(8.0 * scale, 5.0 * scale)
+                        })
+                        let instant_txt = v.style(if !edit.humanize {
+                            wf.app.theme.semi_style(11.0 * scale, pal.accent)
+                        } else {
+                            wf.app.theme.text_style(11.0 * scale, pal.fg_muted)
+                        })
+                        v.row("agent-pace-instant", ui.Box {
+                            w: .Fill,
+                            h: .Hug,
+                            align: .Center,
+                            justify: .Center,
+                            style: instant_st
+                        }, { mut v =>
+                            v.on_click(AgentsMsg.SetHumanize { humanize: false })
+                            v.text("label", catalog.t("Instant"), instant_txt)
+                        })
+                    })
+                })
+            })
+        })
+        v.row("agent-save-row", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            align: .Center,
+            justify: .End,
+            pad: ui.Insets { left: 0.0, top: 4.0 * scale, right: 0.0, bottom: 0.0 }
+        }, { mut v =>
+            ui.kit.button(
+                mut v,
+                "agent-save",
+                catalog.t("Save permissions"),
+                ui.kit.ButtonStyle {
+                    kind: .Primary,
+                    size: .Sm,
+                    radius: 6.0 * scale,
+                    disabled: !connected
+                },
+                theme,
+                AgentsMsg.Save,
+            )
+        })
+    })
+}
+
+/// El spec de uno de los dos campos de texto del formulario de permisos.
+priv fn draw_field_spec(
+    mut v: ui.View<AgentsMsg>,
+    w: ui.Sizing,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) -> ui.FieldSpec {
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 6.0 * scale,
+        color: .Some(pal.fg),
+        font: ui.Font.sized(12.5 * scale, ui.FACE_REGULAR)
+    })
+    ui.FieldSpec {
+        w: w,
+        h: .Fixed { pt: 32.0 * scale },
+        font: .Some(ui.Font.sized(12.5 * scale, ui.FACE_REGULAR)),
+        style: input_st
+    }
+}
+
+/// Las tres tarjetas del alcance (Scope).
+priv fn draw_scope_row(
+    mut v: ui.View<AgentsMsg>,
+    id: str,
+    scope: wf.auto.Scope,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    v.row("agent-scope-row", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 10.0 * scale,
+        align: .Start
+    }, { mut v =>
+        draw_scope_card(mut v, id.clone(), scope, wf.auto.Scope.Read, "Read only", 0u64, pal, scale, catalog.clone())
+        draw_scope_card(mut v, id.clone(), scope, wf.auto.Scope.Draft, "Drafts", 1u64, pal, scale, catalog.clone())
+        draw_scope_card(mut v, id.clone(), scope, wf.auto.Scope.Send, "Send without asking", 2u64, pal, scale, catalog.clone())
+    })
+}
+
+/// Una tarjeta del alcance, con su tick cuando esta activa.
+priv fn draw_scope_card(
+    mut v: ui.View<AgentsMsg>,
+    id: str,
+    scope: wf.auto.Scope,
+    value: wf.auto.Scope,
+    label_key: str,
+    index: u64,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let active = scope == value
+    let card_st = v.style(ui.Style {
+        bg: if active {
+            .Some(pal.accent.with_alpha(0.10))
+        } else {
+            .Some(pal.bg_app.with_alpha(0.45))
+        },
+        hover_border: .Some(pal.accent.with_alpha(0.65)),
+        border: .Some(if active { pal.accent } else { pal.border }),
+        border_w: 1.0,
+        radius: 8.0 * scale,
+        pad: ui.Insets.all(10.0 * scale)
+    })
+    let title_st = v.style(wf.app.theme.semi_style(
+        12.5 * scale,
+        if active { pal.accent } else { pal.fg },
+    ))
+    let hint_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let hint = scope_hint(value, catalog.clone())
+    v.col("agent-scope-card-${index}", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 4.0 * scale,
+        style: card_st
+    }, { mut v =>
+        v.on_click(AgentsMsg.SelectScope { id: id.clone(), scope: value })
+        v.row("agent-scope-head-${index}", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 8.0 * scale,
+            align: .Center,
+            justify: .SpaceBetween
+        }, { mut v =>
+            v.text("label", catalog.t(label_key), title_st)
+            if active {
+                wf.app.uix.icon_view(mut v, "check", 14.0 * scale, .Check, pal.accent, 1.9)
+            }
+        })
+        v.text("hint", hint.clone(), hint_st)
+    })
+}
+
+/// Las tres opciones de chats (All/Direct/Chosen) y su pista.
+priv fn draw_mode_row(
+    mut v: ui.View<AgentsMsg>,
+    id: str,
+    mode: ChatsMode,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    v.col("agent-chats-modes", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 6.0 * scale
+    }, { mut v =>
+        draw_mode_option(mut v, id.clone(), mode, ChatsMode.All, "All chats", 0u64, pal, scale, catalog.clone())
+        draw_mode_option(mut v, id.clone(), mode, ChatsMode.Direct, "Direct chats only", 1u64, pal, scale, catalog.clone())
+        draw_mode_option(mut v, id.clone(), mode, ChatsMode.Chosen, "Chosen chats", 2u64, pal, scale, catalog.clone())
+        let hint_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+        let hint = mode_hint(mode, catalog.clone())
+        v.text("agent-chats-hint", hint.clone(), hint_st)
+    })
+}
+
+/// Una fila de opcion del filtro de chats.
+priv fn draw_mode_option(
+    mut v: ui.View<AgentsMsg>,
+    id: str,
+    mode: ChatsMode,
+    value: ChatsMode,
+    label_key: str,
+    index: u64,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let active = mode == value
+    let row_st = v.style(ui.Style {
+        bg: if active {
+            .Some(pal.accent.with_alpha(0.10))
+        } else {
+            .Some(pal.bg_app.with_alpha(0.4))
+        },
+        hover_border: .Some(pal.accent.with_alpha(0.6)),
+        border: .Some(if active { pal.accent } else { pal.border.with_alpha(0.7) }),
+        border_w: 1.0,
+        radius: 8.0 * scale,
+        pad: ui.Insets.xy(10.0 * scale, 7.0 * scale)
+    })
+    let dot_st = v.style(ui.Style {
+        bg: .Some(if active { pal.accent } else { pal.fg_muted.with_alpha(0.35) }),
+        radius: 999.0
+    })
+    let text_st = v.style(if active {
+        wf.app.theme.semi_style(11.0 * scale, pal.fg)
+    } else {
+        wf.app.theme.text_style(11.0 * scale, pal.fg_muted)
+    })
+    v.row("agent-chats-row-${index}", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 8.0 * scale,
+        align: .Center,
+        style: row_st
+    }, { mut v =>
+        v.on_click(AgentsMsg.SelectMode { id: id.clone(), mode: value })
+        v.rect("dot", ui.Box {
+            w: .Fixed { pt: 8.0 * scale },
+            h: .Fixed { pt: 8.0 * scale },
+            style: dot_st
+        })
+        v.text("label", catalog.t(label_key), text_st)
+    })
+}
+
+/// La lista desplazable de chats del perfil con un tick en los cubiertos.
+priv fn draw_chat_picker(
+    mut v: ui.View<AgentsMsg>,
+    panel: AgentsPanel,
+    store: wf.model.Store,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let picker_st = v.style(ui.Style {
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 8.0 * scale,
+        clip_children: true
+    })
+    let ids = store.chat_ids(wf.model.ChatFilter.All)
+    let checked = panel.state.checked.clone()
+    v.scroll("agent-chat-picker", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: CHAT_LIST_HEIGHT * scale },
+        style: picker_st
+    }, { mut v =>
+        for i in 0..ids.len() {
+            draw_chat_tick(
+                mut v,
+                ids[i].clone(),
+                store,
+                checked.clone(),
+                i,
+                pal,
+                scale,
+                catalog.clone(),
+            )
+        }
+    })
+}
+
+/// El tick de un chat del permiso: casilla, titulo y marca de grupo.
+priv fn draw_chat_tick(
+    mut v: ui.View<AgentsMsg>,
+    chat_id: str,
+    store: wf.model.Store,
+    checked: Vec<str>,
+    index: u64,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let chat = store.chat_by_id(chat_id.clone())
+    let title = match chat.clone() {
+        .Some(value) => value.title.clone(),
+        .None => chat_id.clone()
+    }
+    let group = match chat {
+        .Some(value) => match value.kind {
+            .Group => true,
+            _ => false
+        },
+        .None => false
+    }
+    let is_checked = checked_has(checked.clone(), chat_id.clone())
+    let row_st = v.style(ui.Style {
+        hover_bg: .Some(pal.bg_hover),
+        pressed_bg: .Some(pal.bg_active)
+    })
+    let tick_st = v.style(ui.Style {
+        bg: .Some(if is_checked { pal.accent } else { pal.bg_elevated }),
+        border: .Some(if is_checked { pal.accent } else { pal.border }),
+        border_w: 1.0,
+        radius: 3.0 * scale
+    })
+    let title_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg))
+    let group_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    v.row("agent-chat-row-${index}", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: CHAT_ROW_HEIGHT * scale },
+        gap: 8.0 * scale,
+        pad: ui.Insets.xy(8.0 * scale, 0.0),
+        align: .Center,
+        style: row_st
+    }, { mut v =>
+        v.on_click(AgentsMsg.ToggleChat { chat_id: chat_id.clone() })
+        v.row("agent-chat-tick-${index}", ui.Box {
+            w: .Fixed { pt: TICK_SIZE * scale },
+            h: .Fixed { pt: TICK_SIZE * scale },
+            align: .Center,
+            justify: .Center,
+            style: tick_st
+        }, { mut v =>
+            if is_checked {
+                wf.app.uix.icon_view(mut v, "check", 11.0 * scale, .Check, pal.accent_fg, 2.0)
+            }
+        })
+        v.text_box("title", title.clone(), .Fill, .Hug, title_st)
+        if group {
+            v.text("group", catalog.t("Group"), group_st)
+        }
+    })
+}
+
+/// La tarjeta del registro de auditoria del harness elegido.
+priv fn draw_audit(
+    mut v: ui.View<AgentsMsg>,
+    panel: AgentsPanel,
+    id: str,
+    store: wf.model.Store,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let state = panel.state.clone()
+    let calls = state.audit_calls.clone()
+    let hourly = state.audit_hourly_sends
+    let ceiling = match state.agent(id.clone()) {
+        .Some(agent) => agent.grant.per_hour,
+        .None => state.edit.per_hour
+    }
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 12.0 * scale,
+        pad: ui.Insets.all(14.0 * scale)
+    })
+    let title_st = v.style(wf.app.theme.semi_style(13.0 * scale, pal.fg))
+    let badge_st = v.style(ui.Style {
+        bg: .Some(pal.accent.with_alpha(0.14)),
+        radius: 999.0,
+        pad: ui.Insets.xy(8.0 * scale, 2.0 * scale)
+    })
+    let badge_txt = v.style(wf.app.theme.text_style(11.0 * scale, pal.accent))
+    let empty_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    v.col("agent-audit-card", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 8.0 * scale,
+        style: card_st
+    }, { mut v =>
+        v.row("agent-audit-head", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            align: .Center,
+            justify: .SpaceBetween
+        }, { mut v =>
+            v.text("title", catalog.t("Agent Audit Log"), title_st)
+            let counter = "${hourly}/${ceiling} /h"
+            v.row("agent-audit-badge", ui.Box {
+                w: .Hug,
+                h: .Hug,
+                style: badge_st
+            }, { mut v =>
+                v.text("count", counter.clone(), badge_txt)
+            })
+        })
+        if calls.is_empty() {
+            v.text("agent-audit-empty", catalog.t("No tool calls recorded yet."), empty_st)
+        }
+        for i in 0..calls.len() {
+            draw_audit_row(mut v, calls[i].clone(), i, store, pal, scale)
+        }
+    })
+}
+
+/// Una fila del registro: estado, herramienta, chat y detalle.
+priv fn draw_audit_row(
+    mut v: ui.View<AgentsMsg>,
+    call: wf.auto.Call,
+    index: u64,
+    store: wf.model.Store,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let ok = call.ok
+    let tool = call.tool.clone()
+    let chat_label = audit_chat_label(store, call.chat_id.clone())
+    let detail = audit_detail(call.clone())
+    let status = if ok { TEXT_OK } else { TEXT_ERR }
+    let row_st = v.style(ui.Style {
+        bg: .Some(pal.bg_app),
+        radius: 6.0 * scale,
+        pad: ui.Insets.xy(8.0 * scale, 4.0 * scale)
+    })
+    let status_st = v.style(wf.app.theme.semi_style(11.0 * scale, if ok { pal.accent } else { pal.danger }))
+    let tool_st = v.style(wf.app.theme.semi_style(11.0 * scale, pal.fg))
+    let chat_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let detail_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    v.row("agent-audit-row-${index}", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 8.0 * scale,
+        align: .Center,
+        justify: .SpaceBetween,
+        style: row_st
+    }, { mut v =>
+        v.row("agent-audit-left-${index}", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 8.0 * scale,
+            align: .Center,
+            min_w: 0.0
+        }, { mut v =>
+            v.text("status", status.clone(), status_st)
+            v.text("tool", tool.clone(), tool_st)
+            v.text_box("chat", chat_label.clone(), .Fill, .Hug, chat_st)
+        })
+        v.text("detail", detail.clone(), detail_st)
+    })
+}
+
+/// La bandeja de borradores que esperan al usuario.
+priv fn draw_drafts(
+    mut v: ui.View<AgentsMsg>,
+    state: AgentsState,
+    store: wf.model.Store,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    now_ms: i64,
+    catalog: wf.i18n.Catalog,
+) needs { wf.platform.WinPlatform } {
+    let title_st = v.style(wf.app.theme.semi_style(16.0 * scale, pal.fg))
+    let count_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let drafts = state.drafts.clone()
+    v.col("agent-drafts", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 8.0 * scale
+    }, { mut v =>
+        v.row("agent-drafts-head", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            align: .Center,
+            justify: .SpaceBetween
+        }, { mut v =>
+            v.text("title", catalog.t("Drafts waiting for you"), title_st)
+            let count_text = catalog.t_args("{count} drafts", [("count", "${drafts.len()}")])
+            v.text("count", count_text.clone(), count_st)
+        })
+        if drafts.is_empty() {
+            let empty_st = v.style(ui.Style {
+                border: .Some(pal.border),
+                border_w: 1.0,
+                radius: 8.0 * scale,
+                pad: ui.Insets.all(12.0 * scale)
+            })
+            let empty_txt = v.style(wf.app.theme.text_style(12.5 * scale, pal.fg_muted))
+            v.col("agent-drafts-empty", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                style: empty_st
+            }, { mut v =>
+                v.text(
+                    "text",
+                    catalog.t("No draft waits here. The connected agents leave theirs in this tray."),
+                    empty_txt,
+                )
+            })
+        } else {
+            for i in 0..drafts.len() {
+                draw_draft_row(
+                    mut v,
+                    drafts[i].clone(),
+                    state.clone(),
+                    i,
+                    store,
+                    pal,
+                    scale,
+                    now_ms,
+                    catalog.clone(),
+                )
+            }
+        }
+    })
+}
+
+/// Una fila de la bandeja: chat, agente, hora, vista previa y botones.
+priv fn draw_draft_row(
+    mut v: ui.View<AgentsMsg>,
+    draft: wf.auto.Draft,
+    state: AgentsState,
+    index: u64,
+    store: wf.model.Store,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    now_ms: i64,
+    catalog: wf.i18n.Catalog,
+) needs { wf.platform.WinPlatform } {
+    let theme: ui.tokens.Theme = if pal.is_dark { .Dark } else { .Light }
+    let chat_title = match store.chat_by_id(draft.chat_id.clone()) {
+        .Some(chat) => chat.title.clone(),
+        .None => draft.chat_id.clone()
+    }
+    let agent = agent_name(draft.agent_id.clone())
+    let sending = state.is_sending(draft.id)
+    let approved = draft.state == wf.auto.DraftState.Approved
+    let preview = draft_preview(draft.text.clone())
+    let when = time_label(draft.at_ms, now_ms, catalog.clone())
+    let confidence = confidence_label(draft.confidence, catalog.clone())
+    let card_st = v.style(ui.Style {
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 8.0 * scale,
+        pad: ui.Insets.xy(10.0 * scale, 8.0 * scale)
+    })
+    let chat_st = v.style(wf.app.theme.semi_style(12.5 * scale, pal.fg))
+    let meta_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let approved_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.accent))
+    let text_st = v.style(wf.app.theme.text_style(12.5 * scale, pal.fg))
+    let draft_id = draft.id
+    let chat_id = draft.chat_id.clone()
+    let text = draft.text.clone()
+    v.col("agent-draft-${index}", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 4.0 * scale,
+        style: card_st
+    }, { mut v =>
+        v.row("agent-draft-head-${index}", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 8.0 * scale,
+            align: .Center
+        }, { mut v =>
+            v.text_box("chat", chat_title.clone(), .Fill, .Hug, chat_st)
+            if approved {
+                v.text("approved", catalog.t("Approved"), approved_st)
+            }
+            v.text("agent", agent.clone(), meta_st)
+            v.text("time", when.clone(), meta_st)
+        })
+        v.text("preview", preview.clone(), text_st)
+        v.row("agent-draft-actions-${index}", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 10.0 * scale,
+            align: .Center
+        }, { mut v =>
+            match draft.reason.clone() {
+                .Some(reason) => {
+                    let why = catalog.t_args("Why: {reason}", [("reason", reason.clone())])
+                    v.text_box("reason", why.clone(), .Fill, .Hug, meta_st)
+                },
+                .None => ()
+            }
+            v.text("confidence", confidence.clone(), meta_st)
+            v.spacer("agent-draft-spacer-${index}", .Fill, .Hug)
+            ui.kit.button(
+                mut v,
+                "agent-draft-send-${index}",
+                catalog.t("Send"),
+                ui.kit.ButtonStyle {
+                    kind: .Primary,
+                    size: .Sm,
+                    radius: 6.0 * scale,
+                    disabled: sending
+                },
+                theme,
+                AgentsMsg.SendDraft {
+                    draft_id: draft_id,
+                    chat_id: chat_id.clone(),
+                    text: text.clone()
+                },
+            )
+            ui.kit.button(
+                mut v,
+                "agent-draft-discard-${index}",
+                catalog.t("Discard"),
+                ui.kit.ButtonStyle {
+                    kind: .Secondary,
+                    size: .Sm,
+                    radius: 6.0 * scale,
+                    disabled: sending
+                },
+                theme,
+                AgentsMsg.DiscardDraft { draft_id: draft_id },
+            )
+        })
+    })
+}

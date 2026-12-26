@@ -1,0 +1,1519 @@
+namespace wf.app.autoreply_panel
+
+// Las respuestas automaticas del perfil, en la pantalla de ajustes
+// (port 1:1 de crates/whatfast-ui/src/autoreply_panel.rs).
+//
+// La pantalla tiene un interruptor general, a quien contesta, un mensaje de
+// ausencia, una lista de preguntas frecuentes con plantillas de un clic y un
+// probador que evalua el mensaje escrito con el mismo motor de wf.auto sin
+// enviar nada.
+//
+// Adaptaciones documentadas:
+// - GPUI Entity/InputState/RefCell se reemplazan por el estado puro
+//   AutoreplyState (con los cinco campos de texto), AutoreplyMsg, update y
+//   AutoreplyAction. AutoreplyPanel es un contenedor fino que delega en las
+//   funciones libres.
+// - La persistencia en agents.db vive en load_snapshot/apply_snapshot y
+//   execute_action, sobre las funciones ya portadas de wf.auto y el
+//   database_path/open_database de wf.app.chat_drafts. update no toca la base:
+//   devuelve la accion a ejecutar; el llamador responde con Persisted o Failed.
+//   Las reglas se aplican de forma optimista en state.rules (con id sintetico
+//   para las nuevas hasta que llegue un Reloaded desde la base).
+// - wf.auto no tiene swap_autoreply_rule_priority: mover una regla intercambia
+//   las prioridades en memoria y devuelve SwapRulePriority con las dos reglas
+//   para que el adaptador haga dos upsert_autoreply_rule.
+// - El render usa ui.View/ui.kit 0.0.23: los InputState multilinea con
+//   auto_grow y clean_on_escape se dibujan con v.field (FieldSpec no tiene
+//   multilinea, placeholder ni auto_grow), flex_wrap no existe (las filas de
+//   botones/chips no envuelven) y los colores secondary/background del tema
+//   de GPUI se mapean a bg_elevated/bg_app del Palette. Las burbujas del
+//   probador usan bubble_out_bg/bubble_out_fg.
+// - evaluate_message de wf.auto recibe minute_of_day (no now_ms y offset),
+//   asi que draw recibe now_ms y offset_minutes y calcula el minuto del dia.
+// - AutoReplySkipReason de wf.auto agrega Archived y Muted, que el oraculo no
+//   tenia: se dibujan con textos constantes.
+// - Las claves que faltan en blood/pkg/i18n/locales (Prices, Away y los textos
+//   de skip_reason) se conservan como constantes con el texto del oraculo.
+
+/// Las pausas naturales que ofrece la pantalla, en segundos.
+pub const DELAYS: [u8; 3] = [1u8, 2u8, 5u8]
+
+/// Los enfriamientos del mensaje general, en segundos.
+pub const AWAY_COOLDOWNS: [i64; 4] = [900i64, 3_600i64, 21_600i64, 86_400i64]
+
+/// Los enfriamientos de una regla, en segundos.
+pub const RULE_COOLDOWNS: [i64; 4] = [60i64, 300i64, 1_800i64, 21_600i64]
+
+/// Las plantillas de un clic: el nombre, los disparadores y la respuesta.
+pub const TEMPLATES: [(str, str, str); 4] = [
+    (
+        "Hours",
+        "hours,horario,horario de atencion,abren,when are you open,open",
+        "We are open Monday to Friday, from 9:00 to 18:00.",
+    ),
+    (
+        "Prices",
+        "price,prices,precio,precios,cuanto sale,cuanto cuesta,how much",
+        "The prices are on our website. Tell us which product you are interested in and we will send you the list.",
+    ),
+    (
+        "Location",
+        "location,direccion,donde estan,where are you,address",
+        "We are at 123 Main Street. You can also find us on the map of our profile.",
+    ),
+    (
+        "Away",
+        "away,ausencia,out of office,no estoy",
+        "Thanks for writing. I am away right now and will answer as soon as I am back.",
+    ),
+]
+
+// Textos del oraculo que no estan en los diccionarios del workspace.
+pub const TEXT_PRICES: str = "Prices"
+pub const TEXT_AWAY: str = "Away"
+pub const TEXT_AUTOMATIC_REPLIES_OFF: str = "Automatic replies are off."
+pub const TEXT_EMPTY_TEXT: str = "The message has no text to match."
+pub const TEXT_SCOPE_EXCLUDED: str = "This chat is outside the scope of the replies."
+pub const TEXT_OUTSIDE_SCHEDULE: str = "The general message only goes out at the hours you set."
+pub const TEXT_NO_MATCH: str = "No rule matches and there is no general message."
+pub const TEXT_ON_COOLDOWN: str = "The rule is still in its cooldown for this chat."
+pub const TEXT_ARCHIVED_SKIP: str = "This chat is archived."
+pub const TEXT_MUTED_SKIP: str = "This chat is muted."
+
+/// El estado de la pantalla (lo que el oraculo guardaba en AutoreplyState).
+pub struct AutoreplyState {
+    /// La configuracion del servicio.
+    pub config: wf.auto.AutoReplyConfig = wf.auto.AutoReplyConfig {}
+    /// Las reglas de preguntas frecuentes, en el orden en que se evaluan.
+    pub rules: Vec<wf.auto.AutoReplyRule> = []
+    /// La regla que se esta editando, o ninguna.
+    pub editing: Option<i64> = Option<i64>.None
+    /// Si el formulario de una regla esta abierto.
+    pub form_open: bool = false
+    /// El modo de comparacion que se esta escribiendo.
+    pub draft_mode: wf.auto.MatchMode = .Contains
+    /// El enfriamiento que se esta escribiendo, en segundos.
+    pub draft_cooldown: i64 = 300i64
+    /// Si el mensaje general se acaba de guardar.
+    pub saved_message: bool = false
+    /// La linea de error de la ultima accion.
+    pub error: Option<str> = Option<str>.None
+    /// El mensaje general de ausencia (InputState away_message).
+    pub away_message: str = ""
+    /// La ventana de horas del mensaje general (InputState away_hours).
+    pub away_hours: str = "09:00-18:00"
+    /// Los disparadores de la regla que se escribe (InputState trigger).
+    pub trigger: str = ""
+    /// La respuesta de la regla que se escribe (InputState reply).
+    pub reply: str = ""
+    /// El mensaje del probador (InputState tester).
+    pub tester: str = ""
+}
+
+/// El estado de una pantalla que todavia no leyo el perfil.
+pub fn AutoreplyState.new() -> AutoreplyState {
+    let cfg = wf.auto.AutoReplyConfig.default()
+    let hours = cfg.away_window.clone()
+    AutoreplyState {
+        config: cfg
+        away_hours: hours
+        draft_mode: .Contains
+        draft_cooldown: 300i64
+    }
+}
+
+/// La pantalla de las respuestas automaticas.
+pub struct AutoreplyPanel {
+    /// Lo que se guarda entre dibujos.
+    pub state: AutoreplyState = AutoreplyState {}
+}
+
+pub fn AutoreplyPanel.new() -> AutoreplyPanel {
+    AutoreplyPanel { state: AutoreplyState.new() }
+}
+
+/// La etiqueta del encabezado plegado: encendido con cuantas reglas, o
+/// apagado. Cuenta solo las reglas encendidas.
+pub fn status(state: AutoreplyState, catalog: wf.i18n.Catalog) -> str {
+    if !state.config.enabled {
+        return catalog.t("Off")
+    }
+    let count: u64 = 0u64
+    for i in 0..state.rules.len() {
+        if state.rules[i].enabled {
+            count += 1u64
+        }
+    }
+    catalog.t_args("Active · {count} rules", [("count", "${count}")])
+}
+
+pub fn AutoreplyPanel.status(panel: AutoreplyPanel, catalog: wf.i18n.Catalog) -> str {
+    status(panel.state, catalog)
+}
+
+/// El nombre del modo de comparacion, traducido.
+pub fn match_mode_label(mode: wf.auto.MatchMode, catalog: wf.i18n.Catalog) -> str {
+    match mode {
+        .Contains => catalog.t("Contains"),
+        .Exact => catalog.t("Exact"),
+        .StartsWith => catalog.t("Starts with"),
+    }
+}
+
+/// El nombre de un horario del mensaje general, traducido.
+pub fn away_schedule_label(schedule: wf.auto.AwaySchedule, catalog: wf.i18n.Catalog) -> str {
+    match schedule {
+        .Always => catalog.t("Always"),
+        .OutsideWindow => catalog.t("Outside hours"),
+        .InsideWindow => catalog.t("During hours"),
+    }
+}
+
+/// La etiqueta de un enfriamiento: minutos hasta la hora, horas despues.
+pub fn duration_label(seconds: i64, catalog: wf.i18n.Catalog) -> str {
+    if seconds < 3_600i64 {
+        catalog.t_args("{count} min", [("count", "${seconds / 60i64}")])
+    } else {
+        catalog.t_args("{count} h", [("count", "${seconds / 3_600i64}")])
+    }
+}
+
+/// El nombre de una regla nueva: su primer disparador, recortado.
+pub fn first_trigger(triggers: str) -> str {
+    let expanded = triggers.replace("\n", ",")
+    let chosen = ""
+    let found = false
+    for raw in expanded.split(",") {
+        let candidate = raw.trim()
+        if !candidate.is_empty() {
+            chosen = candidate.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        return ""
+    }
+    let out = ""
+    let count: u64 = 0u64
+    for ch in chosen.chars() {
+        if count >= 48u64 {
+            break
+        }
+        out.push_char(ch)
+        count += 1u64
+    }
+    out
+}
+
+/// Un texto en una linea, recortado al largo de la fila.
+pub fn short_text(text: str, max: u64) -> str {
+    let flat = std.text.join(text.split_whitespace(), " ")
+    if std.text.char_count(flat.clone()) <= max {
+        return flat
+    }
+    let cut = ""
+    let count: u64 = 0u64
+    for ch in flat.chars() {
+        if count >= max {
+            break
+        }
+        cut.push_char(ch)
+        count += 1u64
+    }
+    cut.push("…")
+    cut
+}
+
+/// Las primeras limit palabras clave de una regla, para los chips.
+pub fn trigger_chips(rule: wf.auto.AutoReplyRule, limit: u64) -> Vec<str> {
+    let list = rule.trigger_list()
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        if out.len() >= limit {
+            break
+        }
+        out.push(list[i].clone())
+    }
+    out
+}
+
+/// La razon por la que no habria respuesta, para el probador.
+pub fn skip_reason(reason: wf.auto.AutoReplySkipReason, catalog: wf.i18n.Catalog) -> str {
+    let key = match reason {
+        .Disabled => TEXT_AUTOMATIC_REPLIES_OFF,
+        .EmptyText => TEXT_EMPTY_TEXT,
+        .ScopeExcluded => TEXT_SCOPE_EXCLUDED,
+        .Archived => TEXT_ARCHIVED_SKIP,
+        .Muted => TEXT_MUTED_SKIP,
+        .OutsideSchedule => TEXT_OUTSIDE_SCHEDULE,
+        .NoMatch => TEXT_NO_MATCH,
+        .OnCooldown => TEXT_ON_COOLDOWN,
+    }
+    catalog.t(key)
+}
+
+/// El minuto del dia local de un instante, para evaluate_message.
+pub fn minute_of_day(now_ms: i64, offset_minutes: i32) -> u16 {
+    let local = now_ms + offset_minutes.to_i64() * 60_000i64
+    let day_ms = 86_400_000i64
+    (std.i64.rem_floor(local, day_ms) / 60_000i64).to_u16()
+}
+
+/// Los milisegundos del epoch, el reloj que las reglas guardan.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+/// El tipo de error de una accion de la pantalla.
+@derive(Copy, Eq, std.Show)
+pub enum AutoreplyErrorKind {
+    LoadConfig
+    LoadRules
+    OpenDb
+    SaveConfig
+    EnableRule
+    DeleteRule
+    MoveRule
+    SaveRule
+}
+
+/// El texto de error de una accion fallida, con el detalle registrado.
+pub fn error_message(
+    kind: AutoreplyErrorKind,
+    detail: str,
+    catalog: wf.i18n.Catalog,
+) -> str needs { std.sys.Stdio } {
+    let shown = wf.app.helpers.user_error(detail, catalog.clone())
+    match kind {
+        .LoadConfig => catalog.t_args("The automatic replies could not be read: {error}", [("error", shown)]),
+        .LoadRules => catalog.t_args("The rules could not be read: {error}", [("error", shown)]),
+        .OpenDb => catalog.t_args("The automatic replies could not be opened: {error}", [("error", shown)]),
+        .SaveConfig => catalog.t_args("The change could not be saved: {error}", [("error", shown)]),
+        .EnableRule => catalog.t_args("The rule could not be changed: {error}", [("error", shown)]),
+        .DeleteRule => catalog.t_args("The rule could not be deleted: {error}", [("error", shown)]),
+        .MoveRule => catalog.t_args("The order could not be changed: {error}", [("error", shown)]),
+        .SaveRule => catalog.t_args("The rule could not be saved: {error}", [("error", shown)]),
+    }
+}
+
+/// Un evento de la pantalla.
+pub enum AutoreplyMsg {
+    SetEnabled { enabled: bool }
+    SetScope { scope: wf.auto.AutoReplyScope }
+    SetSkipArchived { enabled: bool }
+    SetSkipMuted { enabled: bool }
+    SetQuoteReply { enabled: bool }
+    SetDelay { seconds: u8 }
+    SetAwayEnabled { enabled: bool }
+    SetAwaySchedule { schedule: wf.auto.AwaySchedule }
+    SetAwayCooldown { seconds: i64 }
+    SetAwayMessage { text: str }
+    SetAwayHours { text: str }
+    SaveAwayMessage
+    SetDraftMode { mode: wf.auto.MatchMode }
+    SetDraftCooldown { seconds: i64 }
+    SetTrigger { text: str }
+    SetReply { text: str }
+    SetTester { text: str }
+    StartForm
+    EditRule { id: i64 }
+    CancelForm
+    SubmitForm
+    ApplyTemplate { index: u64 }
+    SetRuleEnabled { id: i64, enabled: bool }
+    DeleteRule { id: i64 }
+    MoveRule { id: i64, up: bool }
+    Loaded { config: wf.auto.AutoReplyConfig, rules: Vec<wf.auto.AutoReplyRule> }
+    Reloaded { config: wf.auto.AutoReplyConfig, rules: Vec<wf.auto.AutoReplyRule> }
+    Persisted { away: bool }
+    Failed { kind: AutoreplyErrorKind, detail: str }
+}
+
+/// Lo que hay que persistir en agents.db despues de update.
+pub enum AutoreplyAction {
+    None
+    SaveConfig { config: wf.auto.AutoReplyConfig }
+    SetRuleEnabled { id: i64, enabled: bool }
+    DeleteRule { id: i64 }
+    SwapRulePriority { first: wf.auto.AutoReplyRule, second: wf.auto.AutoReplyRule }
+    UpsertRule { rule: wf.auto.AutoReplyRule }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers puros de reglas
+// ---------------------------------------------------------------------------
+
+pub fn max_priority(rules: [wf.auto.AutoReplyRule]) -> i64 {
+    if rules.is_empty() {
+        return -1i64
+    }
+    let highest = rules[0].priority
+    for i in 1..rules.len() {
+        if rules[i].priority > highest {
+            highest = rules[i].priority
+        }
+    }
+    highest
+}
+
+pub fn next_rule_id(rules: [wf.auto.AutoReplyRule]) -> i64 {
+    let highest: i64 = 0i64
+    for i in 0..rules.len() {
+        if rules[i].id > highest {
+            highest = rules[i].id
+        }
+    }
+    highest + 1i64
+}
+
+pub fn find_rule(state: AutoreplyState, id: i64) -> Option<wf.auto.AutoReplyRule> {
+    for i in 0..state.rules.len() {
+        if state.rules[i].id == id {
+            return Option.Some(state.rules[i].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn sort_rules(mut rules: Vec<wf.auto.AutoReplyRule>) {
+    let i: u64 = 1u64
+    while i < rules.len() {
+        let current = rules[i].clone()
+        let j: u64 = i
+        while j > 0u64 {
+            let prev = rules[j - 1u64].clone()
+            let before = if prev.priority < current.priority {
+                true
+            } else if prev.priority == current.priority {
+                prev.id <= current.id
+            } else {
+                false
+            }
+            if before {
+                break
+            }
+            rules[j] = prev
+            j -= 1u64
+        }
+        rules[j] = current
+        i += 1u64
+    }
+}
+
+priv fn apply_local_rule(mut state: AutoreplyState, rule: wf.auto.AutoReplyRule) {
+    let applied = rule.clone()
+    if applied.id > 0i64 {
+        let replaced = false
+        for i in 0..state.rules.len() {
+            if state.rules[i].id == applied.id {
+                state.rules[i] = applied.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            state.rules.push(applied.clone())
+        }
+    } else {
+        applied.id = next_rule_id(state.rules.clone())
+        state.rules.push(applied.clone())
+    }
+    sort_rules(mut state.rules)
+}
+
+/// Sube o baja una regla en el orden de la lista.
+pub fn move_rule(mut state: AutoreplyState, id: i64, up: bool) -> AutoreplyAction {
+    let index_opt: Option<u64> = .None
+    for i in 0..state.rules.len() {
+        if state.rules[i].id == id {
+            index_opt = Option.Some(i)
+            break
+        }
+    }
+    let index = match index_opt {
+        .Some(value) => value,
+        .None => return AutoreplyAction.None,
+    }
+    let neighbour_opt: Option<u64> = if up {
+        if index == 0u64 { Option<u64>.None } else { Option.Some(index - 1u64) }
+    } else {
+        if index + 1u64 >= state.rules.len() { Option<u64>.None } else { Option.Some(index + 1u64) }
+    }
+    let other = match neighbour_opt {
+        .Some(value) => value,
+        .None => return AutoreplyAction.None,
+    }
+    let a = state.rules[index].clone()
+    let b = state.rules[other].clone()
+    let first = a.clone()
+    let second = b.clone()
+    first.priority = b.priority
+    second.priority = a.priority
+    state.rules[index] = first.clone()
+    state.rules[other] = second.clone()
+    sort_rules(mut state.rules)
+    AutoreplyAction.SwapRulePriority { first: first, second: second }
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+/// Aplica un evento y devuelve la accion de persistencia que debe correr la app.
+pub fn update(
+    mut state: AutoreplyState,
+    move msg: AutoreplyMsg,
+    catalog: wf.i18n.Catalog,
+) -> AutoreplyAction needs { std.sys.Stdio } {
+    match move msg {
+        .SetEnabled { enabled } => {
+            state.config.enabled = enabled
+            AutoreplyAction.SaveConfig { config: state.config.clone() }
+        },
+        .SetScope { scope } => {
+            state.config.scope = scope
+            AutoreplyAction.SaveConfig { config: state.config.clone() }
+        },
+        .SetSkipArchived { enabled } => {
+            state.config.skip_archived = enabled
+            AutoreplyAction.SaveConfig { config: state.config.clone() }
+        },
+        .SetSkipMuted { enabled } => {
+            state.config.skip_muted = enabled
+            AutoreplyAction.SaveConfig { config: state.config.clone() }
+        },
+        .SetQuoteReply { enabled } => {
+            state.config.quote_reply = enabled
+            AutoreplyAction.SaveConfig { config: state.config.clone() }
+        },
+        .SetDelay { seconds } => {
+            state.config.delay_secs = seconds
+            AutoreplyAction.SaveConfig { config: state.config.clone() }
+        },
+        .SetAwayEnabled { enabled } => {
+            state.config.away_enabled = enabled
+            AutoreplyAction.SaveConfig { config: state.config.clone() }
+        },
+        .SetAwaySchedule { schedule } => {
+            state.config.away_schedule = schedule
+            AutoreplyAction.SaveConfig { config: state.config.clone() }
+        },
+        .SetAwayCooldown { seconds } => {
+            state.config.away_cooldown_secs = seconds
+            AutoreplyAction.SaveConfig { config: state.config.clone() }
+        },
+        .SetAwayMessage { text } => {
+            state.away_message = text
+            AutoreplyAction.None
+        },
+        .SetAwayHours { text } => {
+            state.away_hours = text
+            AutoreplyAction.None
+        },
+        .SaveAwayMessage => {
+            let hours = state.away_hours.trim().clone()
+            if !hours.is_empty() {
+                match wf.auto.Window.parse(hours.clone()) {
+                    .Some(_) => (),
+                    .None => {
+                        state.error = Option.Some(catalog.t("The hours look like 09:00-18:00."))
+                        return AutoreplyAction.None
+                    },
+                }
+            }
+            state.config.away_message = state.away_message.clone()
+            if !hours.is_empty() {
+                state.config.away_window = hours
+            }
+            state.saved_message = false
+            state.error = Option.None
+            AutoreplyAction.SaveConfig { config: state.config.clone() }
+        },
+        .SetDraftMode { mode } => {
+            state.draft_mode = mode
+            AutoreplyAction.None
+        },
+        .SetDraftCooldown { seconds } => {
+            state.draft_cooldown = seconds
+            AutoreplyAction.None
+        },
+        .SetTrigger { text } => {
+            state.trigger = text
+            AutoreplyAction.None
+        },
+        .SetReply { text } => {
+            state.reply = text
+            AutoreplyAction.None
+        },
+        .SetTester { text } => {
+            state.tester = text
+            AutoreplyAction.None
+        },
+        .StartForm => {
+            state.form_open = true
+            state.editing = Option.None
+            state.draft_mode = wf.auto.MatchMode.Contains
+            state.draft_cooldown = 300i64
+            state.error = Option.None
+            state.trigger = ""
+            state.reply = ""
+            AutoreplyAction.None
+        },
+        .EditRule { id } => {
+            match find_rule(state.clone(), id) {
+                .Some(rule) => {
+                    state.form_open = true
+                    state.editing = Option.Some(rule.id)
+                    state.draft_mode = rule.match_mode
+                    state.draft_cooldown = rule.cooldown_secs
+                    state.error = Option.None
+                    state.trigger = rule.triggers.clone()
+                    state.reply = rule.reply_text.clone()
+                },
+                .None => (),
+            }
+            AutoreplyAction.None
+        },
+        .CancelForm => {
+            state.form_open = false
+            state.editing = Option.None
+            state.error = Option.None
+            state.trigger = ""
+            state.reply = ""
+            AutoreplyAction.None
+        },
+        .SubmitForm => {
+            let triggers = state.trigger.trim().clone()
+            let reply = state.reply.trim().clone()
+            if triggers.is_empty() || reply.is_empty() {
+                state.error = Option.Some(catalog.t("A rule needs a trigger and a reply."))
+                return AutoreplyAction.None
+            }
+            let editing_rule: Option<wf.auto.AutoReplyRule> = match state.editing {
+                .Some(id) => find_rule(state.clone(), id),
+                .None => Option.None,
+            }
+            let priority: i64 = match editing_rule.clone() {
+                .Some(rule) => rule.priority,
+                .None => max_priority(state.rules.clone()) + 1i64,
+            }
+            let name: str = match editing_rule.clone() {
+                .Some(rule) => {
+                    if !rule.name.trim().is_empty() { rule.name.clone() } else { first_trigger(triggers.clone()) }
+                },
+                .None => first_trigger(triggers.clone()),
+            }
+            let enabled: bool = match editing_rule.clone() {
+                .Some(rule) => rule.enabled,
+                .None => true,
+            }
+            let rule_id: i64 = match state.editing {
+                .Some(id) => id,
+                .None => 0i64,
+            }
+            let rule = wf.auto.AutoReplyRule {
+                id: rule_id
+                enabled: enabled
+                priority: priority
+                name: name.clone()
+                triggers: triggers.clone()
+                match_mode: state.draft_mode
+                reply_text: reply.clone()
+                cooldown_secs: state.draft_cooldown
+                created_ms: 0i64
+            }
+            apply_local_rule(mut state, rule.clone())
+            state.form_open = false
+            state.editing = Option.None
+            state.error = Option.None
+            state.trigger = ""
+            state.reply = ""
+            AutoreplyAction.UpsertRule { rule: rule }
+        },
+        .ApplyTemplate { index } => {
+            if index >= TEMPLATES.len() {
+                return AutoreplyAction.None
+            }
+            let entry = TEMPLATES[index]
+            let rule = wf.auto.AutoReplyRule {
+                id: 0i64
+                enabled: true
+                priority: max_priority(state.rules.clone()) + 1i64
+                name: catalog.t(entry.0)
+                triggers: entry.1.clone()
+                match_mode: wf.auto.MatchMode.Contains
+                reply_text: catalog.t(entry.2)
+                cooldown_secs: 300i64
+                created_ms: 0i64
+            }
+            apply_local_rule(mut state, rule.clone())
+            AutoreplyAction.UpsertRule { rule: rule }
+        },
+        .SetRuleEnabled { id, enabled } => {
+            for i in 0..state.rules.len() {
+                if state.rules[i].id == id {
+                    let changed = state.rules[i].clone()
+                    changed.enabled = enabled
+                    state.rules[i] = changed
+                    break
+                }
+            }
+            AutoreplyAction.SetRuleEnabled { id: id, enabled: enabled }
+        },
+        .DeleteRule { id } => {
+            let kept: Vec<wf.auto.AutoReplyRule> = []
+            for i in 0..state.rules.len() {
+                if state.rules[i].id != id {
+                    kept.push(state.rules[i].clone())
+                }
+            }
+            state.rules = kept
+            let was_editing = match state.editing {
+                .Some(value) => value == id,
+                .None => false,
+            }
+            if was_editing {
+                state.editing = Option.None
+                state.form_open = false
+            }
+            AutoreplyAction.DeleteRule { id: id }
+        },
+        .MoveRule { id, up } => move_rule(mut state, id, up),
+        .Loaded { config, rules } => {
+            let snapshot = AutoreplySnapshot { config: config, rules: rules }
+            apply_snapshot(mut state, snapshot)
+            AutoreplyAction.None
+        },
+        .Reloaded { config, rules } => {
+            let snapshot = AutoreplySnapshot { config: config, rules: rules }
+            apply_reload(mut state, snapshot)
+            AutoreplyAction.None
+        },
+        .Persisted { away } => {
+            if away {
+                state.saved_message = true
+                state.error = Option.None
+            }
+            AutoreplyAction.None
+        },
+        .Failed { kind, detail } => {
+            state.error = Option.Some(error_message(kind, detail, catalog.clone()))
+            AutoreplyAction.None
+        },
+    }
+}
+
+pub fn AutoreplyPanel.update(
+    mut panel: AutoreplyPanel,
+    move msg: AutoreplyMsg,
+    catalog: wf.i18n.Catalog,
+) -> AutoreplyAction needs { std.sys.Stdio } {
+    update(mut panel.state, move msg, catalog)
+}
+
+// ---------------------------------------------------------------------------
+// Persistencia (adaptador sobre agents.db via wf.auto)
+// ---------------------------------------------------------------------------
+
+/// La configuracion y las reglas leidas del perfil.
+pub struct AutoreplySnapshot {
+    pub config: wf.auto.AutoReplyConfig = wf.auto.AutoReplyConfig {}
+    pub rules: Vec<wf.auto.AutoReplyRule> = []
+}
+
+/// Lee la configuracion y las reglas de agents.db.
+pub fn load_snapshot() -> Result<AutoreplySnapshot, str> needs { std.sys.Env, std.sys.Fs } {
+    let path = wf.app.chat_drafts.database_path()
+    let db = wf.app.chat_drafts.open_database(path)?
+    defer wf.auto.close(move db)
+    let config = try {
+        wf.auto.get_autoreply_config(mut db)?
+    } catch {
+        e => return Result.Err("${e}"),
+    }
+    let rules = try {
+        wf.auto.list_autoreply_rules(mut db)?
+    } catch {
+        e => return Result.Err("${e}"),
+    }
+    Result.Ok(AutoreplySnapshot { config: config, rules: rules })
+}
+
+/// Aplica una lectura inicial: sincroniza los campos como el load del oraculo.
+pub fn apply_snapshot(mut state: AutoreplyState, snapshot: AutoreplySnapshot) {
+    state.config = snapshot.config.clone()
+    state.rules = snapshot.rules.clone()
+    state.error = Option.None
+    if !snapshot.config.away_message.is_empty() {
+        state.away_message = snapshot.config.away_message.clone()
+    }
+    state.away_hours = snapshot.config.away_window.clone()
+}
+
+/// Aplica una relectura sin tocar los campos del formulario.
+pub fn apply_reload(mut state: AutoreplyState, snapshot: AutoreplySnapshot) {
+    state.config = snapshot.config.clone()
+    state.rules = snapshot.rules.clone()
+}
+
+/// Ejecuta una accion contra agents.db.
+pub fn execute_action(
+    action: AutoreplyAction,
+    now_ms: i64,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    match action {
+        .None => Result.Ok(()),
+        .SaveConfig { config } => {
+            let path = wf.app.chat_drafts.database_path()
+            let db = wf.app.chat_drafts.open_database(path)?
+            defer wf.auto.close(move db)
+            let outcome: Result<(), str> = try {
+                wf.auto.save_autoreply_config(mut db, config.clone())?
+                .Ok(())
+            } catch {
+                e => .Err("${e}"),
+            }
+            outcome
+        },
+        .SetRuleEnabled { id, enabled } => {
+            let path = wf.app.chat_drafts.database_path()
+            let db = wf.app.chat_drafts.open_database(path)?
+            defer wf.auto.close(move db)
+            let outcome: Result<(), str> = try {
+                wf.auto.set_autoreply_rule_enabled(mut db, id, enabled)?
+                .Ok(())
+            } catch {
+                e => .Err("${e}"),
+            }
+            outcome
+        },
+        .DeleteRule { id } => {
+            let path = wf.app.chat_drafts.database_path()
+            let db = wf.app.chat_drafts.open_database(path)?
+            defer wf.auto.close(move db)
+            let outcome: Result<(), str> = try {
+                wf.auto.delete_autoreply_rule(mut db, id)?
+                .Ok(())
+            } catch {
+                e => .Err("${e}"),
+            }
+            outcome
+        },
+        .SwapRulePriority { first, second } => {
+            let path = wf.app.chat_drafts.database_path()
+            let db = wf.app.chat_drafts.open_database(path)?
+            defer wf.auto.close(move db)
+            let outcome: Result<(), str> = try {
+                let _ = wf.auto.upsert_autoreply_rule(mut db, first.clone(), now_ms)?
+                let _ = wf.auto.upsert_autoreply_rule(mut db, second.clone(), now_ms)?
+                .Ok(())
+            } catch {
+                e => .Err("${e}"),
+            }
+            outcome
+        },
+        .UpsertRule { rule } => {
+            let path = wf.app.chat_drafts.database_path()
+            let db = wf.app.chat_drafts.open_database(path)?
+            defer wf.auto.close(move db)
+            let outcome: Result<(), str> = try {
+                let _ = wf.auto.upsert_autoreply_rule(mut db, rule.clone(), now_ms)?
+                .Ok(())
+            } catch {
+                e => .Err("${e}"),
+            }
+            outcome
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo (ui.View)
+// ---------------------------------------------------------------------------
+
+priv fn kit_theme(pal: wf.app.theme.Palette) -> ui.tokens.Theme {
+    if pal.is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+}
+
+priv fn field_spec(
+    mut v: ui.View<AutoreplyMsg>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) -> ui.FieldSpec {
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 6.0 * scale
+        color: .Some(pal.fg)
+        font: ui.Font.sized(12.5 * scale, ui.FACE_REGULAR)
+    })
+    ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 32.0 * scale }
+        font: .Some(ui.Font.sized(12.5 * scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+}
+
+priv fn text_style_of(mut v: ui.View<AutoreplyMsg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(wf.app.theme.text_style(size, color))
+}
+
+priv fn draw_chip(mut v: ui.View<AutoreplyMsg>, key: str, text: str, pal: wf.app.theme.Palette, scale: f32) {
+    let chip_st = v.style(ui.Style {
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 999.0
+        pad: ui.Insets.xy(6.0 * scale, 1.0 * scale)
+    })
+    let txt = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: chip_st }, { mut v =>
+        v.text("t", text.clone(), txt)
+    })
+}
+
+priv fn draw_badge(mut v: ui.View<AutoreplyMsg>, key: str, text: str, pal: wf.app.theme.Palette, scale: f32) {
+    let badge_st = v.style(ui.Style {
+        bg: .Some(pal.accent.with_alpha(0.14))
+        radius: 999.0
+        pad: ui.Insets.xy(7.0 * scale, 1.0 * scale)
+    })
+    let txt = v.style(wf.app.theme.semi_style(11.0 * scale, pal.accent))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: badge_st }, { mut v =>
+        v.text("t", text.clone(), txt)
+    })
+}
+
+priv fn draw_header(
+    mut v: ui.View<AutoreplyMsg>,
+    state: AutoreplyState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    theme: ui.tokens.Theme,
+) {
+    let enabled = state.config.enabled
+    let desc_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_muted))
+    v.col("autoreply-header", ui.Box { w: .Fill, h: .Hug, gap: 4.0 * scale }, { mut v =>
+        ui.kit.switch(
+            mut v,
+            "autoreply-enabled",
+            catalog.t("Enable automatic replies"),
+            enabled,
+            AutoreplyMsg.SetEnabled { enabled: !enabled },
+            theme,
+        )
+        v.text(
+            "desc",
+            catalog.t("It answers the messages that arrive on this device, with the rules you write."),
+            desc_st,
+        )
+    })
+}
+
+priv fn draw_audience(
+    mut v: ui.View<AutoreplyMsg>,
+    state: AutoreplyState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    theme: ui.tokens.Theme,
+) {
+    let cfg = state.config.clone()
+    let direct_primary = cfg.scope != wf.auto.AutoReplyScope.All
+    let all_primary = cfg.scope == wf.auto.AutoReplyScope.All
+    let heading_st = v.style(wf.app.theme.semi_style(13.0 * scale, pal.fg))
+    let wait_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_muted))
+    let delays = DELAYS
+    v.col("autoreply-audience", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * scale }, { mut v =>
+        v.text("who-title", catalog.t("Who it replies to"), heading_st)
+        v.row("scope-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
+            ui.kit.button(
+                mut v,
+                "autoreply-scope-direct",
+                catalog.t("Private chats only"),
+                ui.kit.ButtonStyle { kind: if direct_primary { .Primary } else { .Secondary }, size: .Sm, radius: 6.0 },
+                theme,
+                AutoreplyMsg.SetScope { scope: wf.auto.AutoReplyScope.Direct },
+            )
+            ui.kit.button(
+                mut v,
+                "autoreply-scope-all",
+                catalog.t("All chats"),
+                ui.kit.ButtonStyle { kind: if all_primary { .Primary } else { .Secondary }, size: .Sm, radius: 6.0 },
+                theme,
+                AutoreplyMsg.SetScope { scope: wf.auto.AutoReplyScope.All },
+            )
+        })
+        ui.kit.switch(
+            mut v,
+            "autoreply-skip-archived",
+            catalog.t("Skip archived chats"),
+            cfg.skip_archived,
+            AutoreplyMsg.SetSkipArchived { enabled: !cfg.skip_archived },
+            theme,
+        )
+        ui.kit.switch(
+            mut v,
+            "autoreply-skip-muted",
+            catalog.t("Skip muted chats"),
+            cfg.skip_muted,
+            AutoreplyMsg.SetSkipMuted { enabled: !cfg.skip_muted },
+            theme,
+        )
+        ui.kit.switch(
+            mut v,
+            "autoreply-quote-reply",
+            catalog.t("Reply quoting the message"),
+            cfg.quote_reply,
+            AutoreplyMsg.SetQuoteReply { enabled: !cfg.quote_reply },
+            theme,
+        )
+        v.row("delay-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
+            v.text("delay-label", catalog.t("Wait before replying"), wait_st)
+            for i in 0..delays.len() {
+                let seconds = delays[i]
+                let active = cfg.delay_secs == seconds
+                let label = catalog.t_args("{count}s", [("count", "${seconds}")])
+                ui.kit.button(
+                    mut v,
+                    "autoreply-delay-${seconds}",
+                    label,
+                    ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, radius: 6.0 },
+                    theme,
+                    AutoreplyMsg.SetDelay { seconds: seconds },
+                )
+            }
+        })
+    })
+}
+
+priv fn draw_away(
+    mut v: ui.View<AutoreplyMsg>,
+    state: AutoreplyState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    theme: ui.tokens.Theme,
+) {
+    let cfg = state.config.clone()
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.all(12.0 * scale)
+    })
+    let title_st = v.style(wf.app.theme.semi_style(13.0 * scale, pal.fg))
+    let muted_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_muted))
+    let accent_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.accent))
+    let spec = field_spec(mut v, pal, scale)
+    v.col("autoreply-away", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * scale, style: card_st }, { mut v =>
+        v.row("away-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * scale, align: .Center, justify: .SpaceBetween }, { mut v =>
+            v.col("away-title-wrap", ui.Box { w: .Fill, h: .Hug, gap: 2.0 * scale }, { mut v =>
+                v.text("away-title", catalog.t("General automatic message"), title_st)
+                v.text("away-sub", catalog.t("One message for when no rule matches."), muted_st)
+            })
+            ui.kit.switch(
+                mut v,
+                "autoreply-away-enabled",
+                "",
+                cfg.away_enabled,
+                AutoreplyMsg.SetAwayEnabled { enabled: !cfg.away_enabled },
+                theme,
+            )
+        })
+        if cfg.away_enabled {
+            let schedules: [wf.auto.AwaySchedule; 3] = [
+                wf.auto.AwaySchedule.Always,
+                wf.auto.AwaySchedule.OutsideWindow,
+                wf.auto.AwaySchedule.InsideWindow,
+            ]
+            v.row("away-schedules", ui.Box { w: .Fill, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
+                for i in 0..schedules.len() {
+                    let schedule = schedules[i]
+                    let active = cfg.away_schedule == schedule
+                    let label = away_schedule_label(schedule, catalog)
+                    ui.kit.button(
+                        mut v,
+                        "autoreply-away-schedule-${i}",
+                        label,
+                        ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, radius: 6.0 },
+                        theme,
+                        AutoreplyMsg.SetAwaySchedule { schedule: schedule },
+                    )
+                }
+            })
+            if cfg.away_schedule != wf.auto.AwaySchedule.Always {
+                v.col("away-hours-wrap", ui.Box { w: .Fill, h: .Hug, gap: 4.0 * scale }, { mut v =>
+                    v.text("away-hours-label", catalog.t("Hours"), muted_st)
+                    v.field(
+                        "autoreply-away-hours",
+                        catalog.t("09:00-18:00"),
+                        state.away_hours.clone(),
+                        spec,
+                    ) { move value =>
+                        AutoreplyMsg.SetAwayHours { text: move value }
+                    }
+                })
+            }
+            let cooldowns = AWAY_COOLDOWNS
+            v.row("away-cooldowns", ui.Box { w: .Fill, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
+                v.text("cooldown-label", catalog.t("Cooldown"), muted_st)
+                for i in 0..cooldowns.len() {
+                    let seconds = cooldowns[i]
+                    let active = cfg.away_cooldown_secs == seconds
+                    let label = duration_label(seconds, catalog)
+                    ui.kit.button(
+                        mut v,
+                        "autoreply-away-cooldown-${i}",
+                        label,
+                        ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, radius: 6.0 },
+                        theme,
+                        AutoreplyMsg.SetAwayCooldown { seconds: seconds },
+                    )
+                }
+            })
+            v.field(
+                "autoreply-away-message",
+                catalog.t("Example: Thanks for writing! I will answer as soon as I can."),
+                state.away_message.clone(),
+                spec,
+            ) { move value =>
+                AutoreplyMsg.SetAwayMessage { text: move value }
+            }
+            v.text(
+                "away-helper",
+                catalog.t("You can use {nombre} to greet with the name of the contact."),
+                muted_st,
+            )
+            v.row("away-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * scale, align: .Center }, { mut v =>
+                ui.kit.button(
+                    mut v,
+                    "autoreply-away-save",
+                    catalog.t("Save message"),
+                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 },
+                    theme,
+                    AutoreplyMsg.SaveAwayMessage,
+                )
+                if state.saved_message {
+                    v.text("away-saved", catalog.t("Saved"), accent_st)
+                }
+            })
+        }
+    })
+}
+
+priv fn draw_rule(
+    mut v: ui.View<AutoreplyMsg>,
+    rule: wf.auto.AutoReplyRule,
+    index: u64,
+    total: u64,
+    editing: Option<i64>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    theme: ui.tokens.Theme,
+) {
+    let being_edited = match editing {
+        .Some(value) => value == rule.id,
+        .None => false,
+    }
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_app)
+        border: .Some(if being_edited { pal.accent } else { pal.border })
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.all(10.0 * scale)
+    })
+    let name = if rule.name.trim().is_empty() { catalog.t("Rule") } else { rule.name.clone() }
+    let mode_label = match_mode_label(rule.match_mode, catalog)
+    let preview = short_text(rule.reply_text.clone(), 96u64)
+    let triggers = trigger_chips(rule.clone(), 4u64)
+    let id = rule.id
+    let enabled = rule.enabled
+    let is_ready = rule.is_ready()
+    let name_st = v.style(wf.app.theme.semi_style(13.0 * scale, pal.fg))
+    let preview_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_muted))
+    let note_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg))
+    v.col("autoreply-rule-${index}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 * scale, style: card_st }, { mut v =>
+        v.row("rule-head-${index}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * scale, align: .Center, justify: .SpaceBetween }, { mut v =>
+            v.row("rule-title-${index}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * scale, align: .Center }, { mut v =>
+                v.text("rule-name", name.clone(), name_st)
+                draw_badge(mut v, "rule-badge", mode_label.clone(), pal, scale)
+            })
+            ui.kit.switch(
+                mut v,
+                "autoreply-rule-switch-${index}",
+                "",
+                enabled,
+                AutoreplyMsg.SetRuleEnabled { id: id, enabled: !enabled },
+                theme,
+            )
+        })
+        if !triggers.is_empty() {
+            v.row("rule-chips-${index}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 * scale, align: .Center }, { mut v =>
+                for t in 0..triggers.len() {
+                    draw_chip(mut v, "rule-chip-${t}", triggers[t].clone(), pal, scale)
+                }
+            })
+        }
+        v.text("rule-preview", preview.clone(), preview_st)
+        v.row("rule-actions-${index}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
+            ui.kit.button(
+                mut v,
+                "autoreply-rule-up-${index}",
+                "↑",
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0, disabled: index == 0u64 },
+                theme,
+                AutoreplyMsg.MoveRule { id: id, up: true },
+            )
+            ui.kit.button(
+                mut v,
+                "autoreply-rule-down-${index}",
+                "↓",
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0, disabled: index + 1u64 >= total },
+                theme,
+                AutoreplyMsg.MoveRule { id: id, up: false },
+            )
+            ui.kit.button(
+                mut v,
+                "autoreply-rule-edit-${index}",
+                catalog.t("Edit"),
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
+                theme,
+                AutoreplyMsg.EditRule { id: id },
+            )
+            ui.kit.button(
+                mut v,
+                "autoreply-rule-delete-${index}",
+                catalog.t("Delete"),
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 },
+                theme,
+                AutoreplyMsg.DeleteRule { id: id },
+            )
+        })
+        if !is_ready {
+            v.text("rule-not-ready", catalog.t("This rule has no triggers or no reply yet."), note_st)
+        }
+    })
+}
+
+priv fn draw_form(
+    mut v: ui.View<AutoreplyMsg>,
+    state: AutoreplyState,
+    editing: Option<i64>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    theme: ui.tokens.Theme,
+) {
+    let form_st = v.style(ui.Style {
+        border: .Some(pal.accent)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.all(10.0 * scale)
+    })
+    let title_st = v.style(wf.app.theme.semi_style(13.0 * scale, pal.fg))
+    let label_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let title = if editing.is_some() { catalog.t("Edit rule") } else { catalog.t("New rule") }
+    let save_label = if editing.is_some() { catalog.t("Save rule") } else { catalog.t("Add rule") }
+    let modes: [wf.auto.MatchMode; 3] = [
+        wf.auto.MatchMode.Contains,
+        wf.auto.MatchMode.Exact,
+        wf.auto.MatchMode.StartsWith,
+    ]
+    let cooldowns = RULE_COOLDOWNS
+    let spec = field_spec(mut v, pal, scale)
+    v.col("autoreply-form", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * scale, style: form_st }, { mut v =>
+        v.text("form-title", title.clone(), title_st)
+        v.text("trigger-label", catalog.t("When a message has"), label_st)
+        v.field(
+            "autoreply-form-trigger",
+            catalog.t("hours, price, location"),
+            state.trigger.clone(),
+            spec,
+        ) { move value =>
+            AutoreplyMsg.SetTrigger { text: move value }
+        }
+        v.row("mode-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
+            for i in 0..modes.len() {
+                let mode = modes[i]
+                let active = state.draft_mode == mode
+                let label = match_mode_label(mode, catalog)
+                ui.kit.button(
+                    mut v,
+                    "autoreply-mode-${i}",
+                    label,
+                    ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, radius: 6.0 },
+                    theme,
+                    AutoreplyMsg.SetDraftMode { mode: mode },
+                )
+            }
+        })
+        v.text("reply-label", catalog.t("Reply with"), label_st)
+        v.field(
+            "autoreply-form-reply",
+            catalog.t("What the answer says."),
+            state.reply.clone(),
+            spec,
+        ) { move value =>
+            AutoreplyMsg.SetReply { text: move value }
+        }
+        v.row("rule-cooldown-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
+            v.text("rule-cooldown-label", catalog.t("Cooldown"), label_st)
+            for i in 0..cooldowns.len() {
+                let seconds = cooldowns[i]
+                let active = state.draft_cooldown == seconds
+                let label = duration_label(seconds, catalog)
+                ui.kit.button(
+                    mut v,
+                    "autoreply-rule-cooldown-${i}",
+                    label,
+                    ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, radius: 6.0 },
+                    theme,
+                    AutoreplyMsg.SetDraftCooldown { seconds: seconds },
+                )
+            }
+        })
+        v.row("rule-form-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * scale, align: .Center }, { mut v =>
+            ui.kit.button(
+                mut v,
+                "autoreply-rule-save",
+                save_label.clone(),
+                ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 },
+                theme,
+                AutoreplyMsg.SubmitForm,
+            )
+            ui.kit.button(
+                mut v,
+                "autoreply-rule-cancel",
+                catalog.t("Cancel"),
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
+                theme,
+                AutoreplyMsg.CancelForm,
+            )
+        })
+    })
+}
+
+priv fn draw_rules(
+    mut v: ui.View<AutoreplyMsg>,
+    state: AutoreplyState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    theme: ui.tokens.Theme,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.all(12.0 * scale)
+    })
+    let title_st = v.style(wf.app.theme.semi_style(13.0 * scale, pal.fg))
+    let muted_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_muted))
+    let empty_st = v.style(ui.Style {
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.all(10.0 * scale)
+    })
+    let rules = state.rules.clone()
+    let count_label = catalog.t_args(
+        "The questions your contacts ask the most. {count} rules.",
+        [("count", "${rules.len()}")],
+    )
+    let has_rules = !rules.is_empty()
+    let form_open = state.form_open
+    let editing = state.editing
+    let templates = TEMPLATES
+    v.col("autoreply-rules", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * scale, style: card_st }, { mut v =>
+        v.col("rules-head", ui.Box { w: .Fill, h: .Hug, gap: 2.0 * scale }, { mut v =>
+            v.text("rules-title", catalog.t("FAQ rules"), title_st)
+            v.text("rules-sub", count_label.clone(), muted_st)
+        })
+        if !form_open {
+            v.col("rules-templates", ui.Box { w: .Fill, h: .Hug, gap: 4.0 * scale }, { mut v =>
+                v.text("templates-label", catalog.t("Start from a template"), muted_st)
+                v.row("templates-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
+                    for i in 0..templates.len() {
+                        let label = catalog.t(templates[i].0)
+                        ui.kit.button(
+                            mut v,
+                            "autoreply-template-${i}",
+                            label,
+                            ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
+                            theme,
+                            AutoreplyMsg.ApplyTemplate { index: i },
+                        )
+                    }
+                })
+            })
+        }
+        if !has_rules && !form_open {
+            v.col("rules-empty", ui.Box { w: .Fill, h: .Hug, style: empty_st }, { mut v =>
+                v.text(
+                    "label",
+                    catalog.t("No rule yet. Add the first question your contacts ask."),
+                    muted_st,
+                )
+            })
+        }
+        for i in 0..rules.len() {
+            draw_rule(
+                mut v,
+                rules[i].clone(),
+                i,
+                rules.len(),
+                editing,
+                pal,
+                scale,
+                catalog,
+                theme,
+            )
+        }
+        if form_open {
+            draw_form(mut v, state.clone(), editing, pal, scale, catalog, theme)
+        } else {
+            ui.kit.button(
+                mut v,
+                "autoreply-rule-new",
+                catalog.t("Add rule"),
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
+                theme,
+                AutoreplyMsg.StartForm,
+            )
+        }
+    })
+}
+
+priv fn draw_tester(
+    mut v: ui.View<AutoreplyMsg>,
+    state: AutoreplyState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    now_ms: i64,
+    offset_minutes: i32,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.all(12.0 * scale)
+    })
+    let title_st = v.style(wf.app.theme.semi_style(13.0 * scale, pal.fg))
+    let muted_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_muted))
+    let danger_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.danger))
+    let name_st = v.style(wf.app.theme.semi_style(11.5 * scale, pal.bubble_out_fg))
+    let bubble_text_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.bubble_out_fg))
+    let quote_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.bubble_out_fg))
+    let bubble_st = v.style(ui.Style {
+        bg: .Some(pal.bubble_out_bg)
+        radius: 12.0 * scale
+        pad: ui.Insets.xy(10.0 * scale, 8.0 * scale)
+    })
+    let spec = field_spec(mut v, pal, scale)
+    let probe = state.tester.clone()
+    let has_probe = !probe.trim().is_empty()
+    let decision = wf.auto.evaluate_message(
+        state.config.clone(),
+        state.rules.clone(),
+        "probe",
+        false,
+        false,
+        false,
+        catalog.t("Contact"),
+        probe.clone(),
+        minute_of_day(now_ms, offset_minutes),
+    )
+    v.col("autoreply-tester", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * scale, style: card_st }, { mut v =>
+        v.text("tester-title", catalog.t("Test a message"), title_st)
+        v.text(
+            "tester-sub",
+            catalog.t("Write a message to see what would happen."),
+            muted_st,
+        )
+        v.field(
+            "autoreply-tester-field",
+            catalog.t("Write a message to see what would happen."),
+            probe.clone(),
+            spec,
+        ) { move value =>
+            AutoreplyMsg.SetTester { text: move value }
+        }
+        if has_probe {
+            match decision {
+                .Reply { rule_name, text, quote_reply, .. } => {
+                    let shown_name = if rule_name.trim().is_empty() {
+                        catalog.t("General message")
+                    } else {
+                        rule_name.clone()
+                    }
+                    v.col("autoreply-bubble", ui.Box {
+                        w: .Hug
+                        h: .Hug
+                        max_w: 320.0 * scale
+                        gap: 4.0 * scale
+                        style: bubble_st
+                    }, { mut v =>
+                        v.text("bubble-name", shown_name.clone(), name_st)
+                        v.text("bubble-text", text.clone(), bubble_text_st)
+                        if quote_reply {
+                            v.text("bubble-quote", catalog.t("It quotes the message."), quote_st)
+                        }
+                    })
+                },
+                .Skip { reason } => {
+                    let label = skip_reason(reason, catalog)
+                    v.text("tester-skip", label.clone(), danger_st)
+                },
+            }
+        }
+    })
+}
+
+/// El dibujo de la seccion entera.
+pub fn draw(
+    mut v: ui.View<AutoreplyMsg>,
+    state: AutoreplyState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    now_ms: i64,
+    offset_minutes: i32,
+) {
+    let theme = kit_theme(pal)
+    let state_clone = state.clone()
+    v.col("autoreply-panel", ui.Box { w: .Fill, h: .Hug, gap: 14.0 * scale }, { mut v =>
+        draw_header(mut v, state_clone.clone(), pal, scale, catalog, theme)
+        draw_audience(mut v, state_clone.clone(), pal, scale, catalog, theme)
+        draw_away(mut v, state_clone.clone(), pal, scale, catalog, theme)
+        draw_rules(mut v, state_clone.clone(), pal, scale, catalog, theme)
+        draw_tester(mut v, state_clone.clone(), pal, scale, catalog, now_ms, offset_minutes)
+        match state.error.clone() {
+            .Some(message) => {
+                let err_st = text_style_of(mut v, 11.5 * scale, pal.danger)
+                v.text("autoreply-error", message.clone(), err_st)
+            },
+            .None => (),
+        }
+    })
+}
+
+pub fn AutoreplyPanel.draw(
+    mut v: ui.View<AutoreplyMsg>,
+    panel: AutoreplyPanel,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    now_ms: i64,
+    offset_minutes: i32,
+) {
+    draw(mut v, panel.state, pal, scale, catalog, now_ms, offset_minutes)
+}

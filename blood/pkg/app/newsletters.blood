@@ -1,0 +1,1578 @@
+namespace wf.app.newsletters
+
+// El panel de los newsletters: los canales a los que la cuenta esta suscrita
+// y las publicaciones del canal abierto (port 1:1 de
+// crates/whatfast-ui/src/newsletters.rs).
+//
+// Adaptaciones documentadas:
+// - El oraculo lee canales y publicaciones de Whatfast (app.store) y usa
+//   entidades InputState de GPUI. Aca el estado puro NewsletterPanelState
+//   guarda esas colecciones (newsletters, posts, selected, loading, error) y
+//   los textos de los campos; el shell las carga/refresca con update.
+// - subscribe, unsubscribe, load_newsletters y select_newsletter piden RPC en
+//   el oraculo; aca update devuelve NewsletterAction para que el shell lo
+//   ejecute, y las respuestas entran con SubscribeSucceeded, Loaded,
+//   PostsLoaded, Unsubscribed y LoadFailed.
+// - Los scrollbar::overlay de GPUI se omiten: ui.scroll ya maneja el scroll.
+// - Las imagenes de los posts se resuelven por id de mensaje en el mapa
+//   images que recibe draw; sin imagen resuelta se dibuja un recuadro.
+
+/// El lado del avatar de la cabecera, en pixeles, antes de la escala.
+pub const HEADER_AVATAR_SIZE: f32 = 41.0
+
+/// Los canales que el cliente sugiere seguir.
+///
+/// port: la referencia dibuja, bajo la lista de los canales que la cuenta
+/// sigue, una seccion con los canales que se pueden seguir. El protocolo no
+/// tiene un RPC que pida sugerencias, asi que el cliente dibuja esta lista
+/// fija: el nombre del canal y la cantidad de seguidores.
+pub const SUGGESTED_CHANNELS: [(str, str); 4] = [
+    ("Whatfast Sports", "42K"),
+    ("Whatfast Tech", "2M"),
+    ("Whatfast Music", "234M"),
+    ("Whatfast Cinema", "1M"),
+]
+
+/// Texto de carga de publicaciones del oraculo (la clave con puntos
+/// suspensivos no esta en los diccionarios del workspace).
+pub const TEXT_LOADING_POSTS: str = "Loading channel posts…"
+
+/// El ancho maximo de la imagen de un post, en pixeles, antes de la escala.
+pub const POST_IMAGE_MAX_SIZE: f32 = 320.0
+
+/// El ancho de los dialogos de seguir y crear canal.
+pub const DIALOG_WIDTH: f32 = 420.0
+
+/// El estado del panel de los newsletters.
+pub struct NewsletterPanelState {
+    /// Si el dialogo para seguir un canal esta abierto.
+    pub subscribe_open: bool = false
+    /// Si el dialogo para crear un canal local esta abierto.
+    pub create_open: bool = false
+    /// Los canales creados localmente, con su descripcion.
+    ///
+    /// port: el origen guarda los canales locales en el estado del cliente,
+    /// porque un dispositivo vinculado no tiene un RPC para un canal.
+    pub local: Map<str, str> = Map.new()
+    /// Si los canales ya se pidieron.
+    pub requested: bool = false
+    /// Los canales suscritos (store.newsletters() del oraculo).
+    pub newsletters: Vec<wf.protocol.Newsletter> = []
+    /// Las publicaciones de cada canal (store.newsletter_messages()).
+    pub posts: Map<str, Vec<wf.protocol.Message>> = Map.new()
+    /// El jid del canal abierto (app.selected_newsletter del oraculo).
+    pub selected: Option<str> = Option<str>.None
+    /// Si la lista de canales esta cargando (app.newsletters_loading).
+    pub loading: bool = false
+    /// El ultimo error de carga, si hubo.
+    pub error: Option<str> = Option<str>.None
+    /// El texto de la busqueda de la lista de canales.
+    pub search: str = ""
+    /// La clave de invitacion que el usuario quiere seguir.
+    pub invite_key: str = ""
+    /// El nombre del canal que el usuario quiere crear.
+    pub channel_name: str = ""
+    /// La descripcion del canal que el usuario quiere crear.
+    pub description: str = ""
+    /// El reloj que usa el panel para sellar un canal local. El shell lo
+    /// mantiene al dia antes de dibujar; si vale 0 el sello es 0.
+    pub now_ms: i64 = 0i64
+}
+
+/// Un estado nuevo del panel, con los dialogos cerrados.
+pub fn NewsletterPanelState.new() -> NewsletterPanelState {
+    NewsletterPanelState {}
+}
+
+/// El mismo estado nuevo, como NewsletterPanelState::default() del oraculo.
+pub fn default_state() -> NewsletterPanelState {
+    NewsletterPanelState.new()
+}
+
+// ---------------------------------------------------------------------------
+// Helpers puros
+// ---------------------------------------------------------------------------
+
+/// La letra que representa a un canal en su avatar.
+///
+/// port: avatarLabel del origen: la primera letra del nombre, en mayuscula,
+/// o una "C" cuando el nombre no tiene letras.
+pub fn avatar_label(value: str) -> str {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        return "C".clone()
+    }
+    let n = trimmed.len()
+    let b = trimmed.byte(0u64)
+    let step: u64 = if b < 0x80u8 {
+        1u64
+    } else if b < 0xE0u8 {
+        2u64
+    } else if b < 0xF0u8 {
+        3u64
+    } else {
+        4u64
+    }
+    let end = if step <= n { step } else { n }
+    std.text.upper(trimmed[0u64..end])
+}
+
+/// El canal que esta abierto en el panel.
+///
+/// port: el origen guarda el canal entero en su estado; la aplicacion guarda
+/// solo su jid, asi que el canal se busca en la lista.
+pub fn selected_newsletter(
+    newsletters: Vec<wf.protocol.Newsletter>,
+    selected: Option<str>,
+) -> Option<wf.protocol.Newsletter> {
+    let target = match selected {
+        Option.Some(value) => value,
+        Option.None => return Option<wf.protocol.Newsletter>.None,
+    }
+    for i in 0..newsletters.len() {
+        let newsletter = newsletters[i].clone()
+        if newsletter.jid == target {
+            return Option<wf.protocol.Newsletter>.Some(newsletter)
+        }
+    }
+    Option<wf.protocol.Newsletter>.None
+}
+
+/// La etiqueta del canal bajo su nombre.
+///
+/// port: el origen escribe "Channel", con " · muted" cuando el canal esta
+/// silenciado.
+pub fn channel_subtitle(newsletter: wf.protocol.Newsletter, catalog: wf.i18n.Catalog) -> str {
+    if newsletter.muted {
+        catalog.t("Channel · muted")
+    } else {
+        catalog.t("Channel")
+    }
+}
+
+/// La linea bajo el nombre de un canal.
+///
+/// port: la referencia dibuja la vista previa de la ultima publicacion del
+/// canal. Recibe las publicaciones del canal ya cargadas; sin publicaciones
+/// con texto muestra la etiqueta del canal.
+pub fn channel_preview(
+    posts: Vec<wf.protocol.Message>,
+    newsletter: wf.protocol.Newsletter,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    let latest: Option<wf.protocol.Message> = Option<wf.protocol.Message>.None
+    let best_ts: i64 = 0i64
+    let has_best = false
+    for i in 0..posts.len() {
+        let post = posts[i].clone()
+        // max_by_key de Rust devuelve el ultimo en empate.
+        if !has_best || post.timestamp_ms >= best_ts {
+            best_ts = post.timestamp_ms
+            latest = Option<wf.protocol.Message>.Some(post)
+            has_best = true
+        }
+    }
+    match latest {
+        Option.Some(post) => {
+            let preview = wf.app.helpers.one_line(wf.model.message_text(post))
+            if preview.is_empty() {
+                channel_subtitle(newsletter, catalog)
+            } else {
+                preview
+            }
+        },
+        Option.None => channel_subtitle(newsletter, catalog),
+    }
+}
+
+/// La vista previa del canal usando las publicaciones guardadas en el estado.
+pub fn channel_preview_in_state(
+    state: NewsletterPanelState,
+    newsletter: wf.protocol.Newsletter,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    let posts = newsletter_messages(state, newsletter.jid.clone())
+    channel_preview(posts, newsletter, catalog)
+}
+
+/// El jid de un canal creado localmente.
+///
+/// port: createLocalChannel del origen: el jid lleva el momento de la
+/// creacion, asi dos canales nunca comparten el mismo.
+pub fn local_channel_jid(timestamp_ms: i64) -> str {
+    "local-${timestamp_ms}@newsletter"
+}
+
+/// El instante actual, en milisegundos de la epoca.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+/// El locale de las fechas, segun el idioma del catalogo.
+pub fn date_locale(catalog: wf.i18n.Catalog) -> wf.core.message_format.DateLocale {
+    match wf.i18n.locale(catalog) {
+        .Es => .EsEs,
+        .Zh => .ZhCn,
+        _ => .EnUs,
+    }
+}
+
+/// La hora de un mensaje en un huso horario dado.
+///
+/// port: formatTime del origen, con el offset en minutos ya resuelto.
+pub fn message_time_at_offset(
+    timestamp_ms: i64,
+    offset_minutes: i32,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    wf.core.message_format.format_time(
+        wf.core.message_format.LocalTimestamp.new(timestamp_ms, offset_minutes),
+        date_locale(catalog),
+    )
+}
+
+/// La hora de un mensaje.
+///
+/// port: formatTime del origen. La hora es la de la maquina, y la zona se le
+/// pide al sistema para el instante del mensaje.
+pub fn message_time(timestamp_ms: i64, catalog: wf.i18n.Catalog) -> str needs { wf.platform.WinPlatform } {
+    message_time_at_offset(
+        timestamp_ms,
+        wf.platform.local_time.local_offset_minutes(timestamp_ms),
+        catalog,
+    )
+}
+
+/// Las publicaciones guardadas de un canal, vacias si no se pidieron.
+pub fn newsletter_messages(state: NewsletterPanelState, jid: str) -> Vec<wf.protocol.Message> {
+    match state.posts.lookup_str(jid) {
+        Option.Some(messages) => messages.clone(),
+        Option.None => [],
+    }
+}
+
+/// Guarda las publicaciones de un canal.
+pub fn set_newsletter_messages(
+    mut state: NewsletterPanelState,
+    jid: str,
+    messages: Vec<wf.protocol.Message>,
+) {
+    state.posts.insert(jid.clone(), messages.clone())
+}
+
+/// Las publicaciones del canal abierto, o vacias si no hay canal abierto.
+pub fn selected_posts(state: NewsletterPanelState) -> Vec<wf.protocol.Message> {
+    match state.selected.clone() {
+        Option.Some(jid) => newsletter_messages(state, jid),
+        Option.None => [],
+    }
+}
+
+/// Agrega un canal, reemplazando el que tenga el mismo jid.
+pub fn add_newsletter(mut state: NewsletterPanelState, newsletter: wf.protocol.Newsletter) {
+    let out: Vec<wf.protocol.Newsletter> = []
+    for i in 0..state.newsletters.len() {
+        if state.newsletters[i].jid != newsletter.jid {
+            out.push(state.newsletters[i].clone())
+        }
+    }
+    out.push(newsletter.clone())
+    state.newsletters = out
+}
+
+/// Quita un canal; devuelve si estaba.
+pub fn remove_newsletter(mut state: NewsletterPanelState, jid: str) -> bool {
+    let before = state.newsletters.len()
+    let out: Vec<wf.protocol.Newsletter> = []
+    for i in 0..state.newsletters.len() {
+        if state.newsletters[i].jid != jid {
+            out.push(state.newsletters[i].clone())
+        }
+    }
+    state.newsletters = out
+    state.newsletters.len() != before
+}
+
+/// Los canales visibles con el texto de busqueda.
+///
+/// port: render_list del origen: la busqueda conserva los canales cuyo
+/// nombre contiene el texto, sin distinguir mayusculas.
+pub fn visible_newsletters(
+    newsletters: Vec<wf.protocol.Newsletter>,
+    query: str,
+) -> Vec<wf.protocol.Newsletter> {
+    let q = std.text.lower(query.trim())
+    let out: Vec<wf.protocol.Newsletter> = []
+    for i in 0..newsletters.len() {
+        let newsletter = newsletters[i].clone()
+        if q.is_empty() || std.text.lower(newsletter.name.clone()).contains(q.clone()) {
+            out.push(newsletter)
+        }
+    }
+    out
+}
+
+/// Pide los canales cuando todavia no estan.
+///
+/// port: ensure_loaded del origen. Devuelve true la primera vez, que es
+/// cuando el llamador debe lanzar la carga de la lista.
+pub fn ensure_loaded(mut state: NewsletterPanelState) -> bool {
+    if !state.newsletters.is_empty() {
+        return false
+    }
+    if state.requested {
+        return false
+    }
+    state.requested = true
+    state.loading = true
+    state.error = Option<str>.None
+    true
+}
+
+/// El texto de la busqueda de la lista de canales.
+pub fn search_query(state: NewsletterPanelState) -> str {
+    state.search.clone()
+}
+
+/// Abre el dialogo para crear un canal local.
+pub fn open_create(mut state: NewsletterPanelState) {
+    state.create_open = true
+}
+
+/// Sigue un canal con su clave de invitacion.
+///
+/// port: el origen se suscribe con la clave recortada, y solo lo hace cuando
+/// la clave tiene algo. Cierra el dialogo y devuelve la clave recortada, o
+/// None si estaba vacia.
+pub fn subscribe(mut state: NewsletterPanelState, key: str) -> Option<str> {
+    let trimmed = key.trim()
+    if trimmed.is_empty() {
+        return Option<str>.None
+    }
+    state.subscribe_open = false
+    Option<str>.Some(trimmed.clone())
+}
+
+/// Crea un canal en la memoria del cliente con un instante dado.
+///
+/// port: createLocalChannel del origen: un dispositivo vinculado no tiene un
+/// RPC para un canal, asi que el canal queda en la memoria del cliente.
+/// Devuelve el jid creado, o None si el nombre estaba vacio.
+pub fn create_local_channel_at(
+    mut state: NewsletterPanelState,
+    name: str,
+    description: str,
+    timestamp_ms: i64,
+) -> Option<str> {
+    let title = name.trim()
+    if title.is_empty() {
+        return Option<str>.None
+    }
+    let jid = local_channel_jid(timestamp_ms)
+    add_newsletter(
+        mut state,
+        wf.protocol.Newsletter {
+            jid: jid.clone()
+            name: title.clone()
+            subscribed_at_ms: timestamp_ms
+            muted: false
+        },
+    )
+    state.local.insert(jid.clone(), description.trim().clone())
+    state.create_open = false
+    // port: el origen no abre el canal que crea: un canal local no tiene
+    // publicaciones, y no hay un RPC que las pueda pedir.
+    Option<str>.Some(jid)
+}
+
+/// Crea un canal local con el reloj del sistema (createLocalChannel).
+pub fn create_local_channel(
+    mut state: NewsletterPanelState,
+    name: str,
+    description: str,
+) -> Option<str> needs { std.sys.Clock } {
+    let timestamp = now_ms()
+    create_local_channel_at(mut state, name, description, timestamp)
+}
+
+/// Prende o apaga el sonido de un canal.
+///
+/// port: toggleNewsletterMute del origen: la bandera vive en el estado del
+/// cliente, porque el protocolo no tiene un RPC para eso.
+pub fn toggle_mute(mut state: NewsletterPanelState, jid: str) -> bool {
+    for i in 0..state.newsletters.len() {
+        if state.newsletters[i].jid == jid {
+            state.newsletters[i].muted = !state.newsletters[i].muted
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Mensajes y acciones
+// ---------------------------------------------------------------------------
+
+/// Cada evento del panel o de la carga de los canales.
+pub enum NewsletterMsg {
+    OpenSubscribe
+    CloseSubscribe
+    InviteChanged { text: str }
+    ConfirmSubscribe
+    OpenCreate
+    CloseCreate
+    NameChanged { text: str }
+    DescriptionChanged { text: str }
+    ConfirmCreate { timestamp_ms: i64 }
+    SearchChanged { text: str }
+    Select { jid: str }
+    ToggleMute { jid: str }
+    Unsubscribe { jid: str }
+    Unsubscribed { jid: str }
+    EnsureLoaded
+    Refresh
+    Loaded { newsletters: Vec<wf.protocol.Newsletter> }
+    SubscribeSucceeded { newsletter: wf.protocol.Newsletter }
+    PostsLoaded { jid: str, posts: Vec<wf.protocol.Message> }
+    LoadFailed { error: str }
+}
+
+/// Lo que el panel le pide a la aplicacion.
+pub enum NewsletterAction {
+    None
+    LoadNewsletters
+    LoadPosts { jid: str }
+    Subscribe { key: str }
+    Unsubscribe { jid: str }
+    CreatedLocal { jid: str }
+}
+
+/// Procesa un mensaje y devuelve la accion que el shell debe ejecutar.
+pub fn update(mut state: NewsletterPanelState, move msg: NewsletterMsg) -> NewsletterAction {
+    match move msg {
+        .OpenSubscribe => {
+            state.subscribe_open = true
+            NewsletterAction.None
+        },
+        .CloseSubscribe => {
+            state.subscribe_open = false
+            NewsletterAction.None
+        },
+        .InviteChanged { text } => {
+            state.invite_key = text
+            NewsletterAction.None
+        },
+        .ConfirmSubscribe => {
+            let key = state.invite_key.clone()
+            match subscribe(mut state, key) {
+                Option.Some(trimmed) => NewsletterAction.Subscribe { key: trimmed },
+                Option.None => NewsletterAction.None,
+            }
+        },
+        .OpenCreate => {
+            state.create_open = true
+            NewsletterAction.None
+        },
+        .CloseCreate => {
+            state.create_open = false
+            NewsletterAction.None
+        },
+        .NameChanged { text } => {
+            state.channel_name = text
+            NewsletterAction.None
+        },
+        .DescriptionChanged { text } => {
+            state.description = text
+            NewsletterAction.None
+        },
+        .ConfirmCreate { timestamp_ms } => {
+            let name = state.channel_name.clone()
+            let description = state.description.clone()
+            match create_local_channel_at(mut state, name, description, timestamp_ms) {
+                Option.Some(jid) => NewsletterAction.CreatedLocal { jid: jid },
+                Option.None => NewsletterAction.None,
+            }
+        },
+        .SearchChanged { text } => {
+            state.search = text
+            NewsletterAction.None
+        },
+        .Select { jid } => {
+            // port: select_newsletter del oraculo: abre el canal, limpia sus
+            // publicaciones y pide las del backend.
+            state.selected = Option<str>.Some(jid.clone())
+            let empty: Vec<wf.protocol.Message> = []
+            state.posts.insert(jid.clone(), empty)
+            state.error = Option<str>.None
+            NewsletterAction.LoadPosts { jid: jid }
+        },
+        .ToggleMute { jid } => {
+            let _ = toggle_mute(mut state, jid)
+            NewsletterAction.None
+        },
+        .Unsubscribe { jid } => NewsletterAction.Unsubscribe { jid: jid },
+        .Unsubscribed { jid } => {
+            // port: respuesta de UnsubscribeNewsletter en rpc_events.rs.
+            let removed = remove_newsletter(mut state, jid.clone())
+            if removed {
+                let is_selected = match state.selected.clone() {
+                    Option.Some(current) => current == jid,
+                    Option.None => false,
+                }
+                if is_selected {
+                    state.selected = Option<str>.None
+                    let empty: Vec<wf.protocol.Message> = []
+                    state.posts.insert(jid.clone(), empty)
+                }
+            }
+            NewsletterAction.None
+        },
+        .EnsureLoaded => {
+            if ensure_loaded(mut state) {
+                NewsletterAction.LoadNewsletters
+            } else {
+                NewsletterAction.None
+            }
+        },
+        .Refresh => {
+            state.requested = true
+            state.loading = true
+            state.error = Option<str>.None
+            NewsletterAction.LoadNewsletters
+        },
+        .Loaded { newsletters } => {
+            state.loading = false
+            state.error = Option<str>.None
+            state.newsletters = newsletters
+            NewsletterAction.None
+        },
+        .SubscribeSucceeded { newsletter } => {
+            // port: respuesta de SubscribeNewsletter: agrega el canal y lo abre.
+            let jid = newsletter.jid.clone()
+            add_newsletter(mut state, newsletter)
+            state.selected = Option<str>.Some(jid.clone())
+            let empty: Vec<wf.protocol.Message> = []
+            state.posts.insert(jid.clone(), empty)
+            NewsletterAction.LoadPosts { jid: jid }
+        },
+        .PostsLoaded { jid, posts } => {
+            state.posts.insert(jid, posts)
+            NewsletterAction.None
+        },
+        .LoadFailed { error } => {
+            state.loading = false
+            state.error = Option<str>.Some(error)
+            NewsletterAction.None
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo (ui.View)
+// ---------------------------------------------------------------------------
+
+/// Dibuja el panel de los newsletters.
+///
+/// `images` traduce el id de un mensaje con imagen a la imagen ya resuelta
+/// por el renderer; `tz_offset_min` es el huso con el que se escriben las
+/// horas de las publicaciones y de la suscripcion.
+pub fn draw(
+    mut v: ui.View<NewsletterMsg>,
+    state: NewsletterPanelState,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    tz_offset_min: i32,
+    catalog: wf.i18n.Catalog,
+) {
+    let selected = selected_newsletter(state.newsletters.clone(), state.selected.clone())
+    let posts = selected_posts(state.clone())
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_panel) })
+    v.stack("newsletter-panel-root", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: root_st
+    }, { mut v =>
+        v.col("newsletter-panel-main", ui.Box {
+            w: .Fill
+            h: .Fill
+        }, { mut v =>
+            draw_header(mut v, state.clone(), selected.clone(), pal, scale, catalog.clone())
+            draw_posts(
+                mut v,
+                state.clone(),
+                selected.clone(),
+                posts.clone(),
+                images.clone(),
+                pal,
+                scale,
+                tz_offset_min,
+                catalog.clone(),
+            )
+            if !state.subscribe_open && !state.create_open {
+                draw_footer(mut v, pal, scale, catalog.clone())
+            }
+        })
+        if state.subscribe_open {
+            draw_subscribe_dialog(mut v, state.clone(), pal, scale, catalog.clone())
+        }
+        if state.create_open {
+            draw_create_dialog(mut v, state.clone(), pal, scale, catalog.clone())
+        }
+    })
+}
+
+/// La cabecera del panel: el canal que esta abierto.
+priv fn draw_header(
+    mut v: ui.View<NewsletterMsg>,
+    state: NewsletterPanelState,
+    selected: Option<wf.protocol.Newsletter>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let newsletter = match selected {
+        Option.Some(value) => value,
+        Option.None => {
+            let title_st = v.style(wf.app.theme.semi_style(12.5 * scale, pal.fg))
+            v.row("newsletter-header-empty", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 10.0 * scale
+                pad: ui.Insets.xy(14.0 * scale, 10.0 * scale)
+                align: .Center
+            }, { mut v =>
+                v.text("title", catalog.t("Channel"), title_st)
+            })
+            return
+        },
+    }
+    let jid = newsletter.jid.clone()
+    let muted = newsletter.muted
+    let badge = state.local.contains_str(jid.clone())
+    let description = match state.local.lookup_str(jid.clone()) {
+        Option.Some(value) => value,
+        Option.None => "".clone(),
+    }
+    let subtitle = if description.is_empty() {
+        catalog.t("Channel posts")
+    } else {
+        description
+    }
+    let name_st = v.style(wf.app.theme.semi_style(12.5 * scale, pal.fg))
+    let subtitle_st = v.style(wf.app.theme.text_style(10.5 * scale, pal.fg_muted))
+    let theme: ui.tokens.Theme = if pal.is_dark { .Dark } else { .Light }
+    let mute_spec = ui.kit.ButtonStyle {
+        kind: .Secondary
+        size: .Sm
+        radius: 6.0 * scale
+    }
+    let mute_label = catalog.t(if muted { "Unmute" } else { "Mute" })
+    v.row("newsletter-header", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 10.0 * scale
+        pad: ui.Insets.xy(14.0 * scale, 10.0 * scale)
+        align: .Center
+    }, { mut v =>
+        v.row("newsletter-header-info", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 10.0 * scale
+            align: .Center
+        }, { mut v =>
+            wf.app.helpers.avatar_element(
+                mut v,
+                "avatar",
+                newsletter.name.clone(),
+                ui.ImageId.none(),
+                HEADER_AVATAR_SIZE * scale,
+                pal,
+            )
+            v.col("newsletter-header-text", ui.Box {
+                w: .Fill
+                h: .Hug
+            }, { mut v =>
+                v.row("newsletter-header-name-row", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 6.0 * scale
+                    align: .Center
+                }, { mut v =>
+                    v.text_box(
+                        "name",
+                        wf.app.uix.ellipsize_chars(newsletter.name.clone(), 30u64),
+                        .Fill,
+                        .Hug,
+                        name_st,
+                    )
+                    if badge {
+                        draw_badge(mut v, "newsletter-local-badge", catalog.t("local"), pal, scale)
+                    }
+                    if muted {
+                        draw_badge(mut v, "newsletter-muted-badge", catalog.t("muted"), pal, scale)
+                    }
+                })
+                v.text(
+                    "subtitle",
+                    wf.app.uix.ellipsize_chars(subtitle.clone(), 44u64),
+                    subtitle_st,
+                )
+            })
+        })
+        ui.kit.button(
+            mut v,
+            "newsletter-mute",
+            mute_label.clone(),
+            mute_spec,
+            theme,
+            NewsletterMsg.ToggleMute { jid: jid.clone() },
+        )
+        wf.app.uix.icon_btn(
+            mut v,
+            "newsletter-unfollow",
+            28.0 * scale,
+            18.0 * scale,
+            .Close,
+            pal.fg,
+            Option<ui.Color>.None,
+            pal.bg_hover,
+            999.0 * scale,
+            NewsletterMsg.Unsubscribe { jid: jid.clone() },
+        )
+    })
+    wf.app.uix.divider_h(mut v, "newsletter-header-div", pal.border)
+}
+
+priv fn draw_badge(
+    mut v: ui.View<NewsletterMsg>,
+    key: str,
+    label: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.accent.with_alpha(0.12))
+        radius: 4.0 * scale
+        pad: ui.Insets.xy(6.0 * scale, 3.0 * scale)
+    })
+    let txt = v.style(wf.app.theme.text_style(10.5 * scale, pal.accent))
+    v.row(key, ui.Box {
+        w: .Hug
+        h: .Hug
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        v.text("lbl", label.clone(), txt)
+    })
+}
+
+/// La lista de las publicaciones del canal que esta abierto.
+priv fn draw_posts(
+    mut v: ui.View<NewsletterMsg>,
+    state: NewsletterPanelState,
+    selected: Option<wf.protocol.Newsletter>,
+    posts: Vec<wf.protocol.Message>,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    tz_offset_min: i32,
+    catalog: wf.i18n.Catalog,
+) {
+    let muted_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    if state.loading {
+        v.col("newsletter-posts-loading", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+        }, { mut v =>
+            v.text("lbl", catalog.t(TEXT_LOADING_POSTS), muted_st)
+        })
+        return
+    }
+    match state.error.clone() {
+        Option.Some(error) => {
+            let err_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.danger))
+            v.col("newsletter-posts-error", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+                pad: ui.Insets.all(16.0 * scale)
+            }, { mut v =>
+                v.text("lbl", error.clone(), err_st)
+            })
+            return
+        },
+        Option.None => (),
+    }
+    if posts.is_empty() {
+        v.col("newsletter-posts-empty", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+        }, { mut v =>
+            v.text("lbl", catalog.t("This channel has no posts yet."), muted_st)
+        })
+        return
+    }
+    let name = match selected {
+        Option.Some(newsletter) => newsletter.name.clone(),
+        Option.None => "".clone(),
+    }
+    v.scroll("newsletter-posts", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: 16.0 * scale
+        pad: ui.Insets.all(12.0 * scale)
+    }, { mut v =>
+        for i in 0..posts.len() {
+            draw_post_card(
+                mut v,
+                i,
+                posts[i].clone(),
+                name.clone(),
+                images.clone(),
+                pal,
+                scale,
+                tz_offset_min,
+                catalog.clone(),
+            )
+        }
+    })
+}
+
+priv fn draw_post_card(
+    mut v: ui.View<NewsletterMsg>,
+    index: u64,
+    post: wf.protocol.Message,
+    name: str,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    tz_offset_min: i32,
+    catalog: wf.i18n.Catalog,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 12.0 * scale
+    })
+    let name_st = v.style(wf.app.theme.semi_style(12.5 * scale, pal.fg))
+    let time_st = v.style(wf.app.theme.text_style(10.5 * scale, pal.fg_muted))
+    let time = message_time_at_offset(post.timestamp_ms, tz_offset_min, catalog.clone())
+    let image_id = match images.lookup_str(post.id.clone()) {
+        Option.Some(value) => value,
+        Option.None => ui.ImageId.none(),
+    }
+    v.col("newsletter-post-${index}", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 6.0 * scale
+        pad: ui.Insets.all(10.0 * scale)
+        style: card_st
+    }, { mut v =>
+        v.row("newsletter-post-head", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0 * scale
+            align: .Center
+        }, { mut v =>
+            v.text("name", name.clone(), name_st)
+            v.text("time", time.clone(), time_st)
+        })
+        render_post(mut v, post.clone(), image_id, pal, scale)
+    })
+}
+
+/// Dibuja el contenido de una publicacion de un canal.
+priv fn render_post(
+    mut v: ui.View<NewsletterMsg>,
+    post: wf.protocol.Message,
+    image_id: ui.ImageId,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    match post.content.clone() {
+        Option.Some(.Image(image)) => {
+            let path = if image.thumbnail_path.is_empty() {
+                image.local_path.clone()
+            } else {
+                image.thumbnail_path.clone()
+            }
+            if !path.is_empty() {
+                let size = wf.app.helpers.image_render_size(
+                    image.clone(),
+                    scale,
+                    POST_IMAGE_MAX_SIZE * scale,
+                )
+                let w = size.0
+                let h = size.1
+                if !image_id.is_none() {
+                    v.image("img", ui.Size { w: w, h: h }, image_id)
+                } else {
+                    let ph_st = v.style(ui.Style {
+                        bg: .Some(pal.bg_hover)
+                        radius: 6.0 * scale
+                    })
+                    v.rect("img-placeholder", ui.Box {
+                        w: .Fixed { pt: w }
+                        h: .Fixed { pt: h }
+                        style: ph_st
+                    })
+                }
+                let caption_st = v.style(wf.app.theme.text_style(12.5 * scale, pal.fg))
+                v.text("caption", image.caption.clone(), caption_st)
+                return
+            }
+        },
+        _ => (),
+    }
+    let body_st = v.style(wf.app.theme.text_style(12.5 * scale, pal.fg))
+    v.text("body", wf.model.message_text(post.clone()), body_st)
+}
+
+/// Los botones que siguen a un canal o que crean uno.
+priv fn draw_footer(
+    mut v: ui.View<NewsletterMsg>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    wf.app.uix.divider_h(mut v, "newsletter-footer-div", pal.border)
+    v.row("newsletter-footer", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 8.0
+        justify: .Center
+        align: .Center
+        pad: ui.Insets.all(10.0)
+    }, { mut v =>
+        draw_button(
+            mut v,
+            "newsletter-follow",
+            catalog.t("Follow"),
+            Option.Some(wf.app.icons.Icon.Plus),
+            true,
+            false,
+            pal,
+            scale,
+            NewsletterMsg.OpenSubscribe,
+        )
+        draw_button(
+            mut v,
+            "newsletter-create",
+            catalog.t("New local channel"),
+            Option.Some(wf.app.icons.Icon.Plus),
+            false,
+            false,
+            pal,
+            scale,
+            NewsletterMsg.OpenCreate,
+        )
+    })
+}
+
+/// La fila de botones que sigue a la lista de canales.
+pub fn draw_list_footer(
+    mut v: ui.View<NewsletterMsg>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    draw_footer(mut v, pal, scale, catalog)
+}
+
+/// El campo de busqueda de la lista de canales.
+pub fn draw_search_field(
+    mut v: ui.View<NewsletterMsg>,
+    state: NewsletterPanelState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.xy(10.0 * scale, 6.0 * scale)
+        color: .Some(pal.fg)
+        font: ui.Font.sized(13.0 * scale, ui.FACE_REGULAR)
+    })
+    let spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 34.0 * scale }
+        font: .Some(ui.Font.sized(13.0 * scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+    v.row("newsletter-search-row", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 8.0 * scale
+        align: .Center
+        pad: ui.Insets.all(8.0 * scale)
+    }, { mut v =>
+        wf.app.uix.icon_view(mut v, "ic", 16.0 * scale, .Search, pal.fg_muted, 1.6)
+        v.field(
+            "newsletter-search",
+            catalog.t("Search channels"),
+            state.search.clone(),
+            spec,
+        ) { move value =>
+            NewsletterMsg.SearchChanged { text: move value }
+        }
+    })
+}
+
+/// Dibuja la lista de canales de la cuenta.
+///
+/// port: la lista de canales de la barra lateral del origen
+/// (newsletter-list), con la busqueda del estado y las sugerencias debajo.
+pub fn draw_list(
+    mut v: ui.View<NewsletterMsg>,
+    state: NewsletterPanelState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    tz_offset_min: i32,
+    catalog: wf.i18n.Catalog,
+) {
+    let visible = visible_newsletters(state.newsletters.clone(), state.search.clone())
+    v.scroll("newsletter-list", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: 0.0
+    }, { mut v =>
+        for i in 0..visible.len() {
+            draw_list_row(
+                mut v,
+                i,
+                visible[i].clone(),
+                state.clone(),
+                pal,
+                scale,
+                tz_offset_min,
+                catalog.clone(),
+            )
+        }
+        draw_suggestions(mut v, pal, scale, catalog.clone())
+    })
+}
+
+priv fn draw_list_row(
+    mut v: ui.View<NewsletterMsg>,
+    index: u64,
+    newsletter: wf.protocol.Newsletter,
+    state: NewsletterPanelState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    tz_offset_min: i32,
+    catalog: wf.i18n.Catalog,
+) {
+    let active = match state.selected.clone() {
+        Option.Some(jid) => jid == newsletter.jid,
+        Option.None => false,
+    }
+    let bg: Option<ui.Color> = if active {
+        Option.Some(pal.accent.with_alpha(0.12))
+    } else {
+        Option.None
+    }
+    let row_st = v.style(ui.Style {
+        bg: bg
+        hover_bg: .Some(pal.bg_hover)
+        radius: 8.0 * scale
+    })
+    let badge = state.local.contains_str(newsletter.jid.clone())
+    let preview = channel_preview_in_state(state.clone(), newsletter.clone(), catalog.clone())
+    let time = message_time_at_offset(
+        newsletter.subscribed_at_ms,
+        tz_offset_min,
+        catalog.clone(),
+    )
+    let jid = newsletter.jid.clone()
+    let name_st = v.style(wf.app.theme.semi_style(12.5 * scale, pal.fg))
+    let time_st = v.style(wf.app.theme.text_style(10.5 * scale, pal.fg_muted))
+    let preview_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    v.row("newsletter-row-${index}", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 12.0 * scale
+        pad: ui.Insets.xy(12.0 * scale, 8.0 * scale)
+        align: .Center
+        style: row_st
+    }, { mut v =>
+        v.on_click(NewsletterMsg.Select { jid: jid.clone() })
+        wf.app.helpers.avatar_element(
+            mut v,
+            "av",
+            newsletter.name.clone(),
+            ui.ImageId.none(),
+            48.0 * scale,
+            pal,
+        )
+        v.col("newsletter-row-text", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 2.0 * scale
+        }, { mut v =>
+            v.row("newsletter-row-top", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 8.0 * scale
+                align: .Center
+            }, { mut v =>
+                v.text_box(
+                    "name",
+                    wf.app.uix.ellipsize_chars(newsletter.name.clone(), 26u64),
+                    .Fill,
+                    .Hug,
+                    name_st,
+                )
+                if badge {
+                    draw_badge(mut v, "newsletter-local-badge", catalog.t("local"), pal, scale)
+                }
+                v.text("time", time.clone(), time_st)
+            })
+            v.text(
+                "preview",
+                wf.app.uix.ellipsize_chars(preview.clone(), 42u64),
+                preview_st,
+            )
+        })
+    })
+}
+
+/// La seccion de los canales que la cuenta puede seguir.
+priv fn draw_suggestions(
+    mut v: ui.View<NewsletterMsg>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let title_st = v.style(wf.app.theme.semi_style(12.0 * scale, pal.fg_muted))
+    v.col("newsletter-suggestions", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 12.0 * scale
+        pad: ui.Insets {
+            left: 12.0 * scale
+            top: 18.0 * scale
+            right: 12.0 * scale
+            bottom: 6.0 * scale
+        }
+    }, { mut v =>
+        v.text("title", catalog.t("Search channels to follow"), title_st)
+        let index = 0u64
+        while index < SUGGESTED_CHANNELS.len() {
+            let entry = SUGGESTED_CHANNELS[index]
+            let name = entry.0
+            let followers = entry.1
+            draw_suggestion_row(
+                mut v,
+                index,
+                name,
+                followers,
+                pal,
+                scale,
+                catalog.clone(),
+            )
+            index += 1u64
+        }
+    })
+}
+
+priv fn draw_suggestion_row(
+    mut v: ui.View<NewsletterMsg>,
+    index: u64,
+    name: str,
+    followers: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let name_st = v.style(wf.app.theme.semi_style(12.5 * scale, pal.fg))
+    let tick_st = v.style(ui.Style {
+        bg: .Some(pal.accent)
+        radius: 999.0
+    })
+    let followers_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    let followers_label = catalog.t_args("{n} followers", [("n", followers.clone())])
+    v.row("newsletter-suggestion-row-${index}", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 12.0 * scale
+        pad: ui.Insets.xy(0.0, 6.0 * scale)
+        align: .Center
+    }, { mut v =>
+        wf.app.helpers.avatar_element(
+            mut v,
+            "av",
+            name.clone(),
+            ui.ImageId.none(),
+            48.0 * scale,
+            pal,
+        )
+        v.col("newsletter-suggestion-info", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 2.0 * scale
+        }, { mut v =>
+            v.row("newsletter-suggestion-title-row", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 6.0 * scale
+                align: .Center
+            }, { mut v =>
+                v.text(
+                    "name",
+                    wf.app.uix.ellipsize_chars(name.clone(), 22u64),
+                    name_st,
+                )
+                v.row("verified", ui.Box {
+                    w: .Fixed { pt: 16.0 * scale }
+                    h: .Fixed { pt: 16.0 * scale }
+                    align: .Center
+                    justify: .Center
+                    style: tick_st
+                }, { mut v =>
+                    wf.app.uix.icon_view(
+                        mut v,
+                        "ic",
+                        11.0 * scale,
+                        .Check,
+                        pal.accent_fg,
+                        1.7,
+                    )
+                })
+            })
+            v.text("followers", followers_label.clone(), followers_st)
+        })
+        draw_outline_pill(
+            mut v,
+            "newsletter-suggestion-follow-${index}",
+            catalog.t("Follow"),
+            pal,
+            scale,
+            NewsletterMsg.OpenSubscribe,
+        )
+    })
+}
+
+priv fn draw_outline_pill(
+    mut v: ui.View<NewsletterMsg>,
+    key: str,
+    label: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    move msg: NewsletterMsg,
+) {
+    let st = v.style(ui.Style {
+        bg: .None
+        hover_bg: .Some(pal.accent.with_alpha(0.12))
+        pressed_bg: .Some(pal.accent.with_alpha(0.18))
+        border: .Some(pal.accent)
+        border_w: 1.0
+        radius: 9999.0
+    })
+    let txt = v.style(wf.app.theme.semi_style(11.5 * scale, pal.accent))
+    v.row(key, ui.Box {
+        w: .Hug
+        h: .Hug
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.xy(10.0 * scale, 4.0 * scale)
+        style: st
+    }, { mut v =>
+        v.on_click(move msg)
+        v.text("lbl", label.clone(), txt)
+    })
+}
+
+priv fn draw_button(
+    mut v: ui.View<NewsletterMsg>,
+    key: str,
+    label: str,
+    icon: Option<wf.app.icons.Icon>,
+    primary: bool,
+    disabled: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    move msg: NewsletterMsg,
+) {
+    let bg = if primary {
+        if disabled { pal.bg_input } else { pal.accent }
+    } else {
+        pal.bg_input
+    }
+    let fg = if primary {
+        if disabled { pal.fg_subtle } else { pal.accent_fg }
+    } else if disabled {
+        pal.fg_subtle
+    } else {
+        pal.fg
+    }
+    let hover = if primary { pal.accent_hover } else { pal.bg_hover }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(hover)
+        border: if primary { .None } else { .Some(pal.border) }
+        border_w: if primary { 0.0 } else { 1.0 }
+        radius: 6.0 * scale
+    })
+    let txt = v.style(wf.app.theme.semi_style(11.5 * scale, fg))
+    v.row(key, ui.Box {
+        w: .Hug
+        h: .Hug
+        align: .Center
+        justify: .Center
+        gap: 4.0 * scale
+        pad: ui.Insets.xy(8.0 * scale, 4.0 * scale)
+        style: st
+    }, { mut v =>
+        if !disabled {
+            v.on_click(move msg)
+        }
+        match icon {
+            Option.Some(ic) => wf.app.uix.icon_view(mut v, "ic", 12.0 * scale, ic, fg, 1.7),
+            Option.None => (),
+        }
+        v.text("label", label.clone(), txt)
+    })
+}
+
+/// El dialogo que sigue un canal con su clave de invitacion.
+priv fn draw_subscribe_dialog(
+    mut v: ui.View<NewsletterMsg>,
+    state: NewsletterPanelState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_overlay)
+    })
+    let modal_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 12.0 * scale
+    })
+    let title_st = v.style(wf.app.theme.semi_style(12.5 * scale, pal.fg))
+    let hint_st = v.style(wf.app.theme.text_style(10.5 * scale, pal.fg_muted))
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.xy(10.0 * scale, 6.0 * scale)
+        color: .Some(pal.fg)
+        font: ui.Font.sized(13.0 * scale, ui.FACE_REGULAR)
+    })
+    let spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 34.0 * scale }
+        font: .Some(ui.Font.sized(13.0 * scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+    let empty = state.invite_key.trim().is_empty()
+    v.stack("newsletter-subscribe-dialog", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: scrim_st
+    }, { mut v =>
+        v.col("newsletter-subscribe-center", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+            pad: ui.Insets.all(24.0 * scale)
+        }, { mut v =>
+            v.col("newsletter-subscribe-modal", ui.Box {
+                w: .Fixed { pt: DIALOG_WIDTH * scale }
+                h: .Hug
+                gap: 12.0 * scale
+                pad: ui.Insets.all(16.0 * scale)
+                style: modal_st
+            }, { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, NewsletterMsg.CloseSubscribe)
+                v.key(ui.KeyIn.Enter, ui.Mods {}, NewsletterMsg.ConfirmSubscribe)
+                v.text("title", catalog.t("Follow a channel"), title_st)
+                v.text(
+                    "hint",
+                    catalog.t("Paste the invite link of the channel you want to follow."),
+                    hint_st,
+                )
+                v.field(
+                    "newsletter-invite-input",
+                    catalog.t("Paste the invite link of the channel"),
+                    state.invite_key.clone(),
+                    spec,
+                ) { move value =>
+                    NewsletterMsg.InviteChanged { text: move value }
+                }
+                v.row("newsletter-subscribe-actions", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 8.0
+                    justify: .End
+                    align: .Center
+                }, { mut v =>
+                    draw_button(
+                        mut v,
+                        "newsletter-subscribe-cancel",
+                        catalog.t("Cancel"),
+                        Option<wf.app.icons.Icon>.None,
+                        false,
+                        false,
+                        pal,
+                        scale,
+                        NewsletterMsg.CloseSubscribe,
+                    )
+                    draw_button(
+                        mut v,
+                        "newsletter-subscribe-confirm",
+                        catalog.t("Follow"),
+                        Option<wf.app.icons.Icon>.None,
+                        true,
+                        empty,
+                        pal,
+                        scale,
+                        NewsletterMsg.ConfirmSubscribe,
+                    )
+                })
+            })
+        })
+    })
+}
+
+/// El dialogo que crea un canal en la memoria del cliente.
+priv fn draw_create_dialog(
+    mut v: ui.View<NewsletterMsg>,
+    state: NewsletterPanelState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_overlay)
+    })
+    let modal_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 12.0 * scale
+    })
+    let title_st = v.style(wf.app.theme.semi_style(12.5 * scale, pal.fg))
+    let hint_st = v.style(wf.app.theme.text_style(10.5 * scale, pal.fg_muted))
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.xy(10.0 * scale, 6.0 * scale)
+        color: .Some(pal.fg)
+        font: ui.Font.sized(13.0 * scale, ui.FACE_REGULAR)
+    })
+    let spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 34.0 * scale }
+        font: .Some(ui.Font.sized(13.0 * scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+    let empty = state.channel_name.trim().is_empty()
+    let timestamp_ms = state.now_ms
+    v.stack("newsletter-create-dialog", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: scrim_st
+    }, { mut v =>
+        v.col("newsletter-create-center", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+            pad: ui.Insets.all(24.0 * scale)
+        }, { mut v =>
+            v.col("newsletter-create-modal", ui.Box {
+                w: .Fixed { pt: DIALOG_WIDTH * scale }
+                h: .Hug
+                gap: 12.0 * scale
+                pad: ui.Insets.all(16.0 * scale)
+                style: modal_st
+            }, { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, NewsletterMsg.CloseCreate)
+                v.key(
+                    ui.KeyIn.Enter,
+                    ui.Mods {},
+                    NewsletterMsg.ConfirmCreate { timestamp_ms: timestamp_ms },
+                )
+                v.text("title", catalog.t("New local channel"), title_st)
+                v.text(
+                    "hint",
+                    catalog.t("Stored in memory only; a linked device has no channel RPC."),
+                    hint_st,
+                )
+                v.field(
+                    "newsletter-name-input",
+                    catalog.t("Channel name"),
+                    state.channel_name.clone(),
+                    spec,
+                ) { move value =>
+                    NewsletterMsg.NameChanged { text: move value }
+                }
+                v.field(
+                    "newsletter-description-input",
+                    catalog.t("Description (optional)"),
+                    state.description.clone(),
+                    spec,
+                ) { move value =>
+                    NewsletterMsg.DescriptionChanged { text: move value }
+                }
+                v.row("newsletter-create-actions", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 8.0
+                    justify: .End
+                    align: .Center
+                }, { mut v =>
+                    draw_button(
+                        mut v,
+                        "newsletter-create-cancel",
+                        catalog.t("Cancel"),
+                        Option<wf.app.icons.Icon>.None,
+                        false,
+                        false,
+                        pal,
+                        scale,
+                        NewsletterMsg.CloseCreate,
+                    )
+                    draw_button(
+                        mut v,
+                        "newsletter-create-confirm",
+                        catalog.t("Create"),
+                        Option<wf.app.icons.Icon>.None,
+                        true,
+                        empty,
+                        pal,
+                        scale,
+                        NewsletterMsg.ConfirmCreate { timestamp_ms: timestamp_ms },
+                    )
+                })
+            })
+        })
+    })
+}
