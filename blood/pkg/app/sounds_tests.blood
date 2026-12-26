@@ -1,0 +1,440 @@
+namespace wf.app.sounds_tests
+
+// Tests for wf.app.sounds: the synthesis of the built-in sounds (tone, mix),
+// the choices of the profile, the rules of an incoming message, the queue and
+// loop decisions, and the WAV generation through wf.media.
+
+priv fn approx(actual: f32, expected: f32, tolerance: f32) -> bool {
+    std.f32.abs(actual - expected) <= tolerance
+}
+
+priv fn expected_samples(seconds: f32) -> u64 {
+    (seconds * wf.app.sounds.RATE.to_f32()).to_u64()
+}
+
+priv fn is_choice(actual: Option<wf.app.sounds.Choice>, expected: wf.app.sounds.Choice) -> bool {
+    match actual {
+        .Some(value) => value == expected,
+        .None => false,
+    }
+}
+
+priv fn file_name_of(path: str) -> Option<str> {
+    wf.app.sounds.Choice.file_name(wf.app.sounds.Choice.File(path.clone()))
+}
+
+priv fn all_builtins() -> [wf.app.sounds.Builtin; 11] {
+    [
+        wf.app.sounds.Builtin.Pop,
+        wf.app.sounds.Builtin.Ding,
+        wf.app.sounds.Builtin.Ping,
+        wf.app.sounds.Builtin.Chime,
+        wf.app.sounds.Builtin.Marimba,
+        wf.app.sounds.Builtin.Bubble,
+        wf.app.sounds.Builtin.Bell,
+        wf.app.sounds.Builtin.Wood,
+        wf.app.sounds.Builtin.Pulse,
+        wf.app.sounds.Builtin.Sparkle,
+        wf.app.sounds.Builtin.Trash,
+    ]
+}
+
+priv fn base_incoming() -> wf.app.sounds.Incoming {
+    wf.app.sounds.Incoming {
+        enabled: true,
+        ready: true,
+        from_me: false,
+        revoked: false,
+        is_new: true,
+        age_ms: 1200i64,
+        muted: false,
+        do_not_disturb: false,
+    }
+}
+
+test "sounds constants match the oracle" {
+    assert wf.app.sounds.RATE == 48000u32
+    assert wf.app.sounds.MAX_FILE_SECONDS == 4u64
+    assert wf.app.sounds.ATTACK_SECONDS == 0.003f32
+}
+
+test "tone follows the oracle envelope, attack and glide" {
+    let t = wf.app.sounds.tone(440.0, 440.0, 0.1, 1.0, 1.0)
+    assert t.len() == 4800
+    assert t.len() == expected_samples(0.1)
+    // The wave starts at zero and the attack ramps from zero.
+    assert t[0] == 0.0
+    assert std.f32.abs(t[1]) < 0.05
+    // Around the end of the attack the sample matches the closed-form value.
+    assert approx(t[144], 0.8777, 0.02)
+    // Every sample stays within the gain and is finite.
+    for sample in t {
+        assert std.f32.is_finite(sample)
+        assert std.f32.abs(sample) <= 1.0001
+    }
+    // The envelope ends at zero: a cut never clicks.
+    assert std.f32.abs(t[t.len() - 1u64]) < 0.001
+
+    // A constant zero frequency is silence (sin(0) = 0 at every step).
+    let silent = wf.app.sounds.tone(0.0, 0.0, 0.01, 1.0, 0.5)
+    assert silent.len() == expected_samples(0.01)
+    for sample in silent {
+        assert sample == 0.0
+    }
+
+    // Zero seconds gives an empty sound.
+    let empty = wf.app.sounds.tone(440.0, 880.0, 0.0, 1.0, 1.0)
+    assert empty.len() == 0u64
+
+    // A glide changes the frequency without leaving the gain.
+    let glide = wf.app.sounds.tone(100.0, 200.0, 0.01, 1.0, 0.5)
+    assert glide.len() == 480
+    for sample in glide {
+        assert std.f32.is_finite(sample)
+        assert std.f32.abs(sample) <= 0.5001
+    }
+    // The last sample is faded out by the decay.
+    assert std.f32.abs(glide[glide.len() - 1u64]) < 0.01
+}
+
+test "mix adds samples pairwise and ignores the tail of the longer slice" {
+    let target: Vec<f32> = [1.0f32, 2.0f32, 3.0f32]
+    let other: Vec<f32> = [0.5f32, -1.0f32]
+    wf.app.sounds.mix(mut target, other.view_of())
+    assert target.len() == 3
+    assert target[0] == 1.5
+    assert target[1] == 1.0
+    assert target[2] == 3.0
+
+    let short: Vec<f32> = [1.0f32]
+    let longer: Vec<f32> = [0.25f32, 0.5f32, 0.75f32]
+    wf.app.sounds.mix(mut short, longer.view_of())
+    assert short.len() == 1
+    assert short[0] == 1.25
+
+    let untouched: Vec<f32> = [0.25f32, 0.5f32]
+    wf.app.sounds.mix(mut untouched, [])
+    assert untouched[0] == 0.25
+    assert untouched[1] == 0.5
+}
+
+test "Builtin ids, ALL table and lookups match the oracle" {
+    let all = wf.app.sounds.Builtin.all()
+    assert all.len() == 10
+    assert wf.app.sounds.BUILTIN_ALL.len() == 10
+    let expected_ids = ["pop", "ding", "ping", "chime", "marimba", "bubble", "bell", "wood", "pulse", "sparkle"]
+    for i in 0..10 {
+        assert wf.app.sounds.Builtin.id(all[i]) == expected_ids[i]
+    }
+    assert wf.app.sounds.Builtin.id(wf.app.sounds.Builtin.Trash) == "trash"
+    // Trash is synthesized but is not one of the ten stored choices.
+    assert wf.app.sounds.Builtin.from_id("trash") is .None
+    assert wf.app.sounds.Builtin.from_id("") is .None
+    assert wf.app.sounds.Builtin.from_id("POP") is .None
+    match wf.app.sounds.Builtin.from_id("bell") {
+        .Some(value) => assert value == wf.app.sounds.Builtin.Bell,
+        .None => assert false,
+    }
+    for sound in all {
+        let id = wf.app.sounds.Builtin.id(sound)
+        match wf.app.sounds.Builtin.from_id(id) {
+            .Some(back) => assert back == sound,
+            .None => assert false,
+        }
+    }
+}
+
+test "SoundEvent ids" {
+    assert wf.app.sounds.SoundEvent.id(.Received) == "received"
+    assert wf.app.sounds.SoundEvent.id(.Sent) == "sent"
+    assert wf.app.sounds.SoundEvent.id(.Notification) == "notification"
+}
+
+test "Choice parses, encodes and falls back per the profile rules" {
+    assert wf.app.sounds.Choice.parse("") is .None
+    assert wf.app.sounds.Choice.parse("   ") is .None
+    assert wf.app.sounds.Choice.parse("unknown") is .None
+    assert wf.app.sounds.Choice.parse("builtin:") is .None
+    assert wf.app.sounds.Choice.parse("builtin:nope") is .None
+    // Trash is not in Builtin::ALL, so it is not a valid stored choice.
+    assert wf.app.sounds.Choice.parse("builtin:trash") is .None
+    assert wf.app.sounds.Choice.parse("file:") is .None
+    assert wf.app.sounds.Choice.parse("file:   ") is .None
+
+    assert is_choice(wf.app.sounds.Choice.parse("none"), wf.app.sounds.Choice.None)
+    assert is_choice(wf.app.sounds.Choice.parse("  none  "), wf.app.sounds.Choice.None)
+    assert is_choice(
+        wf.app.sounds.Choice.parse(" builtin:pop "),
+        wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Pop),
+    )
+    assert is_choice(
+        wf.app.sounds.Choice.parse("builtin:bell"),
+        wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Bell),
+    )
+    assert is_choice(
+        wf.app.sounds.Choice.parse(" file:C:/Music/ding.wav "),
+        wf.app.sounds.Choice.File("C:/Music/ding.wav"),
+    )
+    // Spaces inside the path are kept, not trimmed.
+    assert is_choice(
+        wf.app.sounds.Choice.parse("file:  a b.wav"),
+        wf.app.sounds.Choice.File("  a b.wav"),
+    )
+
+    assert wf.app.sounds.Choice.encode(wf.app.sounds.Choice.None) == "none"
+    assert wf.app.sounds.Choice.encode(wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Ding)) == "builtin:ding"
+    assert wf.app.sounds.Choice.encode(wf.app.sounds.Choice.File("C:/a b.wav")) == "file:C:/a b.wav"
+
+    let round_builtin = wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Marimba)
+    assert is_choice(wf.app.sounds.Choice.parse(wf.app.sounds.Choice.encode(round_builtin)), round_builtin)
+    let round_file = wf.app.sounds.Choice.File("C:/Music/ding.wav")
+    assert is_choice(wf.app.sounds.Choice.parse(wf.app.sounds.Choice.encode(round_file)), round_file)
+    let round_none = wf.app.sounds.Choice.None
+    assert is_choice(wf.app.sounds.Choice.parse(wf.app.sounds.Choice.encode(round_none)), round_none)
+
+    assert wf.app.sounds.Choice.from_setting("", wf.app.sounds.Builtin.Pop) == wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Pop)
+    assert wf.app.sounds.Choice.from_setting("garbage", wf.app.sounds.Builtin.Bell) == wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Bell)
+    assert wf.app.sounds.Choice.from_setting("none", wf.app.sounds.Builtin.Bell) == wf.app.sounds.Choice.None
+    assert wf.app.sounds.Choice.from_setting("builtin:ding", wf.app.sounds.Builtin.Pop) == wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Ding)
+}
+
+test "Choice file_name takes the last component and falls back to the full path" {
+    match file_name_of("C:\\Music\\ding.wav") {
+        .Some(name) => assert name == "ding.wav",
+        .None => assert false,
+    }
+    match file_name_of("a/b/ding.wav") {
+        .Some(name) => assert name == "ding.wav",
+        .None => assert false,
+    }
+    match file_name_of("/a/b/") {
+        .Some(name) => assert name == "b",
+        .None => assert false,
+    }
+    match file_name_of("ding.wav") {
+        .Some(name) => assert name == "ding.wav",
+        .None => assert false,
+    }
+    match file_name_of("C:/a/.") {
+        .Some(name) => assert name == "a",
+        .None => assert false,
+    }
+    // Paths without a normal final component fall back to the full path.
+    match file_name_of("a/..") {
+        .Some(name) => assert name == "a/..",
+        .None => assert false,
+    }
+    match file_name_of("C:") {
+        .Some(name) => assert name == "C:",
+        .None => assert false,
+    }
+    assert wf.app.sounds.Choice.file_name(wf.app.sounds.Choice.None) is .None
+    assert wf.app.sounds.Choice.file_name(wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Pop)) is .None
+}
+
+test "Incoming plays only fires when every rule holds" {
+    let base = base_incoming()
+    assert wf.app.sounds.Incoming.plays(base, 5000)
+    assert wf.app.sounds.Incoming.plays(base, 1200)
+    assert !wf.app.sounds.Incoming.plays(base, 1199)
+    assert !wf.app.sounds.Incoming.plays(base, -1)
+    let negative_age = base
+    negative_age.age_ms = -5i64
+    assert wf.app.sounds.Incoming.plays(negative_age, 0)
+
+    let disabled = base
+    disabled.enabled = false
+    assert !wf.app.sounds.Incoming.plays(disabled, 5000)
+    let loading = base
+    loading.ready = false
+    assert !wf.app.sounds.Incoming.plays(loading, 5000)
+    let mine = base
+    mine.from_me = true
+    assert !wf.app.sounds.Incoming.plays(mine, 5000)
+    let revoked = base
+    revoked.revoked = true
+    assert !wf.app.sounds.Incoming.plays(revoked, 5000)
+    let old = base
+    old.is_new = false
+    assert !wf.app.sounds.Incoming.plays(old, 5000)
+    let muted = base
+    muted.muted = true
+    assert !wf.app.sounds.Incoming.plays(muted, 5000)
+    let dnd = base
+    dnd.do_not_disturb = true
+    assert !wf.app.sounds.Incoming.plays(dnd, 5000)
+    let stale = base
+    stale.age_ms = 5001i64
+    assert !wf.app.sounds.Incoming.plays(stale, 5000)
+}
+
+test "Builtin samples synthesize lengths, silence gaps and bounded amplitudes" {
+    let pop = wf.app.sounds.Builtin.samples(wf.app.sounds.Builtin.Pop)
+    assert pop.len() == 3600
+    assert pop.len() == expected_samples(0.075)
+
+    let ding = wf.app.sounds.Builtin.samples(wf.app.sounds.Builtin.Ding)
+    assert ding.len() == expected_samples(0.32)
+
+    let chime = wf.app.sounds.Builtin.samples(wf.app.sounds.Builtin.Chime)
+    assert chime.len() == expected_samples(0.14) + expected_samples(0.14) + expected_samples(0.20)
+
+    let bubble = wf.app.sounds.Builtin.samples(wf.app.sounds.Builtin.Bubble)
+    assert bubble.len() == expected_samples(0.12) + expected_samples(0.08)
+
+    let pulse = wf.app.sounds.Builtin.samples(wf.app.sounds.Builtin.Pulse)
+    assert pulse.len() == expected_samples(0.05) * 3u64
+    assert pulse[2400] == 0.0
+    assert pulse[3000] == 0.0
+    assert pulse[4799] == 0.0
+    assert pulse[4800] == 0.0
+
+    let trash = wf.app.sounds.Builtin.samples(wf.app.sounds.Builtin.Trash)
+    assert trash.len() == expected_samples(0.16)
+
+    for builtin in all_builtins() {
+        let samples = wf.app.sounds.Builtin.samples(builtin)
+        assert samples.len() > 0u64
+        assert samples[0] == 0.0
+        let peak: f32 = 0.0
+        for sample in samples {
+            assert std.f32.is_finite(sample)
+            if std.f32.abs(sample) > peak {
+                peak = std.f32.abs(sample)
+            }
+            assert std.f32.abs(sample) <= 0.6
+        }
+        assert peak > 0.05
+        // The envelope ends at zero: a cut never clicks.
+        assert std.f32.abs(samples[samples.len() - 1u64]) < 0.001
+    }
+}
+
+test "builtin_wav builds a 48 kHz mono 16-bit RIFF read by wf.media" {
+    let wav = wf.app.sounds.builtin_wav(wf.app.sounds.Builtin.Pop)
+    assert wav.len() == 44u64 + 3600u64 * 2u64
+    match wf.media.audio.parse_wav_info(wav.view_of()) {
+        .Some(info) => {
+            assert info.sample_rate == 48000
+            assert info.channels == 1
+            assert info.bits_per_sample == 16
+            assert info.data_bytes == 7200
+            assert info.duration_ms == 75
+        }
+        .None => assert false,
+    }
+    let bell = wf.app.sounds.builtin_wav(wf.app.sounds.Builtin.Bell)
+    match wf.media.audio.parse_wav_info(bell.view_of()) {
+        .Some(info) => {
+            assert info.sample_rate == wf.app.sounds.RATE
+            assert info.duration_ms == 400
+        }
+        .None => assert false,
+    }
+    let path = wf.app.sounds.builtin_wav_path(wf.app.sounds.Builtin.Pop, "C:/cache")
+    assert path.ends_with("builtin-pop.wav")
+
+    let values: Vec<f32> = [0.0f32, 1.0f32, -1.0f32, 0.5f32, 2.0f32, -2.0f32]
+    let pcm = wf.app.sounds.pcm16_samples(values.view_of())
+    assert pcm.len() == 6
+    assert pcm[0] == 0i16
+    assert pcm[1] == 32767i16
+    assert pcm[2] == -32767i16
+    assert pcm[3] == 16384i16
+    assert pcm[4] == 32767i16
+    assert pcm[5] == -32767i16
+}
+
+test "open_sound accepts a PCM WAV and rejects missing or broken files" {
+    provide {
+        wf.platform.WinPlatform,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.SystemFs,
+        std.sys.Clock.Test,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-sounds")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let ok_path = wf.model.join_path(dir, "ping.wav")
+        let ok_bytes = wf.app.sounds.builtin_wav(wf.app.sounds.Builtin.Ping)
+        std.sys.Fs.write(ok_path, ok_bytes)?
+        match wf.app.sounds.open_sound(ok_path) {
+            Result.Ok(wav) => assert wav == ok_path,
+            Result.Err(_) => assert false,
+        }
+        let missing = wf.model.join_path(dir, "missing.wav")
+        match wf.app.sounds.open_sound(missing) {
+            Result.Ok(_) => assert false,
+            Result.Err(message) => assert message.contains("could not be opened"),
+        }
+        let broken = wf.model.join_path(dir, "broken.wav")
+        std.sys.write_text(broken, "not a wav")?
+        match wf.app.sounds.open_sound(broken) {
+            Result.Ok(_) => assert false,
+            Result.Err(message) => assert message.contains("could not be decoded"),
+        }
+    }
+}
+
+test "Sounds queues choices and run applies the oracle decisions" {
+    provide {
+        wf.platform.WinPlatform,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+        std.sys.SystemFs,
+        std.sys.Clock.Test,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-sounds-run")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let missing = wf.model.join_path(dir, "missing.wav")
+
+        let sounds = wf.app.sounds.Sounds.new()
+        assert sounds.pending() == 0u64
+        assert sounds.is_empty()
+        sounds.play(wf.app.sounds.Choice.None)
+        assert sounds.pending() == 0u64
+        sounds.play(wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Pop))
+        sounds.play(wf.app.sounds.Choice.File(missing.clone()))
+        sounds.play(wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Bell))
+        assert sounds.pending() == 3u64
+
+        let speaker = wf.app.sounds.Speaker.new()
+        assert !speaker.opened
+        assert speaker.errors.len() == 0u64
+        assert speaker.playing.is_none()
+        wf.app.sounds.run(mut speaker, mut sounds)
+        assert sounds.is_empty()
+        assert speaker.opened
+        assert speaker.errors.len() == 1u64
+        assert speaker.errors[0].starts_with("sounds: the sound")
+        match speaker.playing {
+            .Some(request) => match request {
+                .Builtin(builtin) => assert builtin == wf.app.sounds.Builtin.Bell,
+                .File(_) => assert false,
+            },
+            .None => assert false,
+        }
+
+        // The queue is FIFO and default() agrees with new().
+        let queued = wf.app.sounds.Sounds.default()
+        queued.play(wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Ping))
+        queued.play(wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Wood))
+        match wf.app.sounds.Sounds.take(mut queued) {
+            .Some(first) => match first {
+                .Builtin(b) => assert b == wf.app.sounds.Builtin.Ping,
+                .File(_) => assert false,
+            },
+            .None => assert false,
+        }
+        match wf.app.sounds.Sounds.take(mut queued) {
+            .Some(first) => match first {
+                .Builtin(b) => assert b == wf.app.sounds.Builtin.Wood,
+                .File(_) => assert false,
+            },
+            .None => assert false,
+        }
+        assert wf.app.sounds.Sounds.take(mut queued).is_none()
+    }
+}

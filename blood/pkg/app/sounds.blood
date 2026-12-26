@@ -1,0 +1,628 @@
+namespace wf.app.sounds
+
+// The sounds of the messages: the one of a message that arrives and the one
+// of a message that leaves.
+//
+// The profile picks a sound per event. A sound is a built-in of this module
+// (`builtin:<id>`), a file of the user (`file:<path>`) or silence (`none`).
+// The built-in ones are synthesized here, so the app does not carry audio
+// files and every platform plays the same thing.
+//
+// Port 1:1 of `crates/whatfast-ui/src/sounds.rs` (the synthesis, the choices
+// and the rules are exact). The speaker in Rust was a rodio device owned by a
+// dedicated thread; Blood has no detached thread, so the queue and the loop
+// body are kept as a pure state machine (`Sounds` + `Speaker` + `run`) and
+// the host plays through `wf.media.audio` (WinMM PlaySound) with
+// `play_choice_now` / `play_builtin_now` / `play_file_now`.
+
+/// The rate of the built-in sounds. The device resamples when it needs to.
+pub const RATE: u32 = 48_000u32
+
+/// The longest piece of a file that a message plays: a song picked by mistake
+/// must not take over the speaker.
+pub const MAX_FILE_SECONDS: u64 = 4u64
+
+/// The fade at the start of a built-in sound, in seconds: without it the wave
+/// begins away from zero and the speaker clicks.
+pub const ATTACK_SECONDS: f32 = 0.003f32
+
+/// Which message a sound belongs to.
+@derive(Copy, Eq)
+pub enum SoundEvent {
+    /// A message that arrives from somebody else.
+    Received,
+    /// A message that this window sends.
+    Sent,
+    /// A toast of the system that just appeared.
+    Notification,
+}
+
+/// The name of the event in the settings file.
+pub fn SoundEvent.id(event: SoundEvent) -> str {
+    match event {
+        .Received => "received",
+        .Sent => "sent",
+        .Notification => "notification",
+    }
+}
+
+/// The sounds that ship with the app, synthesized so no audio file is needed.
+@derive(Copy, Eq)
+pub enum Builtin {
+    /// A short blip that falls: the pop of a message.
+    Pop,
+    /// Two partials of a bell.
+    Ding,
+    /// A single high note.
+    Ping,
+    /// Three notes that go up.
+    Chime,
+    /// Three warm notes of a marimba that come down.
+    Marimba,
+    /// A bubble that rises twice.
+    Bubble,
+    /// A low bell with two overtones.
+    Bell,
+    /// A short wooden knock.
+    Wood,
+    /// Two soft pulses with a gap between them.
+    Pulse,
+    /// Three bright notes that sparkle.
+    Sparkle,
+    /// El golpe seco del tacho: un mensaje que se va.
+    Trash,
+}
+
+/// All the built-in sounds, in the order of the settings.
+///
+/// Port of `Builtin::ALL`: the ten sounds of the settings list; `Trash` is
+/// synthesized but not offered as a stored choice (the oracle keeps the same
+/// ten-element table, so `Builtin.from_id("trash")` is `None`).
+pub const BUILTIN_ALL: [Builtin; 10] = [
+    Builtin.Pop,
+    Builtin.Ding,
+    Builtin.Ping,
+    Builtin.Chime,
+    Builtin.Marimba,
+    Builtin.Bubble,
+    Builtin.Bell,
+    Builtin.Wood,
+    Builtin.Pulse,
+    Builtin.Sparkle,
+]
+
+/// [`BUILTIN_ALL`] as a method of the enum, mirroring `Builtin::ALL`.
+pub fn Builtin.all() -> [Builtin; 10] {
+    BUILTIN_ALL
+}
+
+/// The name of the sound in the settings file.
+pub fn Builtin.id(builtin: Builtin) -> str {
+    match builtin {
+        .Pop => "pop",
+        .Ding => "ding",
+        .Ping => "ping",
+        .Chime => "chime",
+        .Marimba => "marimba",
+        .Bubble => "bubble",
+        .Bell => "bell",
+        .Wood => "wood",
+        .Pulse => "pulse",
+        .Sparkle => "sparkle",
+        .Trash => "trash",
+    }
+}
+
+/// The sound of a stored name.
+pub fn Builtin.from_id(id: str) -> Option<Builtin> {
+    for sound in BUILTIN_ALL {
+        if Builtin.id(sound) == id {
+            return Option.Some(sound)
+        }
+    }
+    Option.None
+}
+
+/// Adds the samples of `other` at the end of `target`.
+priv fn append(mut target: Vec<f32>, other: [f32]) {
+    for i in 0..other.len() {
+        target.push(other[i])
+    }
+}
+
+/// The samples of the sound: mono, [`RATE`] and with the fade at the end.
+pub fn Builtin.samples(builtin: Builtin) -> Vec<f32> {
+    match builtin {
+        .Pop => tone(880.0, 520.0, 0.075, 2.2, 0.30),
+        .Ding => {
+            let bell = tone(1318.5, 1318.5, 0.32, 2.6, 0.20)
+            mix(mut bell, tone(1975.5, 1975.5, 0.32, 3.4, 0.10))
+            bell
+        }
+        .Ping => tone(1568.0, 1568.0, 0.09, 1.6, 0.24),
+        .Chime => {
+            let notes = tone(523.25, 523.25, 0.14, 2.0, 0.18)
+            append(mut notes, tone(659.25, 659.25, 0.14, 2.0, 0.18))
+            append(mut notes, tone(783.99, 783.99, 0.20, 2.0, 0.18))
+            notes
+        }
+        .Marimba => {
+            let notes = tone(523.25, 523.25, 0.09, 3.0, 0.17)
+            append(mut notes, tone(440.0, 440.0, 0.09, 3.0, 0.17))
+            append(mut notes, tone(349.23, 349.23, 0.12, 3.0, 0.17))
+            notes
+        }
+        .Bubble => {
+            let bubbles = tone(300.0, 900.0, 0.12, 2.4, 0.22)
+            append(mut bubbles, tone(500.0, 1200.0, 0.08, 2.6, 0.18))
+            bubbles
+        }
+        .Bell => {
+            let bell = tone(440.0, 440.0, 0.40, 2.8, 0.18)
+            mix(mut bell, tone(880.0, 880.0, 0.40, 3.2, 0.08))
+            mix(mut bell, tone(1320.0, 1320.0, 0.40, 3.6, 0.04))
+            bell
+        }
+        .Wood => {
+            let knock = tone(180.0, 90.0, 0.06, 4.0, 0.34)
+            mix(mut knock, tone(360.0, 180.0, 0.06, 4.5, 0.10))
+            knock
+        }
+        .Pulse => {
+            let pulses = tone(880.0, 880.0, 0.05, 2.0, 0.22)
+            let gap: u64 = (0.05f32 * RATE.to_f32()).to_u64()
+            for _ in 0..gap {
+                pulses.push(0.0)
+            }
+            append(mut pulses, tone(880.0, 880.0, 0.05, 2.0, 0.22))
+            pulses
+        }
+        .Sparkle => {
+            let notes = tone(1046.5, 1046.5, 0.05, 2.0, 0.16)
+            append(mut notes, tone(1318.5, 1318.5, 0.05, 2.0, 0.16))
+            append(mut notes, tone(1568.0, 1568.0, 0.07, 2.0, 0.16))
+            notes
+        }
+        .Trash => {
+            // El golpe del tacho: un cuerpo grave que cae y un resto
+            // metalico arriba. Suena a que algo se fue, no a un aviso.
+            let knock = tone(260.0, 90.0, 0.16, 3.6, 0.30)
+            mix(mut knock, tone(1480.0, 620.0, 0.05, 6.0, 0.10))
+            mix(mut knock, tone(130.0, 60.0, 0.10, 3.0, 0.14))
+            knock
+        }
+    }
+}
+
+/// What the profile chose for one event.
+@derive(Eq)
+pub enum Choice {
+    /// The message is silent.
+    None,
+    /// One of the sounds of the app.
+    Builtin(Builtin),
+    /// A file of the user.
+    File(str),
+}
+
+/// The choice of a stored value.
+///
+/// An empty, unknown or broken value gives `None`: the caller decides
+/// whether that means the built-in of the event or silence.
+pub fn Choice.parse(text_in: str) -> Option<Choice> {
+    let text = text_in.trim()
+    if text == "" {
+        return Option.None
+    }
+    if text == "none" {
+        return Option.Some(Choice.None)
+    }
+    if text.starts_with("builtin:") {
+        let id = text[8u64..]
+        match Builtin.from_id(id) {
+            .Some(builtin) => return Option.Some(Choice.Builtin(builtin)),
+            .None => return Option.None,
+        }
+    }
+    if text.starts_with("file:") {
+        let path = text[5u64..]
+        if !path.trim().is_empty() {
+            return Option.Some(Choice.File(path.clone()))
+        }
+        return Option.None
+    }
+    Option.None
+}
+
+/// The choice of the settings, with the built-in of the event when the
+/// value is empty or one this build does not know.
+pub fn Choice.from_setting(text: str, fallback: Builtin) -> Choice {
+    match Choice.parse(text) {
+        .Some(choice) => choice,
+        .None => Choice.Builtin(fallback),
+    }
+}
+
+/// The value the settings file keeps.
+pub fn Choice.encode(choice: Choice) -> str {
+    match choice {
+        .None => "none",
+        .Builtin(builtin) => "builtin:${Builtin.id(builtin)}",
+        .File(path) => "file:${path}",
+    }
+}
+
+/// The last normal component of a host path, like Rust's `Path::file_name`.
+priv fn path_file_name_of(path: str) -> Option<str> {
+    let bytes: [u8] = path
+    let end = bytes.len()
+    while end > 0u64 {
+        let c = bytes[end - 1u64]
+        if c == '/' || c == '\\' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    while end > 0u64 {
+        let start = end
+        while start > 0u64 {
+            let c = bytes[start - 1u64]
+            if c == '/' || c == '\\' {
+                break
+            }
+            start -= 1u64
+        }
+        let component = path[start..end]
+        if component == "." {
+            end = start
+            while end > 0u64 {
+                let c = bytes[end - 1u64]
+                if c == '/' || c == '\\' {
+                    end -= 1u64
+                } else {
+                    break
+                }
+            }
+            continue
+        }
+        if component == ".." {
+            return Option.None
+        }
+        // A bare drive root ("C:") is a prefix, not a file name.
+        if start == 0u64 && end == 2u64 && bytes[1] == ':' {
+            return Option.None
+        }
+        return Option.Some(component.clone())
+    }
+    Option.None
+}
+
+/// The name of the file, when the choice is one.
+pub fn Choice.file_name(choice: Choice) -> Option<str> {
+    match choice {
+        .File(path) => match path_file_name_of(path) {
+            .Some(name) => Option.Some(name),
+            .None => Option.Some(path.clone()),
+        },
+        _ => Option.None,
+    }
+}
+
+/// The facts that decide whether a message that arrives plays its sound.
+///
+/// The silence of a muted chat, of "Do Not Disturb" and of a history that is
+/// still loading are the same rules of the toasts; the difference is that a
+/// sound plays even when the conversation is in front, because the user asked
+/// for the sound of the message, not for the popup.
+@derive(Copy)
+pub struct Incoming {
+    /// The profile plays sounds.
+    pub enabled: bool,
+    /// The first sync finished: the history is not news.
+    pub ready: bool,
+    /// The message is one of the user.
+    pub from_me: bool,
+    /// The message was revoked.
+    pub revoked: bool,
+    /// The message was not in the store yet.
+    pub is_new: bool,
+    /// How long ago the message was written, in milliseconds.
+    pub age_ms: i64,
+    /// The chat is muted.
+    pub muted: bool,
+    /// "Do Not Disturb" is on.
+    pub do_not_disturb: bool,
+}
+
+/// Whether the message plays its sound, given the oldest message that is
+/// still news.
+pub fn Incoming.plays(incoming: Incoming, max_age_ms: i64) -> bool {
+    incoming.enabled &&
+    incoming.ready &&
+    !incoming.from_me &&
+    !incoming.revoked &&
+    incoming.is_new &&
+    !incoming.muted &&
+    !incoming.do_not_disturb &&
+    incoming.age_ms <= max_age_ms
+}
+
+/// One sound waiting for the speaker.
+@derive(Eq)
+pub enum Request {
+    Builtin(Builtin),
+    File(str),
+}
+
+/// The queue of the sounds.
+///
+/// In Rust `Sounds` owned the sending half of an mpsc channel whose receiver
+/// ran on the thread of the speaker. Here the queue is a plain FIFO drained by
+/// `run` (or by the host, one request at a time).
+pub struct Sounds {
+    queue: Vec<Request>,
+}
+
+/// A Sounds with nothing queued.
+pub fn Sounds.new() -> Sounds {
+    Sounds { queue: [] }
+}
+
+/// The default of the oracle: a fresh queue.
+pub fn Sounds.default() -> Sounds {
+    Sounds.new()
+}
+
+/// Queues one sound.
+pub fn Sounds.play(mut sounds: Sounds, choice: Choice) {
+    match choice {
+        Choice.None => (),
+        Choice.Builtin(builtin) => sounds.queue.push(Request.Builtin(builtin)),
+        Choice.File(path) => sounds.queue.push(Request.File(path.clone())),
+    }
+}
+
+/// How many sounds wait in the queue.
+pub fn Sounds.pending(sounds: Sounds) -> u64 {
+    sounds.queue.len()
+}
+
+/// Whether no sound waits in the queue.
+pub fn Sounds.is_empty(sounds: Sounds) -> bool {
+    sounds.queue.len() == 0u64
+}
+
+/// Takes the oldest sound of the queue.
+pub fn Sounds.take(mut sounds: Sounds) -> Option<Request> {
+    if sounds.queue.len() == 0u64 {
+        return Option.None
+    }
+    let first = sounds.queue[0].clone()
+    let rest: Vec<Request> = []
+    for i in 1..sounds.queue.len() {
+        rest.push(sounds.queue[i].clone())
+    }
+    sounds.queue = rest
+    Option.Some(first)
+}
+
+/// The state of the speaker that `run` drives.
+pub struct Speaker {
+    /// The device opened with the first sound: a profile that never plays one
+    /// never takes the speaker.
+    pub opened: bool,
+    /// The sound alive right now. Playing one clears the previous one: a
+    /// burst of messages cuts the old blip instead of piling up noise.
+    pub playing: Option<Request>,
+    /// The failures that the Rust loop wrote to stderr.
+    pub errors: Vec<str>,
+}
+
+/// A speaker that has not opened the device yet.
+pub fn Speaker.new() -> Speaker {
+    Speaker {
+        opened: false,
+        playing: Option.None,
+        errors: [],
+    }
+}
+
+/// The body of the loop of the speaker.
+///
+/// Rust owned a `MixerDeviceSink` and a `Vec<Player>` on a dedicated thread.
+/// This port keeps the exact decisions as a state machine: the device is
+/// marked open with the first sound, a built-in replaces what was playing, a
+/// file that cannot be opened leaves the previous sound alone and records the
+/// error. The WinMM playback itself lives in [`play_choice_now`] and friends.
+pub fn run(mut speaker: Speaker, mut sounds: Sounds) needs {
+    wf.platform.WinPlatform,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    while !sounds.is_empty() {
+        let taken = Sounds.take(mut sounds)
+        match taken {
+            .Some(request) => {
+                if !speaker.opened {
+                    // The device lives here and opens with the first sound: a
+                    // profile that never plays one never takes the speaker.
+                    // WinMM opens per call, so the state only records the open.
+                    speaker.opened = true
+                }
+                match request {
+                    .Builtin(builtin) => {
+                        speaker.playing = Option.Some(Request.Builtin(builtin))
+                    }
+                    .File(path) => match open_sound(path) {
+                        Result.Ok(source) => {
+                            speaker.playing = Option.Some(Request.File(source))
+                        }
+                        Result.Err(error) => {
+                            speaker.errors.push("sounds: ${error}")
+                        }
+                    },
+                }
+            }
+            .None => {
+                break
+            }
+        }
+    }
+}
+
+/// Opens a sound file of the user and returns the WAV path the mixer reads.
+///
+/// Rust opened a rodio `Decoder` that kept the rate and channels of the file.
+/// The WinMM port returns WAV files untouched and transcodes any other file
+/// with `wf.media.audio.prepare` (ffmpeg) into the playback cache.
+pub fn open_sound(path: str) -> Result<str, str> needs {
+    wf.platform.WinPlatform,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return Result.Err("the sound ${path} could not be opened: the file does not exist")
+    }
+    if wf.media.audio.is_wav(path) {
+        let bytes: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option.None }
+        match bytes {
+            .Some(data) => match wf.media.audio.parse_wav_info(data.view_of()) {
+                .Some(_) => (),
+                .None => return Result.Err("the sound ${path} could not be decoded: not a PCM WAV"),
+            },
+            .None => return Result.Err("the sound ${path} could not be opened"),
+        }
+        return Result.Ok(path.clone())
+    }
+    let cache = wf.model.join_path(wf.model.data_dir(), "playback-cache")
+    if !wf.media.audio.ensure_dir(cache) {
+        return Result.Err("the sound ${path} could not be decoded: the playback cache is not available")
+    }
+    match wf.media.audio.prepare(path, cache) {
+        .Some(wav) => Result.Ok(wav),
+        .None => Result.Err("the sound ${path} could not be decoded"),
+    }
+}
+
+/// One tone that glides from `from_hz` to `to_hz` with a fade to zero.
+pub fn tone(from_hz: f32, to_hz: f32, seconds: f32, decay: f32, gain: f32) -> Vec<f32> {
+    let count: u64 = (seconds * RATE.to_f32()).to_u64()
+    // The attack: a sound that starts in the middle of a wave clicks.
+    let attack: f32 = std.f32.max(ATTACK_SECONDS * RATE.to_f32(), 1.0)
+    let out: Vec<f32> = Vec.with_capacity(count)
+    let phase: f32 = 0.0
+    let denominator: f32 = if count > 0u64 { count.to_f32() } else { 1.0 }
+    for index in 0..count {
+        let progress: f32 = index.to_f32() / denominator
+        let frequency: f32 = from_hz + (to_hz - from_hz) * progress
+        let sample: f32 = std.f32.sin(phase)
+        phase += std.f32.TAU * frequency / RATE.to_f32()
+        // The envelope ends at zero, so a cut never clicks.
+        let envelope: f32 = std.f32.pow(1.0 - progress, decay) * std.f32.min(index.to_f32() / attack, 1.0)
+        out.push(sample * envelope * gain)
+    }
+    out
+}
+
+/// Adds `other` to `target`, sample by sample.
+pub fn mix(mut target: Vec<f32>, other: [f32]) {
+    let count: u64 = if target.len() < other.len() {
+        target.len()
+    } else {
+        other.len()
+    }
+    for i in 0..count {
+        target[i] += other[i]
+    }
+}
+
+/// Converts the float samples of the synthesizer to signed 16-bit PCM.
+pub fn pcm16_samples(samples: [f32]) -> Vec<i16> {
+    let out: Vec<i16> = []
+    for sample in samples {
+        out.push((sample.clamp(-1.0, 1.0) * 32767.0).round().to_i16())
+    }
+    out
+}
+
+/// The complete 16-bit mono WAV of a built-in at [`RATE`].
+pub fn builtin_wav(builtin: Builtin) -> Vec<u8> {
+    let samples = Builtin.samples(builtin)
+    let pcm = pcm16_samples(samples.view_of())
+    wf.media.audio.pcm_wav_bytes(RATE, 1u16, pcm.view_of())
+}
+
+/// The cache path of the WAV of a built-in.
+pub fn builtin_wav_path(builtin: Builtin, cache_dir: str) -> str {
+    wf.platform.path_join(cache_dir, "builtin-${Builtin.id(builtin)}.wav")
+}
+
+/// The folder where the app caches its synthesized sounds.
+pub fn cache_dir() -> str needs { std.sys.Env } {
+    wf.model.join_path(wf.model.data_dir(), "sounds")
+}
+
+/// Synthesizes a built-in into the cache and plays it asynchronously through
+/// WinMM. PlaySound cuts the previous sound by itself, like `playing.clear()`
+/// in the Rust speaker.
+pub fn play_builtin_now(builtin: Builtin, cache_dir_in: str) -> Result<(), str> needs {
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+} {
+    if !wf.media.audio.ensure_dir(cache_dir_in) {
+        return Result.Err("the sounds cache could not be created")
+    }
+    let path = builtin_wav_path(builtin, cache_dir_in)
+    let bytes = builtin_wav(builtin)
+    let written: bool = try { std.sys.Fs.write(path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !written {
+        return Result.Err("the sound ${path} could not be written")
+    }
+    if wf.media.audio.play_wav_async(path) {
+        Result.Ok(())
+    } else {
+        Result.Err("the sound could not be played")
+    }
+}
+
+/// Opens a file of the user and plays it asynchronously through WinMM.
+pub fn play_file_now(path: str) -> Result<(), str> needs {
+    wf.platform.WinPlatform,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    match open_sound(path) {
+        Result.Ok(wav) => {
+            if wf.media.audio.play_wav_async(wav) {
+                Result.Ok(())
+            } else {
+                Result.Err("the sound ${path} could not be played")
+            }
+        }
+        Result.Err(error) => Result.Err(error),
+    }
+}
+
+/// Plays the choice of the profile: silence does nothing, a built-in is
+/// synthesized in `cache_dir_in`, a file is transcoded when needed.
+pub fn play_choice_now(choice: Choice, cache_dir_in: str) -> Result<(), str> needs {
+    wf.platform.WinPlatform,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    match choice {
+        Choice.None => Result.Ok(()),
+        Choice.Builtin(builtin) => play_builtin_now(builtin, cache_dir_in),
+        Choice.File(path) => play_file_now(path),
+    }
+}

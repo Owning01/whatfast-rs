@@ -1,0 +1,399 @@
+namespace wf.app.document_tests
+
+// Tests for `wf.app.document`: heading sizes, document parts, plain text from
+// the markdown HTML, diagram dash geometry and the document/block heights.
+
+priv fn approx(a: f32, b: f32) -> bool {
+    let diff = a - b
+    if diff < 0.0 { diff = -diff }
+    diff < 0.0001
+}
+
+priv fn test_style() -> wf.app.document.DocumentStyle {
+    wf.app.document.DocumentStyle {
+        scale: 1.0
+        font_size: 10.0
+        text: ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 1.0)
+        muted: ui.Color.srgb(0xa0u8, 0xa0u8, 0xa0u8, 1.0)
+        border: ui.Color.srgb(0x40u8, 0x40u8, 0x40u8, 1.0)
+        surface: ui.Color.srgb(0x20u8, 0x20u8, 0x20u8, 1.0)
+        accent: ui.Color.srgb(0x21u8, 0xc0u8, 0x63u8, 1.0)
+        dark: true
+    }
+}
+
+/// Deterministic shaper: 5 px per char, `size` px tall per wrapped line.
+priv fn shape_one_line(text: str, size: f32, width: f32) -> f32 {
+    if text.is_empty() {
+        return 0.0
+    }
+    let chars = std.text.char_count(text).to_f32()
+    let text_w = chars * 5.0
+    let lines: f32 = 1.0
+    if width > 0.0 && text_w > width {
+        lines = std.f32.ceil(text_w / width)
+    }
+    lines * size
+}
+
+priv fn long_text(len: u64) -> str {
+    let out = "# "
+    let chunk = "aaaaaaaaaa"
+    while out.len() < len {
+        out.push(chunk)
+    }
+    out[0u64..len].clone()
+}
+
+priv fn lines2(a: str, b: str) -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+priv fn table_block() -> wf.core.markdown.Block {
+    let header: Vec<str> = []
+    header.push("A")
+    let align: Vec<wf.core.markdown.Align> = []
+    align.push(wf.core.markdown.Align.Default)
+    let row1: Vec<str> = []
+    row1.push("1")
+    let row2: Vec<str> = []
+    row2.push("2")
+    let rows: Vec<Vec<str>> = []
+    rows.push(row1)
+    rows.push(row2)
+    wf.core.markdown.Block.Table {
+        table: wf.core.markdown.Table { header: header, align: align, rows: rows }
+    }
+}
+
+test "document constants, heading factors and styles match the oracle" {
+    assert wf.app.document.BLOCK_GAP == 0.45
+    assert wf.app.document.MAX_DOCUMENT_CHARS == 20_000u64
+    assert wf.app.document.DIAGRAM_PADDING == 8.0
+    assert wf.app.document.DIAGRAM_MIN_HEIGHT == 24.0
+    assert wf.app.document.DIAGRAM_LABEL_SIZE == 10.0
+    assert wf.app.document.DIAGRAM_BOX_SIZE == 12.0
+    assert wf.app.document.DIAGRAM_ATTRIBUTE_SIZE == 10.0
+
+    assert wf.app.document.heading_factor(1u8) == 1.45
+    assert wf.app.document.heading_factor(2u8) == 1.28
+    assert wf.app.document.heading_factor(3u8) == 1.14
+    assert wf.app.document.heading_factor(4u8) == 1.06
+    assert wf.app.document.heading_factor(5u8) == 1.0
+    assert wf.app.document.heading_factor(6u8) == 0.94
+    assert wf.app.document.heading_factor(0u8) == 0.94
+    assert wf.app.document.heading_factor(7u8) == 0.94
+
+    let style = test_style()
+    assert approx(style.heading_font_size(1u8), 14.5)
+    assert approx(style.heading_font_size(2u8), 12.8)
+    assert approx(style.heading_font_size(3u8), 11.4)
+    assert approx(style.heading_font_size(4u8), 10.6)
+    assert approx(style.heading_font_size(5u8), 10.0)
+    assert approx(style.heading_font_size(6u8), 9.4)
+
+    let ts = style.text_style()
+    assert approx(ts.font.effective_pt(), 10.0)
+    match ts.color {
+        .Some(c) => assert c == style.text,
+        .None => assert false,
+    }
+}
+
+test "parts caps the document length and reads headings and mentions" {
+    assert wf.app.document.parts("hola
+mundo", .None) is .None
+    assert wf.app.document.parts("", .None) is .None
+    assert wf.app.document.parts(long_text(20_001u64), .None) is .None
+
+    let at_limit = wf.app.document.parts(long_text(20_000u64), .None)
+    if at_limit is .Some(parts) {
+        assert parts.len() == 1
+        match parts[0].clone() {
+            .Html { html } => {
+                assert html.starts_with("<h1>")
+                assert html.ends_with("</h1>")
+            }
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+
+    let simple = wf.app.document.parts("# Hola", .None)
+    if simple is .Some(parts) {
+        assert parts.len() == 1
+        match parts[0].clone() {
+            .Html { html } => assert html == "<h1>Hola</h1>",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+
+    let mentions: Option<Vec<str>> = .Some(["Ana"])
+    let mentioned = wf.app.document.parts("# T
+
+Hola @Ana!", mentions)
+    if mentioned is .Some(parts) {
+        assert parts.len() == 1
+        match parts[0].clone() {
+            .Html { html } => assert html == "<h1>T</h1><p>Hola <a href=\"#\">@Ana</a>!</p>",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+test "parts turns mermaid and flow fences into diagrams and falls back on bad ones" {
+    let source = "# T
+
+```mermaid
+flowchart TD
+A[Inicio] --> B[Fin]
+```
+
+fin"
+    let mixed = wf.app.document.parts(source, .None)
+    if mixed is .Some(parts) {
+        assert parts.len() == 3
+        match parts[0].clone() {
+            .Html { html } => assert html == "<h1>T</h1>",
+            _ => assert false,
+        }
+        match parts[1].clone() {
+            .Diagram { diagram } => match diagram {
+                .Flow { flow } => {
+                    assert flow.direction == wf.core.diagrams.Direction.TopDown
+                    assert flow.nodes.len() == 2
+                    assert flow.nodes[0].label == "Inicio"
+                    assert flow.nodes[1].label == "Fin"
+                    assert flow.edges.len() == 1
+                }
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        match parts[2].clone() {
+            .Html { html } => assert html == "<p>fin</p>",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+
+    let flow_lang = wf.app.document.parts("```flow
+flowchart TD
+A --> B
+```", .None)
+    if flow_lang is .Some(parts) {
+        assert parts.len() == 1
+        match parts[0].clone() {
+            .Diagram { .. } => assert true,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+
+    let bad = wf.app.document.parts("```mermaid
+not a diagram
+```", .None)
+    if bad is .Some(parts) {
+        assert parts.len() == 1
+        match parts[0].clone() {
+            .Html { html } => assert html == "<pre>not a diagram</pre>",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+test "plain_text_of_html keeps the visible text and block breaks" {
+    let h = "<h1>T</h1><p>Hola <strong>@Ana</strong> y <a href=\"https://x/\">link</a>.</p>"
+    assert wf.app.document.plain_text_of_html(h) == "T
+Hola @Ana y link."
+    assert wf.app.document.plain_text_of_html("<pre>a &lt; b &amp;&amp; c</pre>") == "a < b && c"
+    assert wf.app.document.plain_text_of_html("<p>a<br>b</p>") == "a
+b"
+    assert wf.app.document.plain_text_of_html("<ul><li>uno</li><li>dos</li></ul>") == "uno
+dos"
+    let table = "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>&#8203;</td></tr></tbody></table>"
+    assert wf.app.document.plain_text_of_html(table) == "A	B
+1"
+    assert wf.app.document.plain_text_of_html("<p>uno <em>dos</em> <del>tres</del> <code>cuatro</code></p>") == "uno dos tres cuatro"
+    assert wf.app.document.plain_text_of_html("<p>&quot;x&quot;</p>") == "\"x\""
+}
+
+test "dashes returns the same runs as the oracle for solid, dashed and diagonal lines" {
+    let solid = wf.app.document.dashes(0.0, 5.0, 10.0, 5.0, false)
+    assert solid.len() == 1u64
+    assert solid[0].x == 0.0
+    assert solid[0].y == 5.0
+    assert solid[0].w == 10.0
+    assert solid[0].h == 1.0
+
+    let reversed = wf.app.document.dashes(10.0, 5.0, 0.0, 5.0, false)
+    assert reversed.len() == 1u64
+    assert reversed[0].x == 0.0
+    assert reversed[0].w == 10.0
+
+    let vertical = wf.app.document.dashes(3.0, 0.0, 3.0, 9.0, false)
+    assert vertical.len() == 1u64
+    assert vertical[0].x == 3.0
+    assert vertical[0].y == 0.0
+    assert vertical[0].w == 1.0
+    assert vertical[0].h == 9.0
+
+    assert wf.app.document.dashes(0.0, 0.0, 10.0, 10.0, false).len() == 0u64
+
+    let dashed = wf.app.document.dashes(0.0, 1.0, 12.0, 1.0, true)
+    assert dashed.len() == 2u64
+    assert dashed[0].x == 0.0
+    assert dashed[0].w == 5.0
+    assert dashed[1].x == 10.0
+    assert dashed[1].w == 2.0
+
+    let whole = wf.app.document.dashes(0.0, 1.0, 5.0, 1.0, true)
+    assert whole.len() == 1u64
+    assert whole[0].w == 5.0
+
+    let vertical_dashed = wf.app.document.dashes(2.0, 0.0, 2.0, 25.0, true)
+    assert vertical_dashed.len() == 3u64
+    assert vertical_dashed[0].y == 0.0
+    assert vertical_dashed[1].y == 10.0
+    assert vertical_dashed[2].y == 20.0
+    assert vertical_dashed[2].h == 5.0
+
+    let capped = wf.app.document.dashes(0.0, 0.0, 1000.0, 0.0, true)
+    assert capped.len() == 64u64
+    assert capped[63].x == 630.0
+    assert capped[63].w == 5.0
+}
+
+test "block_height covers paragraphs, headings, code, lists, quotes, tables and rules" {
+    let para = wf.core.markdown.Block.Paragraph { lines: lines2("uno", "dos") }
+    assert approx(wf.app.document.block_height(para, 100.0, 10.0, 14.0, 1.0, shape_one_line), 10.0)
+    let para_wrap = wf.core.markdown.Block.Paragraph { lines: lines2("uno", "dos") }
+    assert approx(wf.app.document.block_height(para_wrap, 20.0, 10.0, 14.0, 1.0, shape_one_line), 20.0)
+
+    let h1 = wf.core.markdown.Block.Heading { level: 1u8, text: "Hola" }
+    assert approx(wf.app.document.block_height(h1, 100.0, 10.0, 14.0, 1.0, shape_one_line), 14.5)
+    let h3 = wf.core.markdown.Block.Heading { level: 3u8, text: "Hola" }
+    assert approx(wf.app.document.block_height(h3, 100.0, 10.0, 14.0, 1.0, shape_one_line), 11.4)
+
+    let code = wf.core.markdown.Block.Code { language: "rust", text: "a
+b
+c" }
+    assert approx(wf.app.document.block_height(code, 100.0, 10.0, 14.0, 1.5, shape_one_line), 3.0 * 14.0 * 0.9 + 24.0)
+    let empty_code = wf.core.markdown.Block.Code { language: "", text: "" }
+    assert approx(wf.app.document.block_height(empty_code, 100.0, 10.0, 14.0, 1.0, shape_one_line), 14.0 * 0.9 + 16.0)
+
+    let items: Vec<str> = []
+    items.push("aa")
+    items.push("bbb")
+    let list = wf.core.markdown.Block.List { ordered: false, start: 1u32, items: items }
+    assert approx(wf.app.document.block_height(list, 100.0, 10.0, 14.0, 1.0, shape_one_line), 20.0)
+    let items2: Vec<str> = []
+    items2.push("aa")
+    items2.push("bbb")
+    let list_narrow = wf.core.markdown.Block.List { ordered: false, start: 1u32, items: items2 }
+    assert approx(wf.app.document.block_height(list_narrow, 40.0, 10.0, 14.0, 2.0, shape_one_line), 70.0)
+
+    let quote = wf.core.markdown.Block.Quote { lines: lines2("uno", "dos") }
+    assert approx(wf.app.document.block_height(quote, 100.0, 10.0, 14.0, 2.0, shape_one_line), 10.0)
+    let quote_narrow = wf.core.markdown.Block.Quote { lines: lines2("uno", "dos") }
+    assert approx(wf.app.document.block_height(quote_narrow, 30.0, 10.0, 14.0, 2.0, shape_one_line), 60.0)
+
+    let table = table_block()
+    assert approx(wf.app.document.block_height(table, 100.0, 10.0, 14.0, 1.5, shape_one_line), 3.0 * 14.0 + 12.0)
+
+    assert approx(wf.app.document.block_height(wf.core.markdown.Block.Rule, 100.0, 10.0, 14.0, 1.0, shape_one_line), 14.0)
+}
+
+test "document_height adds BLOCK_GAP after every block and measures diagrams from layout" {
+
+    assert wf.app.document.document_height("hola
+mundo", 100.0, 10.0, 14.0, 1.0, shape_one_line) is .None
+    assert wf.app.document.document_height(long_text(20_001u64), 100.0, 10.0, 14.0, 1.0, shape_one_line) is .None
+
+    let heading = wf.app.document.document_height("# T", 100.0, 10.0, 14.0, 1.2, shape_one_line)
+    if heading is .Some(h) {
+        assert approx(h, 14.5 + 10.0 * 0.45 * 1.2)
+    } else {
+        assert false
+    }
+
+    let two_blocks = wf.app.document.document_height("# T
+
+parrafo", 100.0, 10.0, 14.0, 1.2, shape_one_line)
+    if two_blocks is .Some(h) {
+        assert approx(h, 14.5 + 10.0 * 0.45 * 1.2 + 10.0 + 10.0 * 0.45 * 1.2)
+    } else {
+        assert false
+    }
+
+    let code = wf.app.document.document_height("```
+code
+```", 100.0, 10.0, 14.0, 1.0, shape_one_line)
+    if code is .Some(h) {
+        assert approx(h, 14.0 * 0.9 + 16.0 + 10.0 * 0.45)
+    } else {
+        assert false
+    }
+
+    let diagram_src = "```mermaid
+flowchart TD
+A[Inicio] --> B[Fin]
+```"
+    let parsed = wf.core.diagrams.parse("flowchart TD
+A[Inicio] --> B[Fin]")
+    if parsed is .Some(diagram) {
+        let layout = wf.core.diagrams.layout(diagram)
+        let scaled = layout.height * 1.5
+        let box_h = if scaled > 24.0 { scaled } else { 24.0 }
+        let expected = box_h + 2.0 * 8.0 * 1.5 + 2.0 + 10.0 * 0.45 * 1.5
+        let measured = wf.app.document.document_height(diagram_src, 100.0, 10.0, 14.0, 1.5, shape_one_line)
+        if measured is .Some(h) {
+            assert approx(h, expected)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let bad = wf.app.document.document_height("```mermaid
+not a diagram
+```", 100.0, 10.0, 14.0, 1.0, shape_one_line)
+    if bad is .Some(h) {
+        assert approx(h, 14.0 * 0.9 + 16.0 + 10.0 * 0.45)
+    } else {
+        assert false
+    }
+}
+
+test "render_document adds the text and diagram nodes to a ui view" {
+    let v = ui.View.new<u64>(64u64, 320.0, 240.0)
+    let style = test_style()
+    let source = "# T
+
+```mermaid
+flowchart TD
+A[Inicio] --> B[Fin]
+```
+
+fin"
+    let result = wf.app.document.parts(source, .None)
+    if result is .Some(parts) {
+        wf.app.document.render_document(mut v, "msg1", parts, style, wf.i18n.Catalog.fallback())
+        assert v.node_count() > 1u64
+    } else {
+        assert false
+    }
+}

@@ -1,0 +1,593 @@
+namespace wf.app.document
+
+// El documento de un mensaje: sus bloques de texto y sus diagramas.
+//
+// Port 1:1 de `crates/whatfast-ui/src/document.rs`. `wf.core.markdown` decide
+// que es un mensaje (un titulo, una lista, una tabla, un fence) y este modulo
+// dibuja una parte a la vez. En Rust las funciones de dibujo devolvian un
+// `gpui::Div`; en Blood son helpers que reciben `mut v: ui.View<Msg>, key: str`
+// y agregan los nodos al view (como `wf.app.uix` y `wf.app.helpers`).
+//
+// `render_document` no tiene todavia un `TextView::html` en `ui` 0.0.23: cada
+// parte HTML se dibuja como su texto visible (sin estilos de bloque ni
+// seleccion; ver el reporte). Los diagramas si se dibujan completos: las
+// flechas van como marcas `paint_rect`/`paint_text` antes de las cajas, que
+// quedan encima, igual que la capa de flechas debajo de las cajas del oracle.
+
+/// El aire entre dos bloques de un documento, como parte del tamano del texto.
+pub const BLOCK_GAP: f32 = 0.45
+
+/// El mensaje mas largo que se dibuja como documento.
+///
+/// Los bloques de un mensaje se leen en cada cuadro, y un mensaje de cien mil
+/// caracteres arrastraria la conversacion: pasado este tamano la burbuja es la
+/// simple, con todo el texto para seleccionar y copiar.
+pub const MAX_DOCUMENT_CHARS: u64 = 20_000u64
+
+/// El aire dentro del marco de un diagrama, en pixeles antes de la escala.
+pub const DIAGRAM_PADDING: f32 = 8.0
+
+/// La altura minima de un diagrama, para que uno vacio no sea un hueco.
+pub const DIAGRAM_MIN_HEIGHT: f32 = 24.0
+
+/// El tamano de la etiqueta de una flecha de un diagrama, como parte de la escala.
+pub const DIAGRAM_LABEL_SIZE: f32 = 10.0
+
+/// El tamano del texto dentro de una caja de un diagrama, como parte de la escala.
+pub const DIAGRAM_BOX_SIZE: f32 = 12.0
+
+/// El tamano de los atributos de una entidad, como parte de la escala.
+pub const DIAGRAM_ATTRIBUTE_SIZE: f32 = 10.0
+
+/// El radio de un marco o una caja redondeada (`rounded_md` de gpui).
+pub const DIAGRAM_RADIUS: f32 = 6.0
+
+/// El radio de una caja completamente redonda (`rounded_full` de gpui).
+pub const DIAGRAM_FULL_RADIUS: f32 = 999.0
+
+/// La altura de un titulo, como multiplo del texto del mensaje.
+pub fn heading_factor(level: u8) -> f32 {
+    match level {
+        1u8 => 1.45
+        2u8 => 1.28
+        3u8 => 1.14
+        4u8 => 1.06
+        5u8 => 1.0
+        _ => 0.94
+    }
+}
+
+/// Los colores y los tamanos de un documento, como los tiene la burbuja.
+@derive(Copy)
+pub struct DocumentStyle {
+    /// La escala de la interfaz.
+    pub scale: f32
+    /// El tamano del texto del mensaje.
+    pub font_size: f32
+    /// El color del texto.
+    pub text: ui.Color
+    /// El color del texto secundario: las etiquetas de un diagrama.
+    pub muted: ui.Color
+    /// El color de los bordes y las lineas de un diagrama.
+    pub border: ui.Color
+    /// El fondo de un bloque de codigo y de una caja de un diagrama.
+    pub surface: ui.Color
+    /// El color del acento: las etiquetas de las relaciones.
+    pub accent: ui.Color
+    /// Si el tema es oscuro.
+    pub dark: bool
+}
+
+/// El estilo del texto de un bloque del documento.
+///
+/// port: en Rust `TextViewStyle` configuraba ademas el espacio entre parrafos
+/// (`BLOCK_GAP`), los tamanos de los titulos (`heading_factor`), el
+/// desplazamiento horizontal de las tablas y el tema de resaltado. En `ui`
+/// el estilo del texto se arma por nodo.
+pub fn DocumentStyle.text_style(s: DocumentStyle) -> ui.Style {
+    wf.app.theme.text_style(s.font_size, s.text)
+}
+
+/// El tamano de fuente de un titulo de `level`, como lo pedia
+/// `heading_font_size(level, _base) -> px(base * heading_factor(level))`.
+pub fn DocumentStyle.heading_font_size(s: DocumentStyle, level: u8) -> f32 {
+    s.font_size * heading_factor(level)
+}
+
+/// Las partes de un mensaje, con las etiquetas de las menciones de su chat.
+pub fn parts(text: str, mentions: Option<Vec<str>>) -> Option<Vec<wf.core.markdown.Part>> {
+    if text.len() > MAX_DOCUMENT_CHARS {
+        return .None
+    }
+    let options = wf.core.whatsapp_formatting.WhatsAppParseOptions { mentions: mentions.clone() }
+    wf.core.markdown.parts(text, options)
+}
+
+/// Dibuja las partes de un mensaje, una debajo de la otra.
+pub fn render_document<Msg>(
+    mut v: ui.View<Msg>,
+    id: str,
+    parts: [wf.core.markdown.Part],
+    style: DocumentStyle,
+    catalog: wf.i18n.Catalog,
+) {
+    v.col("document-${id}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        let index: u64 = 0u64
+        while index < parts.len() {
+            let key = "document-block-${id}-${index}"
+            match parts[index].clone() {
+                .Html { html } => {
+                    let text = plain_text_of_html(html)
+                    let st = v.style(style.text_style())
+                    v.text_box(key, text, .Fill, .Hug, st)
+                }
+                .Diagram { diagram } => {
+                    render_diagram(mut v, key, diagram, style, catalog)
+                }
+            }
+            index += 1u64
+        }
+    }
+}
+
+/// Dibuja un diagrama: una caja por nodo y una linea por flecha.
+///
+/// El layout viene del core, en pixeles antes de la escala: el mismo texto da
+/// el mismo dibujo en cada cuadro, y la altura que mide el llamador es la que
+/// usa este elemento.
+pub fn render_diagram<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    diagram: wf.core.diagrams.Diagram,
+    style: DocumentStyle,
+    catalog: wf.i18n.Catalog,
+) {
+    let layout = wf.core.diagrams.layout(diagram)
+    let scale = style.scale
+    let width = layout.width * scale
+    let scaled_h = layout.height * scale
+    let height = if scaled_h > DIAGRAM_MIN_HEIGHT { scaled_h } else { DIAGRAM_MIN_HEIGHT }
+    let frame_st = v.style(ui.Style {
+        bg: .Some(style.surface)
+        border: .Some(style.border)
+        border_w: 1.0
+        radius: DIAGRAM_RADIUS
+        pad: ui.Insets.all(DIAGRAM_PADDING * scale)
+        clip_children: true
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: frame_st }) { mut v =>
+        v.stack("area", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height } }) { mut v =>
+            // Las flechas van debajo de las cajas: una linea nunca cruza el
+            // texto de un nodo. Las marcas se pegan al grupo antes de emitir
+            // cualquier nodo hijo.
+            let arrow_index: u64 = 0u64
+            while arrow_index < layout.arrows.len() {
+                render_arrow(mut v, "arrow-${arrow_index}", layout.arrows[arrow_index].clone(), style, arrow_index)
+                arrow_index += 1u64
+            }
+            let box_index: u64 = 0u64
+            while box_index < layout.boxes.len() {
+                render_box(mut v, "box-${box_index}", layout.boxes[box_index].clone(), style)
+                box_index += 1u64
+            }
+        }
+        if layout.truncated {
+            let st = v.style(wf.app.theme.text_style(12.0, style.muted))
+            v.text("truncated", catalog.t("The diagram is too big: the rest is not drawn."), st)
+        }
+    }
+}
+
+/// Una caja de un diagrama.
+pub fn render_box<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    node: wf.core.diagrams.LaidBox,
+    style: DocumentStyle,
+) {
+    let scale = style.scale
+    let radius = match node.shape {
+        .Rect => 0.0
+        .Round => DIAGRAM_FULL_RADIUS
+        .Diamond => DIAGRAM_RADIUS
+        .Column => DIAGRAM_RADIUS
+        .Card => DIAGRAM_RADIUS
+    }
+    let is_entity = match node.shape {
+        .Column => true
+        .Card => true
+        _ => false
+    }
+    let face = if is_entity { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    let card_st = v.style(ui.Style {
+        bg: .Some(style.surface)
+        border: .Some(style.border)
+        border_w: 1.0
+        radius: radius
+        pad: ui.Insets.xy(8.0 * scale, 5.0 * scale)
+    })
+    let label_st = v.style(face_style(DIAGRAM_BOX_SIZE * scale, style.text, face))
+    let line_st = v.style(face_style(DIAGRAM_ATTRIBUTE_SIZE * scale, style.muted, face))
+    let place = ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets { left: node.x * scale, top: node.y * scale }
+    }
+    v.col(key, place) { mut v =>
+        v.col("card", ui.Box {
+            w: .Fixed { pt: node.w * scale }
+            h: .Hug
+            min_h: node.h * scale
+            align: .Center
+            justify: .Center
+            style: card_st
+        }) { mut v =>
+            v.text("label", node.label.clone(), label_st)
+            if !node.lines.is_empty() {
+                v.col("lines", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    let li: u64 = 0u64
+                    while li < node.lines.len() {
+                        v.text("line-${li}", node.lines[li].clone(), line_st)
+                        li += 1u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Una flecha de un diagrama: sus tramos de linea, su punta y su etiqueta.
+///
+/// port: en Rust devolvia un `Div` con hijos absolutos; en Blood las lineas y
+/// los textos se agregan como marcas del grupo abierto (el area del diagrama).
+pub fn render_arrow<Msg>(
+    mut v: ui.View<Msg>,
+    _key: str,
+    arrow: wf.core.diagrams.LaidArrow,
+    style: DocumentStyle,
+    _index: u64,
+) {
+    let scale = style.scale
+    let si: u64 = 0u64
+    while si < arrow.segments.len() {
+        let segment = arrow.segments[si]
+        let runs = dashes(
+            segment.from.x * scale,
+            segment.from.y * scale,
+            segment.to.x * scale,
+            segment.to.y * scale,
+            segment.dashed,
+        )
+        let ri: u64 = 0u64
+        while ri < runs.len() {
+            let run = runs[ri]
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(run.x, run.y, run.w, run.h)
+                fill: style.border
+            })
+            ri += 1u64
+        }
+        si += 1u64
+    }
+    if arrow.head is .Some(head) {
+        // La punta de una flecha es el glifo de su direccion: la ventana no
+        // tiene como girar una caja, y un triangulo de bordes no es una linea.
+        let nseg = arrow.segments.len()
+        let glyph = if nseg > 0u64 {
+            let segment = arrow.segments[nseg - 1u64]
+            let dx = std.f32.abs(segment.to.x - segment.from.x)
+            let dy = std.f32.abs(segment.to.y - segment.from.y)
+            if dx > dy {
+                if segment.to.x >= segment.from.x { "▶" } else { "◀" }
+            } else if segment.to.y >= segment.from.y {
+                "▼"
+            } else {
+                "▲"
+            }
+        } else {
+            "▲"
+        }
+        let _ = v.paint_text(glyph, ui.PaintText {
+            at: ui.Rect.new(head.x * scale - 4.0, head.y * scale - 5.0, 16.0 * scale, 14.0 * scale)
+            color: style.border
+            font: ui.Font.sized(9.0 * scale, ui.FACE_REGULAR)
+        })
+    }
+    if arrow.label_at is .Some(at) {
+        let chars = std.text.char_count(arrow.label).to_f32()
+        let label_w = (chars + 2.0) * DIAGRAM_LABEL_SIZE * scale
+        let _ = v.paint_text(arrow.label.clone(), ui.PaintText {
+            at: ui.Rect.new(at.x * scale, at.y * scale, label_w, DIAGRAM_LABEL_SIZE * scale * 1.6)
+            color: style.accent
+            font: ui.Font.sized(DIAGRAM_LABEL_SIZE * scale, ui.FACE_REGULAR)
+        })
+    }
+}
+
+/// Un tramo de una linea, en pixeles ya escalados.
+@derive(Copy)
+pub struct DashRun {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Los tramos de una linea, solida o punteada.
+///
+/// Una linea punteada es una fila de tramos cortos: la ventana no tiene patron
+/// de trazo, y los tramos dejan la linea donde la puso el layout.
+pub fn dashes(
+    from_x: f32,
+    from_y: f32,
+    to_x: f32,
+    to_y: f32,
+    dashed: bool,
+) -> Vec<DashRun> {
+    let horizontal = std.f32.abs(to_y - from_y) < 0.5
+    let vertical = std.f32.abs(to_x - from_x) < 0.5
+    if !horizontal && !vertical {
+        // Dos angulos rectos como maximo, asi que una diagonal es un error de
+        // redondeo: no hay nada que dibujar para este tramo.
+        return []
+    }
+    let length = if horizontal {
+        std.f32.abs(to_x - from_x)
+    } else {
+        std.f32.abs(to_y - from_y)
+    }
+    let start = if horizontal {
+        if from_x < to_x { from_x } else { to_x }
+    } else {
+        if from_y < to_y { from_y } else { to_y }
+    }
+    let fixed = if horizontal { from_y } else { from_x }
+    let runs: Vec<DashRun> = []
+    let offset: f32 = 0.0
+    let run: u64 = 0u64
+    while offset < length && run < 64u64 {
+        let want = if dashed { 5.0 } else { length - offset }
+        let remain = length - offset
+        let span = if want < remain { want } else { remain }
+        let piece = if horizontal {
+            DashRun { x: start + offset, y: fixed, w: span, h: 1.0 }
+        } else {
+            DashRun { x: fixed, y: start + offset, w: 1.0, h: span }
+        }
+        runs.push(piece)
+        run += 1u64
+        if dashed {
+            offset += 10.0
+        } else {
+            let step = if span > 1.0 { span } else { 1.0 }
+            offset += step
+        }
+    }
+    runs
+}
+
+/// La altura del documento de un mensaje, medida con el sistema de texto.
+///
+/// Devuelve `None` cuando el mensaje no tiene ningun bloque de documento: el
+/// llamador conserva la altura de la burbuja simple.
+///
+/// port: en Rust medía con `window.text_system().shape_text(shared, size, ...,
+/// Some(width), None)`; en Blood el shaper se recibe como
+/// `shape(text, size, width) -> height` porque `ui` no expone el sistema de
+/// fuentes en una funcion pura. La aritmetica es la misma que la del oracle.
+pub fn document_height(
+    text: str,
+    width: f32,
+    font_size: f32,
+    line_height: f32,
+    scale: f32,
+    shape: |str, f32, f32| -> f32,
+) -> Option<f32> {
+    if text.len() > MAX_DOCUMENT_CHARS || !wf.core.markdown.has_blocks(text) {
+        return .None
+    }
+    let base = font_size
+    let gap = font_size * BLOCK_GAP * scale
+    let height: f32 = 0.0
+    let blocks = wf.core.markdown.parse(text)
+    for block in move blocks {
+        match block {
+            .Code { language, text: code_text } => {
+                let lowered = std.text.ascii_lower_str(language)
+                let is_diagram = lowered == "mermaid" || lowered == "flow"
+                let parsed: Option<wf.core.diagrams.Diagram> = if is_diagram {
+                    wf.core.diagrams.parse(code_text)
+                } else {
+                    .None
+                }
+                if parsed is .Some(diagram) {
+                    let layout = wf.core.diagrams.layout(diagram)
+                    let scaled_h = layout.height * scale
+                    let box_h = if scaled_h > DIAGRAM_MIN_HEIGHT { scaled_h } else { DIAGRAM_MIN_HEIGHT }
+                    height += box_h + 2.0 * DIAGRAM_PADDING * scale + 2.0 + gap
+                } else {
+                    height += block_height(wf.core.markdown.Block.Code { language, text: code_text }, width, base, line_height, scale, shape) + gap
+                }
+            }
+            other => {
+                height += block_height(other, width, base, line_height, scale, shape) + gap
+            }
+        }
+    }
+    .Some(height)
+}
+
+/// La altura de un bloque de texto, con el mismo ancho con el que se dibuja.
+pub fn block_height(
+    block: wf.core.markdown.Block,
+    width: f32,
+    font_size: f32,
+    line_height: f32,
+    scale: f32,
+    shape: |str, f32, f32| -> f32,
+) -> f32 {
+    match block {
+        .Paragraph { lines } => shape_height(shape, std.text.join(lines, " "), font_size, width),
+        .Heading { level, text } => shape_height(shape, text, font_size * heading_factor(level), width),
+        .Code { text, .. } => {
+            let count = std.text.lines(text).len()
+            let lines = if count < 1u64 { 1u64 } else { count }
+            lines.to_f32() * line_height * 0.9 + 16.0 * scale
+        }
+        .List { items, .. } => {
+            let indent = 18.0 * scale
+            let total: f32 = 0.0
+            let i: u64 = 0u64
+            while i < items.len() {
+                total += shape_height(shape, items[i].clone(), font_size, width - indent)
+                i += 1u64
+            }
+            total
+        }
+        .Quote { lines } => shape_height(shape, std.text.join(lines, " "), font_size, width - 12.0 * scale),
+        .Table { table } => {
+            let rows = table.rows.len().to_f32() + 1.0
+            rows * line_height + 8.0 * scale
+        }
+        .Rule => line_height
+    }
+}
+
+/// El texto visible de un HTML generado por `wf.core.markdown`.
+///
+/// port: reemplaza a `TextView::html` (no hay vista HTML rica en `ui` 0.0.23):
+/// quita las etiquetas, decodifica las entidades que escribe `escape_html` y
+/// conserva los saltos de los bloques para que el documento se lea. Los
+/// estilos de bloque (titulos, tablas, resaltado y seleccion) quedan para
+/// cuando el toolkit tenga texto enriquecido.
+pub fn plain_text_of_html(html: str) -> str {
+    let out: str = ""
+    let n = html.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = html.byte(i)
+        if b == 60u8 {
+            let j = i + 1u64
+            while j < n && html.byte(j) != 62u8 {
+                j += 1u64
+            }
+            if j < n {
+                let raw = html[i + 1u64..j].clone()
+                let closing = raw.starts_with("/")
+                let body = if closing { raw[1u64..raw.len()].clone() } else { raw.clone() }
+                let trimmed = body.trim()
+                let name_end = tag_name_end(trimmed)
+                let name = if name_end > 0u64 { trimmed[0u64..name_end].clone() } else { "" }
+                if name == "br" {
+                    out.push("\n")
+                } else if name == "td" || name == "th" {
+                    if closing {
+                        out.push("\t")
+                    }
+                } else if name == "tr" {
+                    if closing {
+                        while out.ends_with("\t") {
+                            let len = out.len()
+                            out = out[0u64..len - 1u64].clone()
+                        }
+                    }
+                    push_newline(mut out)
+                } else if is_html_block_tag(name) {
+                    push_newline(mut out)
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        if b == 38u8 {
+            if html[i..html.len()].starts_with("&amp;") {
+                out.push("&")
+                i += 5u64
+            } else if html[i..html.len()].starts_with("&lt;") {
+                out.push("<")
+                i += 4u64
+            } else if html[i..html.len()].starts_with("&gt;") {
+                out.push(">")
+                i += 4u64
+            } else if html[i..html.len()].starts_with("&quot;") {
+                out.push("\"")
+                i += 6u64
+            } else if html[i..html.len()].starts_with("&apos;") {
+                out.push("'")
+                i += 6u64
+            } else if html[i..html.len()].starts_with("&#8203;") {
+                i += 7u64
+            } else {
+                let d = std.text.decode_char(html, i)
+                out.push_char(d.c)
+                i += d.len
+            }
+        } else {
+            let d = std.text.decode_char(html, i)
+            out.push_char(d.c)
+            i += d.len
+        }
+    }
+    let stop = html_trim_end(out)
+    out[0u64..stop].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Helpers privados
+// ---------------------------------------------------------------------------
+
+priv fn face_style(size: f32, color: ui.Color, face: u8) -> ui.Style {
+    ui.Style.plain().with_color(color).with_font(ui.Font.sized(size, face))
+}
+
+priv fn shape_height(
+    shape: |str, f32, f32| -> f32,
+    text: str,
+    size: f32,
+    width: f32,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0
+    }
+    shape(text, size, width)
+}
+
+priv fn tag_name_end(s: str) -> u64 {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 47u8 {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn is_html_block_tag(name: str) -> bool {
+    name == "p" || name == "h1" || name == "h2" || name == "h3" || name == "h4"
+        || name == "h5" || name == "h6" || name == "pre" || name == "blockquote"
+        || name == "ul" || name == "ol" || name == "table" || name == "li"
+}
+
+priv fn push_newline(mut out: str) {
+    if !out.is_empty() {
+        let len = out.len()
+        if out.byte(len - 1u64) != 10u8 {
+            out.push("\n")
+        }
+    }
+}
+
+priv fn html_trim_end(s: str) -> u64 {
+    let stop = s.len()
+    while stop > 0u64 {
+        let last = s.byte(stop - 1u64)
+        if last == 10u8 || last == 9u8 {
+            stop -= 1u64
+        } else {
+            break
+        }
+    }
+    stop
+}

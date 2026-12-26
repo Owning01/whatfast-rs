@@ -1,0 +1,344 @@
+namespace wf.app.emoji_font
+
+// The emoji of WhatsApp (port of `crates/whatfast-ui/src/emoji_font.rs`).
+//
+// WhatsApp paints its emoji with the set of the phone: the Google one on
+// Android, the Apple one on the web and on the iPhone. The window drew them
+// with the font of the system (Segoe UI Emoji on Windows), which is another
+// drawing: the same smile is not the one of the chat.
+//
+// Two fonts take part:
+//
+// - The one of the user, when there is a file: `<data>/fonts/emoji.ttf`, or
+//   the file that `WHATFAST_EMOJI_FONT` points at. The Apple set goes here,
+//   because its art cannot travel in the repository.
+// - The Google set (Noto Color Emoji), inside the executable, for the
+//   profiles without a file of their own.
+//
+// Blood has no process-wide mutable state (no `OnceLock`) and no
+// `include_bytes!` yet: `wf.assets` exposes the family, the file name and
+// the oracle path of the bundled font, so the bytes are read from that path
+// (and the profile font is selected on every `load`). The app keeps the
+// `EmojiFont` value it loaded instead of asking again on every frame.
+//
+// The Windows install (copy to the user's fonts folder, HKCU registration,
+// WM_FONTCHANGE broadcast, waiting for DirectWrite's collection) and the
+// GPUI text-system registration are omitted: `ui` 0.0.23 has no
+// `add_fonts`/`text_system` API and `win_platform.c` has no registry or
+// broadcast entry points. See the report.
+
+/// The family of the Google set, the one that travels in the assets tree.
+pub const NOTO_FAMILY: str = "Noto Color Emoji"
+
+/// The name of the file of the Google set in the folder of the fonts.
+pub const NOTO_FILE: str = "NotoColorEmoji.ttf"
+
+/// The file of the bundled Google font relative to the repository root.
+const BUNDLED_RELATIVE_PATH: str = "crates/whatfast-assets/assets/fonts/NotoColorEmoji.ttf"
+
+/// The environment variable that points at a font of the user.
+pub const USER_FONT_VARIABLE: str = "WHATFAST_EMOJI_FONT"
+
+/// The font of the emoji that the process uses.
+pub struct EmojiFont {
+    /// The bytes of the font (the file of the user or the bundled Noto).
+    pub bytes: Vec<u8>,
+    /// The family that the fallbacks of the window have to name.
+    pub family: str,
+    /// The name of the file of the font.
+    pub file: str,
+}
+
+/// The family of the emoji font that the process uses (the file of the user
+/// when there is one, the bundled Google set otherwise).
+///
+/// It goes through [[load]], which reads the font and parses its `name`
+/// table. Blood has no `OnceLock`: keep the `EmojiFont` value and read
+/// `font.family` when the family is needed on every frame, and call this
+/// helper at startup or on a font change.
+pub fn family() -> str needs { std.sys.Env, std.sys.Fs } {
+    load().family
+}
+
+/// The bytes of the bundled Google font, read from the assets tree.
+///
+/// The Rust oracle embeds them with `include_bytes!`; `wf.assets` keeps the
+/// oracle path (`NOTO_COLOR_EMOJI_FONT_PATH`), which resolves from the
+/// workspace root. A missing file leaves an empty buffer: the family names
+/// still match the fallback of the system.
+pub fn bundled_bytes() -> Vec<u8> needs { std.sys.Fs } {
+    let path = wf.assets.NOTO_COLOR_EMOJI_FONT_PATH
+    if !path_exists(path.clone()) && path_exists(BUNDLED_RELATIVE_PATH.clone()) {
+        let bytes: Option<Vec<u8>> = try {
+            Option<Vec<u8>>.Some(std.sys.Fs.read(BUNDLED_RELATIVE_PATH.clone())?)
+        } catch {
+            std.sys.IoError { .. } => Option<Vec<u8>>.None,
+        }
+        if bytes is .Some(value) {
+            return value
+        }
+    }
+    let read: Option<Vec<u8>> = try {
+        Option<Vec<u8>>.Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<Vec<u8>>.None,
+    }
+    match read {
+        .Some(value) => value,
+        .None => Vec.new<u8>(),
+    }
+}
+
+/// The bundled Google font as an `EmojiFont`.
+pub fn bundled_font() -> EmojiFont needs { std.sys.Fs } {
+    EmojiFont {
+        bytes: bundled_bytes(),
+        family: wf.assets.NOTO_COLOR_EMOJI_FAMILY.clone(),
+        file: wf.assets.NOTO_COLOR_EMOJI_FILE.clone(),
+    }
+}
+
+/// The bytes of the emoji font of the process (the user's font if there is
+/// one, the Google set otherwise).
+pub fn bytes() -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    load().bytes
+}
+
+/// The font of the emoji that the process uses: the file of the user when it
+/// is a readable font, the bundled Google set otherwise.
+pub fn load() -> EmojiFont needs { std.sys.Env, std.sys.Fs } {
+    let user = the_font_of_the_user()
+    if user is .Some(font) {
+        return font
+    }
+    bundled_font()
+}
+
+/// The font of the user, when there is a file and it is a font.
+///
+/// `WHATFAST_EMOJI_FONT` wins when it points at a file; otherwise
+/// `<data>/fonts/emoji.ttf`. The file must parse a family name in its `name`
+/// table.
+pub fn the_font_of_the_user() -> Option<EmojiFont> needs { std.sys.Env, std.sys.Fs } {
+    let env_path = std.sys.Env.var(USER_FONT_VARIABLE)
+    let path: Option<str> = Option<str>.None
+    if env_path is .Some(candidate) {
+        if path_is_file(candidate.clone()) {
+            path = Option<str>.Some(candidate)
+        }
+    }
+    if path is .None {
+        let candidate = wf.model.join_path(wf.model.data_dir(), "fonts")
+        let candidate = wf.model.join_path(candidate, "emoji.ttf")
+        if path_is_file(candidate.clone()) {
+            path = Option<str>.Some(candidate)
+        }
+    }
+    let chosen = match path {
+        .Some(value) => value,
+        .None => return Option<EmojiFont>.None,
+    }
+    let bytes_opt: Option<Vec<u8>> = try {
+        Option<Vec<u8>>.Some(std.sys.Fs.read(chosen.clone())?)
+    } catch {
+        std.sys.IoError { .. } => Option<Vec<u8>>.None,
+    }
+    let font_bytes = match bytes_opt {
+        .Some(value) => value,
+        .None => return Option<EmojiFont>.None,
+    }
+    let family_opt = family_name(font_bytes.view_of())
+    let family_name_value = match family_opt {
+        .Some(value) => value,
+        .None => return Option<EmojiFont>.None,
+    }
+    let file_opt = wf.platform.path_file_name(chosen)
+    let file = match file_opt {
+        .Some(value) => value,
+        .None => return Option<EmojiFont>.None,
+    }
+    Option<EmojiFont>.Some(EmojiFont {
+        bytes: font_bytes,
+        family: family_name_value,
+        file: file,
+    })
+}
+
+/// The path of a font in the profile of the user:
+/// `%LOCALAPPDATA%/Microsoft/Windows/Fonts/<file>`.
+///
+/// Only the path: the copy, the registry entry and the broadcast need host
+/// FFI that `wf.platform` does not expose yet.
+pub fn font_path(file: str) -> Option<str> needs { std.sys.Env } {
+    let base_opt = std.sys.Env.var("LOCALAPPDATA")
+    let base = match base_opt {
+        .Some(value) => value,
+        .None => return Option<str>.None,
+    }
+    let path = wf.model.join_path(base, "Microsoft")
+    let path = wf.model.join_path(path, "Windows")
+    let path = wf.model.join_path(path, "Fonts")
+    let path = wf.model.join_path(path, file)
+    Option<str>.Some(path)
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let info: Option<std.sys.Stat> = try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None,
+    }
+    match info {
+        .Some(value) => value.kind is .File,
+        .None => false,
+    }
+}
+
+priv fn be_u16(bytes: [u8], at: u64) -> Option<u16> {
+    if at > bytes.len() || bytes.len() - at < 2u64 {
+        return Option<u16>.None
+    }
+    let hi = bytes[at].to_u16()
+    let lo = bytes[at + 1u64].to_u16()
+    Option<u16>.Some((hi << 8u16) | lo)
+}
+
+priv fn be_u32(bytes: [u8], at: u64) -> Option<u32> {
+    if at > bytes.len() || bytes.len() - at < 4u64 {
+        return Option<u32>.None
+    }
+    let b0 = bytes[at].to_u32()
+    let b1 = bytes[at + 1u64].to_u32()
+    let b2 = bytes[at + 2u64].to_u32()
+    let b3 = bytes[at + 3u64].to_u32()
+    Option<u32>.Some((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3)
+}
+
+/// The family name of a font, read from its `name` table (the same manual
+/// parse as the Rust oracle).
+///
+/// The first record of the Windows platform (3) or of the Unicode platform
+/// (0) wins; the other platforms are the fallback, because a file can come
+/// with the two of them. Windows and Unicode strings are UTF-16 big endian
+/// and must be valid UTF-16; the rest is Latin-1 (each byte is its code
+/// point). An out-of-range offset returns `None`, like the `?` of the
+/// oracle.
+pub fn family_name(bytes: [u8]) -> Option<str> {
+    let tables_opt = be_u16(bytes, 4u64)
+    let tables = match tables_opt {
+        .Some(value) => value.to_u64(),
+        .None => return Option<str>.None,
+    }
+    for table in 0..tables {
+        let record = 12u64 + table * 16u64
+        if record > bytes.len() || bytes.len() - record < 4u64 {
+            return Option<str>.None
+        }
+        let is_name = bytes[record] == 'n'
+            && bytes[record + 1u64] == 'a'
+            && bytes[record + 2u64] == 'm'
+            && bytes[record + 3u64] == 'e'
+        if !is_name {
+            continue
+        }
+        let start_opt = be_u32(bytes, record + 8u64)
+        let start = match start_opt {
+            .Some(value) => value.to_u64(),
+            .None => return Option<str>.None,
+        }
+        let count_opt = be_u16(bytes, start + 2u64)
+        let count = match count_opt {
+            .Some(value) => value.to_u64(),
+            .None => return Option<str>.None,
+        }
+        let storage_offset_opt = be_u16(bytes, start + 4u64)
+        let storage_offset = match storage_offset_opt {
+            .Some(value) => value.to_u64(),
+            .None => return Option<str>.None,
+        }
+        let storage = start + storage_offset
+        let other: Option<str> = Option<str>.None
+        for name in 0..count {
+            let entry = start + 6u64 + name * 12u64
+            let platform_opt = be_u16(bytes, entry)
+            let platform = match platform_opt {
+                .Some(value) => value,
+                .None => return Option<str>.None,
+            }
+            let id_opt = be_u16(bytes, entry + 6u64)
+            let id = match id_opt {
+                .Some(value) => value,
+                .None => return Option<str>.None,
+            }
+            if id != 1u16 {
+                continue
+            }
+            let length_opt = be_u16(bytes, entry + 8u64)
+            let length = match length_opt {
+                .Some(value) => value.to_u64(),
+                .None => return Option<str>.None,
+            }
+            let offset_opt = be_u16(bytes, entry + 10u64)
+            let offset = match offset_opt {
+                .Some(value) => value.to_u64(),
+                .None => return Option<str>.None,
+            }
+            let text_start = storage + offset
+            if text_start > bytes.len() || bytes.len() - text_start < length {
+                return Option<str>.None
+            }
+            let unicode = platform == 3u16 || platform == 0u16
+            let name_opt: Option<str> = if unicode {
+                let pairs = length / 2u64
+                let units: Vec<u16> = Vec.with_capacity<u16>(pairs)
+                let i: u64 = 0u64
+                while i < pairs {
+                    let at = text_start + i * 2u64
+                    let unit = bytes[at].to_u16() << 8u16 | bytes[at + 1u64].to_u16()
+                    units.push(unit)
+                    i += 1u64
+                }
+                let decoded: Option<str> = try {
+                    Option<str>.Some(std.utf16.utf16_to_utf8_strict(units)?)
+                } catch {
+                    std.Malformed { .. } => Option<str>.None,
+                }
+                decoded
+            } else {
+                let out = std.text.with_capacity(length)
+                let i: u64 = 0u64
+                while i < length {
+                    out.push_scalar(bytes[text_start + i].to_u32())
+                    i += 1u64
+                }
+                Option<str>.Some(out)
+            }
+            let name_text = match name_opt {
+                .Some(value) => value,
+                .None => return Option<str>.None,
+            }
+            if name_text.is_empty() {
+                continue
+            }
+            if unicode {
+                return Option<str>.Some(name_text)
+            }
+            if other is .None {
+                other = Option<str>.Some(name_text)
+            }
+        }
+        if other is .Some(value) {
+            return Option<str>.Some(value)
+        }
+    }
+    Option<str>.None
+}

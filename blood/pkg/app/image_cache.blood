@@ -1,0 +1,758 @@
+namespace wf.app.image_cache
+
+// The cache of decoded images (port of
+// `crates/whatfast-ui/src/image_cache.rs`).
+//
+// Two things were wrong with the cache GPUI uses by default. It keeps every
+// image it ever decoded, with every frame of every animated sticker, and it
+// decodes each frame at the size of the file. An animated sticker is a WebP
+// with dozens or hundreds of 512x512 frames: decoded, each frame takes a
+// megabyte, and a conversation with a few of them leaves gigabytes in the
+// process.
+//
+// This cache decodes the frames at the size the interface paints them, keeps
+// the images used most recently under a byte budget, and never has more than
+// a couple of decodes in flight, so the peak of a list of stickers stays
+// bounded.
+//
+// Blood has no module globals, no async executor and no GPUI `RenderImage`:
+//
+// - The cache is a value the app owns, like `TranslateCache`; the process
+//   counters of the oracle (`STAT_*` atomics) live in each cache and
+//   [[stats_snapshot]] reads them from the value.
+// - The asynchronous task of `ImageCache::load` is split into
+//   [[BoundedImageCache.begin_load]] (reserves the slot or answers a hit),
+//   [[BoundedImageCache.finish_load]] (stores the decode) and
+//   [[BoundedImageCache.fail_load]] (records the failure). The failure retry
+//   window takes the caller's monotonic `now_ms` instead of `Instant`.
+// - Frames are plain BGRA buffers ([[Frame]] / [[RenderImage]]); uploading
+//   them to a window is `ui.Window.upload_image`/`replace_image` and
+//   belongs to the renderer, not to this cache.
+// - The `image` package decodes only the first frame of an animated WebP
+//   (GIF animation is decoded frame by frame). Multi-frame animated WebP is
+//   therefore limited to its first frame here; see the report.
+
+/// The decoded bytes the cache may keep before it evicts the oldest image.
+pub const MAX_BYTES: u64 = 402_653_184u64
+
+/// The images the cache may keep. A sticker of 244 frames already takes tens
+/// of megabytes; this bound keeps a long conversation from holding thousands.
+/// The sticker library gathers up to three packs of 300 cells: with 64
+/// entries the cache evicted the first ones to load the last ones and the
+/// next cell asked for them again, a blink without end.
+pub const MAX_ENTRIES: u64 = 1024u64
+
+/// How many images may be decoding at the same time. Each one holds every
+/// frame in memory before the cache can count it.
+pub const MAX_IN_FLIGHT: u64 = 4u64
+
+/// The longest side of an animated sticker on screen. The file carries
+/// 512x512 and the bubble paints it at half size: decoding it twice as large
+/// is wasted memory.
+pub const ANIMATED_STICKER_EDGE: u32 = 256u32
+
+/// The longest side of photos and still stickers.
+pub const PHOTO_EDGE: u32 = 2048u32
+
+/// The longest side of the still frame of the sticker grid. The cell is 76
+/// points: 256 is enough for a double-density screen.
+pub const STILL_EDGE: u32 = 256u32
+
+/// The prefix of the resources the grid asks for as a still frame.
+///
+/// GPUI animates every image with more than one frame and has no option to
+/// turn it off. The request travels in the resource name, and this cache
+/// recognizes it: the same file enters under another key and is decoded only
+/// once, without hundreds of stickers animating at once in a grid.
+pub const STILL_PREFIX: str = "__whatfast_still__"
+
+/// How long a failed decode waits before the cache tries the file again.
+pub const FAILED_RETRY_MS: u64 = 1000u64
+
+/// The most failed keys the cache remembers at once.
+pub const MAX_FAILED: u64 = 512u64
+
+/// The byte budget while the battery saver is on.
+pub const BATTERY_SAVER_MAX_BYTES: u64 = 100_663_296u64
+
+/// The entry budget while the battery saver is on.
+pub const BATTERY_SAVER_MAX_ENTRIES: u64 = 256u64
+
+/// The name with which the sticker grid asks for a still image.
+pub fn still_image_source(path: str) -> str {
+    let out = STILL_PREFIX.clone()
+    out.push(path)
+    out
+}
+
+/// The file that a still image request carries, if it is one.
+pub fn still_path(name: str) -> Option<str> {
+    if !name.starts_with(STILL_PREFIX) {
+        return Option<str>.None
+    }
+    Option<str>.Some(name[STILL_PREFIX.len()..name.len()].clone())
+}
+
+/// Whether `path` does not end in `.svg`.
+///
+/// SVG is vector: in the oracle it goes through the GPUI loader that knows
+/// how to ask the renderer for it. Kept here because the rule of the cache is
+/// to decode raster files only.
+pub fn is_not_svg(path: str) -> bool {
+    let name_opt = wf.platform.path_file_name(path)
+    let name = match name_opt {
+        .Some(value) => value,
+        .None => return true,
+    }
+    let bytes: [u8] = name
+    let dot: i64 = -1i64
+    for i in 0..bytes.len {
+        if bytes[i] == '.' {
+            dot = i.to_i64()
+        }
+    }
+    if dot <= 0i64 {
+        return true
+    }
+    let start = dot.to_u64() + 1u64
+    if bytes.len - start != 3u64 {
+        return true
+    }
+    !(ascii_lower(bytes[start]) == 's' && ascii_lower(bytes[start + 1u64]) == 'v' && ascii_lower(bytes[start + 2u64]) == 'g')
+}
+
+/// The counters of the cache (`ImageCacheStats` of the oracle).
+@derive(Copy, Eq, Show)
+pub struct ImageCacheStats {
+    pub entries: u64
+    pub max_entries: u64
+    pub bytes: u64
+    pub max_bytes: u64
+    pub in_flight: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub battery_saver: bool
+}
+
+/// A snapshot of the counters of `cache`.
+///
+/// The oracle reads process-wide atomics; in Blood each `BoundedImageCache`
+/// keeps its own counters, so the snapshot takes the cache it describes.
+pub fn stats_snapshot(cache: BoundedImageCache) -> ImageCacheStats {
+    ImageCacheStats {
+        entries: cache.entries.len(),
+        max_entries: cache.max_entries,
+        bytes: cache.bytes,
+        max_bytes: cache.max_bytes,
+        in_flight: cache.loading.len(),
+        hits: cache.hits,
+        misses: cache.misses,
+        evictions: cache.evictions,
+        battery_saver: cache.battery_saver,
+    }
+}
+
+/// Why a decode failed.
+@derive(Eq, Show)
+pub enum ImageCacheError {
+    /// The file could not be read.
+    Io { message: str }
+    /// The image codec refused the bytes.
+    Image { message: str }
+    /// No frames or any other cache failure.
+    Other { message: str }
+}
+
+/// One decoded frame: tightly packed BGRA pixels (the order GPUI paints).
+pub struct Frame {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+    /// Frame delay in milliseconds (0 for a still).
+    pub delay_ms: u32
+}
+
+pub fn Frame.new(width: u32, height: u32, move pixels: Vec<u8>, delay_ms: u32) -> Frame {
+    Frame { width: width, height: height, pixels: pixels, delay_ms: delay_ms }
+}
+
+/// A decoded image: one frame for a still, every frame for a marker.
+pub struct RenderImage {
+    pub frames: Vec<Frame>
+}
+
+pub fn RenderImage.new(move frames: Vec<Frame>) -> RenderImage {
+    RenderImage { frames: frames }
+}
+
+/// How many frames the image has.
+pub fn RenderImage.frame_count(image: RenderImage) -> u64 {
+    image.frames.len()
+}
+
+/// The dimensions of the first frame (0x0 when there is none).
+pub fn RenderImage.size(image: RenderImage) -> (u32, u32) {
+    if image.frames.len() == 0u64 {
+        return (0u32, 0u32)
+    }
+    (image.frames[0].width, image.frames[0].height)
+}
+
+/// The bytes one decoded image takes: every frame is a whole BGRA bitmap.
+pub fn decoded_bytes(image: RenderImage) -> u64 {
+    let count = image.frames.len()
+    let frames = if count == 0u64 { 1u64 } else { count }
+    let width: u64 = if count == 0u64 { 0u64 } else { image.frames[0].width.to_u64() }
+    let height: u64 = if count == 0u64 { 0u64 } else { image.frames[0].height.to_u64() }
+    let pixels = std.u64.saturating_mul(std.u64.saturating_mul(frames, width), height)
+    std.u64.saturating_mul(pixels, 4u64)
+}
+
+/// One entry of the cache.
+pub struct Entry {
+    /// The decoded image once the decode finished (`None` while loading).
+    pub item: Option<RenderImage>
+    /// The decoded bytes this image takes, once it finished loading.
+    pub bytes: u64
+    /// Monotonic access tick for LRU eviction.
+    pub last_used: u64
+}
+
+/// What [[BoundedImageCache.begin_load]] decided for a key.
+@derive(Eq, Copy, Show)
+pub enum LoadOutcome {
+    /// The cache holds the decoded image; it is now the most recently used.
+    Ready
+    /// The key is in flight (a decode was started and not finished yet).
+    Loading
+    /// The caller has to decode the key now and report it with
+    /// [[BoundedImageCache.finish_load]] or [[BoundedImageCache.fail_load]].
+    Decode
+    /// [[MAX_IN_FLIGHT]] decodes are already in flight; try again on the
+    /// next draw.
+    AtCapacity
+    /// The last decode failed less than [[FAILED_RETRY_MS]] ago.
+    RetryLater
+}
+
+/// The cache of decoded images with a byte and entry budget and an LRU.
+pub struct BoundedImageCache {
+    entries: Map<u64, Entry>
+    /// Monotonic LRU index: `last_used -> hash` (ordered from oldest).
+    lru: std.OrderedMap<u64, u64>
+    /// Keys whose decode has not settled yet.
+    loading: Set<u64>
+    /// Keys whose last decode failed, and when (monotonic ms).
+    failed: Map<u64, u64>
+    clock: u64
+    bytes: u64
+    max_bytes: u64
+    max_entries: u64
+    battery_saver: bool
+    hits: u64
+    misses: u64
+    evictions: u64
+}
+
+pub fn BoundedImageCache.new() -> BoundedImageCache {
+    BoundedImageCache {
+        entries: Map.new<u64, Entry>(),
+        lru: std.OrderedMap.new<u64, u64>(),
+        loading: Set.new<u64>(),
+        failed: Map.new<u64, u64>(),
+        clock: 0u64,
+        bytes: 0u64,
+        max_bytes: MAX_BYTES,
+        max_entries: MAX_ENTRIES,
+        battery_saver: false,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+    }
+}
+
+/// Turns the battery saver of the cache on or off: the budget drops to
+/// [[BATTERY_SAVER_MAX_BYTES]] and [[BATTERY_SAVER_MAX_ENTRIES]] while it is
+/// on. The next load trims the excess, like the oracle.
+pub fn BoundedImageCache.set_battery_saver(mut cache: BoundedImageCache, enabled: bool) {
+    cache.battery_saver = enabled
+    if enabled {
+        cache.max_bytes = BATTERY_SAVER_MAX_BYTES
+        cache.max_entries = BATTERY_SAVER_MAX_ENTRIES
+    } else {
+        cache.max_bytes = MAX_BYTES
+        cache.max_entries = MAX_ENTRIES
+    }
+}
+
+/// How many decodes are in flight.
+pub fn BoundedImageCache.in_flight(cache: BoundedImageCache) -> u64 {
+    cache.loading.len()
+}
+
+/// Whether `key` is in the cache (loading or decoded).
+pub fn BoundedImageCache.contains(cache: BoundedImageCache, key: u64) -> bool {
+    cache.entries.contains(key)
+}
+
+/// Moves the decodes that finished to their final size, even when the image
+/// was not drawn again. Only inspects keys still in `loading`.
+priv fn BoundedImageCache.settle(mut cache: BoundedImageCache) {
+    if cache.loading.len() == 0u64 {
+        return
+    }
+    let finished: Vec<u64> = Vec.new<u64>()
+    let decoded: u64 = 0u64
+    let pending = cache.loading.items()
+    for key in pending {
+        let done = false
+        let add: u64 = 0u64
+        match cache.entries.get_view(key) {
+            .Some(entry) => {
+                if entry.item.is_some() {
+                    done = true
+                    add = entry.bytes
+                }
+            },
+            .None => {
+                done = true
+            },
+        }
+        if done {
+            finished.push(key)
+            decoded = std.u64.saturating_add(decoded, add)
+        }
+    }
+    for key in finished {
+        let _ = cache.loading.remove(key)
+    }
+    cache.bytes = std.u64.saturating_add(cache.bytes, decoded)
+}
+
+/// Marks `key` as the most recently used entry.
+priv fn BoundedImageCache.touch(mut cache: BoundedImageCache, hash: u64) {
+    cache.clock = std.u64.wrapping_add(cache.clock, 1u64)
+    let tick = cache.clock
+    let old = match cache.entries.get_view(hash) {
+        .Some(entry) => entry.last_used,
+        .None => return,
+    }
+    if old != 0u64 {
+        let _ = cache.lru.remove(old)
+    }
+    cache.lru.insert(tick, hash)
+    let _ = cache.entries.modify(hash, |mut entry: Entry| -> () { entry.last_used = tick })
+}
+
+/// Drops the least recently used images until the budget is met again.
+priv fn BoundedImageCache.evict(mut cache: BoundedImageCache, keep: u64) {
+    let kept_tick: Option<u64> = Option<u64>.None
+    while cache.bytes > cache.max_bytes || cache.entries.len() > cache.max_entries {
+        if cache.lru.len() == 0u64 {
+            break
+        }
+        let tick = cache.lru.key_at(0u64) ?? 0u64
+        let hash = cache.lru.value_at(0u64) ?? 0u64
+        let _ = cache.lru.remove(tick)
+        if hash == keep {
+            kept_tick = Option<u64>.Some(tick)
+            continue
+        }
+        let _ = cache.loading.remove(hash)
+        match cache.entries.remove(hash) {
+            .Some(entry) => {
+                cache.bytes = std.u64.saturating_sub(cache.bytes, entry.bytes)
+                cache.evictions += 1u64
+            },
+            .None => {},
+        }
+    }
+    if kept_tick is .Some(tick) {
+        cache.lru.insert(tick, keep)
+    }
+}
+
+/// Asks the cache for `key` the way `ImageCache::load` does on every draw.
+///
+/// Answers [[LoadOutcome.Ready]] for a hit, [[LoadOutcome.Decode]] when the
+/// caller has to decode the resource and then call [[finish_load]] or
+/// [[fail_load]], [[LoadOutcome.Loading]] while that decode is in flight,
+/// [[LoadOutcome.AtCapacity]] when [[MAX_IN_FLIGHT]] decodes are already
+/// running, and [[LoadOutcome.RetryLater]] when the last decode failed less
+/// than [[FAILED_RETRY_MS]] ago.
+pub fn BoundedImageCache.begin_load(mut cache: BoundedImageCache, key: u64, now_ms: u64) -> LoadOutcome {
+    cache.settle()
+    match cache.failed.get_view(key) {
+        .Some(at) => {
+            let elapsed = elapsed_ms(now_ms, at.clone())
+            if elapsed < FAILED_RETRY_MS {
+                cache.misses += 1u64
+                return .RetryLater
+            }
+        },
+        .None => {},
+    }
+    if cache.entries.contains(key) {
+        cache.hits += 1u64
+        let ready = false
+        match cache.entries.get_view(key) {
+            .Some(entry) => {
+                if entry.item.is_some() {
+                    ready = true
+                }
+            },
+            .None => {},
+        }
+        if ready {
+            let _ = cache.failed.remove(key)
+        }
+        cache.touch(key)
+        cache.evict(key)
+        if ready {
+            return .Ready
+        }
+        return .Loading
+    }
+    cache.misses += 1u64
+    if cache.loading.len() >= MAX_IN_FLIGHT {
+        return .AtCapacity
+    }
+    cache.entries.insert(key, Entry {
+        item: Option<RenderImage>.None,
+        bytes: 0u64,
+        last_used: 0u64,
+    })
+    let _ = cache.loading.insert(key)
+    cache.touch(key)
+    cache.evict(key)
+    .Decode
+}
+
+/// Stores the decoded image of a key reserved by [[begin_load]].
+///
+/// Answers whether the entry was still in the cache. The frames are measured
+/// as the oracle's `settle` does and the entry becomes the most recently
+/// used one.
+pub fn BoundedImageCache.finish_load(mut cache: BoundedImageCache, key: u64, move image: RenderImage) -> bool {
+    if !cache.loading.contains(key) {
+        return false
+    }
+    let measured = decoded_bytes(image)
+    let had = match cache.entries.remove(key) {
+        .Some(entry) => {
+            cache.entries.insert(key, Entry {
+                item: Option<RenderImage>.Some(image),
+                bytes: measured,
+                last_used: entry.last_used,
+            })
+            true
+        },
+        .None => false,
+    }
+    if !had {
+        return false
+    }
+    cache.settle()
+    cache.touch(key)
+    cache.evict(key)
+    true
+}
+
+/// Records that the decode of `key` failed at `now_ms`.
+///
+/// The entry is dropped and the key waits [[FAILED_RETRY_MS]] before the
+/// next try, so a missing file does not keep the window drawing forever.
+pub fn BoundedImageCache.fail_load(mut cache: BoundedImageCache, key: u64, now_ms: u64) {
+    match cache.entries.remove(key) {
+        .Some(entry) => {
+            if entry.last_used != 0u64 {
+                let _ = cache.lru.remove(entry.last_used)
+            }
+        },
+        .None => {},
+    }
+    let _ = cache.loading.remove(key)
+    cache.failed.insert(key, now_ms)
+    if cache.failed.len() > MAX_FAILED {
+        cache.failed.retain(|key: u64, at: u64| -> bool {
+            elapsed_ms(now_ms, at) < FAILED_RETRY_MS
+        })
+    }
+    cache.evict(key)
+}
+
+priv fn elapsed_ms(now_ms: u64, at_ms: u64) -> u64 {
+    if now_ms >= at_ms {
+        now_ms - at_ms
+    } else {
+        0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn image_error(error: image.Error) -> ImageCacheError {
+    ImageCacheError.Image { message: "${error}" }
+}
+
+priv fn io_error(error: std.sys.IoError) -> ImageCacheError {
+    ImageCacheError.Io { message: error.path.clone() }
+}
+
+priv fn other(message: str) -> ImageCacheError {
+    ImageCacheError.Other { message: message.clone() }
+}
+
+priv fn read_path(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ImageCacheError } {
+    let outcome: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(path)?)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(bytes) => bytes,
+        .Err(error) => fail io_error(error),
+    }
+}
+
+/// The format of the image bytes, when the header is recognized.
+pub fn guess_format(bytes: [u8]) -> Option<image.Format> {
+    match image.probe(bytes, image.Caps.default()) {
+        .Some(header) => Option<image.Format>.Some(header.format),
+        .None => Option<image.Format>.None,
+    }
+}
+
+priv fn decode_image(bytes: [u8], caps: image.Caps) -> image.Image fails { ImageCacheError } {
+    let outcome: Result<image.Image, image.Error> = try {
+        .Ok(image.decode(bytes, caps)?)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(img) => img,
+        .Err(error) => fail image_error(error),
+    }
+}
+
+/// Cuts `src` down to `edge` on its longest side, keeping the ratio, and
+/// swaps its RGBA pixels to BGRA. When it already fits, only the swap runs.
+fn scale_image_bgra(src: view image.Image, edge: u32, delay_ms: u32) -> Frame fails { ImageCacheError } {
+    let width = src.w
+    let height = src.h
+    let longest = if width > height { width } else { height }
+    if longest > edge {
+        let scale = edge.to_f64() / longest.to_f64()
+        let out_w = (width.to_f64() * scale).round().to_u32()
+        let out_h = (height.to_f64() * scale).round().to_u32()
+        if out_w < 1u32 {
+            out_w = 1u32
+        }
+        if out_h < 1u32 {
+            out_h = 1u32
+        }
+        let outcome: Result<image.Image, image.Error> = try {
+            .Ok(image.resample(src, out_w, out_h, .Bilinear)?)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(img) => {
+                let out_width = img.w
+                let out_height = img.h
+                let pixels = img.pixels
+                return Frame {
+                    width: out_width,
+                    height: out_height,
+                    pixels: bgra(move pixels),
+                    delay_ms: delay_ms,
+                }
+            },
+            .Err(error) => fail image_error(error),
+        }
+    }
+    let pixels: Vec<u8> = src.pixels.clone()
+    Frame {
+        width: width,
+        height: height,
+        pixels: bgra(move pixels),
+        delay_ms: delay_ms,
+    }
+}
+
+/// Decodes one file as a single frame, the shape the sticker grid asks for.
+pub fn still_frame(bytes: [u8], edge: u32) -> Frame fails { ImageCacheError } {
+    let img = decode_image(bytes, image.Caps.default())?
+    scale_image_bgra(img, edge, 0u32)?
+}
+
+/// Decodes every frame of a GIF, scaled to [[ANIMATED_STICKER_EDGE]].
+pub fn decode_gif(bytes: [u8]) -> Vec<Frame> fails { ImageCacheError } {
+    let caps = image.Caps.default()
+    let opened: Result<image.GifReader, image.Error> = try {
+        .Ok(image.gif_open(bytes, caps)?)
+    } catch { e => .Err(e) }
+    let reader_opt = match opened {
+        .Ok(value) => value,
+        .Err(error) => fail image_error(error),
+    }
+    let reader = reader_opt
+    let frames: Vec<Frame> = Vec.new<Frame>()
+    let more = true
+    while more {
+        let step: Result<Option<image.GifFrame>, image.Error> = try {
+            .Ok(image.gif_next(bytes, mut reader)?)
+        } catch { e => .Err(e) }
+        match step {
+            .Ok(next) => match next {
+                .Some(info) => {
+                    let delay_ms = info.delay_ms
+                    let frame = scale_image_bgra(reader.frame(), ANIMATED_STICKER_EDGE, delay_ms)?
+                    frames.push(frame)
+                },
+                .None => {
+                    more = false
+                },
+            },
+            .Err(error) => fail image_error(error),
+        }
+    }
+    frames
+}
+
+/// Decodes only the first frame of a GIF, scaled to [[STILL_EDGE]].
+pub fn first_gif_frame(bytes: [u8]) -> Frame fails { ImageCacheError } {
+    let caps = image.Caps.default()
+    let opened: Result<image.GifReader, image.Error> = try {
+        .Ok(image.gif_open(bytes, caps)?)
+    } catch { e => .Err(e) }
+    let reader_opt = match opened {
+        .Ok(value) => value,
+        .Err(error) => fail image_error(error),
+    }
+    let reader = reader_opt
+    let step: Result<Option<image.GifFrame>, image.Error> = try {
+        .Ok(image.gif_next(bytes, mut reader)?)
+    } catch { e => .Err(e) }
+    match step {
+        .Ok(next) => match next {
+            .Some(info) => {
+                let delay_ms = info.delay_ms
+                scale_image_bgra(reader.frame(), STILL_EDGE, delay_ms)?
+            },
+            .None => fail other("the image could not be decoded: no frames"),
+        },
+        .Err(error) => fail image_error(error),
+    }
+}
+
+/// Whether a WebP file carries an animation (the VP8X animation flag or an
+/// `ANIM` chunk). The `image` package only decodes the first frame of a
+/// WebP animation, so the cache needs to know the difference for the edge.
+pub fn webp_is_animated(bytes: [u8]) -> bool {
+    if bytes.len < 12u64 {
+        return false
+    }
+    if !(bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F') {
+        return false
+    }
+    if !(bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P') {
+        return false
+    }
+    let at: u64 = 12u64
+    while at + 8u64 <= bytes.len {
+        let tag0 = bytes[at]
+        let tag1 = bytes[at + 1u64]
+        let tag2 = bytes[at + 2u64]
+        let tag3 = bytes[at + 3u64]
+        let size = std.bytes.load_u32_le(bytes, at + 4u64).to_u64()
+        let body = at + 8u64
+        if tag0 == 'A' && tag1 == 'N' && tag2 == 'I' && tag3 == 'M' {
+            return true
+        }
+        if tag0 == 'V' && tag1 == 'P' && tag2 == '8' && tag3 == 'X' && body < bytes.len {
+            if (bytes[body] & 0x02u8) != 0u8 {
+                return true
+            }
+        }
+        let advance = 8u64 + size + (size & 1u64)
+        if advance > bytes.len - at {
+            break
+        }
+        at += advance
+    }
+    false
+}
+
+/// Decodes the frames of a WebP sticker.
+///
+/// A still WebP becomes one frame at [[ANIMATED_STICKER_EDGE]] * 2, like the
+/// oracle. An animated WebP: the `image` package decodes only its first
+/// frame, so the cache returns that frame at [[ANIMATED_STICKER_EDGE]].
+pub fn decode_webp(bytes: [u8]) -> Vec<Frame> fails { ImageCacheError } {
+    let frames: Vec<Frame> = Vec.new<Frame>()
+    if !webp_is_animated(bytes) {
+        frames.push(still_frame(bytes, ANIMATED_STICKER_EDGE * 2u32)?)
+        return frames
+    }
+    frames.push(still_frame(bytes, ANIMATED_STICKER_EDGE)?)
+    frames
+}
+
+/// Decodes the first frame of a WebP: a still file as one frame at
+/// [[STILL_EDGE]], an animation as its first frame at [[STILL_EDGE]].
+pub fn first_webp_frame(bytes: [u8]) -> Frame fails { ImageCacheError } {
+    still_frame(bytes, STILL_EDGE)?
+}
+
+/// Decodes one file as a single frame, the shape the sticker grid asks for.
+pub fn decode_still_path(path: str) -> RenderImage needs { std.sys.Fs } fails { ImageCacheError } {
+    let bytes = read_path(path)?
+    let format = match guess_format(bytes.view_of()) {
+        .Some(value) => value,
+        .None => fail ImageCacheError.Image { message: "unknown image format" },
+    }
+    let frame = match format {
+        .Gif => first_gif_frame(bytes.view_of())?,
+        .Webp => first_webp_frame(bytes.view_of())?,
+        _ => still_frame(bytes.view_of(), STILL_EDGE)?,
+    }
+    let frames: Vec<Frame> = Vec.new<Frame>()
+    frames.push(frame)
+    RenderImage.new(move frames)
+}
+
+/// Decodes a file into every frame the cache paints.
+pub fn decode_path(path: str) -> RenderImage needs { std.sys.Fs } fails { ImageCacheError } {
+    let bytes = read_path(path)?
+    let format = match guess_format(bytes.view_of()) {
+        .Some(value) => value,
+        .None => fail ImageCacheError.Image { message: "unknown image format" },
+    }
+    let frames: Vec<Frame> = match format {
+        .Gif => decode_gif(bytes.view_of())?,
+        .Webp => decode_webp(bytes.view_of())?,
+        _ => {
+            let list: Vec<Frame> = Vec.new<Frame>()
+            list.push(still_frame(bytes.view_of(), PHOTO_EDGE)?)
+            list
+        },
+    }
+    if frames.len() == 0u64 {
+        fail other("the image could not be decoded: no frames")
+    }
+    RenderImage.new(move frames)
+}
+
+/// GPUI paints BGRA; the decoders give RGBA.
+priv fn bgra(move pixels: Vec<u8>) -> Vec<u8> {
+    let i: u64 = 0u64
+    while i + 4u64 <= pixels.len() {
+        let red = pixels[i]
+        pixels[i] = pixels[i + 2u64]
+        pixels[i + 2u64] = red
+        i += 4u64
+    }
+    pixels
+}
