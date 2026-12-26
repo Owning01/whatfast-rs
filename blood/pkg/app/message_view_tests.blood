@@ -33,6 +33,79 @@ priv fn glyph_code(g: Option<wf.app.helpers.StatusGlyph>) -> u8 {
     }
 }
 
+@derive(Copy)
+priv enum HitMsg {
+    Click
+    Aux { x: f32, y: f32 }
+    Sender
+    Quote
+    Image
+    Reaction { from_me: bool }
+    ReactionAux
+    Poll { index: u64, selected: bool }
+    Interactive { index: u64 }
+}
+
+priv struct HitApp {
+    key: str = "bubble"
+    message: wf.protocol.Message
+    ctx: wf.app.message_view.BubbleCtx
+    last: Option<HitMsg> = Option<HitMsg>.None
+    count: u64 = 0u64
+}
+
+priv fn hit_msg_of(hit: wf.app.message_view.BubbleHit) -> HitMsg {
+    match hit {
+        .Click => .Click,
+        .Aux { x, y } => .Aux { x: x, y: y },
+        .Sender => .Sender,
+        .Quote => .Quote,
+        .Image => .Image,
+        .Reaction { emoji: _, from_me } => .Reaction { from_me: from_me },
+        .ReactionAux { .. } => .ReactionAux,
+        .PollOption { index, selected } => .Poll { index: index, selected: selected },
+        .InteractiveOption { index, .. } => .Interactive { index: index },
+    }
+}
+
+priv fn hit_app_draw(s: HitApp, mut v: ui.View<HitMsg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        wf.app.message_view.bubble_with(
+            mut v,
+            s.key.clone(),
+            s.message.clone(),
+            s.ctx.clone(),
+            { hit => Option.Some(hit_msg_of(hit)) },
+        )
+    }
+}
+
+priv fn hit_app_on(
+    mut s: HitApp,
+    move msg: HitMsg,
+    move cmds: ui.Cmds<HitMsg>,
+) -> ui.Cmds<HitMsg> {
+    s.last = Option.Some(msg.clone())
+    s.count += 1u64
+    cmds
+}
+
+priv fn hit_rect_of(w: ui.Scene<HitMsg>, id: ui.Id) -> ui.Rect {
+    match w.slab.shown.find(id) {
+        .Some(ix) => w.slab.shown.presented[ix],
+        .None => {
+            assert false
+            ui.Rect.zero()
+        }
+    }
+}
+
+priv fn hit_click(mut w: ui.Scene<HitMsg>, mut app: HitApp, x: f32, y: f32) {
+    w.input_with(mut app, .Move { x: x, y: y }, hit_app_draw, hit_app_on)
+    w.input_with(mut app, .Down { x: x, y: y }, hit_app_draw, hit_app_on)
+    w.input_with(mut app, .Up { x: x, y: y }, hit_app_draw, hit_app_on)
+}
+
 test "message_view: WhatsApp inline runs carry styles, links and mentions" {
     let bold = wf.app.message_view.format_lines("hola *mundo*", .None)
     assert bold.len() == 1u64
@@ -756,3 +829,206 @@ test "message_view: every content type draws into a ui view without panicking" {
     }
     assert v2.node_count() > 50u64
 }
+test "message_view: status mention prefers chat title, then sender, then Status" {
+    let base = test_ctx(true)
+    let c = wf.i18n.Catalog.fallback()
+    let mention = wf.protocol.Message {
+        reply_to_message_id: "status-1"
+        status_mention: true
+    }
+    let with_title = wf.app.message_view.BubbleCtx {
+        pal: base.pal
+        catalog: c.clone()
+        sender_name: "Remitente"
+        chat_title: "Familia"
+    }
+    match wf.app.message_view.reply_meta(mention.clone(), with_title) {
+        Option.Some(meta) => assert meta.0 == "Familia" && meta.1 == "",
+        Option.None => assert false,
+    }
+    let blank_title = wf.app.message_view.BubbleCtx {
+        pal: base.pal
+        catalog: c.clone()
+        sender_name: "Remitente"
+        chat_title: "   "
+    }
+    match wf.app.message_view.reply_meta(mention.clone(), blank_title) {
+        Option.Some(meta) => assert meta.0 == "Remitente" && meta.1 == "",
+        Option.None => assert false,
+    }
+    let no_names = wf.app.message_view.BubbleCtx {
+        pal: base.pal
+        catalog: c.clone()
+        sender_name: "  "
+        chat_title: ""
+    }
+    match wf.app.message_view.reply_meta(mention, no_names) {
+        Option.Some(meta) => assert meta.0 == c.t("Status") && meta.1 == "",
+        Option.None => assert false,
+    }
+}
+
+test "message_view: bubble aux click turns right-button down into window coordinates" {
+    let rect = ui.Rect.new(100.0, 40.0, 200.0, 80.0)
+    let right = ui.InputEvent {
+        kind: .Down { button: .Right, clicks: 1u32 }
+        x: 12.0
+        y: 7.0
+        rect: rect
+        mods: ui.Mods {}
+        time_ns: 1u64
+    }
+    match wf.app.message_view.bubble_aux_reply(right, { hit => Option.Some(hit_msg_of(hit)) }) {
+        .Send(msg) => match msg {
+            .Aux { x, y } => {
+                assert std.f32.abs(x - 112.0) < 0.01
+                assert std.f32.abs(y - 47.0) < 0.01
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let left = ui.InputEvent {
+        kind: .Down { button: .Left, clicks: 1u32 }
+        x: 12.0
+        y: 7.0
+        rect: rect
+        mods: ui.Mods {}
+        time_ns: 2u64
+    }
+    match wf.app.message_view.bubble_aux_reply(left, { _hit => Option.Some(HitMsg.Click) }) {
+        .Pass => (),
+        _ => assert false,
+    }
+    let moved = ui.InputEvent {
+        kind: .Up { button: .Right }
+        x: 12.0
+        y: 7.0
+        rect: rect
+        mods: ui.Mods {}
+        time_ns: 3u64
+    }
+    match wf.app.message_view.bubble_aux_reply(moved, { _hit => Option.Some(HitMsg.Click) }) {
+        .Pass => (),
+        _ => assert false,
+    }
+}
+
+test "message_view: bubble_with routes bubble, sender, quote and reaction clicks" {
+    provide { std.sys.MemFs, wf.platform.WinPlatform } {
+        let base = test_ctx(true)
+        let msg = wf.protocol.Message {
+            id: "m1"
+            chat_id: "g1"
+            sender_name: "Ana"
+            sender_id: "s1@lid"
+            timestamp_ms: 1_000i64
+            reply_to_message_id: "m0"
+            reactions: [
+                wf.protocol.Reaction { emoji: "👍", from_me: true },
+                wf.protocol.Reaction { emoji: "❤️" }
+            ]
+            content: .Some(.Text(wf.protocol.TextContent { text: "Hola" }))
+        }
+        let ctx = wf.app.message_view.BubbleCtx {
+            pal: base.pal
+            catalog: base.catalog
+            is_group: true
+            sender_name: "Ana"
+            reply_author: Option.Some("Beto")
+            reply_preview: Option.Some("previo")
+        }
+        let app = HitApp { key: "bubble".clone(), message: msg, ctx: ctx }
+        let w = ui.Scene.open<HitMsg>(64u64, 420.0, 360.0)
+        let sh = ui.FakeShell {}
+        w.prefer(.Instant)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, hit_app_draw)
+
+        let root = ui.Id.root().child("root")
+        let bubble = root.child("bubble")
+        let col_id = bubble.child("bubble-b-col")
+        let bubble_rect = hit_rect_of(w, col_id)
+        hit_click(mut w, mut app, bubble_rect.x + bubble_rect.w - 2.0, bubble_rect.y + 2.0)
+        assert app.last is Option.Some(HitMsg.Click)
+
+        let sender_id = col_id.child("bubble-b-sender-row")
+        let sender_rect = hit_rect_of(w, sender_id)
+        hit_click(mut w, mut app, sender_rect.x + sender_rect.w * 0.5, sender_rect.y + sender_rect.h * 0.5)
+        assert app.last is Option.Some(HitMsg.Sender)
+
+        let quote_id = col_id.child("bubble-b-quote-row")
+        let quote_rect = hit_rect_of(w, quote_id)
+        hit_click(mut w, mut app, quote_rect.x + quote_rect.w * 0.5, quote_rect.y + quote_rect.h * 0.5)
+        assert app.last is Option.Some(HitMsg.Quote)
+
+        let chip_id = col_id.child("bubble-b-rx-row").child("bubble-b-rx-chip-0-row")
+        let chip_rect = hit_rect_of(w, chip_id)
+        hit_click(mut w, mut app, chip_rect.x + chip_rect.w * 0.5, chip_rect.y + chip_rect.h * 0.5)
+        assert app.last is Option.Some(HitMsg.Reaction { from_me: true })
+        assert app.count >= 4u64
+    }
+}
+
+test "message_view: bubble_with routes poll and interactive option clicks" {
+    provide { std.sys.MemFs, wf.platform.WinPlatform } {
+        let base = test_ctx(true)
+        let poll = wf.protocol.Message {
+            id: "p1"
+            chat_id: "g1"
+            sender_id: "s1"
+            content: .Some(.Poll(wf.protocol.PollContent {
+                question: "¿Vamos?"
+                options: [
+                    wf.protocol.PollOption { name: "Sí", vote_count: 1u32, selected_by_me: true },
+                    wf.protocol.PollOption { name: "No" }
+                ]
+                selectable_options_count: 1u32
+            }))
+        }
+        let poll_ctx = wf.app.message_view.BubbleCtx { pal: base.pal, catalog: base.catalog.clone() }
+        let poll_app = HitApp { key: "poll".clone(), message: poll, ctx: poll_ctx }
+        let pw = ui.Scene.open<HitMsg>(64u64, 420.0, 360.0)
+        let psh = ui.FakeShell {}
+        pw.prefer(.Instant)
+        let _ = pw.step_with(poll_app, mut psh, ui.OutlineText {}, hit_app_draw)
+        let poll_opt = ui.Id.root()
+            .child("root")
+            .child("poll")
+            .child("poll-b-col")
+            .child("poll-b-poll-poll")
+            .child("poll-b-poll-o-1-row")
+        let opt_rect = hit_rect_of(pw, poll_opt)
+        hit_click(mut pw, mut poll_app, opt_rect.x + opt_rect.w * 0.5, opt_rect.y + opt_rect.h * 0.5)
+        assert poll_app.last is Option.Some(HitMsg.Poll { index: 1u64, selected: false })
+
+        let interactive = wf.protocol.Message {
+            id: "i1"
+            chat_id: "g1"
+            sender_id: "s1"
+            content: .Some(.Interactive(wf.protocol.InteractiveContent {
+                text: "Elegí"
+                button_text: "Menú"
+                options: [
+                    wf.protocol.InteractiveOption { label: "Ver", description: "Platos", section: "Opciones" },
+                    wf.protocol.InteractiveOption { label: "Hablar", section: "Opciones" }
+                ]
+            }))
+        }
+        let inter_ctx = wf.app.message_view.BubbleCtx { pal: base.pal, catalog: base.catalog.clone() }
+        let inter_app = HitApp { key: "inter".clone(), message: interactive, ctx: inter_ctx }
+        let iw = ui.Scene.open<HitMsg>(64u64, 420.0, 360.0)
+        let ish = ui.FakeShell {}
+        iw.prefer(.Instant)
+        let _ = iw.step_with(inter_app, mut ish, ui.OutlineText {}, hit_app_draw)
+        let inter_opt = ui.Id.root()
+            .child("root")
+            .child("inter")
+            .child("inter-b-col")
+            .child("inter-b-inter-opts")
+            .child("inter-b-inter-o-1-card")
+        let inter_rect = hit_rect_of(iw, inter_opt)
+        hit_click(mut iw, mut inter_app, inter_rect.x + inter_rect.w * 0.5, inter_rect.y + inter_rect.h * 0.5)
+        assert inter_app.last is Option.Some(HitMsg.Interactive { index: 1u64 })
+    }
+}
+

@@ -94,6 +94,9 @@ pub struct BubbleCtx {
     pub scale: f32 = 1.0
     pub is_group: bool = false
     pub sender_name: str = ""
+    /// El titulo del chat abierto: respaldo del autor de una mencion a un
+    /// estado, como el `selected_chat().title` del oraculo.
+    pub chat_title: str = ""
     pub sender_color: Option<ui.Color> = .None
     pub reply_author: Option<str> = .None
     pub reply_preview: Option<str> = .None
@@ -485,9 +488,15 @@ pub fn reply_meta(m: wf.protocol.Message, ctx: BubbleCtx) -> Option<(str, str)> 
                 match ctx.reply_author.clone() {
                     .Some(name) => name,
                     .None => {
-                        let fallback = ctx.sender_name.trim()
+                        let chat_title = ctx.chat_title.trim()
+                        let sender_name = ctx.sender_name.trim()
+                        let fallback = if !chat_title.is_empty() {
+                            chat_title.clone()
+                        } else {
+                            sender_name.clone()
+                        }
                         if !fallback.is_empty() {
-                            fallback.clone()
+                            fallback
                         } else {
                             ctx.catalog.t("Status")
                         }
@@ -944,12 +953,80 @@ pub fn bot_pictures_side(count: u64, width: f32, scale: f32) -> f32 {
     if each < floor { floor } else { each }
 }
 
-/// Dibuja la burbuja completa de un mensaje.
+/// Una interaccion sobre una parte de la burbuja.
+///
+/// Port de los listeners del oraculo (`message.rs`): el clic derecho sobre la
+/// burbuja abre el menu del mensaje en la posicion del puntero; el nombre del
+/// remitente abre su ficha; la cita lleva al mensaje citado; la imagen abre el
+/// visor; las reacciones y las opciones de encuesta/interactivo avisan al
+/// dueno del estado. Las coordenadas de `Aux` son las de la ventana.
+pub enum BubbleHit {
+    /// Clic izquierdo sobre la burbuja.
+    Click
+    /// Clic derecho sobre la burbuja, con la posicion del puntero en la ventana.
+    Aux { x: f32, y: f32 }
+    /// Clic sobre el nombre del remitente en una burbuja de grupo.
+    Sender
+    /// Clic sobre la cita de una respuesta.
+    Quote
+    /// Clic sobre la foto o el sticker.
+    Image
+    /// Clic sobre una chapita de reaccion.
+    Reaction { emoji: str, from_me: bool }
+    /// Clic derecho sobre una chapita de reaccion.
+    ReactionAux { emoji: str }
+    /// Clic sobre una opcion de encuesta.
+    PollOption { index: u64, selected: bool }
+    /// Clic sobre una opcion de un mensaje interactivo.
+    InteractiveOption {
+        index: u64
+        option: wf.protocol.InteractiveOption
+        button_text: str
+    }
+}
+
+/// Traduce un evento de entrada de la burbuja al mensaje del dueno.
+///
+/// Solo el clic derecho (`Down` con boton derecho) dispara `Aux`; el resto de
+/// los eventos se dejan pasar. La posicion entregada es la de la ventana
+/// (`rect.x + x`, `rect.y + y`), como el `mouse_position` del oraculo.
+pub fn bubble_aux_reply<Msg>(
+    ev: ui.InputEvent,
+    on_hit: |BubbleHit| -> Option<Msg>,
+) -> ui.Reply<Msg> {
+    let x = ev.rect.x + ev.x
+    let y = ev.rect.y + ev.y
+    match ev.kind {
+        .Down { button: .Right, .. } => match on_hit(BubbleHit.Aux { x: x, y: y }) {
+            .Some(msg) => .Send(move msg),
+            .None => .Pass,
+        },
+        _ => .Pass,
+    }
+}
+
+/// Dibuja la burbuja completa de un mensaje sin interacciones.
 pub fn bubble<Msg>(mut v: ui.View<Msg>, key: str, m: wf.protocol.Message, ctx: BubbleCtx) {
+    bubble_with(mut v, key, m, ctx, { _hit => Option<Msg>.None })
+}
+
+/// Dibuja la burbuja completa de un mensaje y avisa cada interaccion.
+///
+/// `on_hit` es un constructor: se llama por cada gesto (clic, clic derecho,
+/// reaccion...), de modo que el llamador arma el mensaje nuevo sin depender
+/// de que `Msg` sea copiable. `bubble` equivale a un constructor que siempre
+/// devuelve `None`.
+pub fn bubble_with<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    m: wf.protocol.Message,
+    ctx: BubbleCtx,
+    on_hit: |BubbleHit| -> Option<Msg>,
+) {
     let own = m.from_me
     let justify = if own { ui.Justify.End } else { ui.Justify.Start }
     v.row(key.clone(), ui.Box { w: .Fill, h: .Hug, justify: justify }, { mut v =>
-        bubble_surface(mut v, "${key}-b", m.clone(), ctx)
+        bubble_surface(mut v, "${key}-b", m.clone(), ctx, on_hit)
     })
 }
 
@@ -958,6 +1035,7 @@ priv fn bubble_surface<Msg>(
     key: str,
     m: wf.protocol.Message,
     ctx: BubbleCtx,
+    on_hit: |BubbleHit| -> Option<Msg>,
 ) {
     let pal = ctx.pal
     let scale = effective_scale(ctx)
@@ -998,13 +1076,13 @@ priv fn bubble_surface<Msg>(
         style: bubble_st
     }, { mut v =>
         if ctx.is_group && !own {
-            sender_header(mut v, "${key}-sender", m.clone(), ctx)
+            sender_header(mut v, "${key}-sender", m.clone(), ctx, on_hit)
         }
         if m.forwarding_score > 0u32 {
             forwarded_badge(mut v, "${key}-fwd", ctx)
         }
         match reply_meta(m.clone(), ctx) {
-            .Some(meta) => quote_block(mut v, "${key}-quote", meta, ctx, fg, meta_fg),
+            .Some(meta) => quote_block(mut v, "${key}-quote", meta, ctx, fg, meta_fg, on_hit),
             .None => (),
         }
         if is_view_once(m.clone()) {
@@ -1015,16 +1093,16 @@ priv fn bubble_surface<Msg>(
                 .Some(preview) => link_preview_block(mut v, "${key}-link", preview, ctx, fg, meta_fg),
                 .None => (),
             },
-            .Some(.Image(image)) => image_block(mut v, "${key}-image", image, ctx, meta_fg),
+            .Some(.Image(image)) => image_block(mut v, "${key}-image", image, ctx, meta_fg, on_hit),
             .Some(.Attachment(attachment)) => {
                 attachment_block(mut v, "${key}-att", attachment, ctx, fg, meta_fg)
             }
             .Some(.Location(location)) => location_block(mut v, "${key}-loc", location, ctx, fg, meta_fg),
             .Some(.Contacts(contacts)) => contacts_block(mut v, "${key}-contacts", contacts, ctx, fg, meta_fg),
-            .Some(.Poll(poll)) => poll_block(mut v, "${key}-poll", poll, ctx, fg, meta_fg),
+            .Some(.Poll(poll)) => poll_block(mut v, "${key}-poll", poll, ctx, fg, meta_fg, on_hit),
             .Some(.Interactive(interactive)) => {
                 if !interactive.options.is_empty() {
-                    interactive_block(mut v, "${key}-inter", interactive, ctx, fg, meta_fg)
+                    interactive_block(mut v, "${key}-inter", interactive, ctx, fg, meta_fg, on_hit)
                 }
             }
             .Some(.Bot(bot)) => {
@@ -1063,12 +1141,24 @@ priv fn bubble_surface<Msg>(
         meta_row(mut v, "${key}-meta", m.clone(), ctx, meta_fg)
         let reactions = reaction_counts(m.clone())
         if !reactions.is_empty() {
-            reactions_row(mut v, "${key}-rx", reactions, ctx, fg)
+            reactions_row(mut v, "${key}-rx", reactions, ctx, fg, on_hit)
         }
     })
+    let click = on_hit(BubbleHit.Click)
+    match click {
+        .Some(msg) => v.on_click(move msg),
+        .None => (),
+    }
+    v.on_input(|move ev| bubble_aux_reply(ev, on_hit))
 }
 
-priv fn sender_header<Msg>(mut v: ui.View<Msg>, key: str, m: wf.protocol.Message, ctx: BubbleCtx) {
+priv fn sender_header<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    m: wf.protocol.Message,
+    ctx: BubbleCtx,
+    on_hit: |BubbleHit| -> Option<Msg>,
+) {
     let scale = effective_scale(ctx)
     let name = sender_display_name(m.clone(), ctx)
     let seed = if !m.sender_id.trim().is_empty() {
@@ -1085,6 +1175,10 @@ priv fn sender_header<Msg>(mut v: ui.View<Msg>, key: str, m: wf.protocol.Message
     let phone_st = v.style(wf.app.theme.text_style(10.5 * scale, ctx.pal.fg_muted))
     let phone_text = wf.core.phone.format(m.sender_phone_number.trim().clone())
     v.row("${key}-row", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 * scale }, { mut v =>
+        match on_hit(BubbleHit.Sender) {
+            .Some(msg) => v.on_click(move msg),
+            .None => (),
+        }
         v.text_box("${key}-name", name.clone(), ui.Sizing.Hug, ui.Sizing.Hug, name_st)
         if show_phone {
             v.text_box("${key}-phone", phone_text.clone(), ui.Sizing.Hug, ui.Sizing.Hug, phone_st)
@@ -1110,6 +1204,7 @@ priv fn quote_block<Msg>(
     ctx: BubbleCtx,
     fg: ui.Color,
     meta_fg: ui.Color,
+    on_hit: |BubbleHit| -> Option<Msg>,
 ) {
     let scale = effective_scale(ctx)
     let pal = ctx.pal
@@ -1133,6 +1228,10 @@ priv fn quote_block<Msg>(
         align: .Center
         style: row_st
     }, { mut v =>
+        match on_hit(BubbleHit.Quote) {
+            .Some(msg) => v.on_click(move msg),
+            .None => (),
+        }
         v.rect("${key}-bar", ui.Box {
             w: .Fixed { pt: 4.0 * scale }
             h: .Fixed { pt: bar_h }
@@ -1201,6 +1300,7 @@ priv fn image_block<Msg>(
     image: wf.protocol.ImageContent,
     ctx: BubbleCtx,
     meta_fg: ui.Color,
+    on_hit: |BubbleHit| -> Option<Msg>,
 ) {
     let scale = effective_scale(ctx)
     let pal = ctx.pal
@@ -1210,6 +1310,10 @@ priv fn image_block<Msg>(
     if !ctx.image_id.is_none() {
         let clip_st = v.style(ui.Style { radius: 8.0 * scale, clip_children: true })
         v.row("${key}-imgrow", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: clip_st }, { mut v =>
+            match on_hit(BubbleHit.Image) {
+                .Some(msg) => v.on_click(move msg),
+                .None => (),
+            }
             v.image("${key}-img", ui.Size { w: w, h: h }, ctx.image_id)
         })
         return
@@ -1241,6 +1345,10 @@ priv fn image_block<Msg>(
         pad: ui.Insets.xy(8.0 * scale, 4.0 * scale)
         style: box_st
     }, { mut v =>
+        match on_hit(BubbleHit.Image) {
+            .Some(msg) => v.on_click(move msg),
+            .None => (),
+        }
         wf.app.uix.icon_view(mut v, "${key}-ic", 26.0 * scale, icon, meta_fg, 1.6)
         v.text_box("${key}-label", label.clone(), ui.Sizing.Hug, ui.Sizing.Hug, label_st)
     })
@@ -1491,6 +1599,7 @@ priv fn poll_block<Msg>(
     ctx: BubbleCtx,
     fg: ui.Color,
     meta_fg: ui.Color,
+    on_hit: |BubbleHit| -> Option<Msg>,
 ) {
     let scale = effective_scale(ctx)
     let single = poll.selectable_options_count <= 1u32
@@ -1513,7 +1622,7 @@ priv fn poll_block<Msg>(
         v.text("${key}-q", poll.question.clone(), q_st)
         v.text("${key}-hint", hint.clone(), hint_st)
         for i in 0..poll.options.len() {
-            poll_option_view(mut v, "${key}-o-${i}", poll.options[i].clone(), single, ctx, fg, meta_fg)
+            poll_option_view(mut v, "${key}-o-${i}", i, poll.options[i].clone(), single, ctx, fg, meta_fg, on_hit)
         }
     })
 }
@@ -1521,11 +1630,13 @@ priv fn poll_block<Msg>(
 priv fn poll_option_view<Msg>(
     mut v: ui.View<Msg>,
     key: str,
+    index: u64,
     option: wf.protocol.PollOption,
     single: bool,
     ctx: BubbleCtx,
     fg: ui.Color,
     meta_fg: ui.Color,
+    on_hit: |BubbleHit| -> Option<Msg>,
 ) {
     let scale = effective_scale(ctx)
     let pal = ctx.pal
@@ -1561,6 +1672,13 @@ priv fn poll_option_view<Msg>(
         gap: 8.0 * scale
         style: row_st
     }, { mut v =>
+        match on_hit(BubbleHit.PollOption {
+            index: index
+            selected: option.selected_by_me
+        }) {
+            .Some(msg) => v.on_click(move msg),
+            .None => (),
+        }
         v.rect("${key}-mark", ui.Box {
             w: .Fixed { pt: 16.0 * scale }
             h: .Fixed { pt: 16.0 * scale }
@@ -1580,6 +1698,7 @@ priv fn interactive_block<Msg>(
     ctx: BubbleCtx,
     fg: ui.Color,
     meta_fg: ui.Color,
+    on_hit: |BubbleHit| -> Option<Msg>,
 ) {
     let scale = effective_scale(ctx)
     let max_w = text_width(ctx)
@@ -1593,7 +1712,7 @@ priv fn interactive_block<Msg>(
                 last_section = option.section.clone()
                 v.text("${key}-sec-${i}", option.section.clone(), sec_st)
             }
-            interactive_option_view(mut v, "${key}-o-${i}", option, ctx, fg, meta_fg)
+            interactive_option_view(mut v, "${key}-o-${i}", i, option, interactive.button_text.clone(), ctx, fg, meta_fg, on_hit)
         }
     })
 }
@@ -1601,10 +1720,13 @@ priv fn interactive_block<Msg>(
 priv fn interactive_option_view<Msg>(
     mut v: ui.View<Msg>,
     key: str,
+    index: u64,
     option: wf.protocol.InteractiveOption,
+    button_text: str,
     ctx: BubbleCtx,
     _fg: ui.Color,
     meta_fg: ui.Color,
+    on_hit: |BubbleHit| -> Option<Msg>,
 ) {
     let scale = effective_scale(ctx)
     let pal = ctx.pal
@@ -1618,6 +1740,14 @@ priv fn interactive_option_view<Msg>(
     let label_st = v.style(wf.app.theme.semi_style(13.0 * scale, pal.accent))
     let desc_st = v.style(wf.app.theme.text_style(11.0 * scale, meta_fg))
     v.col("${key}-card", ui.Box { w: .Fill, h: .Hug, gap: 2.0 * scale, style: row_st }, { mut v =>
+        match on_hit(BubbleHit.InteractiveOption {
+            index: index
+            option: option.clone()
+            button_text: button_text.clone()
+        }) {
+            .Some(msg) => v.on_click(move msg),
+            .None => (),
+        }
         v.text("${key}-label", option.label.clone(), label_st)
         if !option.description.is_empty() {
             v.text("${key}-desc", option.description.clone(), desc_st)
@@ -1668,11 +1798,12 @@ priv fn reactions_row<Msg>(
     reactions: Vec<ReactionCount>,
     ctx: BubbleCtx,
     fg: ui.Color,
+    on_hit: |BubbleHit| -> Option<Msg>,
 ) {
     let scale = effective_scale(ctx)
     v.row("${key}-row", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 * scale }, { mut v =>
         for i in 0..reactions.len() {
-            reaction_chip_view(mut v, "${key}-chip-${i}", reactions[i].clone(), ctx, fg)
+            reaction_chip_view(mut v, "${key}-chip-${i}", reactions[i].clone(), ctx, fg, on_hit)
         }
     })
 }
@@ -1683,6 +1814,7 @@ priv fn reaction_chip_view<Msg>(
     reaction: ReactionCount,
     ctx: BubbleCtx,
     fg: ui.Color,
+    on_hit: |BubbleHit| -> Option<Msg>,
 ) {
     let scale = effective_scale(ctx)
     let pal = ctx.pal
@@ -1698,7 +1830,26 @@ priv fn reaction_chip_view<Msg>(
     let label = reaction_label(reaction.clone())
     let txt = v.style(wf.app.theme.text_style(11.0 * scale, fg))
     v.row("${key}-row", ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }, { mut v =>
+        match on_hit(BubbleHit.Reaction {
+            emoji: reaction.emoji.clone()
+            from_me: reaction.from_me
+        }) {
+            .Some(msg) => v.on_click(move msg),
+            .None => (),
+        }
         v.text_box("${key}-txt", label.clone(), ui.Sizing.Hug, ui.Sizing.Hug, txt)
+    })
+    let aux_emoji = reaction.emoji.clone()
+    v.on_input(|move ev| {
+        match ev.kind {
+            .Down { button: .Right, .. } => match on_hit(BubbleHit.ReactionAux {
+                emoji: aux_emoji.clone()
+            }) {
+                .Some(msg) => .Send(move msg),
+                .None => .Pass,
+            },
+            _ => .Pass,
+        }
     })
 }
 

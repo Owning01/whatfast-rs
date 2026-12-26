@@ -11,6 +11,14 @@ priv fn cat() -> wf.i18n.Catalog {
     wf.i18n.Catalog.fallback()
 }
 
+priv fn repeat_char(ch: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(ch.clone())
+    }
+    out
+}
+
 test "settings_panel: defaults, normalization and state helpers" {
     let state = wf.app.settings_panel.default_state()
     assert state.settings.ui_scale == 1.0
@@ -187,7 +195,25 @@ test "settings_panel: section titles, language, density and background options" 
     assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.About, catalog) == "About"
     assert wf.app.settings_panel.section_key(wf.app.settings_panel.Section.Appearance) == "sec-appearance"
     assert wf.app.settings_panel.section_key(wf.app.settings_panel.Section.About) == "sec-about"
-    assert wf.app.settings_panel.SECTIONS.len() == 4u64
+    assert wf.app.settings_panel.SECTIONS.len() == 13u64
+    assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.Accounts, catalog) == "Accounts"
+    assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.AutomaticReplies, catalog) == "Automatic replies"
+    assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.DesktopExport, catalog) == "Desktop & Export"
+    assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.Accessibility, catalog) == "Accessibility"
+    assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.Shortcuts, catalog) == "Keyboard shortcuts"
+    assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.MediaCache, catalog) == "Media cache"
+    assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.StorageHealth, catalog) == "Storage health"
+    assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.Logout, catalog) == "Log out"
+    assert wf.app.settings_panel.section_title(wf.app.settings_panel.Section.Updates, catalog) == "Updates"
+    assert wf.app.settings_panel.section_key(wf.app.settings_panel.Section.Accounts) == "sec-accounts"
+    assert wf.app.settings_panel.section_key(wf.app.settings_panel.Section.AutomaticReplies) == "sec-automatic-replies"
+    assert wf.app.settings_panel.section_key(wf.app.settings_panel.Section.DesktopExport) == "sec-desktop-export"
+    assert wf.app.settings_panel.section_key(wf.app.settings_panel.Section.Accessibility) == "sec-accessibility"
+    assert wf.app.settings_panel.section_key(wf.app.settings_panel.Section.Shortcuts) == "sec-shortcuts"
+    assert wf.app.settings_panel.section_key(wf.app.settings_panel.Section.MediaCache) == "sec-media-cache"
+    assert wf.app.settings_panel.section_key(wf.app.settings_panel.Section.StorageHealth) == "sec-storage-health"
+    assert wf.app.settings_panel.section_key(wf.app.settings_panel.Section.Logout) == "sec-logout"
+    assert wf.app.settings_panel.section_key(wf.app.settings_panel.Section.Updates) == "sec-updates"
 
     // The Spanish fallback translates the Language heading.
     let es = cat()
@@ -691,4 +717,606 @@ test "settings_panel: smoke draw of every section, theme and open dropdown" {
     let v_custom = ui.View.new<wf.app.settings_panel.SettingsMsg>(4096u64, wf.app.settings_panel.PANEL_WIDTH, wf.app.settings_panel.PANEL_HEIGHT)
     wf.app.settings_panel.draw(custom_state, catalog.clone(), mut v_custom)
     assert v_custom.node_count() > 60u64
+}
+
+test "settings_panel: search, descriptions, visibility and responsive widths" {
+    let catalog = cat()
+    let state = wf.app.settings_panel.default_state()
+    assert wf.app.settings_panel.normalized_search("  ACCOUNTS \t") == "accounts"
+    assert !wf.app.settings_panel.is_searching(state.clone())
+    assert wf.app.settings_panel.section_description(wf.app.settings_panel.Section.DesktopExport, catalog.clone()) == ""
+    assert wf.app.settings_panel.section_description(wf.app.settings_panel.Section.Accounts, catalog.clone()) == catalog.t("Each account keeps its own chats and its own linked phone.")
+    assert wf.app.settings_panel.section_description(wf.app.settings_panel.Section.MediaCache, catalog.clone()) == catalog.t("The photos, videos, audio and documents this device downloaded.")
+    assert wf.app.settings_panel.section_description(wf.app.settings_panel.Section.StorageHealth, catalog.clone()) == catalog.t("Check the local database and repair unread counters if needed.")
+    assert wf.app.settings_panel.section_description(wf.app.settings_panel.Section.Logout, catalog.clone()) == catalog.t("Sign out of this device and clear the local data.")
+
+    assert wf.app.settings_panel.visible_sections(state.clone(), catalog.clone()).len() == 13u64
+    assert wf.app.settings_panel.section_matches(wf.app.settings_panel.Section.Accounts, catalog.clone(), "ACCOUNT")
+    assert wf.app.settings_panel.section_matches(wf.app.settings_panel.Section.Accessibility, catalog.clone(), "ACCESSIBILITY")
+    assert wf.app.settings_panel.section_matches(wf.app.settings_panel.Section.Appearance, catalog.clone(), "wallpaper")
+    assert !wf.app.settings_panel.section_matches(wf.app.settings_panel.Section.About, catalog.clone(), "accounts")
+    assert wf.app.settings_panel.section_matches(wf.app.settings_panel.Section.Shortcuts, catalog.clone(), "keyboard")
+
+    let change = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SearchQuery { query: "  ACCOUNT " })
+    assert change.changed && change.search_changed
+    assert state.search == "  ACCOUNT "
+    assert wf.app.settings_panel.is_searching(state.clone())
+    assert wf.app.settings_panel.section_expanded(state.clone(), wf.app.settings_panel.Section.Accounts)
+    assert wf.app.settings_panel.section_expanded(state.clone(), wf.app.settings_panel.Section.About)
+    let visible = wf.app.settings_panel.visible_sections(state.clone(), catalog.clone())
+    assert visible.len() == 1u64
+    assert visible[0u64] == wf.app.settings_panel.Section.Accounts
+    let kinds = wf.app.settings_panel.last_action_kinds(state.clone())
+    assert kinds.len() == 1u64 && kinds[0u64] == "search"
+    match state.last_actions[0u64].clone() {
+        .SearchQuery { query } => assert query == "  ACCOUNT ",
+        _ => assert false
+    }
+
+    // Same query is a no-op and clears the reported actions.
+    let same = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SearchQuery { query: "  ACCOUNT " })
+    assert !same.changed
+    assert state.last_actions.is_empty()
+
+    let cleared = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ClearSearch)
+    assert cleared.changed && cleared.search_changed && state.search == ""
+    assert !wf.app.settings_panel.is_searching(state.clone())
+    assert wf.app.settings_panel.visible_sections(state.clone(), catalog.clone()).len() == 13u64
+    match state.last_actions[0u64].clone() {
+        .SearchQuery { query } => assert query == "",
+        _ => assert false
+    }
+    let cleared_again = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ClearSearch)
+    assert !cleared_again.changed
+    assert state.last_actions.is_empty()
+
+    // Responsive width helpers follow the oracle sidebar_width.max(360).
+    assert wf.app.settings_panel.effective_panel_width(360.0) == 360.0
+    assert wf.app.settings_panel.effective_panel_width(100.0) == wf.app.settings_panel.MIN_PANEL_WIDTH
+    assert wf.app.settings_panel.effective_panel_width(560.0) == 560.0
+    assert wf.app.settings_panel.effective_panel_width(0.0) == wf.app.settings_panel.PANEL_WIDTH
+    assert wf.app.settings_panel.effective_panel_width(std.f32.NAN) == wf.app.settings_panel.PANEL_WIDTH
+
+    let normal = wf.app.settings_panel.default_state()
+    assert near(wf.app.settings_panel.control_width_for(normal.clone()), 280.0)
+    let narrow = wf.app.settings_panel.default_state()
+    narrow.width = 360.0
+    assert near(wf.app.settings_panel.control_width_for(narrow), 264.0)
+    let wide = wf.app.settings_panel.default_state()
+    wide.width = 560.0
+    assert near(wf.app.settings_panel.control_width_for(wide), 280.0)
+    let tiny = wf.app.settings_panel.default_state()
+    tiny.width = 100.0
+    assert near(wf.app.settings_panel.control_width_for(tiny), 264.0)
+}
+
+test "settings_panel: accounts, profile rows and host actions" {
+    let catalog = cat()
+    let main_profile = wf.app.profiles.Profile {
+        name: Option<str>.None
+        active: true
+        linked: true
+        running: false
+    }
+    let work = wf.app.profiles.Profile {
+        name: Option<str>.Some("Work")
+        active: false
+        linked: true
+        running: false
+    }
+    let running = wf.app.profiles.Profile {
+        name: Option<str>.Some("Phone")
+        active: false
+        linked: true
+        running: true
+    }
+    let fresh = wf.app.profiles.Profile {
+        name: Option<str>.Some("Personal")
+        active: false
+        linked: false
+        running: false
+    }
+    assert wf.app.settings_panel.profile_display_name(main_profile.clone(), catalog.clone()) == catalog.t("Default")
+    assert wf.app.settings_panel.profile_display_name(work.clone(), catalog.clone()) == "Work"
+    assert wf.app.settings_panel.profile_state_label(main_profile.clone(), catalog.clone()) == catalog.t("This window")
+    assert wf.app.settings_panel.profile_state_label(work.clone(), catalog.clone()) == catalog.t("Linked")
+    assert wf.app.settings_panel.profile_state_label(running.clone(), catalog.clone()) == catalog.t("Open in another window")
+    assert wf.app.settings_panel.profile_state_label(fresh.clone(), catalog.clone()) == catalog.t("Not linked yet")
+
+    let state = wf.app.settings_panel.default_state()
+    assert wf.app.settings_panel.header_profile_name(state.clone(), catalog.clone()) == catalog.t("Default")
+    let profiles: Vec<wf.app.profiles.Profile> = []
+    profiles.push(main_profile.clone())
+    profiles.push(work.clone())
+    profiles.push(running.clone())
+    profiles.push(fresh.clone())
+    let loaded = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetProfiles { profiles: profiles.clone() })
+    assert loaded.changed && state.profiles.len() == 4u64
+    assert wf.app.settings_panel.header_profile_name(state.clone(), catalog.clone()) == catalog.t("Default")
+    assert state.last_actions.is_empty()
+
+    let active_state = wf.app.settings_panel.default_state()
+    let active_list: Vec<wf.app.profiles.Profile> = []
+    let active_work = wf.app.profiles.Profile {
+        name: Option<str>.Some("Work")
+        active: true
+        linked: true
+        running: false
+    }
+    active_list.push(active_work)
+    wf.app.settings_panel.update(mut active_state, wf.app.settings_panel.SettingsMsg.SetProfiles { profiles: active_list })
+    assert wf.app.settings_panel.header_profile_name(active_state.clone(), catalog.clone()) == "Work"
+
+    // Add account clears the previous error and asks the host.
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ProfileError { error: "disk full" })
+    match state.profile_error.clone() {
+        .Some(error) => assert error == "disk full",
+        .None => assert false
+    }
+    let added = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.AddProfile)
+    assert added.changed && added.add_profile_requested
+    match state.profile_error.clone() {
+        .None => (),
+        .Some(_) => assert false
+    }
+    assert wf.app.settings_panel.state_has_action(state.clone(), "add-profile")
+    let clear_missing = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ClearProfileError)
+    assert !clear_missing.changed
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ProfileError { error: "again" })
+    let cleared = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ClearProfileError)
+    assert cleared.changed
+    assert state.profile_error is .None
+
+    let refreshed = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.RefreshProfiles)
+    assert refreshed.changed && refreshed.refresh_profiles_requested
+    assert wf.app.settings_panel.state_has_action(state.clone(), "refresh-profiles")
+
+    // Open and switch by index guard the active and running rows.
+    let blocked_active_open = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.OpenProfileIndex { index: 0u64 })
+    assert !blocked_active_open.changed && state.last_actions.is_empty()
+    let blocked_active_switch = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SwitchProfileIndex { index: 0u64 })
+    assert !blocked_active_switch.changed && state.last_actions.is_empty()
+    let blocked_running_open = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.OpenProfileIndex { index: 2u64 })
+    assert !blocked_running_open.changed && state.last_actions.is_empty()
+    let blocked_running_switch = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SwitchProfileIndex { index: 2u64 })
+    assert !blocked_running_switch.changed && state.last_actions.is_empty()
+    let out_of_range = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.OpenProfileIndex { index: 99u64 })
+    assert !out_of_range.changed && state.last_actions.is_empty()
+
+    let opened = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.OpenProfileIndex { index: 1u64 })
+    assert opened.changed && opened.open_profile_requested
+    assert state.pending_profile_target == Option<str>.Some("Work")
+    assert wf.app.settings_panel.state_has_action(state.clone(), "open-profile")
+    match state.last_actions[0u64].clone() {
+        .OpenProfile { target } => assert target == Option<str>.Some("Work"),
+        _ => assert false
+    }
+    let switched = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SwitchProfileIndex { index: 3u64 })
+    assert switched.changed && switched.switch_profile_requested
+    assert state.pending_profile_target == Option<str>.Some("Personal")
+    assert wf.app.settings_panel.last_action_kinds(state.clone())[0u64] == "switch-profile"
+
+    let direct_open = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.OpenProfile { target: Option<str>.None })
+    assert direct_open.open_profile_requested && state.pending_profile_target is .None
+    match state.last_actions[0u64].clone() {
+        .OpenProfile { target } => assert target is .None,
+        _ => assert false
+    }
+    let direct_switch = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SwitchProfile { target: Option<str>.Some("Work") })
+    assert direct_switch.switch_profile_requested
+    assert state.pending_profile_target == Option<str>.Some("Work")
+    assert wf.app.settings_panel.state_has_action(state.clone(), "switch-profile")
+}
+
+test "settings_panel: export, backup, shortcuts and embedded automatic replies" {
+    let catalog = cat()
+    let state = wf.app.settings_panel.default_state()
+    assert wf.app.settings_panel.export_format_code("txt") == Option<u8>.Some(0u8)
+    assert wf.app.settings_panel.export_format_code("JSON") == Option<u8>.Some(1u8)
+    assert wf.app.settings_panel.export_format_code(" html ") == Option<u8>.Some(2u8)
+    assert wf.app.settings_panel.export_format_code("pdf") is .None
+    assert wf.app.settings_panel.export_format_name(0u8) == "txt"
+    assert wf.app.settings_panel.export_format_name(1u8) == "json"
+    assert wf.app.settings_panel.export_format_name(2u8) == "html"
+    assert wf.app.settings_panel.export_format_name(99u8) == "txt"
+
+    let txt = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ExportTxt)
+    assert txt.changed && txt.export_requested
+    assert txt.export_format == wf.app.settings_panel.EXPORT_FORMAT_TXT
+    match state.last_actions[0u64].clone() {
+        .ExportChat { format } => assert format == "txt",
+        _ => assert false
+    }
+    assert wf.app.settings_panel.state_has_action(state.clone(), "export-chat")
+    let json = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ExportJson)
+    assert json.export_requested && json.export_format == wf.app.settings_panel.EXPORT_FORMAT_JSON
+    let html = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ExportHtml)
+    assert html.export_requested && html.export_format == wf.app.settings_panel.EXPORT_FORMAT_HTML
+    let html_json = wf.app.settings_panel.change_to_json(html)
+    assert html_json.contains("\"export_requested\":true")
+    assert html_json.contains("\"export_format\":2")
+    assert state.last_change.export_requested
+    let by_name = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ExportChat { format: "JSON" })
+    assert by_name.export_requested && by_name.export_format == wf.app.settings_panel.EXPORT_FORMAT_JSON
+    match state.last_actions[0u64].clone() {
+        .ExportChat { format } => assert format == "json",
+        _ => assert false
+    }
+    let invalid = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ExportChat { format: "pdf" })
+    assert !invalid.changed && !invalid.export_requested
+    assert state.last_actions.is_empty()
+
+    let backup = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.RequestBackup)
+    assert backup.changed && backup.backup_requested
+    assert wf.app.settings_panel.state_has_action(state.clone(), "backup-settings")
+
+    let shortcuts = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.OpenShortcuts)
+    assert shortcuts.changed && shortcuts.shortcuts_requested
+    assert wf.app.settings_panel.state_has_action(state.clone(), "open-shortcuts")
+
+    // OpenAutoreply opens the section and clears the search.
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SearchQuery { query: "theme" })
+    let open = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.OpenAutoreply)
+    assert open.changed && open.open_autoreply_requested
+    assert state.search == ""
+    assert state.open_section == Option<wf.app.settings_panel.Section>.Some(wf.app.settings_panel.Section.AutomaticReplies)
+    assert wf.app.settings_panel.state_has_action(state.clone(), "open-autoreply")
+    assert wf.app.settings_panel.section_status(wf.app.settings_panel.Section.AutomaticReplies, state.clone(), catalog.clone()) == catalog.t("Off")
+
+    // The embedded panel handles its own messages and returns the persistence action.
+    let changed = wf.app.settings_panel.update_with_catalog(
+        mut state,
+        wf.app.settings_panel.SettingsMsg.Autoreply { msg: wf.app.autoreply_panel.AutoreplyMsg.SetEnabled { enabled: true } },
+        catalog.clone(),
+    )
+    assert changed.changed && changed.autoreply_changed
+    assert state.autoreply.state.config.enabled
+    let status = wf.app.settings_panel.section_status(wf.app.settings_panel.Section.AutomaticReplies, state.clone(), catalog.clone())
+    assert status.contains("Active") && status.contains("0 rules")
+    match state.last_actions[0u64].clone() {
+        .Autoreply { action } => match action {
+            .SaveConfig { config } => assert config.enabled,
+            _ => assert false
+        },
+        _ => assert false
+    }
+    assert wf.app.settings_panel.state_has_action(state.clone(), "autoreply")
+    let off = wf.app.settings_panel.update(
+        mut state,
+        wf.app.settings_panel.SettingsMsg.Autoreply { msg: wf.app.autoreply_panel.AutoreplyMsg.SetEnabled { enabled: false } },
+    )
+    assert off.changed && off.autoreply_changed && !state.autoreply.state.config.enabled
+    assert wf.app.settings_panel.section_status(wf.app.settings_panel.Section.AutomaticReplies, state.clone(), catalog.clone()) == catalog.t("Off")
+}
+
+test "settings_panel: media cache and storage health" {
+    let catalog = cat()
+    let state = wf.app.settings_panel.default_state()
+    assert wf.app.settings_panel.storage_total_line(Option<wf.protocol.StorageUsageResponse>.None, catalog.clone()) == catalog.t("Reading the space of the media...")
+    assert !wf.app.settings_panel.storage_has_files(Option<wf.protocol.StorageUsageResponse>.None)
+    assert wf.app.settings_panel.storage_bucket_label("photo", catalog.clone()) == catalog.t("Photos")
+    assert wf.app.settings_panel.storage_bucket_label("video", catalog.clone()) == catalog.t("Videos")
+    assert wf.app.settings_panel.storage_bucket_label("audio", catalog.clone()) == catalog.t("Audio")
+    assert wf.app.settings_panel.storage_bucket_label("document", catalog.clone()) == catalog.t("Documents")
+    assert wf.app.settings_panel.storage_bucket_label("avatar", catalog.clone()) == catalog.t("Avatars")
+    assert wf.app.settings_panel.storage_bucket_label("sticker", catalog.clone()) == catalog.t("Other files")
+
+    let empty_usage = wf.protocol.StorageUsageResponse { total_bytes: 0u64, total_files: 0u32, folder: "C:/media" }
+    assert wf.app.settings_panel.storage_total_line(Option.Some(empty_usage.clone()), catalog.clone()) == catalog.t("There are no downloaded files.")
+    assert !wf.app.settings_panel.storage_has_files(Option.Some(empty_usage.clone()))
+    let clear_empty = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ClearMediaCache)
+    assert !clear_empty.changed && state.last_actions.is_empty()
+
+    let usage = wf.protocol.StorageUsageResponse {
+        total_bytes: 3_456_789u64
+        total_files: 7u32
+        folder: "C:/Media"
+    }
+    usage.buckets.push(wf.protocol.StorageBucket { kind: "photo", bytes: 1_048_576u64, files: 3u32 })
+    usage.buckets.push(wf.protocol.StorageBucket { kind: "video", bytes: 2_097_152u64, files: 2u32 })
+    usage.buckets.push(wf.protocol.StorageBucket { kind: "document", bytes: 0u64, files: 0u32 })
+    let expected_total = catalog.t_args(
+        "{size} in {files} files",
+        [("size", wf.app.attachments.format_bytes(3_456_789u64)), ("files", "7")],
+    )
+    assert wf.app.settings_panel.storage_total_line(Option.Some(usage.clone()), catalog.clone()) == expected_total
+    assert wf.app.settings_panel.storage_has_files(Option.Some(usage.clone()))
+
+    let refresh = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.RefreshMediaCache)
+    assert refresh.changed && refresh.refresh_media_cache_requested
+    assert wf.app.settings_panel.state_has_action(state.clone(), "refresh-media-cache")
+    let set = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetStorageUsage { usage: usage.clone() })
+    assert set.changed && !state.storage_clearing
+    match state.storage_usage.clone() {
+        .Some(found) => assert found.total_files == 7u32,
+        .None => assert false
+    }
+    let clear = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ClearMediaCache)
+    assert clear.changed && clear.clear_media_cache_requested && state.storage_clearing
+    assert wf.app.settings_panel.state_has_action(state.clone(), "clear-media-cache")
+    let clear_again = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ClearMediaCache)
+    assert !clear_again.changed && state.last_actions.is_empty()
+    let same_clear = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetStorageClearing { clearing: true })
+    assert !same_clear.changed
+    let stopped = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetStorageClearing { clearing: false })
+    assert stopped.changed && !state.storage_clearing
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetStorageClearing { clearing: true })
+    let replaced = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetStorageUsage { usage: empty_usage.clone() })
+    assert replaced.changed && !state.storage_clearing
+
+    // Storage health lines and calls.
+    assert wf.app.settings_panel.integrity_line(false, Option<wf.protocol.IntegrityStatus>.None, catalog.clone()) == ""
+    assert wf.app.settings_panel.integrity_line(true, Option<wf.protocol.IntegrityStatus>.None, catalog.clone()) == catalog.t("Checking...")
+    let healthy = wf.protocol.IntegrityStatus { database_ok: true, inconsistent_chats: 0u64 }
+    assert wf.app.settings_panel.integrity_line(false, Option.Some(healthy.clone()), catalog.clone()) == catalog.t("The local database is consistent.")
+    let broken = wf.protocol.IntegrityStatus { database_ok: false, inconsistent_chats: 2u64 }
+    assert wf.app.settings_panel.integrity_line(false, Option.Some(broken.clone()), catalog.clone()) == "2 ${catalog.t("chats need repair")}"
+    let zero_bad = wf.protocol.IntegrityStatus { database_ok: false, inconsistent_chats: 0u64 }
+    assert wf.app.settings_panel.integrity_line(false, Option.Some(zero_bad), catalog.clone()) == "0 ${catalog.t("chats need repair")}"
+
+    let check = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.CheckStorageHealth)
+    assert check.changed && check.check_storage_health_requested && state.integrity_checking
+    assert wf.app.settings_panel.state_has_action(state.clone(), "check-storage-health")
+    let check_busy = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.CheckStorageHealth)
+    assert !check_busy.changed && state.last_actions.is_empty()
+    let check_repair_busy = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.RepairStorage)
+    assert !check_repair_busy.changed
+    let same_checking = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetIntegrityChecking { checking: true })
+    assert !same_checking.changed
+    let stopped_checking = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetIntegrityChecking { checking: false })
+    assert stopped_checking.changed && !state.integrity_checking
+    let repair = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.RepairStorage)
+    assert repair.changed && repair.repair_storage_requested && state.integrity_checking
+    assert wf.app.settings_panel.state_has_action(state.clone(), "repair-storage")
+    let status_change = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetIntegrityStatus { status: healthy.clone() })
+    assert status_change.changed && !state.integrity_checking
+    match state.integrity_status.clone() {
+        .Some(found) => assert found.database_ok,
+        .None => assert false
+    }
+}
+
+test "settings_panel: log out confirmation and pending states" {
+    let catalog = cat()
+    let state = wf.app.settings_panel.default_state()
+    assert wf.app.settings_panel.logout_label(state.clone(), catalog.clone()) == catalog.t("Log out")
+    let first = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.Logout)
+    assert first.changed && !first.logout_requested
+    assert state.confirming_logout && !state.logout_pending
+    assert wf.app.settings_panel.logout_label(state.clone(), catalog.clone()) == catalog.t("Confirm")
+    assert state.last_actions.is_empty()
+    let cancel = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.CancelLogout)
+    assert cancel.changed && !state.confirming_logout
+    let cancel_again = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.CancelLogout)
+    assert !cancel_again.changed
+
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.Logout)
+    let confirmed = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.Logout)
+    assert confirmed.changed && confirmed.logout_requested
+    assert !state.confirming_logout && state.logout_pending
+    assert wf.app.settings_panel.logout_label(state.clone(), catalog.clone()) == catalog.t("Clearing…")
+    assert wf.app.settings_panel.state_has_action(state.clone(), "request-logout")
+    match state.last_actions[0u64].clone() {
+        .RequestLogout => (),
+        _ => assert false
+    }
+    let while_pending = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.Logout)
+    assert !while_pending.changed && state.last_actions.is_empty()
+    let confirm_while_pending = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ConfirmLogout)
+    assert !confirm_while_pending.changed && state.last_actions.is_empty()
+    let still_pending = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetLogoutPending { pending: true })
+    assert !still_pending.changed
+    let stopped_pending = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetLogoutPending { pending: false })
+    assert stopped_pending.changed && !state.logout_pending
+
+    let direct = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.RequestLogout)
+    assert direct.changed && direct.logout_requested && state.logout_pending
+    let direct_again = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.RequestLogout)
+    assert !direct_again.changed
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetLogoutPending { pending: false })
+    let confirmed_direct = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ConfirmLogout)
+    assert confirmed_direct.changed && confirmed_direct.logout_requested && state.logout_pending
+}
+
+test "settings_panel: updates phases, lines and transitions" {
+    let catalog = cat()
+    let state = wf.app.settings_panel.default_state()
+    assert wf.app.settings_panel.update_line(state.clone(), catalog.clone()) == catalog.t("The app asks the release for a newer version when it starts.")
+    assert !wf.app.settings_panel.update_is_busy(wf.app.state.UpdatePhase.Idle)
+    assert wf.app.settings_panel.update_is_busy(wf.app.state.UpdatePhase.Checking)
+    assert wf.app.settings_panel.update_is_busy(wf.app.state.UpdatePhase.Downloading)
+    assert wf.app.settings_panel.update_is_busy(wf.app.state.UpdatePhase.Installing)
+    assert !wf.app.settings_panel.update_is_busy(wf.app.state.UpdatePhase.Available)
+    assert !wf.app.settings_panel.update_is_busy(wf.app.state.UpdatePhase.Ready)
+
+    state.update_phase = wf.app.state.UpdatePhase.Checking
+    assert wf.app.settings_panel.update_line(state.clone(), catalog.clone()) == catalog.t("Checking for updates…")
+    state.update_phase = wf.app.state.UpdatePhase.UpToDate
+    assert wf.app.settings_panel.update_line(state.clone(), catalog.clone()) == catalog.t("Whatfast is up to date.")
+    state.update_phase = wf.app.state.UpdatePhase.Available
+    state.update_version = "2.5.0"
+    assert wf.app.settings_panel.update_line(state.clone(), catalog.clone()) == catalog.t_args("Whatfast {version} is available.", [("version", "2.5.0")])
+    state.update_phase = wf.app.state.UpdatePhase.Downloading
+    state.update_received = 1_572_864u64
+    state.update_total = 3_145_728u64
+    assert wf.app.settings_panel.update_line(state.clone(), catalog.clone()) == catalog.t_args(
+        "Downloading {received} of {total} MB…",
+        [("received", "1.5"), ("total", "3.0")],
+    )
+    state.update_total = 0u64
+    assert wf.app.settings_panel.update_line(state.clone(), catalog.clone()) == catalog.t_args(
+        "Downloading {received} MB…",
+        [("received", "1.5")],
+    )
+    state.update_phase = wf.app.state.UpdatePhase.Ready
+    assert wf.app.settings_panel.update_line(state.clone(), catalog.clone()) == catalog.t_args(
+        "Whatfast {version} is ready. Restart to install it.",
+        [("version", "2.5.0")],
+    )
+    state.update_phase = wf.app.state.UpdatePhase.Installing
+    assert wf.app.settings_panel.update_line(state.clone(), catalog.clone()) == catalog.t("Installing the update…")
+    state.update_phase = wf.app.state.UpdatePhase.Unsupported
+    assert wf.app.settings_panel.update_line(state.clone(), catalog.clone()) == catalog.t("This platform has no package for the automatic update.")
+    state.update_phase = wf.app.state.UpdatePhase.Failed
+    state.update_error = "HTTP 404 missing manifest"
+    assert wf.app.settings_panel.update_line(state.clone(), catalog.clone()) == catalog.t("No update is available for this platform (404).")
+    state.update_error = repeat_char("e", 200u64)
+    let failed = wf.app.settings_panel.update_line(state.clone(), catalog.clone())
+    assert failed == catalog.t_args("The update failed: {error}", [("error", repeat_char("e", 120u64))])
+    assert wf.app.settings_panel.truncate_chars("abcdef", 3u64) == "abc"
+    assert wf.app.settings_panel.truncate_chars("abc", 10u64) == "abc"
+    assert wf.app.settings_panel.truncate_chars("abc", 0u64) == ""
+
+    // Transitions and host requests.
+    let trans = wf.app.settings_panel.default_state()
+    let check = wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.StartUpdateCheck)
+    assert check.changed && check.update_check_requested
+    assert trans.update_phase == wf.app.state.UpdatePhase.Checking
+    assert wf.app.settings_panel.state_has_action(trans.clone(), "start-update-check")
+    let busy = wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.StartUpdateCheck)
+    assert !busy.changed && trans.last_actions.is_empty()
+    let download_early = wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.StartUpdateDownload)
+    assert !download_early.changed
+    let install_early = wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.InstallUpdate)
+    assert !install_early.changed
+    wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.SetUpdatePhase { phase: wf.app.state.UpdatePhase.Available })
+    wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.SetUpdateVersion { version: "3.0.0" })
+    assert trans.update_version == "3.0.0"
+    let progress = wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.SetUpdateProgress { received: 1024u64, total: 2048u64 })
+    assert progress.changed && trans.update_phase == wf.app.state.UpdatePhase.Downloading
+    assert trans.update_received == 1024u64 && trans.update_total == 2048u64
+    wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.SetUpdatePhase { phase: wf.app.state.UpdatePhase.Available })
+    let download = wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.StartUpdateDownload)
+    assert download.changed && download.update_download_requested
+    assert trans.update_phase == wf.app.state.UpdatePhase.Downloading
+    assert wf.app.settings_panel.state_has_action(trans.clone(), "start-update-download")
+    wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.SetUpdatePhase { phase: wf.app.state.UpdatePhase.Ready })
+    let install = wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.InstallUpdate)
+    assert install.changed && install.update_install_requested
+    assert trans.update_phase == wf.app.state.UpdatePhase.Installing
+    assert wf.app.settings_panel.state_has_action(trans.clone(), "install-update")
+    wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.SetUpdateError { error: "boom" })
+    assert trans.update_error == "boom"
+    let reset = wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.StartUpdateCheck)
+    assert !reset.changed
+    wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.SetUpdatePhase { phase: wf.app.state.UpdatePhase.Ready })
+    let ready_check = wf.app.settings_panel.update(mut trans, wf.app.settings_panel.SettingsMsg.StartUpdateCheck)
+    assert !ready_check.changed
+}
+
+test "settings_panel: rich state smoke draw, widths and every update phase" {
+    let catalog = cat()
+    let state = wf.app.settings_panel.default_state()
+    let profiles: Vec<wf.app.profiles.Profile> = []
+    profiles.push(wf.app.profiles.Profile { name: Option<str>.None, active: true, linked: true, running: false })
+    profiles.push(wf.app.profiles.Profile { name: Option<str>.Some("Work"), active: false, linked: true, running: false })
+    profiles.push(wf.app.profiles.Profile { name: Option<str>.Some("Phone"), active: false, linked: true, running: true })
+    profiles.push(wf.app.profiles.Profile { name: Option<str>.Some("Fresh"), active: false, linked: false, running: false })
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetProfiles { profiles: profiles.clone() })
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ProfileError { error: "profile failed" })
+    wf.app.settings_panel.update(
+        mut state,
+        wf.app.settings_panel.SettingsMsg.Autoreply { msg: wf.app.autoreply_panel.AutoreplyMsg.SetEnabled { enabled: true } },
+    )
+    let usage = wf.protocol.StorageUsageResponse { total_bytes: 3_145_728u64, total_files: 6u32, folder: "C:/Media" }
+    usage.buckets.push(wf.protocol.StorageBucket { kind: "photo", bytes: 1_048_576u64, files: 2u32 })
+    usage.buckets.push(wf.protocol.StorageBucket { kind: "video", bytes: 2_097_152u64, files: 1u32 })
+    usage.buckets.push(wf.protocol.StorageBucket { kind: "audio", bytes: 0u64, files: 0u32 })
+    usage.buckets.push(wf.protocol.StorageBucket { kind: "document", bytes: 0u64, files: 0u32 })
+    usage.buckets.push(wf.protocol.StorageBucket { kind: "avatar", bytes: 0u64, files: 0u32 })
+    usage.buckets.push(wf.protocol.StorageBucket { kind: "sticker", bytes: 0u64, files: 0u32 })
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetStorageUsage { usage: usage.clone() })
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetStorageClearing { clearing: true })
+    wf.app.settings_panel.update(
+        mut state,
+        wf.app.settings_panel.SettingsMsg.SetIntegrityStatus { status: wf.protocol.IntegrityStatus { database_ok: false, inconsistent_chats: 2u64 } },
+    )
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetUpdateVersion { version: "9.9.9" })
+    wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.SetUpdateProgress { received: 2_097_152u64, total: 4_194_304u64 })
+
+    let sections = wf.app.settings_panel.SECTIONS
+    for i in 0..sections.len() {
+        let section_state = state.clone()
+        if !wf.app.settings_panel.open_section_is(section_state.clone(), sections[i]) {
+            wf.app.settings_panel.update(mut section_state, wf.app.settings_panel.SettingsMsg.ToggleSection { section: sections[i] })
+        }
+        let view = ui.View.new<wf.app.settings_panel.SettingsMsg>(8192u64, 560.0, 900.0)
+        wf.app.settings_panel.draw_with_width(section_state.clone(), catalog.clone(), 560.0, mut view)
+        assert view.node_count() > 30u64
+    }
+
+    // Both widths clamp and the fill helper draws without a fixed root width.
+    let media_state = state.clone()
+    wf.app.settings_panel.update(mut media_state, wf.app.settings_panel.SettingsMsg.ToggleSection { section: wf.app.settings_panel.Section.MediaCache })
+    let v360 = ui.View.new<wf.app.settings_panel.SettingsMsg>(8192u64, 360.0, 900.0)
+    wf.app.settings_panel.draw_with_width(media_state.clone(), catalog.clone(), 360.0, mut v360)
+    assert v360.node_count() > 20u64
+    let v_min = ui.View.new<wf.app.settings_panel.SettingsMsg>(8192u64, 100.0, 900.0)
+    wf.app.settings_panel.draw_with_width(media_state.clone(), catalog.clone(), 100.0, mut v_min)
+    assert v_min.node_count() > 20u64
+    let v_fill = ui.View.new<wf.app.settings_panel.SettingsMsg>(8192u64, 560.0, 900.0)
+    wf.app.settings_panel.draw_fill(media_state.clone(), catalog.clone(), mut v_fill)
+    assert v_fill.node_count() > 20u64
+
+    // Search hides non matching sections and expands the matches.
+    let search_state = state.clone()
+    wf.app.settings_panel.update(mut search_state, wf.app.settings_panel.SettingsMsg.SearchQuery { query: "storage" })
+    let v_search = ui.View.new<wf.app.settings_panel.SettingsMsg>(8192u64, 440.0, 900.0)
+    wf.app.settings_panel.draw(search_state, catalog.clone(), mut v_search)
+    assert v_search.node_count() > 15u64
+
+    // Logout confirmation and pending states draw.
+    let logout_state = wf.app.settings_panel.default_state()
+    wf.app.settings_panel.update(mut logout_state, wf.app.settings_panel.SettingsMsg.ToggleSection { section: wf.app.settings_panel.Section.Logout })
+    wf.app.settings_panel.update(mut logout_state, wf.app.settings_panel.SettingsMsg.Logout)
+    let v_confirm = ui.View.new<wf.app.settings_panel.SettingsMsg>(4096u64, 440.0, 900.0)
+    wf.app.settings_panel.draw(logout_state.clone(), catalog.clone(), mut v_confirm)
+    assert v_confirm.node_count() > 20u64
+    wf.app.settings_panel.update(mut logout_state, wf.app.settings_panel.SettingsMsg.RequestLogout)
+    let v_pending = ui.View.new<wf.app.settings_panel.SettingsMsg>(4096u64, 440.0, 900.0)
+    wf.app.settings_panel.draw(logout_state, catalog.clone(), mut v_pending)
+    assert v_pending.node_count() > 20u64
+
+    // Storage health checking state draws its line.
+    let health_state = wf.app.settings_panel.default_state()
+    wf.app.settings_panel.update(mut health_state, wf.app.settings_panel.SettingsMsg.ToggleSection { section: wf.app.settings_panel.Section.StorageHealth })
+    wf.app.settings_panel.update(mut health_state, wf.app.settings_panel.SettingsMsg.CheckStorageHealth)
+    let v_checking = ui.View.new<wf.app.settings_panel.SettingsMsg>(4096u64, 440.0, 900.0)
+    wf.app.settings_panel.draw(health_state, catalog.clone(), mut v_checking)
+    assert v_checking.node_count() > 20u64
+
+    // Every update phase builds its own line and buttons.
+    let phases = [
+        wf.app.state.UpdatePhase.Idle,
+        wf.app.state.UpdatePhase.Checking,
+        wf.app.state.UpdatePhase.UpToDate,
+        wf.app.state.UpdatePhase.Available,
+        wf.app.state.UpdatePhase.Downloading,
+        wf.app.state.UpdatePhase.Ready,
+        wf.app.state.UpdatePhase.Installing,
+        wf.app.state.UpdatePhase.Unsupported,
+        wf.app.state.UpdatePhase.Failed,
+    ]
+    for i in 0..phases.len() {
+        let phase_state = state.clone()
+        if !wf.app.settings_panel.open_section_is(phase_state.clone(), wf.app.settings_panel.Section.Updates) {
+            wf.app.settings_panel.update(mut phase_state, wf.app.settings_panel.SettingsMsg.ToggleSection { section: wf.app.settings_panel.Section.Updates })
+        }
+        wf.app.settings_panel.update(mut phase_state, wf.app.settings_panel.SettingsMsg.SetUpdatePhase { phase: phases[i] })
+        wf.app.settings_panel.update(mut phase_state, wf.app.settings_panel.SettingsMsg.SetUpdateVersion { version: "9.9.9" })
+        wf.app.settings_panel.update(mut phase_state, wf.app.settings_panel.SettingsMsg.SetUpdateError { error: "failed detail" })
+        let view = ui.View.new<wf.app.settings_panel.SettingsMsg>(8192u64, 440.0, 900.0)
+        wf.app.settings_panel.draw(phase_state, catalog.clone(), mut view)
+        assert view.node_count() > 20u64
+    }
+    // Extra messages and actions do not change state.
+    let noop = wf.app.settings_panel.default_state()
+    let noop_change = wf.app.settings_panel.update(mut noop, wf.app.settings_panel.SettingsMsg.Noop)
+    assert !noop_change.changed && noop.last_actions.is_empty()
+    assert wf.app.settings_panel.action_kind(wf.app.settings_panel.SettingsAction.OpenAutoreply) == "open-autoreply"
+    assert wf.app.settings_panel.action_kind(wf.app.settings_panel.SettingsAction.ClearMediaCache) == "clear-media-cache"
+    assert wf.app.settings_panel.action_kind(wf.app.settings_panel.SettingsAction.CheckStorageHealth) == "check-storage-health"
+    assert wf.app.settings_panel.action_kind(wf.app.settings_panel.SettingsAction.RepairStorage) == "repair-storage"
+    assert wf.app.settings_panel.action_kind(wf.app.settings_panel.SettingsAction.RequestLogout) == "request-logout"
+    assert wf.app.settings_panel.action_kind(wf.app.settings_panel.SettingsAction.StartUpdateCheck) == "start-update-check"
 }

@@ -300,6 +300,19 @@ pub struct ConversationState {
     pub gif_images: Map<str, ui.ImageId> = Map.new()
     pub album_images: Map<str, ui.ImageId> = Map.new()
     pub chat_drafts: wf.app.chat_drafts.ChatDraftsState = wf.app.chat_drafts.ChatDraftsState.new()
+    // Edicion de mensajes, menu de mensaje, forward, encuestas y reacciones.
+    pub editing_message_id: Option<str> = Option<str>.None
+    pub message_menu: Option<wf.app.message_actions.MessageMenu> = Option<wf.app.message_actions.MessageMenu>.None
+    pub forward_picker: Option<wf.app.message_actions.ForwardPicker> = Option<wf.app.message_actions.ForwardPicker>.None
+    pub attachment_bar: wf.app.message_actions.AttachmentBar = wf.app.message_actions.AttachmentBar {}
+    pub poll_composer_open: bool = false
+    pub poll_composer: wf.app.message_actions.PollComposerState = wf.app.message_actions.PollComposerState {}
+    pub poll_vote_generations: Map<str, u64> = Map.new()
+    pub reaction_target: Option<wf.app.composer.EmojiTarget> = Option<wf.app.composer.EmojiTarget>.None
+    pub reaction_details: Option<wf.app.composer.ReactionDetails> = Option<wf.app.composer.ReactionDetails>.None
+    pub reaction_seq: u64 = 0u64
+    pub toast_error: Option<str> = Option<str>.None
+    pub ui_scale: f32 = 1.0
 }
 
 pub fn ConversationState.new() -> ConversationState {
@@ -367,6 +380,27 @@ pub enum ConversationMsg {
     OpenSearch
     CloseSearch
     OpenZapComposer
+    LoadNewer
+    StartEdit { message_id: str }
+    CancelEdit
+    OpenMessageMenu { message_id: str, x: f32, y: f32 }
+    OpenSenderMenu { chat_id: str, message_id: str, sender_id: str }
+    MessageMenu { msg: wf.app.message_actions.MessageMenuMsg }
+    OpenForwardPicker { message_ids: Vec<str> }
+    ForwardPicker { msg: wf.app.message_actions.ForwardMsg }
+    AttachmentBar { msg: wf.app.message_actions.AttachmentMsg }
+    OpenPollComposer
+    Poll { msg: wf.app.message_actions.PollMsg }
+    CreatePoll { question: str, options: Vec<str>, selectable_options_count: u32 }
+    VotePoll { poll_message_id: str, selected_options: Vec<str> }
+    AnswerInteractive { message_id: str, option: wf.protocol.InteractiveOption, button_text: str }
+    OpenReactionPicker { chat_id: str, message_id: str }
+    RemoveReaction
+    ClickReactionChip { chat_id: str, message_id: str, emoji: str, from_me: bool }
+    OpenReactionDetails { chat_id: str, message_id: str, emoji: str }
+    CloseReactionDetails
+    RefreshReactionDetails
+    Bubble { message_id: str, hit: wf.app.message_view.BubbleHit }
     Noop
 }
 
@@ -403,6 +437,35 @@ pub enum ConversationAction {
     DeleteSelected { message_ids: Vec<str> }
     Error { message: str }
     OpenZapComposer
+    EditMessage { chat_id: str, message_id: str, text: str }
+    OpenMessageMenu { message_id: str, x: f32, y: f32 }
+    OpenSenderMenu { chat_id: str, message_id: str, sender_id: str }
+    OpenForwardPicker { message_ids: Vec<str> }
+    ForwardMessages { chat_ids: Vec<str>, message_ids: Vec<str> }
+    MessageAction { message_id: str, action: wf.app.message_actions.MessageAction }
+    OpenImageViewer { chat_id: str, message_id: str }
+    SendReaction { chat_id: str, message_id: str, emoji: str, client_reaction_id: str }
+    OpenReactionPicker { chat_id: str, message_id: str }
+    OpenPollComposer
+    CreatePoll { chat_id: str, question: str, options: Vec<str>, selectable_options_count: u32 }
+    VotePoll { chat_id: str, poll_message_id: str, selected_options: Vec<str>, generation: u64 }
+    AnswerInteractive {
+        chat_id: str
+        message_id: str
+        option: wf.protocol.InteractiveOption
+        button_text: str
+    }
+    ChooseAttachment { kind: wf.protocol.AttachmentKind }
+    SendAttachment { path: str, kind: wf.protocol.AttachmentKind }
+    OpenShareContactPicker
+    AttachmentAction { action: wf.app.message_actions.AttachmentAction }
+    OpenMediaEditor { index: u64, path: str }
+    LoadStickerLibrary
+    SendSticker { pack_id: str, sticker_id: str }
+    ChooseSticker
+    GifSearch { seq: u64, query: str }
+    SendGif { id: str, media_url: str, local_path: Option<str> }
+    SelectTab { tab: wf.app.emoji_panel.ComposerTab }
 }
 
 // ---------------------------------------------------------------------------
@@ -1928,6 +1991,315 @@ pub fn wallpaper_visible(settings: wf.model.Settings) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Helpers del reducer (C5 y A5)
+// ---------------------------------------------------------------------------
+
+/// El autor visible de una burbuja (port de message.rs): nombre, telefono
+/// formateado, miembro del directorio de menciones, chat con el mismo usuario
+/// del JID, usuario del JID o "Unknown contact".
+pub fn bubble_sender_name(
+    state: ConversationState,
+    store: wf.model.Store,
+    message: wf.protocol.Message,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    if !message.sender_name.trim().is_empty() {
+        return message.sender_name.trim().clone()
+    }
+    if !message.sender_phone_number.trim().is_empty() {
+        return wf.core.phone.format(message.sender_phone_number.trim())
+    }
+    let sender_local = jid_local(message.sender_id.clone())
+    for i in 0..state.group_participants.len() {
+        let member = state.group_participants[i].clone()
+        let same_id = !member.participant_id.is_empty()
+            && member.participant_id == message.sender_id
+        let same_phone = !member.phone_number.is_empty()
+            && message.sender_id.starts_with(member.phone_number.clone())
+        let same_local = !member.participant_id.is_empty()
+            && !sender_local.is_empty()
+            && jid_local(member.participant_id.clone()) == sender_local
+        if same_id || same_phone || same_local {
+            return wf.app.text.mention_display_name(member)
+        }
+    }
+    for i in 0..store.chats.len() {
+        let candidate = store.chats[i].clone()
+        let candidate_local = jid_local(candidate.id.clone())
+        if !candidate_local.is_empty() && candidate_local == sender_local {
+            return candidate.title.clone()
+        }
+    }
+    if !message.sender_id.trim().is_empty() {
+        return sender_local
+    }
+    catalog.t("Unknown contact")
+}
+
+priv fn pinned_message(state: ConversationState, message_id: str) -> bool {
+    for i in 0..state.pinned_messages.len() {
+        if state.pinned_messages[i].message_id == message_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_image_message(message: wf.protocol.Message) -> bool {
+    match message.content.clone() {
+        .Some(.Image(_)) => true,
+        _ => false,
+    }
+}
+
+/// Cuantas fotos consecutivas forman el album del mensaje; uno si no es foto.
+priv fn album_size_for(messages: Vec<wf.protocol.Message>, message_id: str) -> u64 {
+    let target: Option<u64> = Option<u64>.None
+    for i in 0..messages.len() {
+        if messages[i].id == message_id {
+            target = Option.Some(i)
+        }
+    }
+    match target {
+        Option.Some(index) => {
+            if !is_image_message(messages[index].clone()) {
+                return 1u64
+            }
+            let count = 1u64
+            let i = index
+            while i > 0u64 && is_image_message(messages[i - 1u64].clone()) {
+                count += 1u64
+                i -= 1u64
+            }
+            let j = index + 1u64
+            while j < messages.len() && is_image_message(messages[j].clone()) {
+                count += 1u64
+                j += 1u64
+            }
+            count
+        }
+        Option.None => 1u64,
+    }
+}
+
+priv fn poll_vote_key(chat_id: str, message_id: str) -> str {
+    "${chat_id}:${message_id}"
+}
+
+priv fn begin_edit_state(
+    mut state: ConversationState,
+    store: wf.model.Store,
+    message_id: str,
+) -> bool {
+    let chat_id = match store.selected_chat_id.clone() {
+        Option.Some(id) => id,
+        Option.None => return false,
+    }
+    let message = match store.message_by_id(chat_id, message_id.clone()) {
+        Option.Some(value) => value,
+        Option.None => return false,
+    }
+    if !message.from_me || message.revoked {
+        return false
+    }
+    let text = match message.content.clone() {
+        Option.Some(.Text(content)) => content.text.clone(),
+        _ => return false,
+    }
+    state.editing_message_id = Option.Some(message_id.clone())
+    state.text = text.clone()
+    state.cursor = text.len()
+    state.mentions = []
+    state.replying_to_message_id = Option<str>.None
+    state.private_reply = Option<PrivateReply>.None
+    state.mention_picker = Option<MentionPicker>.None
+    state.composer_link = ComposerLinkPreview {}
+    true
+}
+
+priv fn cancel_edit_state(mut state: ConversationState) {
+    state.editing_message_id = Option<str>.None
+    state.text = ""
+    state.cursor = 0u64
+    state.mentions = []
+    state.replying_to_message_id = Option<str>.None
+    state.private_reply = Option<PrivateReply>.None
+    state.mention_picker = Option<MentionPicker>.None
+    state.composer_link = ComposerLinkPreview {}
+}
+
+priv fn open_message_menu_state(
+    mut state: ConversationState,
+    store: wf.model.Store,
+    message_id: str,
+    x: f32,
+    y: f32,
+) -> bool {
+    let chat_id = match store.selected_chat_id.clone() {
+        Option.Some(id) => id,
+        Option.None => return false,
+    }
+    let message = match store.message_by_id(chat_id.clone(), message_id.clone()) {
+        Option.Some(value) => value,
+        Option.None => return false,
+    }
+    let pinned = pinned_message(state.clone(), message_id.clone())
+    let album_size = album_size_for(store.messages_for(chat_id.clone()), message_id.clone())
+    let menu = wf.app.message_actions.MessageMenu.new(
+        chat_id,
+        message,
+        pinned,
+        false,
+        state.now_ms,
+        state.ui_scale,
+        album_size,
+    )
+    menu.position_x = x
+    menu.position_y = y
+    state.message_menu = Option.Some(menu)
+    state.attachment_bar.open = false
+    state.reaction_details = Option<wf.app.composer.ReactionDetails>.None
+    true
+}
+
+priv fn start_forward_picker_state(
+    mut state: ConversationState,
+    store: wf.model.Store,
+    message_ids: Vec<str>,
+) -> bool {
+    if message_ids.is_empty() {
+        return false
+    }
+    let chat_id = match store.selected_chat_id.clone() {
+        Option.Some(id) => id,
+        Option.None => return false,
+    }
+    let picker = wf.app.message_actions.ForwardPicker.new_many(chat_id, message_ids)
+    wf.app.message_actions.ForwardPicker.set_scale(mut picker, state.ui_scale)
+    wf.app.message_actions.ForwardPicker.set_chats(mut picker, store.chats.clone())
+    state.forward_picker = Option.Some(picker)
+    state.message_menu = Option<wf.app.message_actions.MessageMenu>.None
+    true
+}
+
+priv fn send_reaction_action(
+    mut state: ConversationState,
+    chat_id: str,
+    message_id: str,
+    emoji: str,
+) -> ConversationAction {
+    state.reaction_seq += 1u64
+    let client_id = "blood-reaction-${state.reaction_seq}"
+    ConversationAction.SendReaction {
+        chat_id: chat_id.clone()
+        message_id: message_id.clone()
+        emoji: emoji.clone()
+        client_reaction_id: client_id
+    }
+}
+
+priv fn apply_message_menu_action(
+    mut state: ConversationState,
+    store: wf.model.Store,
+    message_id: str,
+    action: wf.app.message_actions.MessageAction,
+) -> ConversationAction {
+    match action {
+        .Reply => {
+            state.replying_to_message_id = Option.Some(message_id.clone())
+            state.private_reply = Option<PrivateReply>.None
+            state.editing_message_id = Option<str>.None
+            state.reaction_details = Option<wf.app.composer.ReactionDetails>.None
+            state.reaction_target = Option<wf.app.composer.EmojiTarget>.None
+            ConversationAction.None
+        }
+        .Forward => {
+            let ids: Vec<str> = []
+            ids.push(message_id.clone())
+            if start_forward_picker_state(mut state, store, ids.clone()) {
+                ConversationAction.OpenForwardPicker { message_ids: ids }
+            } else {
+                ConversationAction.None
+            }
+        }
+        .Edit => {
+            let _ = begin_edit_state(mut state, store, message_id.clone())
+            ConversationAction.None
+        }
+        .SelectMessages => {
+            let _ = start_message_selection(mut state, store, message_id.clone())
+            ConversationAction.None
+        }
+        _ => ConversationAction.MessageAction { message_id: message_id.clone(), action: action },
+    }
+}
+
+priv fn vote_poll_action(
+    mut state: ConversationState,
+    store: wf.model.Store,
+    chat_id: str,
+    poll_message_id: str,
+    selected_options: Vec<str>,
+) -> ConversationAction {
+    let key = poll_vote_key(chat_id.clone(), poll_message_id.clone())
+    let previous = match state.poll_vote_generations.lookup_str(key.clone()) {
+        Option.Some(value) => value,
+        Option.None => 0u64,
+    }
+    let local_store = store.clone()
+    match wf.app.composer.apply_poll_vote(
+        mut local_store,
+        chat_id.clone(),
+        poll_message_id.clone(),
+        selected_options.clone(),
+    ) {
+        Option.Some(_) => {
+            let generation = previous + 1u64
+            state.poll_vote_generations.insert(key, generation)
+            ConversationAction.VotePoll {
+                chat_id: chat_id.clone()
+                poll_message_id: poll_message_id.clone()
+                selected_options: selected_options.clone()
+                generation: generation
+            }
+        }
+        Option.None => ConversationAction.None,
+    }
+}
+
+priv fn open_reaction_details_state(
+    mut state: ConversationState,
+    store: wf.model.Store,
+    chat_id: str,
+    message_id: str,
+    emoji: str,
+) -> bool {
+    let selected = store.selected_chat_id.clone()
+    let same_chat = match selected {
+        Option.Some(value) => value == chat_id,
+        Option.None => false,
+    }
+    if !same_chat {
+        return false
+    }
+    let message = match store.message_by_id(chat_id.clone(), message_id.clone()) {
+        Option.Some(value) => value,
+        Option.None => return false,
+    }
+    match wf.app.composer.ReactionDetails.new(chat_id, message, emoji) {
+        Option.Some(details) => {
+            state.reaction_target = Option<wf.app.composer.EmojiTarget>.None
+            state.reaction_details = Option.Some(details)
+            state.emoji_panel.open = false
+            state.emoji_panel.reaction_mode = false
+            state.emoji_panel.has_own_reaction = false
+            true
+        }
+        Option.None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Update
 // ---------------------------------------------------------------------------
 
@@ -2032,6 +2404,33 @@ pub fn update(
             ConversationAction.None
         }
         .Send => {
+            let editing = state.editing_message_id.clone()
+            match editing {
+                Option.Some(message_id) => {
+                    let trimmed = state.text.trim().clone()
+                    if trimmed.is_empty() {
+                        return ConversationAction.None
+                    }
+                    let chat_id = match store.selected_chat_id.clone() {
+                        Option.Some(id) => id,
+                        Option.None => return ConversationAction.None,
+                    }
+                    state.editing_message_id = Option<str>.None
+                    state.text = ""
+                    state.cursor = 0u64
+                    state.mentions = []
+                    state.replying_to_message_id = Option<str>.None
+                    state.private_reply = Option<PrivateReply>.None
+                    state.mention_picker = Option<MentionPicker>.None
+                    state.composer_link = ComposerLinkPreview {}
+                    return ConversationAction.EditMessage {
+                        chat_id: chat_id
+                        message_id: message_id
+                        text: trimmed
+                    }
+                }
+                Option.None => (),
+            }
             let has_content = composer_has_content(
                 state.text.clone(),
                 wf.app.composer_attachments.PendingImages.len(state.pending_images.clone()),
@@ -2374,7 +2773,16 @@ pub fn update(
             ConversationAction.None
         }
         .OpenEmoji { msg } => ConversationAction.EmojiPanel { msg: msg },
-        .PickEmoji { emoji } => ConversationAction.PickEmoji { emoji: emoji },
+        .PickEmoji { emoji } => match state.reaction_target.clone() {
+            Option.Some(.Reaction { chat_id, message_id }) => {
+                state.reaction_target = Option<wf.app.composer.EmojiTarget>.None
+                state.emoji_panel.open = false
+                state.emoji_panel.reaction_mode = false
+                state.emoji_panel.has_own_reaction = false
+                send_reaction_action(mut state, chat_id, message_id, emoji)
+            }
+            _ => ConversationAction.PickEmoji { emoji: emoji },
+        },
         .Attachments { msg } => ConversationAction.Attachments { msg: msg },
         .Sticker { msg } => ConversationAction.Sticker { msg: msg },
         .Gif { msg } => ConversationAction.Gif { msg: msg },
@@ -2408,6 +2816,486 @@ pub fn update(
             ConversationAction.None
         }
         .OpenZapComposer => ConversationAction.OpenZapComposer,
+        .LoadNewer => ConversationAction.LoadNewer,
+        .StartEdit { message_id } => {
+            let _ = begin_edit_state(mut state, store, message_id);
+            ConversationAction.None
+        }
+        .CancelEdit => {
+            cancel_edit_state(mut state);
+            ConversationAction.None
+        }
+        .OpenMessageMenu { message_id, x, y } => {
+            if open_message_menu_state(mut state, store, message_id.clone(), x, y) {
+                ConversationAction.OpenMessageMenu { message_id: message_id, x: x, y: y }
+            } else {
+                ConversationAction.None
+            }
+        }
+        .OpenSenderMenu { chat_id, message_id, sender_id } => {
+            ConversationAction.OpenSenderMenu {
+                chat_id: chat_id
+                message_id: message_id
+                sender_id: sender_id
+            }
+        }
+        .MessageMenu { msg } => {
+            match state.message_menu.clone() {
+                Option.Some(current) => {
+                    let menu = current
+                    let result = wf.app.message_actions.update_menu(mut menu, msg)
+                    match result {
+                        .None => {
+                            state.message_menu = Option.Some(menu)
+                            ConversationAction.None
+                        }
+                        .Closed => {
+                            state.message_menu = Option<wf.app.message_actions.MessageMenu>.None
+                            ConversationAction.None
+                        }
+                        .Chosen { action } => {
+                            let message_id = menu.message_id.clone()
+                            state.message_menu = Option<wf.app.message_actions.MessageMenu>.None
+                            apply_message_menu_action(mut state, store, message_id, action)
+                        }
+                    }
+                }
+                Option.None => ConversationAction.None,
+            }
+        }
+        .OpenForwardPicker { message_ids } => {
+            if start_forward_picker_state(mut state, store, message_ids.clone()) {
+                ConversationAction.OpenForwardPicker { message_ids: message_ids }
+            } else {
+                ConversationAction.None
+            }
+        }
+        .ForwardPicker { msg } => {
+            match state.forward_picker.clone() {
+                Option.Some(current) => {
+                    let picker = current
+                    let result = wf.app.message_actions.update_forward(mut picker, msg)
+                    match result {
+                        Option.Some(action) => {
+                            state.forward_picker = Option<wf.app.message_actions.ForwardPicker>.None
+                            match action {
+                                .Forward(chats) => {
+                                    let message_ids = picker.message_ids.clone()
+                                    ConversationAction.ForwardMessages {
+                                        chat_ids: chats
+                                        message_ids: message_ids
+                                    }
+                                }
+                                .Cancel => ConversationAction.None,
+                            }
+                        }
+                        Option.None => {
+                            state.forward_picker = Option.Some(picker)
+                            ConversationAction.None
+                        }
+                    }
+                }
+                Option.None => ConversationAction.None,
+            }
+        }
+        .AttachmentBar { msg } => {
+            let update = wf.app.message_actions.update_attachment(mut state.attachment_bar, msg)
+            match update {
+                .None => ConversationAction.None,
+                .ChooseFile { kind } => ConversationAction.ChooseAttachment { kind: kind },
+                .Do { action } => match action {
+                    .Send { path, kind } => ConversationAction.SendAttachment { path: path, kind: kind },
+                    .Open { path } => ConversationAction.AttachmentAction {
+                        action: wf.app.message_actions.AttachmentAction.Open { path: path }
+                    },
+                    .Saved { path } => ConversationAction.AttachmentAction {
+                        action: wf.app.message_actions.AttachmentAction.Saved { path: path }
+                    },
+                    .SaveFailed { message } => ConversationAction.AttachmentAction {
+                        action: wf.app.message_actions.AttachmentAction.SaveFailed { message: message }
+                    },
+                    .Failed { message } => ConversationAction.AttachmentAction {
+                        action: wf.app.message_actions.AttachmentAction.Failed { message: message }
+                    },
+                    .Photo => ConversationAction.ChooseImage,
+                    .Poll => {
+                        state.poll_composer_open = true
+                        let composer_state = wf.app.message_actions.PollComposerState.new(catalog.clone())
+                        composer_state.scale = wf.app.message_actions.normalized_ui_scale(state.ui_scale)
+                        state.poll_composer = composer_state
+                        state.attachment_bar.open = false
+                        ConversationAction.OpenPollComposer
+                    }
+                    .Sticker => {
+                        state.sticker_tray_open = true
+                        state.emoji_panel.open = false
+                        state.gif_tray_open = false
+                        ConversationAction.None
+                    }
+                    .MakeSticker => ConversationAction.AttachmentAction {
+                        action: wf.app.message_actions.AttachmentAction.MakeSticker
+                    },
+                    .Contact => ConversationAction.OpenShareContactPicker,
+                    .Zap => ConversationAction.AttachmentAction {
+                        action: wf.app.message_actions.AttachmentAction.Zap
+                    },
+                },
+            }
+        }
+        .OpenPollComposer => {
+            match store.selected_chat_id.clone() {
+                Option.Some(_) => {
+                    state.poll_composer_open = true
+                    let composer_state = wf.app.message_actions.PollComposerState.new(catalog.clone())
+                    composer_state.scale = wf.app.message_actions.normalized_ui_scale(state.ui_scale)
+                    state.poll_composer = composer_state
+                    state.attachment_bar.open = false
+                    ConversationAction.OpenPollComposer
+                }
+                Option.None => {
+                    let error = catalog.t("Choose a conversation before sending")
+                    state.toast_error = Option.Some(error.clone())
+                    ConversationAction.Error { message: error }
+                }
+            }
+        }
+        .Poll { msg } => {
+            let result = wf.app.message_actions.update_poll(mut state.poll_composer, msg)
+            match result {
+                Option.Some(.Create { question, options, selectable_options_count }) => {
+                    state.poll_composer_open = false
+                    let chat_id = match store.selected_chat_id.clone() {
+                        Option.Some(id) => id,
+                        Option.None => {
+                            let error = catalog.t("Choose a conversation before sending")
+                            state.toast_error = Option.Some(error.clone())
+                            return ConversationAction.Error { message: error }
+                        }
+                    }
+                    match store.connection_state {
+                        .Connected => (),
+                        _ => {
+                            let error = catalog.t("Reconnect to WhatsApp before sending")
+                            state.toast_error = Option.Some(error.clone())
+                            return ConversationAction.Error { message: error }
+                        }
+                    }
+                    state.toast_error = Option<str>.None
+                    ConversationAction.CreatePoll {
+                        chat_id: chat_id
+                        question: question
+                        options: options
+                        selectable_options_count: selectable_options_count
+                    }
+                }
+                Option.Some(.Cancel) => {
+                    state.poll_composer_open = false
+                    ConversationAction.None
+                }
+                Option.None => ConversationAction.None,
+            }
+        }
+        .CreatePoll { question, options, selectable_options_count } => {
+            let chat_id = match store.selected_chat_id.clone() {
+                Option.Some(id) => id,
+                Option.None => {
+                    let error = catalog.t("Choose a conversation before sending")
+                    state.toast_error = Option.Some(error.clone())
+                    return ConversationAction.Error { message: error }
+                }
+            }
+            match store.connection_state {
+                .Connected => (),
+                _ => {
+                    let error = catalog.t("Reconnect to WhatsApp before sending")
+                    state.toast_error = Option.Some(error.clone())
+                    return ConversationAction.Error { message: error }
+                }
+            }
+            state.poll_composer_open = false
+            state.toast_error = Option<str>.None
+            ConversationAction.CreatePoll {
+                chat_id: chat_id
+                question: question
+                options: options
+                selectable_options_count: selectable_options_count
+            }
+        }
+        .VotePoll { poll_message_id, selected_options } => {
+            let chat_id = match store.selected_chat_id.clone() {
+                Option.Some(id) => id,
+                Option.None => return ConversationAction.None,
+            }
+            vote_poll_action(
+                mut state,
+                store,
+                chat_id,
+                poll_message_id,
+                selected_options,
+            )
+        }
+        .AnswerInteractive { message_id, option, button_text } => {
+            match store.selected_chat_id.clone() {
+                Option.Some(chat_id) => ConversationAction.AnswerInteractive {
+                    chat_id: chat_id
+                    message_id: message_id
+                    option: option
+                    button_text: button_text
+                },
+                Option.None => ConversationAction.None,
+            }
+        }
+        .OpenReactionPicker { chat_id, message_id } => {
+            state.reaction_details = Option<wf.app.composer.ReactionDetails>.None
+            state.reaction_target = Option.Some(wf.app.composer.EmojiTarget.Reaction {
+                chat_id: chat_id.clone()
+                message_id: message_id.clone()
+            })
+            state.emoji_panel.open = true
+            state.emoji_panel.reaction_mode = true
+            state.sticker_tray_open = false
+            state.gif_tray_open = false
+            let own = false
+            match store.message_by_id(chat_id.clone(), message_id.clone()) {
+                Option.Some(message) => {
+                    for i in 0..message.reactions.len() {
+                        if message.reactions[i].from_me {
+                            own = true
+                        }
+                    }
+                }
+                Option.None => (),
+            }
+            state.emoji_panel.has_own_reaction = own
+            ConversationAction.OpenReactionPicker {
+                chat_id: chat_id
+                message_id: message_id
+            }
+        }
+        .RemoveReaction => {
+            match state.reaction_target.clone() {
+                Option.Some(.Reaction { chat_id, message_id }) => {
+                    state.reaction_target = Option<wf.app.composer.EmojiTarget>.None
+                    state.emoji_panel.open = false
+                    state.emoji_panel.reaction_mode = false
+                    state.emoji_panel.has_own_reaction = false
+                    send_reaction_action(mut state, chat_id, message_id, "")
+                }
+                _ => ConversationAction.None,
+            }
+        }
+        .ClickReactionChip { chat_id, message_id, emoji, from_me } => {
+            let wire_emoji = if from_me { "" } else { emoji }
+            state.reaction_details = Option<wf.app.composer.ReactionDetails>.None
+            send_reaction_action(mut state, chat_id, message_id, wire_emoji)
+        }
+        .OpenReactionDetails { chat_id, message_id, emoji } => {
+            let _ = open_reaction_details_state(
+                mut state,
+                store,
+                chat_id,
+                message_id,
+                emoji,
+            );
+            ConversationAction.None
+        }
+        .CloseReactionDetails => {
+            state.reaction_details = Option<wf.app.composer.ReactionDetails>.None;
+            ConversationAction.None
+        }
+        .RefreshReactionDetails => {
+            match state.reaction_details.clone() {
+                Option.Some(details) => {
+                    let selected = store.selected_chat_id.clone()
+                    let same_chat = match selected {
+                        Option.Some(value) => value == details.chat_id,
+                        Option.None => false,
+                    }
+                    if !same_chat {
+                        state.reaction_details = Option<wf.app.composer.ReactionDetails>.None
+                    } else {
+                        match store.message_by_id(
+                            details.chat_id.clone(),
+                            details.message_id.clone(),
+                        ) {
+                            Option.Some(message) => {
+                                let reactions = wf.app.composer.reactions_for_emoji(
+                                    message,
+                                    details.emoji.clone(),
+                                )
+                                if reactions.is_empty() {
+                                    state.reaction_details = Option<wf.app.composer.ReactionDetails>.None
+                                } else {
+                                    let updated = details.clone()
+                                    updated.reactions = reactions
+                                    state.reaction_details = Option.Some(updated)
+                                }
+                            }
+                            Option.None => {
+                                state.reaction_details = Option<wf.app.composer.ReactionDetails>.None
+                            }
+                        }
+                    }
+                }
+                Option.None => (),
+            }
+            ConversationAction.None
+        }
+        .Bubble { message_id, hit } => {
+            match hit {
+                .Click => {
+                    let selected = store.selected_chat_id.clone()
+                    let selection = state.message_selection.clone()
+                    match selection {
+                        Option.Some(sel) => match selected {
+                            Option.Some(chat_id) => {
+                                if sel.chat_id == chat_id {
+                                    toggle_message_selection(mut state, message_id.clone())
+                                }
+                            }
+                            Option.None => (),
+                        },
+                        Option.None => (),
+                    }
+                    ConversationAction.None
+                }
+                .Aux { x, y } => {
+                    if open_message_menu_state(mut state, store, message_id.clone(), x, y) {
+                        ConversationAction.OpenMessageMenu {
+                            message_id: message_id
+                            x: x
+                            y: y
+                        }
+                    } else {
+                        ConversationAction.None
+                    }
+                }
+                .Sender => {
+                    match store.selected_chat_id.clone() {
+                        Option.Some(chat_id) => {
+                            let sender_id = match store.message_by_id(
+                                chat_id.clone(),
+                                message_id.clone(),
+                            ) {
+                                Option.Some(message) => message.sender_id.clone(),
+                                Option.None => "".clone(),
+                            }
+                            ConversationAction.OpenSenderMenu {
+                                chat_id: chat_id
+                                message_id: message_id
+                                sender_id: sender_id
+                            }
+                        }
+                        Option.None => ConversationAction.None,
+                    }
+                }
+                .Quote => {
+                    match store.selected_chat_id.clone() {
+                        Option.Some(chat_id) => {
+                            match store.message_by_id(chat_id, message_id.clone()) {
+                                Option.Some(message) => {
+                                    if !message.reply_to_message_id.is_empty() {
+                                        ConversationAction.ScrollTo {
+                                            message_id: message.reply_to_message_id.clone()
+                                        }
+                                    } else {
+                                        ConversationAction.None
+                                    }
+                                }
+                                Option.None => ConversationAction.None,
+                            }
+                        }
+                        Option.None => ConversationAction.None,
+                    }
+                }
+                .Image => {
+                    match store.selected_chat_id.clone() {
+                        Option.Some(chat_id) => ConversationAction.OpenImageViewer {
+                            chat_id: chat_id
+                            message_id: message_id
+                        },
+                        Option.None => ConversationAction.None,
+                    }
+                }
+                .Reaction { emoji, from_me } => {
+                    match store.selected_chat_id.clone() {
+                        Option.Some(chat_id) => {
+                            let wire_emoji = if from_me { "" } else { emoji }
+                            state.reaction_details = Option<wf.app.composer.ReactionDetails>.None
+                            send_reaction_action(
+                                mut state,
+                                chat_id,
+                                message_id,
+                                wire_emoji,
+                            )
+                        }
+                        Option.None => ConversationAction.None,
+                    }
+                }
+                .ReactionAux { emoji } => {
+                    match store.selected_chat_id.clone() {
+                        Option.Some(chat_id) => {
+                            let _ = open_reaction_details_state(
+                                mut state,
+                                store,
+                                chat_id,
+                                message_id,
+                                emoji,
+                            );
+                        }
+                        Option.None => (),
+                    }
+                    ConversationAction.None
+                }
+                .PollOption { index, selected: _selected } => {
+                    let chat_id = match store.selected_chat_id.clone() {
+                        Option.Some(id) => id,
+                        Option.None => return ConversationAction.None,
+                    }
+                    let message = match store.message_by_id(chat_id.clone(), message_id.clone()) {
+                        Option.Some(value) => value,
+                        Option.None => return ConversationAction.None,
+                    }
+                    let poll = match message.content.clone() {
+                        Option.Some(.Poll(value)) => value,
+                        _ => return ConversationAction.None,
+                    }
+                    if index >= poll.options.len() {
+                        return ConversationAction.None
+                    }
+                    let option_name = poll.options[index].name.clone()
+                    let single = poll.selectable_options_count <= 1u32
+                    let desired: Vec<str> = []
+                    for i in 0..poll.options.len() {
+                        let option = poll.options[i].clone()
+                        if option.selected_by_me && (!single || option.name != option_name) {
+                            desired.push(option.name.clone())
+                        }
+                    }
+                    if !poll.options[index].selected_by_me {
+                        desired.push(option_name)
+                    }
+                    vote_poll_action(
+                        mut state,
+                        store,
+                        chat_id,
+                        message_id,
+                        desired,
+                    )
+                }
+                .InteractiveOption { index: _index, option, button_text } => {
+                    match store.selected_chat_id.clone() {
+                        Option.Some(chat_id) => ConversationAction.AnswerInteractive {
+                            chat_id: chat_id
+                            message_id: message_id
+                            option: option
+                            button_text: button_text
+                        },
+                        Option.None => ConversationAction.None,
+                    }
+                }
+            }
+        }
         .Noop => ConversationAction.None,
     }
 }
@@ -3147,6 +4035,47 @@ pub fn draw_footer(
         if mention_picker_visible(state.clone(), chat.id.clone()) {
             draw_mention_picker(mut v, state.clone(), pal, scale, catalog.clone())
         }
+        if state.attachment_bar.open {
+            v.row("attachment-bar-wrap", ui.Box {
+                w: .Fill
+                h: .Hug
+                pad: ui.Insets { left: 12.0 * scale, top: 6.0 * scale, right: 12.0 * scale, bottom: 0.0 }
+            }, { mut v =>
+                v.scope(
+                    "attachment-bar-scope",
+                    { move m => ConversationMsg.AttachmentBar { msg: move m } },
+                    { mut child =>
+                        wf.app.message_actions.draw_attachment_bar(
+                            mut child,
+                            state.attachment_bar.clone(),
+                            pal,
+                            catalog.clone(),
+                        )
+                    },
+                )
+            })
+        }
+        if state.poll_composer_open {
+            v.row("poll-composer-wrap", ui.Box {
+                w: .Fill
+                h: .Hug
+                justify: .Center
+                pad: ui.Insets.all(8.0 * scale)
+            }, { mut v =>
+                v.scope(
+                    "poll-composer-scope",
+                    { move m => ConversationMsg.Poll { msg: move m } },
+                    { mut child =>
+                        wf.app.message_actions.draw_poll(
+                            mut child,
+                            state.poll_composer.clone(),
+                            pal,
+                            catalog.clone(),
+                        )
+                    },
+                )
+            })
+        }
         draw_quick_templates(mut v, state.clone(), pal, scale, catalog.clone())
         draw_typing_line(
             mut v,
@@ -3338,7 +4267,9 @@ pub fn draw_composer_pill(
                 hover,
                 catalog.t("Attach"),
                 true,
-                ConversationMsg.AttachImage,
+                ConversationMsg.AttachmentBar {
+                    msg: wf.app.message_actions.AttachmentMsg.ToggleOpen
+                },
                 17.0 * scale,
                 Option<ui.Color>.None,
             )
@@ -3858,6 +4789,82 @@ pub fn draw_typing_line(
     })
 }
 
+/// La barra que avisa que se esta editando un mensaje propio.
+pub fn draw_edit_bar(
+    mut v: ui.View<ConversationMsg>,
+    message_id: str,
+    store: wf.model.Store,
+    chat: wf.protocol.Chat,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let preview = match store.message_by_id(chat.id.clone(), message_id.clone()) {
+        Option.Some(message) => wf.app.helpers.one_line(wf.model.message_text(message)),
+        Option.None => "".clone(),
+    }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        radius: 12.0 * scale
+        pad: ui.Insets.xy(12.0 * scale, 8.0 * scale)
+    })
+    let wrap_st = v.style(ui.Style {
+        pad: ui.Insets { left: 12.0 * scale, top: 8.0 * scale, right: 12.0 * scale, bottom: 0.0 }
+    })
+    let green = hex_color(LIGHT_GREEN, 1.0)
+    let label_st = v.style(wf.app.theme.semi_style(12.0 * scale, green))
+    let preview_st = v.style(wf.app.theme.text_style(14.0 * scale, pal.fg_muted))
+    v.row("edit-wrap", ui.Box {
+        w: .Fill
+        h: .Hug
+        style: wrap_st
+    }, { mut v =>
+        v.row("edit-bar", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 12.0 * scale
+            align: .Center
+            style: bar_st
+        }, { mut v =>
+            v.col("edit-text", ui.Box {
+                w: .Fill
+                h: .Hug
+                min_w: 0.0
+                gap: 1.0
+            }, { mut v =>
+                v.text_box(
+                    "edit-label",
+                    catalog.t("Editing message"),
+                    ui.Sizing.Fill,
+                    ui.Sizing.Hug,
+                    label_st,
+                )
+                v.text_box(
+                    "edit-preview",
+                    preview.clone(),
+                    ui.Sizing.Fill,
+                    ui.Sizing.Hug,
+                    preview_st,
+                )
+            })
+            tool_button(
+                mut v,
+                "cancel-edit",
+                28.0 * scale,
+                16.0 * scale,
+                .Close,
+                pal.fg_muted,
+                pal.bg_hover,
+                catalog.t("Cancel"),
+                true,
+                ConversationMsg.CancelEdit,
+                14.0 * scale,
+                Option<ui.Color>.None,
+            )
+        })
+    })
+}
+
 /// La barra de respuesta: a quien se responde, la vista previa y la cruz.
 pub fn draw_reply_bar(
     mut v: ui.View<ConversationMsg>,
@@ -3868,6 +4875,21 @@ pub fn draw_reply_bar(
     scale: f32,
     catalog: wf.i18n.Catalog,
 ) {
+    match state.editing_message_id.clone() {
+        Option.Some(message_id) => {
+            draw_edit_bar(
+                mut v,
+                message_id,
+                store.clone(),
+                chat.clone(),
+                pal,
+                scale,
+                catalog.clone(),
+            )
+            return
+        }
+        Option.None => (),
+    }
     let context = match reply_context(state.clone(), store.clone(), chat.clone(), catalog.clone()) {
         Option.Some(value) => value,
         Option.None => return
@@ -4130,12 +5152,19 @@ pub fn message_bubble_ctx(
         chat.clone(),
         catalog.clone(),
     )
+    let sender_name = bubble_sender_name(
+        state.clone(),
+        store.clone(),
+        message.clone(),
+        catalog.clone(),
+    )
     wf.app.message_view.BubbleCtx {
         pal: pal
         catalog: catalog.clone()
         scale: scale
         is_group: is_group
-        sender_name: chat.title.clone()
+        sender_name: sender_name
+        chat_title: chat.title.clone()
         sender_color: Option<ui.Color>.None
         reply_author: reply.author.clone()
         reply_preview: reply.preview.clone()
@@ -4147,6 +5176,23 @@ pub fn message_bubble_ctx(
         mention_names: message.mention_texts.clone()
         max_width: bubble_width
     }
+}
+
+/// Dibuja una burbuja del hilo con sus interacciones conectadas al reducer.
+priv fn draw_message_bubble(
+    mut v: ui.View<ConversationMsg>,
+    key: str,
+    message: wf.protocol.Message,
+    ctx: wf.app.message_view.BubbleCtx,
+) {
+    let message_id = message.id.clone()
+    wf.app.message_view.bubble_with(
+        mut v,
+        key,
+        message,
+        ctx,
+        { hit => Option.Some(ConversationMsg.Bubble { message_id: message_id.clone(), hit: hit.clone() }) },
+    )
 }
 
 /// Un mensaje suelto: separador de dia si abre dia, aire de cluster y la
@@ -4262,7 +5308,7 @@ pub fn draw_single_message(
                                 h: .Hug
                                 style: target_st
                             }, { mut v =>
-                                wf.app.message_view.bubble(
+                                draw_message_bubble(
                                     mut v,
                                     "msg-${index}",
                                     message.clone(),
@@ -4270,7 +5316,7 @@ pub fn draw_single_message(
                                 )
                             })
                         } else {
-                            wf.app.message_view.bubble(
+                            draw_message_bubble(
                                 mut v,
                                 "msg-${index}",
                                 message.clone(),
@@ -4287,7 +5333,7 @@ pub fn draw_single_message(
                         h: .Hug
                         style: target_st
                     }, { mut v =>
-                        wf.app.message_view.bubble(
+                        draw_message_bubble(
                             mut v,
                             "msg-${index}",
                             message.clone(),
@@ -4295,7 +5341,7 @@ pub fn draw_single_message(
                         )
                     })
                 } else {
-                    wf.app.message_view.bubble(
+                    draw_message_bubble(
                         mut v,
                         "msg-${index}",
                         message.clone(),
@@ -5387,4 +6433,38 @@ pub fn draw(
             catalog.clone(),
         )
     })
+    match state.message_menu.clone() {
+        Option.Some(menu) => {
+            v.scope(
+                "message-menu-scope",
+                { move m => ConversationMsg.MessageMenu { msg: move m } },
+                { mut child =>
+                    wf.app.message_actions.draw_menu(
+                        mut child,
+                        menu.clone(),
+                        pal,
+                        catalog.clone(),
+                    )
+                },
+            )
+        }
+        Option.None => (),
+    }
+    match state.forward_picker.clone() {
+        Option.Some(picker) => {
+            v.scope(
+                "forward-picker-scope",
+                { move m => ConversationMsg.ForwardPicker { msg: move m } },
+                { mut child =>
+                    wf.app.message_actions.draw_forward(
+                        mut child,
+                        picker.clone(),
+                        pal,
+                        catalog.clone(),
+                    )
+                },
+            )
+        }
+        Option.None => (),
+    }
 }

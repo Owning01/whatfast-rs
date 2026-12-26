@@ -440,7 +440,12 @@ pub fn status_file_extension(path: str) -> str {
     if ext_start >= base.len() {
         return ""
     }
-    std.text.ascii_lower_str(base[ext_start..base.len()]).clone()
+    let ext = base[ext_start..base.len()]
+    let out = ""
+    for ch in ext.chars() {
+        out.push_char(std.text.lower_char(ch))
+    }
+    out
 }
 
 /// Whether the picked file is a video status: the oracle publishes the

@@ -1,4 +1,4 @@
-namespace wf.app.settings_panel
+﻿namespace wf.app.settings_panel
 
 // The Settings screen (port/adaptation of crates/whatfast-ui/src/render/settings.rs
 // and the actions of crates/whatfast-ui/src/app/settings.rs).
@@ -125,6 +125,7 @@ pub enum Section {
     Accounts,
     AutomaticReplies,
     DesktopExport,
+    Accessibility,
     Shortcuts,
     MediaCache,
     StorageHealth,
@@ -133,10 +134,11 @@ pub enum Section {
 }
 
 /// Every section, in the order of the screen.
-pub const SECTIONS: [Section; 12] = [
+pub const SECTIONS: [Section; 13] = [
     Section.Accounts,
     Section.AutomaticReplies,
     Section.DesktopExport,
+    Section.Accessibility,
     Section.Appearance,
     Section.Language,
     Section.Behavior,
@@ -362,6 +364,7 @@ pub struct SettingsState {
     pub update_received: u64 = 0u64
     pub update_total: u64 = 0u64
     pub last_actions: Vec<SettingsAction> = []
+    pub width: f32 = PANEL_WIDTH
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +417,7 @@ pub fn section_title(section: Section, catalog: wf.i18n.Catalog) -> str {
         .Accounts => catalog.t(TEXT_ACCOUNTS),
         .AutomaticReplies => catalog.t(TEXT_AUTOMATIC_REPLIES),
         .DesktopExport => catalog.t(TEXT_DESKTOP_EXPORT),
+        .Accessibility => catalog.t(TEXT_ACCESSIBILITY),
         .Shortcuts => catalog.t(TEXT_KEYBOARD_SHORTCUTS),
         .MediaCache => catalog.t(TEXT_MEDIA_CACHE),
         .StorageHealth => catalog.t(TEXT_STORAGE_HEALTH),
@@ -434,6 +438,7 @@ pub fn section_description(section: Section, catalog: wf.i18n.Catalog) -> str {
         .Accounts => catalog.t(TEXT_DESCRIPTION_ACCOUNTS),
         .AutomaticReplies => catalog.t(TEXT_DESCRIPTION_AUTOREPLY),
         .DesktopExport => "",
+        .Accessibility => "",
         .Shortcuts => catalog.t(TEXT_SHORTCUTS_GUIDE),
         .MediaCache => catalog.t(TEXT_DESCRIPTION_MEDIA_CACHE),
         .StorageHealth => catalog.t(TEXT_DESCRIPTION_STORAGE_HEALTH),
@@ -452,6 +457,7 @@ pub fn section_key(section: Section) -> str {
         .Accounts => "sec-accounts",
         .AutomaticReplies => "sec-automatic-replies",
         .DesktopExport => "sec-desktop-export",
+        .Accessibility => "sec-accessibility",
         .Shortcuts => "sec-shortcuts",
         .MediaCache => "sec-media-cache",
         .StorageHealth => "sec-storage-health",
@@ -957,6 +963,251 @@ pub fn download_dir_text(directory: str, catalog: wf.i18n.Catalog) -> str {
     }
 }
 
+// Oracle feature helpers ---------------------------------------------------
+
+/// Export format code from the string used by the oracle's export_chat_as.
+pub fn export_format_code(raw: str) -> Option<u8> {
+    let lowered = std.text.lower(raw.trim())
+    if lowered == "txt" {
+        return Option.Some(EXPORT_FORMAT_TXT)
+    }
+    if lowered == "json" {
+        return Option.Some(EXPORT_FORMAT_JSON)
+    }
+    if lowered == "html" {
+        return Option.Some(EXPORT_FORMAT_HTML)
+    }
+    Option.None
+}
+
+/// The extension/name passed to wf.app.settings_actions.export_active_chat_as.
+pub fn export_format_name(code: u8) -> str {
+    if code == EXPORT_FORMAT_JSON {
+        return "json"
+    }
+    if code == EXPORT_FORMAT_HTML {
+        return "html"
+    }
+    "txt"
+}
+
+/// The display name of one profile (the oracle's i18n::t("Default") fallback).
+pub fn profile_display_name(profile: wf.app.profiles.Profile, catalog: wf.i18n.Catalog) -> str {
+    match profile.name.clone() {
+        .Some(name) => name,
+        .None => catalog.t("Default"),
+    }
+}
+
+/// The state line of one profile row: This window / Open in another window /
+/// Linked / Not linked yet.
+pub fn profile_state_label(profile: wf.app.profiles.Profile, catalog: wf.i18n.Catalog) -> str {
+    if profile.active {
+        return catalog.t("This window")
+    }
+    if profile.running {
+        return catalog.t("Open in another window")
+    }
+    if profile.linked {
+        return catalog.t("Linked")
+    }
+    catalog.t("Not linked yet")
+}
+
+/// The name shown in the header of the panel: the active profile or Default.
+pub fn header_profile_name(state: SettingsState, catalog: wf.i18n.Catalog) -> str {
+    for i in 0..state.profiles.len() {
+        if state.profiles[i].active {
+            return profile_display_name(state.profiles[i].clone(), catalog)
+        }
+    }
+    catalog.t("Default")
+}
+
+/// The label of the logout button in its three states.
+pub fn logout_label(state: SettingsState, catalog: wf.i18n.Catalog) -> str {
+    if state.logout_pending {
+        return catalog.t("Clearing…")
+    }
+    if state.confirming_logout {
+        return catalog.t("Confirm")
+    }
+    catalog.t(TEXT_LOG_OUT)
+}
+
+/// The summary line of the media cache section.
+pub fn storage_total_line(usage: Option<wf.protocol.StorageUsageResponse>, catalog: wf.i18n.Catalog) -> str {
+    match usage {
+        .None => catalog.t("Reading the space of the media..."),
+        .Some(found) => {
+            if found.total_files == 0u32 {
+                catalog.t("There are no downloaded files.")
+            } else {
+                let size_text = wf.app.attachments.format_bytes(found.total_bytes)
+                let files_text = "${found.total_files}"
+                catalog.t_args(
+                    "{size} in {files} files",
+                    [("size", size_text), ("files", files_text)],
+                )
+            }
+        }
+    }
+}
+
+/// The translated label of one media cache bucket kind.
+pub fn storage_bucket_label(kind: str, catalog: wf.i18n.Catalog) -> str {
+    if kind == "photo" {
+        return catalog.t("Photos")
+    }
+    if kind == "video" {
+        return catalog.t("Videos")
+    }
+    if kind == "audio" {
+        return catalog.t("Audio")
+    }
+    if kind == "document" {
+        return catalog.t("Documents")
+    }
+    if kind == "avatar" {
+        return catalog.t("Avatars")
+    }
+    catalog.t("Other files")
+}
+
+/// Whether the media cache has downloaded files that can be cleared.
+pub fn storage_has_files(usage: Option<wf.protocol.StorageUsageResponse>) -> bool {
+    match usage {
+        .Some(found) => found.total_files > 0u32,
+        .None => false,
+    }
+}
+
+/// The last answer of the storage health check (empty when never checked).
+pub fn integrity_line(
+    checking: bool,
+    status: Option<wf.protocol.IntegrityStatus>,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    if checking {
+        return catalog.t("Checking...")
+    }
+    match status {
+        .Some(found) => {
+            if found.database_ok && found.inconsistent_chats == 0u64 {
+                catalog.t("The local database is consistent.")
+            } else {
+                "${found.inconsistent_chats} ${catalog.t("chats need repair")}"
+            }
+        }
+        .None => "",
+    }
+}
+
+/// Truncates a string to at most max characters (the oracle keeps 120 chars
+/// of the update error).
+pub fn truncate_chars(text: str, max: u64) -> str {
+    let out = ""
+    let count: u64 = 0u64
+    for character in text.chars() {
+        if count >= max {
+            break
+        }
+        out.push_char(character)
+        count += 1u64
+    }
+    out
+}
+
+/// Whether the update button is in one of the busy phases.
+pub fn update_is_busy(phase: wf.app.state.UpdatePhase) -> bool {
+    match phase {
+        .Checking => true,
+        .Downloading => true,
+        .Installing => true,
+        _ => false,
+    }
+}
+
+/// The status line of the Updates section (the oracle's update_line match).
+pub fn update_line(state: SettingsState, catalog: wf.i18n.Catalog) -> str {
+    match state.update_phase {
+        .Idle => catalog.t("The app asks the release for a newer version when it starts."),
+        .Checking => catalog.t("Checking for updates…"),
+        .UpToDate => catalog.t("Whatfast is up to date."),
+        .Available => {
+            let version = state.update_version.clone()
+            catalog.t_args("Whatfast {version} is available.", [("version", version)])
+        }
+        .Downloading => {
+            let received = state.update_received.to_f64() / (1024.0 * 1024.0)
+            if state.update_total > 0u64 {
+                let total = state.update_total.to_f64() / (1024.0 * 1024.0)
+                let received_text = std.text.fmt_f64_fixed(received, 1u64)
+                let total_text = std.text.fmt_f64_fixed(total, 1u64)
+                catalog.t_args(
+                    "Downloading {received} of {total} MB…",
+                    [("received", received_text), ("total", total_text)],
+                )
+            } else {
+                let received_text = std.text.fmt_f64_fixed(received, 1u64)
+                catalog.t_args("Downloading {received} MB…", [("received", received_text)])
+            }
+        }
+        .Ready => {
+            let version = state.update_version.clone()
+            catalog.t_args("Whatfast {version} is ready. Restart to install it.", [("version", version)])
+        }
+        .Installing => catalog.t("Installing the update…"),
+        .Unsupported => catalog.t("This platform has no package for the automatic update."),
+        .Failed => {
+            if state.update_error.contains("404") {
+                catalog.t("No update is available for this platform (404).")
+            } else {
+                let detail = truncate_chars(state.update_error.clone(), 120u64)
+                catalog.t_args("The update failed: {error}", [("error", detail)])
+            }
+        }
+    }
+}
+
+/// A short name for the kind of one SettingsAction (tests and telemetry).
+pub fn action_kind(action: SettingsAction) -> str {
+    match action {
+        .SearchQuery { query: _ } => "search",
+        .OpenAutoreply => "open-autoreply",
+        .Autoreply { action: _ } => "autoreply",
+        .OpenShortcuts => "open-shortcuts",
+        .RefreshProfiles => "refresh-profiles",
+        .AddProfile => "add-profile",
+        .OpenProfile { target: _ } => "open-profile",
+        .SwitchProfile { target: _ } => "switch-profile",
+        .ExportChat { format: _ } => "export-chat",
+        .BackupSettings => "backup-settings",
+        .RefreshMediaCache => "refresh-media-cache",
+        .ClearMediaCache => "clear-media-cache",
+        .CheckStorageHealth => "check-storage-health",
+        .RepairStorage => "repair-storage",
+        .RequestLogout => "request-logout",
+        .StartUpdateCheck => "start-update-check",
+        .StartUpdateDownload => "start-update-download",
+        .InstallUpdate => "install-update",
+    }
+}
+
+/// The kinds of the actions produced by the last update.
+pub fn last_action_kinds(state: SettingsState) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..state.last_actions.len() {
+        out.push(action_kind(state.last_actions[i].clone()))
+    }
+    out
+}
+
+pub fn state_has_action(state: SettingsState, kind: str) -> bool {
+    let kinds = last_action_kinds(state)
+    kinds.contains(kind)
+}
+
 // About --------------------------------------------------------------------
 
 pub fn version_line() -> str {
@@ -982,6 +1233,17 @@ pub fn change_to_json(change: SettingsChange) -> str {
 
 /// Applies one message to the state and reports the side effects for the shell.
 pub fn update(mut state: SettingsState, move msg: SettingsMsg) -> SettingsChange {
+    update_with_catalog(mut state, move msg, wf.i18n.Catalog.fallback())
+}
+
+/// Same as [[update]] with the active catalog for the embedded automatic
+/// replies panel (its messages format errors with translated strings).
+pub fn update_with_catalog(
+    mut state: SettingsState,
+    move msg: SettingsMsg,
+    catalog: wf.i18n.Catalog,
+) -> SettingsChange {
+    state.last_actions = []
     let change = match move msg {
         .ToggleSection { section } => {
             let same = match state.open_section {
@@ -1357,6 +1619,310 @@ pub fn update(mut state: SettingsState, move msg: SettingsMsg) -> SettingsChange
                 SettingsChange { changed: true, save: true, heights_invalidated: true }
             }
         }
+        .SearchQuery { query } => {
+            if state.search == query {
+                SettingsChange {}
+            } else {
+                state.search = query.clone()
+                state.last_actions.push(SettingsAction.SearchQuery { query: query })
+                SettingsChange { changed: true, search_changed: true }
+            }
+        }
+        .ClearSearch => {
+            if state.search.is_empty() {
+                SettingsChange {}
+            } else {
+                state.search = ""
+                state.last_actions.push(SettingsAction.SearchQuery { query: "" })
+                SettingsChange { changed: true, search_changed: true }
+            }
+        }
+        .RefreshProfiles => {
+            state.last_actions.push(SettingsAction.RefreshProfiles)
+            SettingsChange { changed: true, refresh_profiles_requested: true }
+        }
+        .AddProfile => {
+            state.profile_error = Option<str>.None
+            state.last_actions.push(SettingsAction.AddProfile)
+            SettingsChange { changed: true, add_profile_requested: true }
+        }
+        .OpenProfile { target } => {
+            state.pending_profile_target = target.clone()
+            state.last_actions.push(SettingsAction.OpenProfile { target: target })
+            SettingsChange { changed: true, open_profile_requested: true }
+        }
+        .SwitchProfile { target } => {
+            state.pending_profile_target = target.clone()
+            state.last_actions.push(SettingsAction.SwitchProfile { target: target })
+            SettingsChange { changed: true, switch_profile_requested: true }
+        }
+        .OpenProfileIndex { index } => {
+            if index >= state.profiles.len() {
+                SettingsChange {}
+            } else {
+                let profile = state.profiles[index].clone()
+                if profile.active || profile.running {
+                    SettingsChange {}
+                } else {
+                    let target = profile.target()
+                    state.pending_profile_target = target.clone()
+                    state.last_actions.push(SettingsAction.OpenProfile { target: target })
+                    SettingsChange { changed: true, open_profile_requested: true }
+                }
+            }
+        }
+        .SwitchProfileIndex { index } => {
+            if index >= state.profiles.len() {
+                SettingsChange {}
+            } else {
+                let profile = state.profiles[index].clone()
+                if profile.active || profile.running {
+                    SettingsChange {}
+                } else {
+                    let target = profile.target()
+                    state.pending_profile_target = target.clone()
+                    state.last_actions.push(SettingsAction.SwitchProfile { target: target })
+                    SettingsChange { changed: true, switch_profile_requested: true }
+                }
+            }
+        }
+        .SetProfiles { profiles } => {
+            state.profiles = profiles
+            state.profile_error = Option<str>.None
+            SettingsChange { changed: true }
+        }
+        .ProfileError { error } => {
+            state.profile_error = Option<str>.Some(error)
+            SettingsChange { changed: true }
+        }
+        .ClearProfileError => {
+            if state.profile_error is .None {
+                SettingsChange {}
+            } else {
+                state.profile_error = Option<str>.None
+                SettingsChange { changed: true }
+            }
+        }
+        .OpenAutoreply => {
+            state.open_section = Option<Section>.Some(Section.AutomaticReplies)
+            state.search = ""
+            state.last_actions.push(SettingsAction.OpenAutoreply)
+            SettingsChange { changed: true, open_autoreply_requested: true }
+        }
+        .Autoreply { msg } => {
+            let panel = state.autoreply.clone()
+            let action = wf.app.autoreply_panel.AutoreplyAction.None
+            let active_catalog = catalog.clone()
+            provide { std.sys.Stdio.Capture } {
+                action = wf.app.autoreply_panel.AutoreplyPanel.update(mut panel, msg, active_catalog)
+            }
+            state.autoreply = panel
+            state.last_actions.push(SettingsAction.Autoreply { action: action })
+            SettingsChange { changed: true, autoreply_changed: true }
+        }
+        .OpenShortcuts => {
+            state.last_actions.push(SettingsAction.OpenShortcuts)
+            SettingsChange { changed: true, shortcuts_requested: true }
+        }
+        .ExportChat { format } => match export_format_code(format) {
+            .Some(code) => {
+                state.last_actions.push(SettingsAction.ExportChat { format: export_format_name(code) })
+                SettingsChange { changed: true, export_requested: true, export_format: code }
+            }
+            .None => SettingsChange {},
+        },
+        .ExportTxt => {
+            state.last_actions.push(SettingsAction.ExportChat { format: "txt" })
+            SettingsChange { changed: true, export_requested: true, export_format: EXPORT_FORMAT_TXT }
+        }
+        .ExportJson => {
+            state.last_actions.push(SettingsAction.ExportChat { format: "json" })
+            SettingsChange { changed: true, export_requested: true, export_format: EXPORT_FORMAT_JSON }
+        }
+        .ExportHtml => {
+            state.last_actions.push(SettingsAction.ExportChat { format: "html" })
+            SettingsChange { changed: true, export_requested: true, export_format: EXPORT_FORMAT_HTML }
+        }
+        .RequestBackup => {
+            state.last_actions.push(SettingsAction.BackupSettings)
+            SettingsChange { changed: true, backup_requested: true }
+        }
+        .RefreshMediaCache => {
+            state.last_actions.push(SettingsAction.RefreshMediaCache)
+            SettingsChange { changed: true, refresh_media_cache_requested: true }
+        }
+        .ClearMediaCache => {
+            if state.storage_clearing || !storage_has_files(state.storage_usage.clone()) {
+                SettingsChange {}
+            } else {
+                state.storage_clearing = true
+                state.last_actions.push(SettingsAction.ClearMediaCache)
+                SettingsChange { changed: true, clear_media_cache_requested: true }
+            }
+        }
+        .SetStorageUsage { usage } => {
+            state.storage_usage = Option.Some(usage)
+            state.storage_clearing = false
+            SettingsChange { changed: true }
+        }
+        .SetStorageClearing { clearing } => {
+            if state.storage_clearing == clearing {
+                SettingsChange {}
+            } else {
+                state.storage_clearing = clearing
+                SettingsChange { changed: true }
+            }
+        }
+        .CheckStorageHealth => {
+            if state.integrity_checking {
+                SettingsChange {}
+            } else {
+                state.integrity_checking = true
+                state.last_actions.push(SettingsAction.CheckStorageHealth)
+                SettingsChange { changed: true, check_storage_health_requested: true }
+            }
+        }
+        .RepairStorage => {
+            if state.integrity_checking {
+                SettingsChange {}
+            } else {
+                state.integrity_checking = true
+                state.last_actions.push(SettingsAction.RepairStorage)
+                SettingsChange { changed: true, repair_storage_requested: true }
+            }
+        }
+        .SetIntegrityStatus { status } => {
+            state.integrity_status = Option.Some(status)
+            state.integrity_checking = false
+            SettingsChange { changed: true }
+        }
+        .SetIntegrityChecking { checking } => {
+            if state.integrity_checking == checking {
+                SettingsChange {}
+            } else {
+                state.integrity_checking = checking
+                SettingsChange { changed: true }
+            }
+        }
+        .Logout => {
+            if state.logout_pending {
+                SettingsChange {}
+            } else if state.confirming_logout {
+                state.confirming_logout = false
+                state.logout_pending = true
+                state.last_actions.push(SettingsAction.RequestLogout)
+                SettingsChange { changed: true, logout_requested: true }
+            } else {
+                state.confirming_logout = true
+                SettingsChange { changed: true }
+            }
+        }
+        .ConfirmLogout => {
+            if state.logout_pending {
+                SettingsChange {}
+            } else {
+                state.confirming_logout = false
+                state.logout_pending = true
+                state.last_actions.push(SettingsAction.RequestLogout)
+                SettingsChange { changed: true, logout_requested: true }
+            }
+        }
+        .CancelLogout => {
+            if !state.confirming_logout {
+                SettingsChange {}
+            } else {
+                state.confirming_logout = false
+                SettingsChange { changed: true }
+            }
+        }
+        .RequestLogout => {
+            if state.logout_pending {
+                SettingsChange {}
+            } else {
+                state.confirming_logout = false
+                state.logout_pending = true
+                state.last_actions.push(SettingsAction.RequestLogout)
+                SettingsChange { changed: true, logout_requested: true }
+            }
+        }
+        .SetLogoutPending { pending } => {
+            if state.logout_pending == pending {
+                SettingsChange {}
+            } else {
+                state.logout_pending = pending
+                if pending {
+                    state.confirming_logout = false
+                }
+                SettingsChange { changed: true }
+            }
+        }
+        .StartUpdateCheck => {
+            let locked = match state.update_phase {
+                .Checking => true,
+                .Downloading => true,
+                .Installing => true,
+                .Ready => true,
+                _ => false,
+            }
+            if locked {
+                SettingsChange {}
+            } else {
+                state.update_phase = wf.app.state.UpdatePhase.Checking
+                state.update_error = ""
+                state.update_received = 0u64
+                state.update_total = 0u64
+                state.last_actions.push(SettingsAction.StartUpdateCheck)
+                SettingsChange { changed: true, update_check_requested: true }
+            }
+        }
+        .StartUpdateDownload => {
+            let available = match state.update_phase {
+                .Available => true,
+                _ => false,
+            }
+            if !available {
+                SettingsChange {}
+            } else {
+                state.update_phase = wf.app.state.UpdatePhase.Downloading
+                state.update_error = ""
+                state.update_received = 0u64
+                state.update_total = 0u64
+                state.last_actions.push(SettingsAction.StartUpdateDownload)
+                SettingsChange { changed: true, update_download_requested: true }
+            }
+        }
+        .InstallUpdate => {
+            let ready = match state.update_phase {
+                .Ready => true,
+                _ => false,
+            }
+            if !ready {
+                SettingsChange {}
+            } else {
+                state.update_phase = wf.app.state.UpdatePhase.Installing
+                state.update_error = ""
+                state.last_actions.push(SettingsAction.InstallUpdate)
+                SettingsChange { changed: true, update_install_requested: true }
+            }
+        }
+        .SetUpdatePhase { phase } => {
+            state.update_phase = phase
+            SettingsChange { changed: true }
+        }
+        .SetUpdateVersion { version } => {
+            state.update_version = version
+            SettingsChange { changed: true }
+        }
+        .SetUpdateError { error } => {
+            state.update_error = error
+            SettingsChange { changed: true }
+        }
+        .SetUpdateProgress { received, total } => {
+            state.update_received = received
+            state.update_total = total
+            state.update_phase = wf.app.state.UpdatePhase.Downloading
+            SettingsChange { changed: true }
+        }
         .Noop => SettingsChange {},
     }
     state.last_change = change
@@ -1407,21 +1973,64 @@ priv fn green_slider(
     }
 }
 
-/// Draws the whole settings panel inside the view.
+/// Draws the whole settings panel inside the view with the default width of
+/// the oracle panel (PANEL_WIDTH = 440). Kept for the existing callers
+/// (render_mod, screens): use [[draw_with_width]] to embed it in the sidebar
+/// column and [[draw_fill]] to take the width of the parent column.
 pub fn draw(state: SettingsState, catalog: wf.i18n.Catalog, mut v: ui.View<SettingsMsg>) {
-    let active_id = resolved_theme_id(state.settings.theme_id.clone())
+    draw_with_width(state, catalog, PANEL_WIDTH, mut v)
+}
+
+/// Draws the panel with an explicit column width (clamped to
+/// MIN_PANEL_WIDTH = 360, matching the oracle sidebar_width.max(360) rule).
+/// The order (state, catalog, width, view) matches the hook documented in
+/// wf.app.screens.draw_settings_responsive.
+pub fn draw_with_width(
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    width: f32,
+    mut v: ui.View<SettingsMsg>,
+) {
+    draw_panel(state, catalog, mut v, effective_panel_width(width), false)
+}
+
+/// Draws the panel filling the parent column (sidebar embedding without a
+/// fixed width). The internal controls keep the oracle slider widths.
+pub fn draw_fill(state: SettingsState, catalog: wf.i18n.Catalog, mut v: ui.View<SettingsMsg>) {
+    draw_panel(state, catalog, mut v, PANEL_WIDTH, true)
+}
+
+/// The horizontal space available to sliders and segmented pickers for the
+/// current panel width (never wider than the oracle SLIDER_WIDTH).
+pub fn control_width_for(state: SettingsState) -> f32 {
+    let panel = effective_panel_width(state.width)
+    std.f32.min(SLIDER_WIDTH, std.f32.max(panel - 96.0, 160.0))
+}
+
+priv fn draw_panel(
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    mut v: ui.View<SettingsMsg>,
+    width: f32,
+    fill: bool,
+) {
+    let framed = state.clone()
+    framed.width = width
+    let active_id = resolved_theme_id(framed.settings.theme_id.clone())
     let pal = wf.app.theme.palette_for_id(active_id)
-    let theme: ui.tokens.Theme = if is_light(state.settings) { .Light } else { .Dark }
+    let theme: ui.tokens.Theme = if is_light(framed.settings) { .Light } else { .Dark }
     let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    let root_w: ui.Sizing = if fill { .Fill } else { .Fixed { pt: width } }
     v.col("settings-root", ui.Box {
-        w: .Fixed { pt: PANEL_WIDTH }
+        w: root_w
         h: .Hug
         gap: 10.0
         pad: ui.Insets.all(14.0)
         style: root_st
     }) { mut v =>
-        draw_header(mut v, state, catalog, pal, theme)
-        draw_sections(mut v, state, catalog, pal, theme)
+        draw_header(mut v, framed.clone(), catalog.clone(), pal, theme)
+        draw_search(mut v, framed.clone(), catalog.clone(), pal, theme)
+        draw_sections(mut v, framed, catalog, pal, theme)
     }
 }
 
@@ -1435,8 +2044,8 @@ priv fn draw_header(
     let title_st = v.style(wf.app.theme.bold_style(20.0, pal.fg))
     let sub_st = v.style(wf.app.theme.text_style(12.5, pal.fg_muted))
     let profile_label = catalog.t("Profile")
-    let default_label = catalog.t("Default")
-    let subtitle = "${profile_label}: ${default_label}"
+    let profile_name = header_profile_name(state, catalog)
+    let subtitle = "${profile_label}: ${profile_name}"
     v.row("header", ui.Box {
         w: .Fill
         h: .Hug
@@ -1453,6 +2062,43 @@ priv fn draw_header(
     }
 }
 
+priv fn draw_search(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        color: .Some(pal.fg)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    let spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 32.0 }
+        font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR))
+        style: input_st
+    }
+    if state.search.is_empty() {
+        v.field("settings-search", catalog.t(TEXT_SEARCH_SETTINGS), "", spec) { move value =>
+            SettingsMsg.SearchQuery { query: move value }
+        }
+    } else {
+        v.row("settings-search-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.field("settings-search", catalog.t(TEXT_SEARCH_SETTINGS), state.search.clone(), spec) { move value =>
+                SettingsMsg.SearchQuery { query: move value }
+            }
+            let clear_spec = ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }
+            ui.kit.button(mut v, "settings-search-clear", catalog.t("Cancel"), clear_spec, theme, SettingsMsg.ClearSearch)
+        }
+    }
+}
+
 priv fn draw_sections(
     mut v: ui.View<SettingsMsg>,
     state: SettingsState,
@@ -1460,50 +2106,58 @@ priv fn draw_sections(
     pal: wf.app.theme.Palette,
     theme: ui.tokens.Theme,
 ) {
-    ui.kit.accordion(
-        mut v,
-        "sec-appearance",
-        section_title(Section.Appearance, catalog),
-        open_section_is(state, Section.Appearance),
-        theme,
-        SettingsMsg.ToggleSection { section: Section.Appearance },
-        |mut v| {
-            draw_appearance(mut v, state, catalog, pal, theme)
-        },
-    )
-    ui.kit.accordion(
-        mut v,
-        "sec-language",
-        section_title(Section.Language, catalog),
-        open_section_is(state, Section.Language),
-        theme,
-        SettingsMsg.ToggleSection { section: Section.Language },
-        |mut v| {
-            draw_language(mut v, state, catalog, pal, theme)
-        },
-    )
-    ui.kit.accordion(
-        mut v,
-        "sec-behavior",
-        section_title(Section.Behavior, catalog),
-        open_section_is(state, Section.Behavior),
-        theme,
-        SettingsMsg.ToggleSection { section: Section.Behavior },
-        |mut v| {
-            draw_behavior(mut v, state, catalog, pal, theme)
-        },
-    )
-    ui.kit.accordion(
-        mut v,
-        "sec-about",
-        section_title(Section.About, catalog),
-        open_section_is(state, Section.About),
-        theme,
-        SettingsMsg.ToggleSection { section: Section.About },
-        |mut v| {
-            draw_about(mut v, state, catalog, pal, theme)
-        },
-    )
+    let searching = is_searching(state)
+    for i in 0..SECTIONS.len() {
+        let section = SECTIONS[i]
+        if searching && !section_matches(section, catalog.clone(), state.search.clone()) {
+            continue
+        }
+        let title = section_title(section, catalog.clone())
+        let status = section_status(section, state.clone(), catalog.clone())
+        let header = if status.is_empty() { title } else { "${title} · ${status}" }
+        let expanded = section_expanded(state, section)
+        ui.kit.accordion(
+            mut v,
+            section_key(section),
+            header,
+            expanded,
+            theme,
+            SettingsMsg.ToggleSection { section: section },
+            |mut v| {
+                let description = section_description(section, catalog.clone())
+                if !description.is_empty() {
+                    let desc_st = v.style(wf.app.theme.text_style(11.5, pal.fg_muted))
+                    v.text("section-description", description, desc_st)
+                }
+                draw_section_body(mut v, section, state.clone(), catalog.clone(), pal, theme)
+            },
+        )
+    }
+}
+
+priv fn draw_section_body(
+    mut v: ui.View<SettingsMsg>,
+    section: Section,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    match section {
+        .Appearance => draw_appearance(mut v, state, catalog, pal, theme),
+        .Language => draw_language(mut v, state, catalog, pal, theme),
+        .Behavior => draw_behavior(mut v, state, catalog, pal, theme),
+        .About => draw_about(mut v, state, catalog, pal, theme),
+        .Accounts => draw_accounts(mut v, state, catalog, pal, theme),
+        .AutomaticReplies => draw_automatic_replies(mut v, state, catalog, pal, theme),
+        .DesktopExport => draw_desktop_export(mut v, state, catalog, pal, theme),
+        .Accessibility => draw_accessibility(mut v, state, catalog, pal, theme),
+        .Shortcuts => draw_shortcuts(mut v, state, catalog, pal, theme),
+        .MediaCache => draw_media_cache(mut v, state, catalog, pal, theme),
+        .StorageHealth => draw_storage_health(mut v, state, catalog, pal, theme),
+        .Logout => draw_logout(mut v, state, catalog, pal, theme),
+        .Updates => draw_updates(mut v, state, catalog, pal, theme),
+    }
 }
 
 priv fn draw_appearance(
@@ -1541,7 +2195,7 @@ priv fn draw_appearance(
             "appearance-segments",
             app_labels.view_of(),
             appearance_index(state.settings),
-            SEGMENT_WIDTH,
+            control_width_for(state),
             theme,
             |i| SettingsMsg.SetAppearance { light: i == 1u64 },
         )
@@ -1585,7 +2239,7 @@ priv fn draw_appearance(
             "density-segments",
             dens_labels.view_of(),
             density_index(state.settings.density),
-            SEGMENT_WIDTH,
+            control_width_for(state),
             theme,
             |i| SettingsMsg.SelectDensityIndex { index: i },
         )
@@ -1622,7 +2276,7 @@ priv fn draw_appearance(
             radius_val,
             0.0,
             wf.model.MAX_BUBBLE_RADIUS,
-            SLIDER_WIDTH,
+            control_width_for(state),
             pal,
             SettingsMsg.SetBubbleRadius { radius: std.f32.max(0.0, radius_val - 2.0) },
             SettingsMsg.SetBubbleRadius { radius: std.f32.min(wf.model.MAX_BUBBLE_RADIUS, radius_val + 2.0) },
@@ -1646,7 +2300,7 @@ priv fn draw_appearance(
             width_val,
             wf.model.MIN_BUBBLE_WIDTH,
             wf.model.MAX_BUBBLE_WIDTH,
-            SLIDER_WIDTH,
+            control_width_for(state),
             pal,
             SettingsMsg.SetBubbleWidth { width: std.f32.max(wf.model.MIN_BUBBLE_WIDTH, width_val - 0.05) },
             SettingsMsg.SetBubbleWidth { width: std.f32.min(wf.model.MAX_BUBBLE_WIDTH, width_val + 0.05) },
@@ -1670,7 +2324,7 @@ priv fn draw_appearance(
             font_val,
             wf.model.MIN_MESSAGE_FONT_SCALE,
             wf.model.MAX_MESSAGE_FONT_SCALE,
-            SLIDER_WIDTH,
+            control_width_for(state),
             pal,
             SettingsMsg.SetMessageFontScale { scale: std.f32.max(wf.model.MIN_MESSAGE_FONT_SCALE, font_val - 0.05) },
             SettingsMsg.SetMessageFontScale { scale: std.f32.min(wf.model.MAX_MESSAGE_FONT_SCALE, font_val + 0.05) },
@@ -1740,7 +2394,7 @@ priv fn draw_appearance(
             op_val,
             wf.model.MIN_WALLPAPER_OPACITY,
             wf.model.DEFAULT_WALLPAPER_OPACITY,
-            SLIDER_WIDTH,
+            control_width_for(state),
             pal,
             SettingsMsg.SetWallpaperOpacity { opacity: std.f32.max(wf.model.MIN_WALLPAPER_OPACITY, op_val - 0.05) },
             SettingsMsg.SetWallpaperOpacity { opacity: std.f32.min(wf.model.DEFAULT_WALLPAPER_OPACITY, op_val + 0.05) },
@@ -1748,26 +2402,6 @@ priv fn draw_appearance(
         v.text("opacity-note", catalog.t("A softer picture leaves the bubbles easier to read."), small_st)
     })
 
-    // Accessibility.
-    ui.kit.card(mut v, "appearance-accessibility", 10.0, 4.0, 8.0, theme, |mut v| {
-        ui.kit.section_heading(mut v, "accessibility-heading", catalog.t(TEXT_ACCESSIBILITY), theme)
-        ui.kit.switch(
-            mut v,
-            "high-contrast-switch",
-            catalog.t("High contrast"),
-            state.settings.high_contrast,
-            SettingsMsg.SetHighContrast { enabled: !state.settings.high_contrast },
-            theme,
-        )
-        ui.kit.switch(
-            mut v,
-            "reduced-motion-switch",
-            catalog.t("Reduced motion"),
-            state.settings.reduced_motion,
-            SettingsMsg.SetReducedMotion { enabled: !state.settings.reduced_motion },
-            theme,
-        )
-    })
 }
 
 priv fn draw_language(
@@ -1786,7 +2420,7 @@ priv fn draw_language(
             "language-segments",
             names.view_of(),
             language_index_for_settings(state.settings),
-            SEGMENT_WIDTH,
+            control_width_for(state),
             theme,
             |i| SettingsMsg.SelectLanguageIndex { index: i },
         )
@@ -1963,34 +2597,6 @@ priv fn draw_behavior(
         )
     })
 
-    // Desktop settings.
-    ui.kit.card(mut v, "behavior-desktop", 10.0, 4.0, 8.0, theme, |mut v| {
-        ui.kit.section_heading(mut v, "desktop-heading", catalog.t(TEXT_DESKTOP), theme)
-        ui.kit.switch(
-            mut v,
-            "autostart-switch",
-            catalog.t("Autostart"),
-            state.settings.autostart,
-            SettingsMsg.SetAutostart { enabled: !state.settings.autostart },
-            theme,
-        )
-        ui.kit.switch(
-            mut v,
-            "dnd-switch",
-            catalog.t("Do Not Disturb"),
-            state.settings.do_not_disturb,
-            SettingsMsg.SetDoNotDisturb { enabled: !state.settings.do_not_disturb },
-            theme,
-        )
-        ui.kit.switch(
-            mut v,
-            "check-updates-switch",
-            catalog.t("Check for updates when Whatfast starts"),
-            state.settings.check_updates,
-            SettingsMsg.SetCheckUpdates { enabled: !state.settings.check_updates },
-            theme,
-        )
-    })
 }
 
 priv fn draw_about(
@@ -2008,9 +2614,441 @@ priv fn draw_about(
         v.text("about-version", version_line(), title_st)
         v.text("about-privacy", privacy_line(catalog), muted_st)
         let profile_label = catalog.t("Profile")
-        let default_label = catalog.t("Default")
-        v.text("about-profile", "${profile_label}: ${default_label}", muted_st)
+        let profile_name = header_profile_name(state.clone(), catalog.clone())
+        v.text("about-profile", "${profile_label}: ${profile_name}", muted_st)
         v.text("about-theme", theme_display_line(state.settings.theme_id.clone(), catalog), small_st)
         v.text("about-saved", catalog.t("Saved automatically for future launches."), small_st)
+    })
+}
+
+// Oracle feature sections --------------------------------------------------
+
+priv fn draw_accounts(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let label_st = v.style(wf.app.theme.semi_style(12.5, pal.fg))
+    let small_st = v.style(wf.app.theme.text_style(11.5, pal.fg_muted))
+    ui.kit.card(mut v, "accounts-card", 10.0, 8.0, 8.0, theme, |mut v| {
+        v.row("profile-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, { mut v =>
+            let add_spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+            ui.kit.button(mut v, "profile-add", catalog.t("Add account"), add_spec, theme, SettingsMsg.AddProfile)
+            let refresh_spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+            ui.kit.button(mut v, "profiles-refresh", catalog.t("Refresh"), refresh_spec, theme, SettingsMsg.RefreshProfiles)
+        })
+        match state.profile_error.clone() {
+            .Some(error) => {
+                let err_st = v.style(wf.app.theme.text_style(11.5, pal.danger))
+                v.text("profile-error", error, err_st)
+            }
+            .None => ()
+        }
+        if state.profiles.is_empty() {
+            v.text("accounts-empty", catalog.t(TEXT_DESCRIPTION_ACCOUNTS), small_st)
+        }
+        for i in 0..state.profiles.len() {
+            let profile = state.profiles[i].clone()
+            let name = profile_display_name(profile.clone(), catalog.clone())
+            let state_label = profile_state_label(profile.clone(), catalog.clone())
+            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, { mut v =>
+                v.col("profile-info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, { mut v =>
+                    v.text("profile-name", name.clone(), label_st)
+                    v.text("profile-state", state_label.clone(), small_st)
+                })
+                if !profile.active {
+                    let open_spec = ui.kit.ButtonStyle {
+                        kind: .Secondary
+                        size: .Sm
+                        radius: 6.0
+                        disabled: profile.running
+                    }
+                    let open_key = "profile-open-${i}"
+                    ui.kit.button(
+                        mut v,
+                        open_key,
+                        catalog.t("Open"),
+                        open_spec,
+                        theme,
+                        SettingsMsg.OpenProfileIndex { index: i },
+                    )
+                    if !profile.running {
+                        let switch_spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+                        let switch_key = "profile-switch-${i}"
+                        ui.kit.button(
+                            mut v,
+                            switch_key,
+                            catalog.t("Use here"),
+                            switch_spec,
+                            theme,
+                            SettingsMsg.SwitchProfileIndex { index: i },
+                        )
+                    }
+                }
+            })
+        }
+    })
+}
+
+priv fn draw_automatic_replies(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let _ = pal
+    let _ = theme
+    let panel = state.autoreply.clone()
+    let scale = wf.app.theme.normalize_scale(state.settings.ui_scale)
+    let now = state.now_ms
+    let tz = state.tz_offset_min
+    let pal_copy = pal
+    let catalog_copy = catalog.clone()
+    v.col("autoreply-embed", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, { mut v =>
+        v.scope(
+            "autoreply-scope",
+            { move m => SettingsMsg.Autoreply { msg: move m } },
+            { mut child =>
+                wf.app.autoreply_panel.AutoreplyPanel.draw(
+                    mut child,
+                    panel,
+                    pal_copy,
+                    scale,
+                    catalog_copy,
+                    now,
+                    tz,
+                )
+            },
+        )
+    })
+}
+
+priv fn draw_desktop_export(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let _ = pal
+    ui.kit.card(mut v, "desktop-export-card", 10.0, 8.0, 8.0, theme, |mut v| {
+        ui.kit.section_heading(mut v, "desktop-heading", catalog.t(TEXT_DESKTOP), theme)
+        ui.kit.switch(
+            mut v,
+            "toggle-autostart",
+            catalog.t("Autostart"),
+            state.settings.autostart,
+            SettingsMsg.SetAutostart { enabled: !state.settings.autostart },
+            theme,
+        )
+        ui.kit.switch(
+            mut v,
+            "toggle-dnd",
+            catalog.t("Do Not Disturb"),
+            state.settings.do_not_disturb,
+            SettingsMsg.SetDoNotDisturb { enabled: !state.settings.do_not_disturb },
+            theme,
+        )
+        ui.kit.section_heading(mut v, "export-heading", catalog.t("Export chat"), theme)
+        v.row("export-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, { mut v =>
+            let export_spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+            ui.kit.button(mut v, "export-chat-txt", catalog.t("Export TXT"), export_spec, theme, SettingsMsg.ExportTxt)
+            ui.kit.button(mut v, "export-chat-json", catalog.t("Export JSON"), export_spec, theme, SettingsMsg.ExportJson)
+            ui.kit.button(mut v, "export-chat-html", catalog.t("Export HTML"), export_spec, theme, SettingsMsg.ExportHtml)
+        })
+        ui.kit.section_heading(mut v, "backup-heading", catalog.t(TEXT_BACKUP), theme)
+        v.row("backup-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, { mut v =>
+            let backup_spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+            ui.kit.button(mut v, "backup-settings", catalog.t(TEXT_BACKUP), backup_spec, theme, SettingsMsg.RequestBackup)
+        })
+    })
+}
+
+priv fn draw_accessibility(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let _ = pal
+    ui.kit.card(mut v, "accessibility-card", 10.0, 6.0, 8.0, theme, |mut v| {
+        ui.kit.section_heading(mut v, "accessibility-heading", catalog.t(TEXT_ACCESSIBILITY), theme)
+        ui.kit.switch(
+            mut v,
+            "toggle-high-contrast",
+            catalog.t("High contrast"),
+            state.settings.high_contrast,
+            SettingsMsg.SetHighContrast { enabled: !state.settings.high_contrast },
+            theme,
+        )
+        ui.kit.switch(
+            mut v,
+            "toggle-reduced-motion",
+            catalog.t("Reduced motion"),
+            state.settings.reduced_motion,
+            SettingsMsg.SetReducedMotion { enabled: !state.settings.reduced_motion },
+            theme,
+        )
+        let shortcuts_spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+        ui.kit.button(
+            mut v,
+            "open-shortcuts-help",
+            catalog.t(TEXT_KEYBOARD_SHORTCUTS),
+            shortcuts_spec,
+            theme,
+            SettingsMsg.OpenShortcuts,
+        )
+    })
+}
+
+priv fn draw_shortcuts(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let heading_st = v.style(wf.app.theme.semi_style(12.0, pal.fg))
+    let key_st = v.style(wf.app.theme.semi_style(11.5, pal.accent))
+    let desc_st = v.style(wf.app.theme.text_style(11.5, pal.fg_muted))
+    let _ = state
+    ui.kit.card(mut v, "shortcuts-card", 10.0, 8.0, 8.0, theme, |mut v| {
+        let open_spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+        ui.kit.button(
+            mut v,
+            "open-shortcuts-help",
+            catalog.t(TEXT_KEYBOARD_SHORTCUTS),
+            open_spec,
+            theme,
+            SettingsMsg.OpenShortcuts,
+        )
+        let groups = wf.app.shortcuts_help.groups()
+        for gi in 0..groups.len() {
+            let group = groups[gi].clone()
+            v.col_ix(gi, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, { mut v =>
+                let heading = wf.app.shortcuts_help.heading_label(group.heading.clone(), catalog.clone())
+                v.text("shortcut-group-heading", heading.clone(), heading_st)
+                for ri in 0..group.rows.len() {
+                    let shortcut = group.rows[ri].clone()
+                    v.row_ix(ri, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, { mut v =>
+                        let keys = wf.app.shortcuts_help.key_label(shortcut.keys.clone(), catalog.clone())
+                        let desc = wf.app.shortcuts_help.desc_label(shortcut.clone(), catalog.clone())
+                        v.text("shortcut-keys", keys.clone(), key_st)
+                        v.text("shortcut-desc", desc.clone(), desc_st)
+                    })
+                }
+            })
+        }
+    })
+}
+
+priv fn draw_media_cache(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let muted_st = v.style(wf.app.theme.text_style(12.0, pal.fg_muted))
+    let small_st = v.style(wf.app.theme.text_style(11.5, pal.fg_muted))
+    ui.kit.card(mut v, "media-cache-card", 10.0, 8.0, 8.0, theme, |mut v| {
+        let total_text = storage_total_line(state.storage_usage.clone(), catalog.clone())
+        v.text("media-cache-total", total_text, muted_st)
+        match state.storage_usage.clone() {
+            .Some(usage) => {
+                for i in 0..usage.buckets.len() {
+                    let bucket = usage.buckets[i].clone()
+                    if bucket.files == 0u32 {
+                        continue
+                    }
+                    let label = storage_bucket_label(bucket.kind.clone(), catalog.clone())
+                    let size_text = wf.app.attachments.format_bytes(bucket.bytes)
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, { mut v =>
+                        v.text("bucket-label", label.clone(), muted_st)
+                        v.text("bucket-size", size_text.clone(), muted_st)
+                    })
+                }
+                if !usage.folder.is_empty() {
+                    v.text("media-cache-folder", usage.folder.clone(), small_st)
+                }
+            }
+            .None => ()
+        }
+        v.row("media-cache-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, { mut v =>
+            let refresh_spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+            ui.kit.button(
+                mut v,
+                "refresh-media-cache",
+                catalog.t("Refresh"),
+                refresh_spec,
+                theme,
+                SettingsMsg.RefreshMediaCache,
+            )
+            let clear_disabled = state.storage_clearing || !storage_has_files(state.storage_usage.clone())
+            let clear_spec = ui.kit.ButtonStyle {
+                kind: .Secondary
+                size: .Sm
+                radius: 6.0
+                disabled: clear_disabled
+            }
+            ui.kit.button(
+                mut v,
+                "clear-media-cache",
+                catalog.t("Clear media cache"),
+                clear_spec,
+                theme,
+                SettingsMsg.ClearMediaCache,
+            )
+        })
+    })
+}
+
+priv fn draw_storage_health(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let muted_st = v.style(wf.app.theme.text_style(12.0, pal.fg_muted))
+    ui.kit.card(mut v, "storage-health-card", 10.0, 8.0, 8.0, theme, |mut v| {
+        v.row("storage-health-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, { mut v =>
+            let check_spec = ui.kit.ButtonStyle {
+                kind: .Secondary
+                size: .Sm
+                radius: 6.0
+                disabled: state.integrity_checking
+            }
+            ui.kit.button(
+                mut v,
+                "check-storage-health",
+                catalog.t("Check now"),
+                check_spec,
+                theme,
+                SettingsMsg.CheckStorageHealth,
+            )
+            let repair_spec = ui.kit.ButtonStyle {
+                kind: .Secondary
+                size: .Sm
+                radius: 6.0
+                disabled: state.integrity_checking
+            }
+            ui.kit.button(
+                mut v,
+                "repair-storage",
+                catalog.t("Repair"),
+                repair_spec,
+                theme,
+                SettingsMsg.RepairStorage,
+            )
+        })
+        let line = integrity_line(
+            state.integrity_checking,
+            state.integrity_status.clone(),
+            catalog.clone(),
+        )
+        if !line.is_empty() {
+            v.text("integrity-line", line, muted_st)
+        }
+    })
+}
+
+priv fn draw_logout(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let muted_st = v.style(wf.app.theme.text_style(12.0, pal.fg_muted))
+    ui.kit.card(mut v, "logout-card", 10.0, 8.0, 8.0, theme, |mut v| {
+        v.text("logout-description", catalog.t(TEXT_DESCRIPTION_LOG_OUT), muted_st)
+        v.row("logout-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, { mut v =>
+            let logout_spec = ui.kit.ButtonStyle {
+                kind: .Danger
+                size: .Sm
+                radius: 6.0
+                disabled: state.logout_pending
+            }
+            ui.kit.button(
+                mut v,
+                "logout",
+                logout_label(state.clone(), catalog.clone()),
+                logout_spec,
+                theme,
+                SettingsMsg.Logout,
+            )
+            if state.confirming_logout && !state.logout_pending {
+                let cancel_spec = ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }
+                ui.kit.button(
+                    mut v,
+                    "logout-cancel",
+                    catalog.t("Cancel"),
+                    cancel_spec,
+                    theme,
+                    SettingsMsg.CancelLogout,
+                )
+            }
+        })
+    })
+}
+
+priv fn draw_updates(
+    mut v: ui.View<SettingsMsg>,
+    state: SettingsState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    theme: ui.tokens.Theme,
+) {
+    let muted_st = v.style(wf.app.theme.text_style(12.0, pal.fg_muted))
+    let small_st = v.style(wf.app.theme.text_style(11.5, pal.fg_muted))
+    ui.kit.card(mut v, "updates-card", 10.0, 8.0, 8.0, theme, |mut v| {
+        let line = update_line(state.clone(), catalog.clone())
+        v.text("update-line", line, muted_st)
+        v.text(
+            "update-note",
+            catalog.t("The update replaces the two executables and restarts Whatfast."),
+            small_st,
+        )
+        v.row("update-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, { mut v =>
+            match state.update_phase {
+                .Available => {
+                    let spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+                    ui.kit.button(mut v, "download-update", catalog.t("Download"), spec, theme, SettingsMsg.StartUpdateDownload)
+                }
+                .Ready => {
+                    let spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+                    ui.kit.button(mut v, "install-update", catalog.t("Restart and install"), spec, theme, SettingsMsg.InstallUpdate)
+                }
+                .Checking => {
+                    let spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: true }
+                    ui.kit.button(mut v, "update-busy", catalog.t("Please wait…"), spec, theme, SettingsMsg.Noop)
+                }
+                .Downloading => {
+                    let spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: true }
+                    ui.kit.button(mut v, "update-busy", catalog.t("Please wait…"), spec, theme, SettingsMsg.Noop)
+                }
+                .Installing => {
+                    let spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: true }
+                    ui.kit.button(mut v, "update-busy", catalog.t("Please wait…"), spec, theme, SettingsMsg.Noop)
+                }
+                _ => {
+                    let spec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+                    ui.kit.button(mut v, "check-updates", catalog.t("Check now"), spec, theme, SettingsMsg.StartUpdateCheck)
+                }
+            }
+        })
+        ui.kit.switch(
+            mut v,
+            "check-updates",
+            catalog.t("Check for updates when Whatfast starts"),
+            state.settings.check_updates,
+            SettingsMsg.SetCheckUpdates { enabled: !state.settings.check_updates },
+            theme,
+        )
     })
 }

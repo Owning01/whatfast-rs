@@ -46,6 +46,26 @@ priv fn parse_cli(args: Vec<str>) -> CliArgs {
     out
 }
 
+priv fn render_step(
+    app: wf.app.shell.App,
+    mut w: ui.Scene<wf.app.shell.Msg>,
+    mut sh: ui.Window,
+    text: ui.OutlineText,
+) -> ui.engine.FrameKind needs { std.sys.Fs, wf.platform.WinPlatform } {
+    ui.prepare_headless_measure(mut w)
+    let ctx = ui.step_begin(mut w, mut sh)
+    if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+        let drawn = false
+        ui.swap_draw_target(mut w)
+        defer { if !drawn { ui.step_abort_draw(mut w, ctx.kind) } }
+        wf.app.shell.draw(app, mut w.draft)
+        ui.swap_draw_target(mut w)
+        drawn = true
+        ui.step_end_draw(mut w, ctx.kind)
+    }
+    ui.step_finish(mut w, mut sh, text, ctx)
+}
+
 priv fn render_headless_png(app: wf.app.shell.App, out_path: str, w: f32, h: f32) -> u8 needs {
     ui.WindowHost,
     std.sys.Fs,
@@ -60,9 +80,9 @@ priv fn render_headless_png(app: wf.app.shell.App, out_path: str, w: f32, h: f32
     let scene = ui.Scene.open<wf.app.shell.Msg>(4096u64, w, h)
     let text = ui.OutlineText { advance: 8.5 }
     // Run two frames so layout and initial measurements settle cleanly.
-    let kind = scene.step_with(app, mut sh, text, wf.app.shell.draw)
+    let kind = render_step(app, mut scene, mut sh, text)
     let _ = sh.present_offscreen(mut scene, kind, false)
-    let kind2 = scene.step_with(app, mut sh, text, wf.app.shell.draw)
+    let kind2 = render_step(app, mut scene, mut sh, text)
     if !(kind2 is ui.engine.FrameKind.Idle) {
         let _ = sh.present_offscreen(mut scene, kind2, false)
     } else {
@@ -104,15 +124,20 @@ pub fn main() -> u8 {
         if cli.is_mcp {
             return wf.mcp.run(cli.mcp_args)
         }
-        let app = wf.app.shell.App.start()
+        let app = if cli.fake_backend {
+            wf.app.shell.App.start_fake()
+        } else {
+            wf.app.shell.App.start()
+        }
         if !cli.screen.is_empty() {
             app.apply_cli_screen(cli.screen.clone())
         }
-        if !cli.headless_render.is_empty() {
-            return render_headless_png(app, cli.headless_render.clone(), cli.width, cli.height)
+        let exit_code: u8 = if !cli.headless_render.is_empty() {
+            render_headless_png(app, cli.headless_render.clone(), cli.width, cli.height)
+        } else {
+            wf.app.shell.run_app(mut app, "Whatfast", cli.width, cli.height)
         }
-        ui.app.run("Whatfast", cli.width, cli.height, move app, wf.app.shell.draw, |mut s, move msg, mut cmds| {
-            wf.app.shell.update(mut s, move msg, mut cmds)
-        })
+        app.close()
+        exit_code
     }
 }

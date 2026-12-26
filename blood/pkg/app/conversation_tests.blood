@@ -2605,3 +2605,1022 @@ test "conversation: smoke render claro/oscuro con y sin mensajes y overlays" {
         assert voff.node_count() == 0u64
     }
 }
+test "conversation: group sender fallback order (C5)" {
+    let cat = wf.i18n.Catalog.fallback()
+    let pal = wf.app.theme.palette_for_id("whatsapp-dark")
+    let ts = 1_700_000_000_000i64
+    let store = base_store()
+    store.upsert_chat(group_chat("g1", "Familia"))
+    store.upsert_chat(direct_chat("carlos@s.whatsapp.net", "Carlos Chat"))
+    store.selected_chat_id = Option.Some("g1".clone())
+    let state = wf.app.conversation.ConversationState.new()
+    state.now_ms = ts
+    state.group_participants = [
+        participant("549111@s.whatsapp.net", "Directorio", "", false),
+        participant("549222@lid", "Directorio Tel", "549222", false),
+        participant("user@lid", "Por Local", "", false)
+    ]
+
+    let named = text_msg("m1", "g1", "549111@s.whatsapp.net", ts, "hola")
+    named.sender_name = "  Ana  ".clone()
+    assert wf.app.conversation.bubble_sender_name(state.clone(), store.clone(), named, cat.clone()) == "Ana"
+
+    let phone = text_msg("m2", "g1", "549333@s.whatsapp.net", ts, "hola")
+    phone.sender_phone_number = "  549381550102  ".clone()
+    assert wf.app.conversation.bubble_sender_name(state.clone(), store.clone(), phone, cat.clone()) == "+54 938 155-0102"
+
+    let by_id = text_msg("m3", "g1", "549111@s.whatsapp.net", ts, "hola")
+    assert wf.app.conversation.bubble_sender_name(state.clone(), store.clone(), by_id, cat.clone()) == "Directorio"
+
+    let by_phone = text_msg("m4", "g1", "549222999@s.whatsapp.net", ts, "hola")
+    assert wf.app.conversation.bubble_sender_name(state.clone(), store.clone(), by_phone, cat.clone()) == "Directorio Tel"
+
+    let by_local = text_msg("m5", "g1", "user@s.whatsapp.net", ts, "hola")
+    assert wf.app.conversation.bubble_sender_name(state.clone(), store.clone(), by_local, cat.clone()) == "Por Local"
+
+    let by_chat = text_msg("m6", "g1", "carlos@lid", ts, "hola")
+    assert wf.app.conversation.bubble_sender_name(state.clone(), store.clone(), by_chat, cat.clone()) == "Carlos Chat"
+
+    let by_jid = text_msg("m7", "g1", "nadie@s.whatsapp.net", ts, "hola")
+    assert wf.app.conversation.bubble_sender_name(state.clone(), store.clone(), by_jid, cat.clone()) == "nadie"
+
+    let nobody = wf.protocol.Message {}
+    assert wf.app.conversation.bubble_sender_name(state.clone(), store.clone(), nobody, cat.clone()) == cat.t("Unknown contact")
+
+    // El contexto de la burbuja usa el remitente por mensaje, no el titulo del chat.
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(by_id)
+    let chat = match store.selected_chat() {
+        Option.Some(value) => value,
+        Option.None => {
+            assert false
+            direct_chat("g1", "Familia")
+        }
+    }
+    let ctx = wf.app.conversation.message_bubble_ctx(
+        state.clone(),
+        store.clone(),
+        chat,
+        msgs[0u64].clone(),
+        msgs.clone(),
+        0u64,
+        pal,
+        1.0,
+        500.0,
+        cat.clone(),
+    )
+    assert ctx.is_group
+    assert ctx.sender_name == "Directorio"
+    assert ctx.chat_title == "Familia"
+}
+
+test "conversation: edit, message menu, forward and load newer (A5)" {
+    let cat = wf.i18n.Catalog.fallback()
+    let ts = 1_700_000_000_000i64
+    let store = base_store()
+    store.upsert_chat(group_chat("g1", "Familia"))
+    store.selected_chat_id = Option.Some("g1".clone())
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(own_text_msg("m1", "g1", ts, "hola"))
+    msgs.push(text_msg("m2", "g1", "s1", ts + 1000i64, "ajeno"))
+    store.set_messages("g1", msgs)
+    let state = wf.app.conversation.ConversationState.new()
+    state.now_ms = ts + 2000i64
+    state.ui_scale = 1.25
+
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.LoadNewer,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.LoadNewer
+
+    // Editar un mensaje propio carga el texto y manda EditMessage al enviar.
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.StartEdit { message_id: "m1".clone() },
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    match state.editing_message_id.clone() {
+        Option.Some(id) => assert id == "m1",
+        Option.None => assert false,
+    }
+    assert state.text == "hola" && state.cursor == 4u64
+    state.text = "  nuevo texto  ".clone()
+    state.cursor = state.text.len()
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Send,
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.EditMessage { chat_id, message_id, text } => {
+            assert chat_id == "g1"
+            assert message_id == "m1"
+            assert text == "nuevo texto"
+        }
+        _ => assert false,
+    }
+    assert state.editing_message_id is Option.None
+    assert state.text == ""
+
+    // Un mensaje ajeno no entra en edicion; cancelar limpia el campo.
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.StartEdit { message_id: "m2".clone() },
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    assert state.editing_message_id is Option.None
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.StartEdit { message_id: "m1".clone() },
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    state.text = "cambio".clone()
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.CancelEdit,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    assert state.editing_message_id is Option.None && state.text == ""
+
+    // Menu de mensaje en la posicion del puntero; Copy delega como accion.
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.OpenMessageMenu {
+            message_id: "m1".clone()
+            x: 120.0
+            y: 80.0
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.OpenMessageMenu { message_id, x, y } => {
+            assert message_id == "m1"
+            assert approx(x, 120.0) && approx(y, 80.0)
+        }
+        _ => assert false,
+    }
+    match state.message_menu.clone() {
+        Option.Some(menu) => {
+            assert menu.message_id == "m1"
+            assert approx(menu.position_x, 120.0) && approx(menu.position_y, 80.0)
+            assert approx(menu.scale, 1.3)
+        }
+        Option.None => assert false,
+    }
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.MessageMenu {
+            msg: wf.app.message_actions.MessageMenuMsg.Choose {
+                action: wf.app.message_actions.MessageAction.Copy
+            }
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.MessageAction { message_id, action } => {
+            assert message_id == "m1"
+            assert action is wf.app.message_actions.MessageAction.Copy
+        }
+        _ => assert false,
+    }
+    assert state.message_menu is Option.None
+
+    // Forward: abre el selector, elige destino y confirma.
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.OpenMessageMenu {
+            message_id: "m1".clone()
+            x: 10.0
+            y: 20.0
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.OpenMessageMenu { message_id, x, y } => {
+            assert message_id == "m1" && approx(x, 10.0) && approx(y, 20.0)
+        }
+        _ => assert false,
+    }
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.MessageMenu {
+            msg: wf.app.message_actions.MessageMenuMsg.Choose {
+                action: wf.app.message_actions.MessageAction.Forward
+            }
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.OpenForwardPicker { message_ids } => {
+            assert message_ids.len() == 1u64 && message_ids[0u64] == "m1"
+        }
+        _ => assert false,
+    }
+    match state.forward_picker.clone() {
+        Option.Some(picker) => {
+            assert picker.source_chat_id == "g1"
+            assert picker.message_ids.len() == 1u64
+            assert picker.chats.len() == 1u64
+        }
+        Option.None => assert false,
+    }
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.ForwardPicker {
+            msg: wf.app.message_actions.ForwardMsg.ToggleChat { chat_id: "g1".clone() }
+        },
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.ForwardPicker {
+            msg: wf.app.message_actions.ForwardMsg.Confirm
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.ForwardMessages { chat_ids, message_ids } => {
+            assert chat_ids.len() == 1u64 && chat_ids[0u64] == "g1"
+            assert message_ids.len() == 1u64 && message_ids[0u64] == "m1"
+        }
+        _ => assert false,
+    }
+    assert state.forward_picker is Option.None
+
+    // Edit desde el menu arranca el borrador de edicion.
+    let _ = wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.OpenMessageMenu {
+            message_id: "m1".clone()
+            x: 1.0
+            y: 2.0
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.MessageMenu {
+            msg: wf.app.message_actions.MessageMenuMsg.Choose {
+                action: wf.app.message_actions.MessageAction.Edit
+            }
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.None => (),
+        _ => assert false,
+    }
+    match state.editing_message_id.clone() {
+        Option.Some(id) => assert id == "m1",
+        Option.None => assert false,
+    }
+
+    // Reply del menu completa la cita.
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.CancelEdit,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    let _ = wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.OpenMessageMenu {
+            message_id: "m1".clone()
+            x: 1.0
+            y: 2.0
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.MessageMenu {
+            msg: wf.app.message_actions.MessageMenuMsg.Choose {
+                action: wf.app.message_actions.MessageAction.Reply
+            }
+        },
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    match state.replying_to_message_id.clone() {
+        Option.Some(id) => assert id == "m1",
+        Option.None => assert false,
+    }
+}
+
+test "conversation: polls, interactive answers and bubble option hits (A5)" {
+    let cat = wf.i18n.Catalog.fallback()
+    let ts = 1_700_000_000_000i64
+    let store = base_store()
+    store.upsert_chat(group_chat("g1", "Familia"))
+    store.selected_chat_id = Option.Some("g1".clone())
+    let poll_msg = wf.protocol.Message {
+        id: "p1"
+        chat_id: "g1"
+        sender_id: "s1"
+        timestamp_ms: ts
+        content: Option.Some(wf.protocol.Message_Content.Poll(wf.protocol.PollContent {
+            question: "¿Vamos?"
+            options: [
+                wf.protocol.PollOption { name: "Sí", vote_count: 1u32, selected_by_me: true },
+                wf.protocol.PollOption { name: "No" }
+            ]
+            selectable_options_count: 1u32
+            total_voters: 1u32
+        }))
+    }
+    let inter_msg = wf.protocol.Message {
+        id: "i1"
+        chat_id: "g1"
+        sender_id: "s1"
+        timestamp_ms: ts + 1000i64
+        content: Option.Some(wf.protocol.Message_Content.Interactive(wf.protocol.InteractiveContent {
+            text: "Elegí"
+            button_text: "Menú"
+            options: [
+                wf.protocol.InteractiveOption { label: "Uno", description: "desc", section: "Opciones" },
+                wf.protocol.InteractiveOption { label: "Dos", section: "Opciones" }
+            ]
+        }))
+    }
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(poll_msg)
+    msgs.push(inter_msg)
+    store.set_messages("g1", msgs)
+    let state = wf.app.conversation.ConversationState.new()
+    state.now_ms = ts + 2000i64
+
+    // Formulario de encuesta reutiliza PollComposerState/update_poll.
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.OpenPollComposer,
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.OpenPollComposer => assert state.poll_composer_open,
+        _ => assert false,
+    }
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Poll {
+            msg: wf.app.message_actions.PollMsg.QuestionChanged { text: "  ¿Cena?  ".clone() }
+        },
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Poll {
+            msg: wf.app.message_actions.PollMsg.OptionChanged { index: 0u64, text: "Si".clone() }
+        },
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Poll {
+            msg: wf.app.message_actions.PollMsg.OptionChanged { index: 1u64, text: "No".clone() }
+        },
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Poll {
+            msg: wf.app.message_actions.PollMsg.MultipleToggled
+        },
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Poll {
+            msg: wf.app.message_actions.PollMsg.Create
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.CreatePoll {
+            chat_id,
+            question,
+            options,
+            selectable_options_count,
+        } => {
+            assert chat_id == "g1"
+            assert question == "¿Cena?"
+            assert options.len() == 2u64 && options[0u64] == "Si" && options[1u64] == "No"
+            assert selectable_options_count == 2u32
+        }
+        _ => assert false,
+    }
+    assert !state.poll_composer_open
+
+    // Cancelar cierra el formulario sin crear nada.
+    let _ = wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.OpenPollComposer,
+        store.clone(),
+        cat.clone(),
+    )
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Poll {
+            msg: wf.app.message_actions.PollMsg.Cancel
+        },
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    assert !state.poll_composer_open
+
+    // Voto directo con generaciones crecientes.
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.VotePoll {
+            poll_message_id: "p1".clone()
+            selected_options: ["No".clone()]
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.VotePoll {
+            chat_id,
+            poll_message_id,
+            selected_options,
+            generation,
+        } => {
+            assert chat_id == "g1" && poll_message_id == "p1"
+            assert selected_options.len() == 1u64 && selected_options[0u64] == "No"
+            assert generation == 1u64
+        }
+        _ => assert false,
+    }
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.VotePoll {
+            poll_message_id: "p1".clone()
+            selected_options: ["Sí".clone()]
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.VotePoll { generation, .. } => assert generation == 2u64,
+        _ => assert false,
+    }
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.VotePoll {
+            poll_message_id: "no-existe".clone()
+            selected_options: ["Sí".clone()]
+        },
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+
+    // Tocar una opcion de la burbuja calcula el voto optimista completo.
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Bubble {
+            message_id: "p1".clone()
+            hit: wf.app.message_view.BubbleHit.PollOption { index: 1u64, selected: false }
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.VotePoll { selected_options, generation, .. } => {
+            // Mismo criterio del oraculo: conserva la seleccion previa y suma
+            // la opcion nueva antes de aplicar el voto optimista.
+            assert selected_options.len() == 2u64
+            assert selected_options[0u64] == "Sí" && selected_options[1u64] == "No"
+            assert generation == 3u64
+        }
+        _ => assert false,
+    }
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Bubble {
+            message_id: "p1".clone()
+            hit: wf.app.message_view.BubbleHit.PollOption { index: 0u64, selected: true }
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.VotePoll { selected_options, generation, .. } => {
+            assert selected_options.is_empty()
+            assert generation == 4u64
+        }
+        _ => assert false,
+    }
+
+    // Respuesta a un mensaje interactivo.
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Bubble {
+            message_id: "i1".clone()
+            hit: wf.app.message_view.BubbleHit.InteractiveOption {
+                index: 1u64
+                option: wf.protocol.InteractiveOption { label: "Dos", section: "Opciones" }
+                button_text: "Menú".clone()
+            }
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.AnswerInteractive {
+            chat_id,
+            message_id,
+            option,
+            button_text,
+        } => {
+            assert chat_id == "g1" && message_id == "i1"
+            assert option.label == "Dos" && button_text == "Menú"
+        }
+        _ => assert false,
+    }
+}
+
+test "conversation: reactions, attachments and bubble hits (A5)" {
+    let cat = wf.i18n.Catalog.fallback()
+    let ts = 1_700_000_000_000i64
+    let store = base_store()
+    store.upsert_chat(group_chat("g1", "Familia"))
+    store.selected_chat_id = Option.Some("g1".clone())
+    let reactions: Vec<wf.protocol.Reaction> = []
+    reactions.push(wf.protocol.Reaction {
+        emoji: "👍".clone()
+        from_me: true
+        sender_id: "me".clone()
+        timestamp_ms: ts
+    })
+    reactions.push(wf.protocol.Reaction {
+        emoji: "👍".clone()
+        sender_id: "s1".clone()
+        sender_name: "Ana".clone()
+        timestamp_ms: ts
+    })
+    reactions.push(wf.protocol.Reaction {
+        emoji: "❤️".clone()
+        sender_id: "s1".clone()
+        timestamp_ms: ts
+    })
+    let m1 = wf.protocol.Message {
+        id: "m0"
+        chat_id: "g1"
+        sender_id: "s1"
+        timestamp_ms: ts - 1000i64
+        content: Option.Some(wf.protocol.Message_Content.Text(wf.protocol.TextContent { text: "original".clone() }))
+    }
+    let m2 = wf.protocol.Message {
+        id: "m1"
+        chat_id: "g1"
+        sender_id: "s1"
+        timestamp_ms: ts
+        reply_to_message_id: "m0".clone()
+        reactions: reactions
+        content: Option.Some(wf.protocol.Message_Content.Text(wf.protocol.TextContent { text: "hola".clone() }))
+    }
+    let m3 = wf.protocol.Message {
+        id: "m2"
+        chat_id: "g1"
+        sender_id: "s1"
+        timestamp_ms: ts + 1000i64
+        content: Option.Some(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {
+            local_path: "foto.jpg".clone()
+            downloadable: true
+        }))
+    }
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(m1)
+    msgs.push(m2.clone())
+    msgs.push(m3)
+    store.set_messages("g1", msgs)
+    let state = wf.app.conversation.ConversationState.new()
+    state.now_ms = ts + 2000i64
+
+    // Abrir reacciones marca el objetivo y el modo del panel.
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.OpenReactionPicker {
+            chat_id: "g1".clone()
+            message_id: "m1".clone()
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.OpenReactionPicker { chat_id, message_id } => {
+            assert chat_id == "g1" && message_id == "m1"
+        }
+        _ => assert false,
+    }
+    assert state.emoji_panel.open && state.emoji_panel.reaction_mode && state.emoji_panel.has_own_reaction
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.PickEmoji { emoji: "🔥".clone() },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.SendReaction {
+            chat_id,
+            message_id,
+            emoji,
+            client_reaction_id,
+        } => {
+            assert chat_id == "g1" && message_id == "m1" && emoji == "🔥"
+            assert client_reaction_id == "blood-reaction-1"
+        }
+        _ => assert false,
+    }
+    assert state.reaction_target is Option.None
+    assert !state.emoji_panel.open && !state.emoji_panel.reaction_mode
+
+    // Sacar la reaccion manda emoji vacio.
+    let _ = wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.OpenReactionPicker {
+            chat_id: "g1".clone()
+            message_id: "m1".clone()
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.RemoveReaction,
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.SendReaction {
+            emoji,
+            client_reaction_id,
+            ..
+        } => {
+            assert emoji == ""
+            assert client_reaction_id == "blood-reaction-2"
+        }
+        _ => assert false,
+    }
+    assert state.reaction_target is Option.None
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.RemoveReaction,
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.None => (),
+        _ => assert false,
+    }
+
+    // Destino compositor sigue devolviendo PickEmoji sin tocar reacciones.
+    state.reaction_target = Option.Some(wf.app.composer.EmojiTarget.Composer)
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.PickEmoji { emoji: "😀".clone() },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.PickEmoji { emoji } => assert emoji == "😀",
+        _ => assert false,
+    }
+    state.reaction_target = Option.None
+
+    // Chips: el propio quita; el ajeno suma su emoji.
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.ClickReactionChip {
+            chat_id: "g1".clone()
+            message_id: "m1".clone()
+            emoji: "👍".clone()
+            from_me: true
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.SendReaction { emoji, .. } => assert emoji == "",
+        _ => assert false,
+    }
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.ClickReactionChip {
+            chat_id: "g1".clone()
+            message_id: "m1".clone()
+            emoji: "👍".clone()
+            from_me: false
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.SendReaction { emoji, .. } => assert emoji == "👍",
+        _ => assert false,
+    }
+
+    // Detalle de reacciones reutiliza ReactionDetails.new y se refresca.
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.OpenReactionDetails {
+            chat_id: "g1".clone()
+            message_id: "m1".clone()
+            emoji: "👍".clone()
+        },
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    match state.reaction_details.clone() {
+        Option.Some(details) => {
+            assert details.chat_id == "g1" && details.message_id == "m1"
+            assert details.emoji == "👍"
+            assert details.reactions.len() == 2u64
+            assert details.reactions[0u64].from_me
+        }
+        Option.None => assert false,
+    }
+    assert state.reaction_target is Option.None
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.RefreshReactionDetails,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    assert state.reaction_details is Option.Some(_)
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.CloseReactionDetails,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    assert state.reaction_details is Option.None
+
+    // Barra de adjuntos reutiliza update_attachment y mapea acciones.
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.AttachmentBar {
+            msg: wf.app.message_actions.AttachmentMsg.ToggleOpen
+        },
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    assert state.attachment_bar.open
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.AttachmentBar {
+            msg: wf.app.message_actions.AttachmentMsg.ChooseKind {
+                kind: wf.protocol.AttachmentKind.Document
+            }
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.ChooseAttachment { kind } => {
+            assert kind is wf.protocol.AttachmentKind.Document
+        }
+        _ => assert false,
+    }
+    assert !state.attachment_bar.open
+    let _ = wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.AttachmentBar {
+            msg: wf.app.message_actions.AttachmentMsg.Photo
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.AttachmentBar {
+            msg: wf.app.message_actions.AttachmentMsg.ToggleOpen
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.None => (),
+        _ => assert false,
+    }
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.AttachmentBar {
+            msg: wf.app.message_actions.AttachmentMsg.Photo
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.ChooseImage => (),
+        _ => assert false,
+    }
+    let _ = wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.AttachmentBar {
+            msg: wf.app.message_actions.AttachmentMsg.ToggleOpen
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.AttachmentBar {
+            msg: wf.app.message_actions.AttachmentMsg.Poll
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.OpenPollComposer => assert state.poll_composer_open,
+        _ => assert false,
+    }
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Poll {
+            msg: wf.app.message_actions.PollMsg.Cancel
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.None => (),
+        _ => assert false,
+    }
+    let _ = wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.AttachmentBar {
+            msg: wf.app.message_actions.AttachmentMsg.Sticker
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    assert state.sticker_tray_open && !state.emoji_panel.open && !state.gif_tray_open
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.AttachmentBar {
+            msg: wf.app.message_actions.AttachmentMsg.Contact
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.OpenShareContactPicker => (),
+        _ => assert false,
+    }
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.AttachmentBar {
+            msg: wf.app.message_actions.AttachmentMsg.Zap
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.AttachmentAction { action } => {
+            assert action is wf.app.message_actions.AttachmentAction.Zap
+        }
+        _ => assert false,
+    }
+
+    // Interacciones de la burbuja.
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Bubble {
+            message_id: "m1".clone()
+            hit: wf.app.message_view.BubbleHit.Sender
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.OpenSenderMenu { chat_id, message_id, sender_id } => {
+            assert chat_id == "g1" && message_id == "m1" && sender_id == "s1"
+        }
+        _ => assert false,
+    }
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Bubble {
+            message_id: "m1".clone()
+            hit: wf.app.message_view.BubbleHit.Quote
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.ScrollTo { message_id } => assert message_id == "m0",
+        _ => assert false,
+    }
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Bubble {
+            message_id: "m2".clone()
+            hit: wf.app.message_view.BubbleHit.Image
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.OpenImageViewer { chat_id, message_id } => {
+            assert chat_id == "g1" && message_id == "m2"
+        }
+        _ => assert false,
+    }
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Bubble {
+            message_id: "m1".clone()
+            hit: wf.app.message_view.BubbleHit.Aux { x: 33.0, y: 44.0 }
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.OpenMessageMenu { message_id, x, y } => {
+            assert message_id == "m1" && approx(x, 33.0) && approx(y, 44.0)
+        }
+        _ => assert false,
+    }
+    assert state.message_menu is Option.Some(_)
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Bubble {
+            message_id: "m1".clone()
+            hit: wf.app.message_view.BubbleHit.Reaction {
+                emoji: "👍".clone()
+                from_me: false
+            }
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.SendReaction { emoji, .. } => assert emoji == "👍",
+        _ => assert false,
+    }
+    match wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.Bubble {
+            message_id: "m1".clone()
+            hit: wf.app.message_view.BubbleHit.ReactionAux { emoji: "❤️".clone() }
+        },
+        store.clone(),
+        cat.clone(),
+    ) {
+        wf.app.conversation.ConversationAction.None => (),
+        _ => assert false,
+    }
+    match state.reaction_details.clone() {
+        Option.Some(details) => assert details.emoji == "❤️" && details.reactions.len() == 1u64,
+        Option.None => assert false,
+    }
+}
+
+test "conversation: draw overlays for edit, poll, attachments, menu and forward" {
+    provide { std.sys.MemFs } {
+        let cat = wf.i18n.Catalog.fallback()
+        let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+        let ts = 1_700_000_000_000i64
+        let store = base_store()
+        store.upsert_chat(group_chat("g1", "Familia"))
+        store.selected_chat_id = Option.Some("g1".clone())
+        let msgs: Vec<wf.protocol.Message> = []
+        msgs.push(own_text_msg("m1", "g1", ts, "hola"))
+        store.set_messages("g1", msgs)
+        let base = wf.app.conversation.ConversationState.new()
+        base.now_ms = ts + 2000i64
+        let v0 = ui.View.new<wf.app.conversation.ConversationMsg>(1024u64, 900.0, 700.0)
+        wf.app.conversation.draw(
+            mut v0,
+            base.clone(),
+            store.clone(),
+            dark.clone(),
+            1.0,
+            900.0,
+            700.0,
+            cat.clone(),
+        )
+        assert v0.node_count() > 20u64
+
+        let rich = base.clone()
+        rich.editing_message_id = Option.Some("m1".clone())
+        rich.text = "hola".clone()
+        rich.poll_composer_open = true
+        rich.poll_composer = wf.app.message_actions.PollComposerState.new(cat.clone())
+        rich.attachment_bar.open = true
+        rich.message_menu = Option.Some(wf.app.message_actions.MessageMenu.new(
+            "g1",
+            store.message_by_id("g1", "m1").unwrap_or(wf.protocol.Message {}),
+            false,
+            false,
+            rich.now_ms,
+            1.0,
+            1u64,
+        ))
+        rich.forward_picker = Option.Some(wf.app.message_actions.ForwardPicker.new_many(
+            "g1",
+            ["m1".clone()],
+        ))
+        let v1 = ui.View.new<wf.app.conversation.ConversationMsg>(2048u64, 900.0, 700.0)
+        wf.app.conversation.draw(
+            mut v1,
+            rich.clone(),
+            store.clone(),
+            dark.clone(),
+            1.0,
+            900.0,
+            700.0,
+            cat.clone(),
+        )
+        assert v1.node_count() > v0.node_count()
+    }
+}

@@ -85,6 +85,34 @@ pub const SCREEN_BACK_RADIUS: f32 = 8.0
 /// Ancho de la tarjeta de llamada entrante, antes de la escala.
 pub const CALL_CARD_WIDTH: f32 = 340.0
 
+/// Viewport minimo (en puntos logicos) para acoplar ChatInfo a la derecha.
+/// En el oraculo (render/mod.rs:1500-1503) por debajo de 1080 el panel se
+/// monta como modal centrado sobre la conversacion.
+pub const CHAT_INFO_DOCK_VIEWPORT: f32 = 1080.0
+
+/// Ancho del panel acoplado de ChatInfo, antes de la escala. Coincide con el
+/// ancho fijo de wf.app.chat_info (PANEL_WIDTH = 400).
+pub const CHAT_INFO_DOCK_WIDTH: f32 = wf.app.chat_info.PANEL_WIDTH
+
+/// Ancho minimo del panel de ajustes embebido, antes de la escala
+/// (render/settings.rs:18 usa sidebar_width.max(360.)).
+pub const SETTINGS_MIN_WIDTH: f32 = 360.0
+
+/// Donde vive cada pantalla dentro del layout de chats (o si es una capa
+/// superpuesta). Reemplaza el viejo criterio full-page unico:
+/// - Inline: columnas/paneles que el oraculo dibuja en la columna de chats o
+///   en el panel derecho del layout (sidebar.rs:6-20,159-237,486-642,797).
+/// - Dock: paneles acoplados junto a la conversacion (ChatInfo, Members).
+/// - Page: pantalla completa real con barra de volver (Settings/Privacy).
+/// - Overlay: capas flotantes con su propio scrim/modal/posicionamiento.
+@derive(Copy, Eq)
+pub enum ScreenPresentation {
+    Inline
+    Dock
+    Page
+    Overlay
+}
+
 /// Todas las pantallas secundarias que el shell puede mostrar.
 @derive(Copy, Eq)
 pub enum ScreenKind {
@@ -134,7 +162,8 @@ pub fn ScreenKind.title(kind: ScreenKind, catalog: wf.i18n.Catalog) -> str {
     }
 }
 
-/// Si la pantalla ya trae su propio scrim/modal y no lleva wrapper.
+/// Si la pantalla ya trae su propio scrim/modal o es una capa flotante que
+/// se monta sobre los chats y no lleva wrapper full-page.
 pub fn ScreenKind.is_overlay(kind: ScreenKind) -> bool {
     match kind {
         .CommandPalette => true
@@ -144,13 +173,82 @@ pub fn ScreenKind.is_overlay(kind: ScreenKind) -> bool {
         .Emoji => true
         .Zaps => true
         .DevStats => true
+        .Call => true
+        .ChatInfo => true
+        .Members => true
         _ => false
     }
 }
 
-/// Si la pantalla usa el wrapper comun con barra de volver y titulo.
+/// Si la pantalla usa la barra comun con boton de volver y titulo.
 pub fn ScreenKind.is_fullscreen(kind: ScreenKind) -> bool {
     !kind.is_overlay()
+}
+
+/// La posicion de la pantalla dentro del layout (ver ScreenPresentation).
+pub fn ScreenKind.presentation(kind: ScreenKind) -> ScreenPresentation {
+    match kind {
+        .Statuses => ScreenPresentation.Inline
+        .Channels => ScreenPresentation.Inline
+        .Newsletters => ScreenPresentation.Inline
+        .Agents => ScreenPresentation.Inline
+        .Archive => ScreenPresentation.Inline
+        .ChatInfo => ScreenPresentation.Dock
+        .Members => ScreenPresentation.Dock
+        .Settings => ScreenPresentation.Page
+        .Privacy => ScreenPresentation.Page
+        .Automations => ScreenPresentation.Page
+        .Autoreply => ScreenPresentation.Page
+        .CommandPalette => ScreenPresentation.Overlay
+        .QuickAsk => ScreenPresentation.Overlay
+        .ShortcutsHelp => ScreenPresentation.Overlay
+        .Call => ScreenPresentation.Overlay
+        .Zaps => ScreenPresentation.Overlay
+        .Overlays => ScreenPresentation.Overlay
+        .Emoji => ScreenPresentation.Overlay
+        .DevStats => ScreenPresentation.Overlay
+    }
+}
+
+/// Si la pantalla es una vista embebida en columna/panel del layout de chats.
+pub fn ScreenKind.is_inline(kind: ScreenKind) -> bool {
+    match kind.presentation() {
+        .Inline => true
+        _ => false
+    }
+}
+
+/// Si la pantalla es un panel acoplado junto a la conversacion.
+pub fn ScreenKind.is_dock(kind: ScreenKind) -> bool {
+    match kind.presentation() {
+        .Dock => true
+        _ => false
+    }
+}
+
+/// Si la pantalla es full-page real con barra de volver.
+pub fn ScreenKind.uses_page_header(kind: ScreenKind) -> bool {
+    match kind.presentation() {
+        .Page => true
+        _ => false
+    }
+}
+
+/// Si la pantalla es una capa que bloquea/atrapa la interaccion de lo que hay
+/// debajo (modal, scrim o dialogo). ChatInfo cuenta como modal cuando el
+/// viewport es angosto; para eso esta is_modal_at.
+pub fn ScreenKind.is_modal(kind: ScreenKind) -> bool {
+    match kind {
+        .CommandPalette => true
+        .QuickAsk => true
+        .ShortcutsHelp => true
+        .Overlays => true
+        .Emoji => true
+        .Zaps => true
+        .DevStats => true
+        .ChatInfo => true
+        _ => false
+    }
 }
 
 /// Si la pantalla es el modulo de canales/newsletters.
@@ -159,6 +257,32 @@ pub fn ScreenKind.is_newsletters(kind: ScreenKind) -> bool {
         .Channels => true
         .Newsletters => true
         _ => false
+    }
+}
+
+/// Presentacion de ChatInfo segun el ancho del viewport.
+@derive(Copy, Eq)
+pub enum ChatInfoPlacement {
+    /// Acoplado a la derecha de la conversacion (viewport >= 1080).
+    Dock
+    /// Modal sobre la conversacion con scrim (viewport < 1080).
+    Modal
+}
+
+/// Decide si ChatInfo se acopla o se monta como modal.
+pub fn chat_info_placement(viewport_width: f32) -> ChatInfoPlacement {
+    if viewport_width >= CHAT_INFO_DOCK_VIEWPORT {
+        ChatInfoPlacement.Dock
+    } else {
+        ChatInfoPlacement.Modal
+    }
+}
+
+/// Si ChatInfo se acopla a la derecha para este ancho de ventana.
+pub fn chat_info_is_docked(viewport_width: f32) -> bool {
+    match chat_info_placement(viewport_width) {
+        .Dock => true
+        .Modal => false
     }
 }
 
@@ -199,6 +323,45 @@ pub fn ScreensState.is_open(state: ScreensState, screen: ScreenKind) -> bool {
     }
 }
 
+/// La pantalla visible, si hay alguna.
+pub fn ScreensState.current(state: ScreensState) -> Option<ScreenKind> {
+    state.active.clone()
+}
+
+/// Si hay una pantalla visible (columna inline, panel, pagina o overlay).
+pub fn ScreensState.has_active(state: ScreensState) -> bool {
+    state.active.is_some()
+}
+
+/// Si la pantalla visible es una vista inline del layout de chats.
+pub fn ScreensState.is_inline(state: ScreensState) -> bool {
+    match state.active.clone() {
+        .Some(kind) => kind.is_inline()
+        .None => false
+    }
+}
+
+/// Si la pantalla visible bloquea la interaccion de lo que hay debajo.
+pub fn ScreensState.is_modal(state: ScreensState) -> bool {
+    match state.active.clone() {
+        .Some(kind) => kind.is_modal()
+        .None => false
+    }
+}
+
+/// Como is_modal pero teniendo en cuenta que ChatInfo es dock (no modal) en
+/// viewports >= CHAT_INFO_DOCK_VIEWPORT y modal centrado por debajo.
+pub fn ScreensState.is_modal_at(state: ScreensState, viewport_width: f32) -> bool {
+    match state.active.clone() {
+        .Some(kind) => if kind == ScreenKind.ChatInfo {
+            !chat_info_is_docked(viewport_width)
+        } else {
+            kind.is_modal()
+        },
+        .None => false,
+    }
+}
+
 /// Abre una pantalla y apila la anterior en el historial.
 pub fn ScreensState.open(mut state: ScreensState, screen: ScreenKind) {
     let same = match state.active {
@@ -230,8 +393,29 @@ pub fn ScreensState.open(mut state: ScreensState, screen: ScreenKind) {
         .DevStats => {
             state.dev_stats.open = true
         }
+        .Members => {
+            wf.app.members.MemberPanelState.set_open(mut state.members, true)
+        }
         _ => ()
     }
+}
+
+/// Abre la ficha de ChatInfo de un chat y deja la pantalla activa.
+pub fn ScreensState.open_chat_info(mut state: ScreensState, chat_id: str) {
+    state.chat_info.state = Option.Some(wf.app.chat_info.ChatInfoState.new(chat_id))
+    state.open(ScreenKind.ChatInfo)
+}
+
+/// Acopla el panel de miembros y deja la pantalla activa.
+pub fn ScreensState.open_members(mut state: ScreensState) {
+    wf.app.members.MemberPanelState.set_open(mut state.members, true)
+    state.open(ScreenKind.Members)
+}
+
+/// Abre el panel de emojis y deja la pantalla activa.
+pub fn ScreensState.open_emoji(mut state: ScreensState) {
+    state.emoji.open = true
+    state.open(ScreenKind.Emoji)
 }
 
 /// Vuelve a la pantalla anterior (o a ninguna) y devuelve la nueva visible.
@@ -258,6 +442,118 @@ pub fn ScreensState.close(mut state: ScreensState) -> Option<ScreenKind> {
     state.active = Option<ScreenKind>.None
     state.history = []
     old
+}
+
+/// Orden de Escape adaptado a las capas que maneja screens
+/// (oraculo: app/navigation.rs:1417-1590 y render/mod.rs 848-1019,1239).
+/// Cierra primero lo que flota encima (atajos, paleta, zaps, visor/borrado de
+/// estados, dialogos de overlays, emoji, chat info, miembros, quick ask,
+/// dev stats) y al final la pantalla activa (Settings -> chats, vistas
+/// inline -> chats). Devuelve true si cerro algo.
+pub fn ScreensState.handle_escape(mut state: ScreensState) -> bool {
+    if state.shortcuts.open || state.is_open(ScreenKind.ShortcutsHelp) {
+        state.shortcuts.open = false
+        if state.is_open(ScreenKind.ShortcutsHelp) {
+            let _ = state.back()
+        }
+        return true
+    }
+    if state.palette.open || state.is_open(ScreenKind.CommandPalette) {
+        state.palette.open = false
+        if state.is_open(ScreenKind.CommandPalette) {
+            let _ = state.back()
+        }
+        return true
+    }
+    if state.zaps.composer.is_some() {
+        if wf.app.zaps.close_composer(mut state.zaps) {
+            if state.zaps.viewer.is_none() && state.is_open(ScreenKind.Zaps) {
+                let _ = state.back()
+            }
+            return true
+        }
+    }
+    if state.zaps.viewer.is_some() {
+        let _ = wf.app.zaps.close_viewer(mut state.zaps)
+        if state.zaps.composer.is_none() && state.is_open(ScreenKind.Zaps) {
+            let _ = state.back()
+        }
+        return true
+    }
+    if state.statuses.confirm_delete.is_some() {
+        state.statuses.confirm_delete = Option<str>.None
+        return true
+    }
+    if state.statuses.strip.viewer.is_some() {
+        wf.app.statuses.close_viewer(mut state.statuses)
+        return true
+    }
+    if state.overlays.confirm_delete_message.is_some() {
+        state.overlays.confirm_delete_message = Option<wf.app.overlays.ConfirmDeleteMessageState>.None
+        return true
+    }
+    if state.overlays.confirm_chat_action.is_some() {
+        state.overlays.confirm_chat_action = Option<wf.app.overlays.ConfirmChatActionState>.None
+        return true
+    }
+    if state.overlays.confirm_logout_open {
+        state.overlays.confirm_logout_open = false
+        return true
+    }
+    if state.overlays.pin_dialog.is_some() {
+        state.overlays.pin_dialog = Option<wf.app.overlays.PinDialogState>.None
+        return true
+    }
+    if state.overlays.create_group.is_some() {
+        state.overlays.create_group = Option<wf.app.overlays.CreateGroupState>.None
+        return true
+    }
+    if state.emoji.open || state.is_open(ScreenKind.Emoji) {
+        state.emoji.open = false
+        state.emoji.hovered = Option<str>.None
+        if state.is_open(ScreenKind.Emoji) {
+            let _ = state.back()
+        }
+        return true
+    }
+    if state.chat_info.state.is_some() || state.is_open(ScreenKind.ChatInfo) {
+        let _ = wf.app.chat_info.update(mut state.chat_info, wf.app.chat_info.ChatInfoMsg.Close)
+        if state.is_open(ScreenKind.ChatInfo) {
+            let _ = state.back()
+        }
+        return true
+    }
+    if state.members.open || state.is_open(ScreenKind.Members) {
+        wf.app.members.MemberPanelState.set_open(mut state.members, false)
+        if state.is_open(ScreenKind.Members) {
+            let _ = state.back()
+        }
+        return true
+    }
+    if wf.app.quick_ask.is_open(state.quick_ask) || state.is_open(ScreenKind.QuickAsk) {
+        wf.app.quick_ask.close(mut state.quick_ask)
+        if state.is_open(ScreenKind.QuickAsk) {
+            let _ = state.back()
+        }
+        return true
+    }
+    if state.dev_stats.open || state.is_open(ScreenKind.DevStats) {
+        state.dev_stats.open = false
+        if state.is_open(ScreenKind.DevStats) {
+            let _ = state.back()
+        }
+        return true
+    }
+    if state.active.is_some() {
+        let _ = state.back()
+        return true
+    }
+    false
+}
+
+/// Alias de handle_escape para el shell.
+pub fn ScreensState.escape(mut state: ScreensState) -> bool {
+    state.handle_escape()
 }
 
 /// Abre la tarjeta de Quick Ask sobre un chat con los agentes disponibles.
@@ -287,6 +583,10 @@ pub struct ScreenContext {
     pub now_ms: i64
     pub tz_offset_min: i32
     pub connected: bool
+    /// Ancho guardado (sin escala) de la columna de chats; el shell lo copia
+    /// de SidebarState.sidebar_width para que las vistas inline y Settings
+    /// se midan igual que el oraculo (sidebar_width.max(360.)).
+    pub sidebar_width: f32 = wf.app.sidebar.DEFAULT_WIDTH
     pub chats: Vec<wf.protocol.Chat>
     pub messages: Vec<wf.protocol.Message>
     pub avatars: Map<str, ui.ImageId>
@@ -316,6 +616,7 @@ pub fn ScreenContext.new() -> ScreenContext {
         now_ms: 0i64
         tz_offset_min: 0i32
         connected: true
+        sidebar_width: wf.app.sidebar.DEFAULT_WIDTH
         chats: []
         messages: []
         avatars: Map.new()
@@ -343,6 +644,26 @@ pub fn ScreenContext.themed(
     ctx.pal = wf.app.theme.palette_for_id(if light { "whatsapp-light" } else { "whatsapp-dark" })
     ctx.met = wf.app.theme.metrics(scale, wf.core.theme.ThemeVisualStyle.Modern)
     ctx
+}
+
+/// Ancho (ya escalado) de la columna de chats para las vistas inline.
+/// Port: sidebar.column_width (sidebar.rs:20-22, sidebar.blood:716-720).
+pub fn inline_column_width(ctx: ScreenContext) -> f32 {
+    let saved = std.f32.clamp(ctx.sidebar_width, wf.app.sidebar.MIN_WIDTH, wf.app.sidebar.MAX_WIDTH)
+    saved * wf.app.navrail.normalized_scale(ctx.met.scale)
+}
+
+/// Ancho responsive del panel de ajustes: sidebar_width.max(360.) * escala
+/// (oraculo render/settings.rs:18). Settings actual todavia dibuja con
+/// settings_panel.PANEL_WIDTH fijo; ver draw_settings_responsive.
+pub fn settings_width(ctx: ScreenContext) -> f32 {
+    let scale = wf.app.navrail.normalized_scale(ctx.met.scale)
+    std.f32.max(ctx.sidebar_width, SETTINGS_MIN_WIDTH) * scale
+}
+
+/// Modo de ChatInfo para este viewport (dock derecho vs modal centrado).
+pub fn chat_info_placement_for(viewport_width: f32) -> ChatInfoPlacement {
+    chat_info_placement(viewport_width)
 }
 
 /// Los eventos de la capa de pantallas: apertura/cierre y los mensajes de
@@ -488,7 +809,12 @@ pub fn update(
                 ctx.catalog.clone(),
             )
             match action {
-                .None => ScreenAction.None
+                .None => {
+                    if state.palette.open && !state.is_open(ScreenKind.CommandPalette) {
+                        state.open(ScreenKind.CommandPalette)
+                    }
+                    ScreenAction.None
+                }
                 .Closed => {
                     let _ = state.close()
                     ScreenAction.CloseScreen
@@ -500,12 +826,22 @@ pub fn update(
         .QuickAsk { msg } => {
             let action = wf.app.quick_ask.update(mut state.quick_ask, msg, ctx.catalog.clone())
             match action {
-                .None => ScreenAction.None
+                .None => {
+                    if wf.app.quick_ask.is_open(state.quick_ask) && !state.is_open(ScreenKind.QuickAsk) {
+                        state.open(ScreenKind.QuickAsk)
+                    }
+                    ScreenAction.None
+                }
                 .Closed => {
                     let _ = state.close()
                     ScreenAction.CloseScreen
                 }
-                other => ScreenAction.QuickAsk { action: other }
+                other => {
+                    if wf.app.quick_ask.is_open(state.quick_ask) && !state.is_open(ScreenKind.QuickAsk) {
+                        state.open(ScreenKind.QuickAsk)
+                    }
+                    ScreenAction.QuickAsk { action: other }
+                }
             }
         }
         .Shortcuts { msg } => {
@@ -516,29 +852,67 @@ pub fn update(
                     let _ = state.close()
                     ScreenAction.CloseScreen
                 }
-                other => ScreenAction.ShortcutsHelp { action: other }
+                other => {
+                    if !state.is_open(ScreenKind.ShortcutsHelp) {
+                        state.open(ScreenKind.ShortcutsHelp)
+                    }
+                    ScreenAction.ShortcutsHelp { action: other }
+                }
             }
         }
         .Overlays { msg } => {
             let action = wf.app.overlays.update(mut state.overlays, msg, ctx.catalog.clone())
+            let dialog_open = state.overlays.confirm_delete_message.is_some()
+                || state.overlays.confirm_chat_action.is_some()
+                || state.overlays.confirm_logout_open
+                || state.overlays.locked
+                || state.overlays.pin_dialog.is_some()
+                || state.overlays.create_group.is_some()
             match action {
-                .None => ScreenAction.None
-                other => ScreenAction.Overlays { action: other }
+                .None => {
+                    if dialog_open && !state.is_open(ScreenKind.Overlays) {
+                        state.open(ScreenKind.Overlays)
+                    }
+                    ScreenAction.None
+                }
+                other => {
+                    if !state.is_open(ScreenKind.Overlays) {
+                        state.open(ScreenKind.Overlays)
+                    }
+                    ScreenAction.Overlays { action: other }
+                }
             }
         }
         .ChatInfo { msg } => {
             let action = wf.app.chat_info.update(mut state.chat_info, msg)
             match action {
-                .None => ScreenAction.None
+                .None => {
+                    if state.chat_info.state.is_some() && !state.is_open(ScreenKind.ChatInfo) {
+                        state.open(ScreenKind.ChatInfo)
+                    }
+                    ScreenAction.None
+                }
                 .Closed => {
                     let _ = state.close()
                     ScreenAction.CloseScreen
                 }
-                other => ScreenAction.ChatInfo { action: other }
+                other => {
+                    if state.chat_info.state.is_some() && !state.is_open(ScreenKind.ChatInfo) {
+                        state.open(ScreenKind.ChatInfo)
+                    }
+                    ScreenAction.ChatInfo { action: other }
+                }
             }
         }
         .Call { msg } => {
             let actions = wf.app.calls.update(mut state.calls, ctx.store.clone(), msg)
+            if state.calls.call.is_some() {
+                if !state.is_open(ScreenKind.Call) {
+                    state.open(ScreenKind.Call)
+                }
+            } else if state.is_open(ScreenKind.Call) {
+                let _ = state.close()
+            }
             if actions.is_empty() {
                 ScreenAction.None
             } else {
@@ -553,6 +927,14 @@ pub fn update(
                 ctx.zap_playback.clone(),
                 ctx.catalog.clone(),
             )
+            let open_zap = state.zaps.viewer.is_some() || state.zaps.composer.is_some()
+            if open_zap {
+                if !state.is_open(ScreenKind.Zaps) {
+                    state.open(ScreenKind.Zaps)
+                }
+            } else if state.is_open(ScreenKind.Zaps) {
+                let _ = state.close()
+            }
             if out.changed || !out.actions.is_empty() || out.keep_running {
                 ScreenAction.Zaps { update: out }
             } else {
@@ -562,17 +944,42 @@ pub fn update(
         .Emoji { msg } => {
             let action = wf.app.emoji_panel.update(mut state.emoji, msg)
             match action {
-                .None => ScreenAction.None
-                .Picked { emoji } => ScreenAction.PickEmoji { emoji: emoji }
+                .None => {
+                    if state.emoji.open && !state.is_open(ScreenKind.Emoji) {
+                        state.open(ScreenKind.Emoji)
+                    }
+                    ScreenAction.None
+                }
+                .Picked { emoji } => {
+                    if !state.emoji.open && state.is_open(ScreenKind.Emoji) {
+                        let _ = state.close()
+                    }
+                    ScreenAction.PickEmoji { emoji: emoji }
+                }
                 .Closed => {
                     let _ = state.close()
                     ScreenAction.CloseScreen
                 }
-                other => ScreenAction.Emoji { action: other }
+                other => {
+                    if state.emoji.open && !state.is_open(ScreenKind.Emoji) {
+                        state.open(ScreenKind.Emoji)
+                    }
+                    if !state.emoji.open && state.is_open(ScreenKind.Emoji) {
+                        let _ = state.close()
+                    }
+                    ScreenAction.Emoji { action: other }
+                }
             }
         }
         .Member { msg } => {
             let action = wf.app.members.update(mut state.members, msg)
+            if state.members.open {
+                if !state.is_open(ScreenKind.Members) {
+                    state.open(ScreenKind.Members)
+                }
+            } else if state.is_open(ScreenKind.Members) {
+                let _ = state.close()
+            }
             match action {
                 .None => ScreenAction.None
                 other => ScreenAction.Members { action: other }
@@ -642,6 +1049,72 @@ pub fn draw_screen(
     }
 }
 
+/// Dibuja una vista secundaria embebida en la columna de chats (ancho
+/// sidebar) o en el panel del layout, sin barra de volver. Devuelve true si
+/// dibujo algo; false si la pantalla no es inline (usar draw_screen).
+pub fn draw_inline(
+    mut v: ui.View<ScreenMsg>,
+    kind: ScreenKind,
+    state: ScreensState,
+    ctx: ScreenContext,
+) -> bool needs { wf.platform.WinPlatform } {
+    match kind {
+        .Statuses => {
+            draw_inline_statuses(mut v, state, ctx)
+            true
+        }
+        .Channels => {
+            draw_inline_newsletters(mut v, state, ctx, ScreenKind.Channels)
+            true
+        }
+        .Newsletters => {
+            draw_inline_newsletters(mut v, state, ctx, ScreenKind.Newsletters)
+            true
+        }
+        .Agents => {
+            draw_inline_agents(mut v, state, ctx)
+            true
+        }
+        .Archive => {
+            draw_inline_archive(mut v, state, ctx)
+            true
+        }
+        _ => false
+    }
+}
+
+/// Dibuja el panel derecho que acompana a una vista inline en el layout de
+/// chats (sidebar.rs:159-237 y render/mod.rs): Statuses (panel de compartir),
+/// Channels (descubrimiento), Newsletters (posts del canal) y Agents
+/// (automatizaciones, que el oraculo anida bajo los borradores en
+/// agents_panel.rs:673-678). Devuelve true si dibujo algo.
+pub fn draw_inline_panel(
+    mut v: ui.View<ScreenMsg>,
+    kind: ScreenKind,
+    state: ScreensState,
+    ctx: ScreenContext,
+) -> bool needs { wf.platform.WinPlatform } {
+    match kind {
+        .Statuses => {
+            draw_inline_status_panel(mut v, state, ctx)
+            true
+        }
+        .Channels => {
+            draw_inline_channels_panel(mut v, state, ctx)
+            true
+        }
+        .Newsletters => {
+            draw_inline_newsletters_panel(mut v, state, ctx)
+            true
+        }
+        .Agents => {
+            draw_inline_agents_panel(mut v, state, ctx)
+            true
+        }
+        _ => false
+    }
+}
+
 /// Envuelve un SidebarMsg del render de archivados en ScreenMsg.
 priv fn wrap_sidebar_msg(move m: wf.app.sidebar.SidebarMsg) -> ScreenMsg {
     match move m {
@@ -686,7 +1159,8 @@ priv fn draw_screen_header(
     wf.app.uix.divider_h(mut v, "screen-header-divider", pal.border)
 }
 
-/// Dibuja Statuses con el draw real de wf.app.statuses.
+/// Dibuja Statuses sin wrapper full-page: el layout completo del modulo
+/// (panel de compartir + lista/galeria + visor) tal como lo dibuja el oraculo.
 pub fn draw_screen_statuses(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
     let pal = ctx.pal
     let scale = ctx.met.scale
@@ -694,47 +1168,242 @@ pub fn draw_screen_statuses(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx:
     let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
     v.col("screen-statuses", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
-        draw_screen_header(mut v, ScreenKind.Statuses, catalog.clone(), pal, scale)
-        v.col("screen-body-statuses", ui.Box { w: .Fill, h: .Fill }, { mut v =>
-            let statuses = state.statuses.clone()
-            let avatars = ctx.avatars.clone()
-            let images = ctx.images.clone()
-            let playback = ctx.playback.clone()
+        let statuses = state.statuses.clone()
+        let avatars = ctx.avatars.clone()
+        let images = ctx.images.clone()
+        let playback = ctx.playback.clone()
+        let tz = ctx.tz_offset_min
+        let now = ctx.now_ms
+        v.scope(
+            "statuses-scope",
+            { move m => ScreenMsg.Status { msg: move m } },
+            { mut child =>
+                wf.app.statuses.draw(
+                    mut child,
+                    statuses,
+                    pal,
+                    scale,
+                    tz,
+                    catalog.clone(),
+                    avatars,
+                    images,
+                    playback,
+                    now,
+                )
+            },
+        )
+    })
+}
+
+/// Dibuja la vista de estados en la columna de chats (render_states,
+/// sidebar.rs:490-557): cabecera States + boton de estado nuevo y la lista o
+/// galeria de grupos, sin barra de volver.
+pub fn draw_inline_statuses(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let width = inline_column_width(ctx.clone())
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_panel), clip_children: true })
+    v.col("inline-statuses", ui.Box { w: .Fixed { pt: width }, h: .Fill, style: root_st }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        v.col("inline-statuses-header", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 4.0 * scale
+            pad: ui.Insets.xy(20.0 * scale, 8.0 * scale)
+        }, { mut v =>
+            v.row("inline-statuses-title-row", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .SpaceBetween
+            }, { mut v =>
+                let title_st = v.style(wf.app.theme.bold_style(24.0 * scale, pal.fg))
+                v.text("inline-statuses-title", catalog.t("States"), title_st)
+                wf.app.uix.icon_btn(
+                    mut v,
+                    "inline-statuses-new",
+                    22.0 * scale,
+                    12.0 * scale,
+                    .Plus,
+                    pal.fg,
+                    Option<ui.Color>.None,
+                    pal.bg_hover,
+                    11.0 * scale,
+                    ScreenMsg.Status { msg: wf.app.statuses.StatusMsg.ChoosePhoto },
+                )
+            })
+        })
+        let statuses = state.statuses.clone()
+        if statuses.groups.is_empty() {
+            let muted_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.fg_muted))
+            let empty_label = if statuses.loading {
+                catalog.t("Loading.")
+            } else {
+                catalog.t("No statuses yet")
+            }
+            v.col("inline-statuses-empty", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+                pad: ui.Insets.all(16.0 * scale)
+            }, { mut v =>
+                v.text("inline-statuses-empty-label", empty_label, muted_st)
+            })
+        } else {
             let tz = ctx.tz_offset_min
             let now = ctx.now_ms
-            v.scope(
-                "statuses-scope",
-                { move m => ScreenMsg.Status { msg: move m } },
-                { mut child =>
-                    wf.app.statuses.draw(
-                        mut child,
-                        statuses,
+            v.scroll("inline-statuses-list", ui.Box {
+                w: .Fill
+                h: .Fill
+                gap: 0.0
+            }, { mut v =>
+                for i in 0..statuses.groups.len() {
+                    draw_inline_status_row(
+                        mut v,
+                        i,
+                        statuses.groups[i].clone(),
+                        statuses.strip.clone(),
                         pal,
                         scale,
                         tz,
-                        catalog.clone(),
-                        avatars,
-                        images,
-                        playback,
                         now,
+                        catalog.clone(),
                     )
-                },
-            )
+                }
+            })
+        }
+    })
+}
+
+/// Una fila de la vista inline de estados: anillo/avatar, nombre y hora.
+priv fn draw_inline_status_row(
+    mut v: ui.View<ScreenMsg>,
+    index: u64,
+    group: wf.protocol.StatusGroup,
+    strip: wf.app.statuses.StatusStripState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    tz: i32,
+    now: i64,
+    catalog: wf.i18n.Catalog,
+) {
+    let label = wf.app.statuses.sender_label(group.clone())
+    let own = wf.app.statuses.group_is_own(group.clone())
+    let unseen = wf.app.statuses.has_unseen(strip, group.clone())
+    let last_ts = if group.messages.is_empty() {
+        0i64
+    } else {
+        group.messages[group.messages.len() - 1u64].timestamp_ms
+    }
+    let time_label = wf.app.statuses.status_time(last_ts, now, tz, catalog.clone())
+    let open_msg = if own {
+        ScreenMsg.Status { msg: wf.app.statuses.StatusMsg.OpenOwnStatus }
+    } else {
+        ScreenMsg.Status {
+            msg: wf.app.statuses.StatusMsg.OpenViewer {
+                group_index: index
+                sender_id: group.sender_id.clone()
+                initial_message: Option<u64>.None
+            }
+        }
+    }
+    let row_st = v.style(ui.Style {
+        hover_bg: .Some(pal.bg_hover)
+        radius: 8.0 * scale
+    })
+    v.row("inline-status-${index}", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 12.0 * scale
+        pad: ui.Insets.xy(16.0 * scale, 8.0 * scale)
+        align: .Center
+        style: row_st
+    }, { mut v =>
+        v.on_click(open_msg)
+        let avatar_st = v.style(ui.Style {
+            bg: .Some(if unseen { pal.accent } else { pal.bg_elevated })
+            radius: 22.0 * scale
+        })
+        v.col("inline-status-avatar", ui.Box {
+            w: .Fixed { pt: 44.0 * scale }
+            h: .Fixed { pt: 44.0 * scale }
+            align: .Center
+            justify: .Center
+            style: avatar_st
+        }, { mut v =>
+            let initial = wf.app.statuses.avatar_label(label.clone())
+            let initial_st = v.style(wf.app.theme.semi_style(14.0 * scale, if unseen { pal.bg_app } else { pal.fg }))
+            v.text("inline-status-initial", initial, initial_st)
+        })
+        v.col("inline-status-text", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 2.0 * scale
+        }, { mut v =>
+            let name_st = v.style(wf.app.theme.semi_style(15.0 * scale, pal.fg))
+            let time_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+            v.text("inline-status-name", label.clone(), name_st)
+            v.text("inline-status-time", time_label.clone(), time_st)
         })
     })
 }
 
-/// Dibuja Channels (newsletters) con el draw real de wf.app.newsletters.
+/// Panel derecho de Statuses: el panel de compartir (w: 300*scale en
+/// statuses.draw). Se recorta al ancho del panel para que la lista no se
+/// cuele; el visor/confirmacion se dibujan como overlays del host.
+pub fn draw_inline_status_panel(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let panel_w = 300.0 * scale
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_panel), clip_children: true })
+    v.col("inline-statuses-panel-wrap", ui.Box {
+        w: .Fixed { pt: panel_w }
+        h: .Fill
+        style: root_st
+    }, { mut v =>
+        let statuses = state.statuses.clone()
+        let avatars = ctx.avatars.clone()
+        let images = ctx.images.clone()
+        let playback = ctx.playback.clone()
+        let tz = ctx.tz_offset_min
+        let now = ctx.now_ms
+        v.scope(
+            "statuses-panel-scope",
+            { move m => ScreenMsg.Status { msg: move m } },
+            { mut child =>
+                wf.app.statuses.draw(
+                    mut child,
+                    statuses,
+                    pal,
+                    scale,
+                    tz,
+                    catalog.clone(),
+                    avatars,
+                    images,
+                    playback,
+                    now,
+                )
+            },
+        )
+    })
+}
+
+/// Dibuja Channels/Newsletters sin wrapper full-page: columna de canales
+/// (ancho sidebar) + panel derecho de descubrimiento o posts, como el layout
+/// de chats del oraculo (sidebar.rs:159-204,560-686).
 pub fn draw_screen_channels(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
-    draw_newsletters_screen(mut v, "channels", ScreenKind.Channels, state, ctx)
+    draw_secondary_newsletters_screen(mut v, "channels", ScreenKind.Channels, state, ctx)
 }
 
 /// Dibuja Newsletters (mismo modulo que Channels).
 pub fn draw_screen_newsletters(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
-    draw_newsletters_screen(mut v, "newsletters", ScreenKind.Newsletters, state, ctx)
+    draw_secondary_newsletters_screen(mut v, "newsletters", ScreenKind.Newsletters, state, ctx)
 }
 
-priv fn draw_newsletters_screen(
+priv fn draw_secondary_newsletters_screen(
     mut v: ui.View<ScreenMsg>,
     key: str,
     kind: ScreenKind,
@@ -742,28 +1411,156 @@ priv fn draw_newsletters_screen(
     ctx: ScreenContext,
 ) {
     let pal = ctx.pal
-    let scale = ctx.met.scale
-    let catalog = ctx.catalog.clone()
     let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
-    v.col("screen-${key}", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
-        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
-        draw_screen_header(mut v, kind, catalog.clone(), pal, scale)
-        v.col("screen-body-${key}", ui.Box { w: .Fill, h: .Fill }, { mut v =>
-            let newsletters = state.newsletters.clone()
-            let images = ctx.images.clone()
-            let tz = ctx.tz_offset_min
-            v.scope(
-                "${key}-scope",
-                { move m => ScreenMsg.Newsletter { msg: move m } },
-                { mut child =>
-                    wf.app.newsletters.draw(mut child, newsletters, images, pal, scale, tz, catalog.clone())
-                },
-            )
-        })
+    v.row("screen-${key}", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: 0.0
+        style: root_st
+    }, { mut v =>
+        draw_inline_newsletters(mut v, state.clone(), ctx.clone(), kind)
+        let has_selected = match wf.app.newsletters.selected_newsletter(
+            state.newsletters.newsletters.clone(),
+            state.newsletters.selected.clone(),
+        ) {
+            .Some(_) => true
+            .None => false
+        }
+        if has_selected {
+            draw_inline_newsletters_panel(mut v, state, ctx)
+        } else {
+            draw_inline_channels_panel(mut v, state, ctx)
+        }
     })
 }
 
-/// Dibuja Agents con el draw real de wf.app.agents_panel.
+/// Columna de canales (render_channels, sidebar.rs:560-636): titulo Channels
+/// con boton de canal nuevo, buscador, lista de canales y pie.
+pub fn draw_inline_newsletters(
+    mut v: ui.View<ScreenMsg>,
+    state: ScreensState,
+    ctx: ScreenContext,
+    kind: ScreenKind,
+) {
+    let key = match kind {
+        .Newsletters => "newsletters"
+        _ => "channels"
+    }
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let width = inline_column_width(ctx.clone())
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_panel), clip_children: true })
+    v.col("inline-${key}", ui.Box {
+        w: .Fixed { pt: width }
+        h: .Fill
+        style: root_st
+    }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        v.col("inline-${key}-header", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 4.0 * scale
+            pad: ui.Insets.xy(12.0 * scale, 8.0 * scale)
+        }, { mut v =>
+            v.row("inline-${key}-title-row", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .SpaceBetween
+            }, { mut v =>
+                let title_st = v.style(wf.app.theme.bold_style(24.0 * scale, pal.fg))
+                v.text("inline-${key}-title", catalog.t("Channels"), title_st)
+                wf.app.uix.icon_btn(
+                    mut v,
+                    "inline-${key}-new",
+                    22.0 * scale,
+                    12.0 * scale,
+                    .Plus,
+                    pal.fg,
+                    Option<ui.Color>.None,
+                    pal.bg_hover,
+                    11.0 * scale,
+                    ScreenMsg.Newsletter { msg: wf.app.newsletters.NewsletterMsg.OpenCreate },
+                )
+            })
+        })
+        let newsletters = state.newsletters.clone()
+        let tz = ctx.tz_offset_min
+        v.scope(
+            "${key}-scope",
+            { move m => ScreenMsg.Newsletter { msg: move m } },
+            { mut child =>
+                child.col("inline-${key}-body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, { mut child =>
+                    wf.app.newsletters.draw_search_field(
+                        mut child,
+                        newsletters.clone(),
+                        pal,
+                        scale,
+                        catalog.clone(),
+                    )
+                    wf.app.newsletters.draw_list(
+                        mut child,
+                        newsletters.clone(),
+                        pal,
+                        scale,
+                        tz,
+                        catalog.clone(),
+                    )
+                    wf.app.newsletters.draw_list_footer(mut child, pal, scale, catalog.clone())
+                })
+            },
+        )
+    })
+}
+
+/// Panel derecho de Channels: descubrimiento de canales
+/// (sidebar.rs:642-686).
+pub fn draw_inline_channels_panel(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let _ = state
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.col("inline-channels-panel", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: root_st
+    }, { mut v =>
+        v.scope(
+            "channels-panel-scope",
+            wrap_sidebar_msg,
+            { mut child =>
+                wf.app.sidebar.draw_channels_panel(mut child, pal, scale, catalog.clone())
+            },
+        )
+    })
+}
+
+/// Panel derecho de Newsletters: posts y cabecera del canal abierto
+/// (newsletters.rs:274-302).
+pub fn draw_inline_newsletters_panel(
+    mut v: ui.View<ScreenMsg>,
+    state: ScreensState,
+    ctx: ScreenContext,
+) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let newsletters = state.newsletters.clone()
+    let images = ctx.images.clone()
+    let tz = ctx.tz_offset_min
+    v.scope(
+        "newsletter-panel-scope",
+        { move m => ScreenMsg.Newsletter { msg: move m } },
+        { mut child =>
+            wf.app.newsletters.draw(mut child, newsletters, images, pal, scale, tz, catalog.clone())
+        },
+    )
+}
+
+/// Dibuja Agents sin wrapper full-page: la columna de harnesses y el panel de
+/// permisos/borradores que ya trae wf.app.agents_panel.draw.
 pub fn draw_screen_agents(
     mut v: ui.View<ScreenMsg>,
     state: ScreensState,
@@ -775,24 +1572,57 @@ pub fn draw_screen_agents(
     let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
     v.col("screen-agents", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
-        draw_screen_header(mut v, ScreenKind.Agents, catalog.clone(), pal, scale)
-        v.col("screen-body-agents", ui.Box { w: .Fill, h: .Fill }, { mut v =>
-            let panel = state.agents.clone()
-            let store = ctx.store.clone()
-            let now = ctx.now_ms
-            v.scope(
-                "agents-scope",
-                { move m => ScreenMsg.Agents { msg: move m } },
-                { mut child =>
-                    wf.app.agents_panel.draw(mut child, panel, store, pal, scale, now, catalog.clone())
-                },
-            )
-        })
+        let panel = state.agents.clone()
+        let store = ctx.store.clone()
+        let now = ctx.now_ms
+        v.scope(
+            "agents-scope",
+            { move m => ScreenMsg.Agents { msg: move m } },
+            { mut child =>
+                wf.app.agents_panel.draw(mut child, panel, store, pal, scale, now, catalog.clone())
+            },
+        )
     })
 }
 
-/// Dibuja Automations con el draw real de wf.app.automations_panel.
-pub fn draw_screen_automations(
+/// Columna de harnesses (render_agents, sidebar.rs:486-488) embebida en la
+/// columna de chats, sin barra de volver. Se fija al ancho de la lista de
+/// agents_panel (theme.CHAT_LIST_WIDTH * escala) y se recorta para que el
+/// panel derecho no se asome dentro de la columna.
+pub fn draw_inline_agents(
+    mut v: ui.View<ScreenMsg>,
+    state: ScreensState,
+    ctx: ScreenContext,
+) needs { wf.platform.WinPlatform } {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let width = wf.app.theme.CHAT_LIST_WIDTH * scale
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_panel), clip_children: true })
+    v.col("inline-agents", ui.Box {
+        w: .Fixed { pt: width }
+        h: .Fill
+        style: root_st
+    }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        let panel = state.agents.clone()
+        let store = ctx.store.clone()
+        let now = ctx.now_ms
+        v.scope(
+            "agents-scope",
+            { move m => ScreenMsg.Agents { msg: move m } },
+            { mut child =>
+                wf.app.agents_panel.draw(mut child, panel, store, pal, scale, now, catalog.clone())
+            },
+        )
+    })
+}
+
+/// Panel derecho de Agents: automations_panel, que el oraculo dibuja debajo
+/// de los borradores dentro del panel de agentes (agents_panel.rs:673-678).
+/// agents_panel no expone su pane por separado; el resto del panel se obtiene
+/// con draw_screen_agents (draw completo).
+pub fn draw_inline_agents_panel(
     mut v: ui.View<ScreenMsg>,
     state: ScreensState,
     ctx: ScreenContext,
@@ -801,10 +1631,16 @@ pub fn draw_screen_automations(
     let scale = ctx.met.scale
     let catalog = ctx.catalog.clone()
     let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
-    v.col("screen-automations", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
-        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
-        draw_screen_header(mut v, ScreenKind.Automations, catalog.clone(), pal, scale)
-        v.col("screen-body-automations", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+    v.col("inline-agents-panel", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: root_st
+    }, { mut v =>
+        v.scroll("inline-agents-panel-scroll", ui.Box {
+            w: .Fill
+            h: .Fill
+            pad: ui.Insets.all(16.0 * scale)
+        }, { mut v =>
             let automations = state.automations.clone()
             let now = ctx.now_ms
             v.scope(
@@ -818,7 +1654,40 @@ pub fn draw_screen_automations(
     })
 }
 
-/// Dibuja Autoreply con el draw real de wf.app.autoreply_panel.
+/// Dibuja Automations sin wrapper full-page: la seccion ya trae su propio
+/// encabezado (automations_panel.rs:1332-1433) y en el oraculo vive dentro
+/// del panel de agentes. Escape sigue volviendo a chats.
+pub fn draw_screen_automations(
+    mut v: ui.View<ScreenMsg>,
+    state: ScreensState,
+    ctx: ScreenContext,
+) needs { wf.platform.WinPlatform } {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.col("screen-automations", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        let automations = state.automations.clone()
+        let now = ctx.now_ms
+        v.scroll("automations-scroll", ui.Box {
+            w: .Fill
+            h: .Fill
+            pad: ui.Insets.all(16.0 * scale)
+        }, { mut v =>
+            v.scope(
+                "automations-scope",
+                { move m => ScreenMsg.Automations { msg: move m } },
+                { mut child =>
+                    wf.app.automations_panel.draw(mut child, automations, pal, scale, catalog.clone(), now)
+                },
+            )
+        })
+    })
+}
+
+/// Dibuja Autoreply sin wrapper full-page: la seccion ya trae su encabezado
+/// (autoreply_panel.rs) y en el oraculo vive dentro de Settings.
 pub fn draw_screen_autoreply(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
     let pal = ctx.pal
     let scale = ctx.met.scale
@@ -826,11 +1695,14 @@ pub fn draw_screen_autoreply(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx
     let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
     v.col("screen-autoreply", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
-        draw_screen_header(mut v, ScreenKind.Autoreply, catalog.clone(), pal, scale)
-        v.col("screen-body-autoreply", ui.Box { w: .Fill, h: .Fill }, { mut v =>
-            let autoreply = state.autoreply.clone()
-            let now = ctx.now_ms
-            let tz = ctx.tz_offset_min
+        let autoreply = state.autoreply.clone()
+        let now = ctx.now_ms
+        let tz = ctx.tz_offset_min
+        v.scroll("autoreply-scroll", ui.Box {
+            w: .Fill
+            h: .Fill
+            pad: ui.Insets.all(16.0 * scale)
+        }, { mut v =>
             v.scope(
                 "autoreply-scope",
                 { move m => ScreenMsg.Autoreply { msg: move m } },
@@ -842,7 +1714,42 @@ pub fn draw_screen_autoreply(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx
     })
 }
 
-/// Dibuja Settings con el draw real de wf.app.settings_panel.
+/// Panel de ajustes a ancho responsive/embebido.
+///
+/// Hook de integracion: wf.app.settings_panel todavia expone solo
+/// draw(state, catalog, v) con PANEL_WIDTH = 440 fijo (settings_panel.blood:
+/// 1102-1117); el oraculo usa settings_width = sidebar_width.max(360.) *
+/// escala (render/settings.rs:18,1079-1084). Cuando settings_panel exponga
+/// draw_with_width(state, catalog, width, v) (o un helper equivalente),
+/// reemplazar la llamada a wf.app.settings_panel.draw de abajo por esa
+/// llamada pasando settings_width(ctx). Mientras tanto se envuelve el draw en
+/// una columna del ancho responsive recortada.
+pub fn draw_settings_responsive(
+    mut v: ui.View<ScreenMsg>,
+    settings: wf.app.settings_panel.SettingsState,
+    ctx: ScreenContext,
+) {
+    let pal = ctx.pal
+    let catalog = ctx.catalog.clone()
+    let width = settings_width(ctx)
+    let column_st = v.style(ui.Style { bg: .Some(pal.bg_app), clip_children: true })
+    v.col("settings-responsive", ui.Box {
+        w: .Fixed { pt: width }
+        h: .Fill
+        style: column_st
+    }, { mut v =>
+        v.scope(
+            "settings-scope",
+            { move m => ScreenMsg.Settings { msg: move m } },
+            { mut child =>
+                wf.app.settings_panel.draw(settings, catalog.clone(), mut child)
+            },
+        )
+    })
+}
+
+/// Dibuja Settings con el draw real de wf.app.settings_panel y el ancho
+/// responsive del sidebar (ver draw_settings_responsive).
 pub fn draw_screen_settings(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
     let pal = ctx.pal
     let scale = ctx.met.scale
@@ -851,15 +1758,9 @@ pub fn draw_screen_settings(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx:
     v.col("screen-settings", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
         draw_screen_header(mut v, ScreenKind.Settings, catalog.clone(), pal, scale)
+        let settings = state.settings.clone()
         v.col("screen-body-settings", ui.Box { w: .Fill, h: .Fill }, { mut v =>
-            let settings = state.settings.clone()
-            v.scope(
-                "settings-scope",
-                { move m => ScreenMsg.Settings { msg: move m } },
-                { mut child =>
-                    wf.app.settings_panel.draw(settings, catalog.clone(), mut child)
-                },
-            )
+            draw_settings_responsive(mut v, settings, ctx.clone())
         })
     })
 }
@@ -874,52 +1775,56 @@ pub fn draw_screen_privacy(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: 
     v.col("screen-privacy", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
         draw_screen_header(mut v, ScreenKind.Privacy, catalog.clone(), pal, scale)
+        let settings = state.settings.clone()
+        settings.open_section = Option.Some(wf.app.settings_panel.Section.About)
+        settings.open_menu = Option.None
+        settings.sound_menu = Option.None
         v.col("screen-body-privacy", ui.Box { w: .Fill, h: .Fill }, { mut v =>
-            let settings = state.settings.clone()
-            settings.open_section = Option.Some(wf.app.settings_panel.Section.About)
-            settings.open_menu = Option.None
-            settings.sound_menu = Option.None
-            v.scope(
-                "privacy-scope",
-                { move m => ScreenMsg.Settings { msg: move m } },
-                { mut child =>
-                    wf.app.settings_panel.draw(settings, catalog.clone(), mut child)
-                },
-            )
+            draw_settings_responsive(mut v, settings, ctx.clone())
         })
     })
 }
 
-/// Dibuja Archive con la vista de archivados del oraculo
-/// (wf.app.sidebar.draw_archived).
+/// Dibuja Archive sin wrapper full-page: la vista de archivados del oraculo
+/// (render_archived, sidebar.rs:797-846) en la columna de chats.
 pub fn draw_screen_archive(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
-    let _ = state
     let pal = ctx.pal
-    let scale = ctx.met.scale
-    let catalog = ctx.catalog.clone()
-    let store = ctx.store.clone()
-    let avatars = ctx.avatars.clone()
-    let now = ctx.now_ms
-    let tz = ctx.tz_offset_min
     let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
     v.col("screen-archive", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        draw_inline_archive(mut v, state, ctx)
+    })
+}
+
+/// Columna de archivados (render_archived, sidebar.rs:797-846) embebida en la
+/// columna de chats, con el ancho sidebar y sin barra de volver.
+pub fn draw_inline_archive(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let _ = state
+    let pal = ctx.pal
+    let catalog = ctx.catalog.clone()
+    let width = inline_column_width(ctx.clone())
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_panel), clip_children: true })
+    v.col("inline-archive", ui.Box {
+        w: .Fixed { pt: width }
+        h: .Fill
+        style: root_st
+    }, { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
-        draw_screen_header(mut v, ScreenKind.Archive, catalog.clone(), pal, scale)
-        v.col("screen-body-archive", ui.Box { w: .Fill, h: .Fill }, { mut v =>
-            let sb = wf.app.sidebar.SidebarState.new()
-            sb.scale = scale
-            sb.now_ms = now
-            sb.tz_offset_min = tz
-            sb.filter = wf.app.sidebar.SidebarFilter.Archived
-            sb.view = wf.app.navrail.SidebarView.Archived
-            v.scope(
-                "archive-scope",
-                wrap_sidebar_msg,
-                { mut child =>
-                    wf.app.sidebar.draw_archived(mut child, sb, store, avatars, pal, catalog.clone())
-                },
-            )
-        })
+        let sb = wf.app.sidebar.SidebarState.new()
+        sb.scale = ctx.met.scale
+        sb.sidebar_width = std.f32.clamp(ctx.sidebar_width, wf.app.sidebar.MIN_WIDTH, wf.app.sidebar.MAX_WIDTH)
+        sb.now_ms = ctx.now_ms
+        sb.tz_offset_min = ctx.tz_offset_min
+        sb.filter = wf.app.sidebar.SidebarFilter.Archived
+        sb.view = wf.app.navrail.SidebarView.Archived
+        let store = ctx.store.clone()
+        let avatars = ctx.avatars.clone()
+        v.scope(
+            "archive-scope",
+            wrap_sidebar_msg,
+            { mut child =>
+                wf.app.sidebar.draw_archived(mut child, sb, store, avatars, pal, catalog.clone())
+            },
+        )
     })
 }
 
@@ -987,142 +1892,225 @@ pub fn draw_screen_shortcuts_help(
     )
 }
 
-/// Dibuja Chat Info con el draw real de wf.app.chat_info.
-pub fn draw_screen_chat_info(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+/// Dibuja el cuerpo de ChatInfo (scope + wf.app.chat_info.draw) sin decidir
+/// si va acoplado o como modal.
+priv fn draw_chat_info_body(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
     let pal = ctx.pal
     let scale = ctx.met.scale
     let catalog = ctx.catalog.clone()
-    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
-    v.col("screen-chat-info", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
-        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
-        draw_screen_header(mut v, ScreenKind.ChatInfo, catalog.clone(), pal, scale)
-        v.col("screen-body-chat-info", ui.Box { w: .Fill, h: .Fill }, { mut v =>
-            let panel = state.chat_info.clone()
-            let chat = ctx.chat.clone()
-            let chats = ctx.chats.clone()
-            let messages = ctx.messages.clone()
-            let is_favorite = ctx.is_favorite
-            let chat_avatar = ctx.chat_avatar
-            let avatars = ctx.avatars.clone()
-            let tz = ctx.tz_offset_min
-            v.row("chat-info-row", ui.Box { w: .Fill, h: .Fill }, { mut v =>
-                v.scope(
-                    "chat-info-scope",
-                    { move m => ScreenMsg.ChatInfo { msg: move m } },
-                    { mut child =>
-                        wf.app.chat_info.draw(
-                            mut child,
-                            panel,
-                            chat,
-                            chats,
-                            messages,
-                            is_favorite,
-                            chat_avatar,
-                            avatars,
-                            pal,
-                            scale,
-                            tz,
-                            catalog.clone(),
-                        )
-                    },
-                )
+    let panel = state.chat_info.clone()
+    let chat = ctx.chat.clone()
+    let chats = ctx.chats.clone()
+    let messages = ctx.messages.clone()
+    let is_favorite = ctx.is_favorite
+    let chat_avatar = ctx.chat_avatar
+    let avatars = ctx.avatars.clone()
+    let tz = ctx.tz_offset_min
+    v.scope(
+        "chat-info-scope",
+        { move m => ScreenMsg.ChatInfo { msg: move m } },
+        { mut child =>
+            wf.app.chat_info.draw(
+                mut child,
+                panel,
+                chat,
+                chats,
+                messages,
+                is_favorite,
+                chat_avatar,
+                avatars,
+                pal,
+                scale,
+                tz,
+                catalog.clone(),
+            )
+        },
+    )
+}
+
+/// ChatInfo acoplado a la derecha de la conversacion (viewport >= 1080):
+/// panel fijo de CHAT_INFO_DOCK_WIDTH * escala, sin scrim
+/// (sidebar.rs:206-235, render/mod.rs:1500-1503 al reves).
+pub fn draw_chat_info_dock(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    v.row("chat-info-dock-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        justify: .End
+    }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.ChatInfo { msg: wf.app.chat_info.ChatInfoMsg.Close })
+        draw_chat_info_body(mut v, state, ctx)
+    })
+}
+
+/// ChatInfo como modal sobre la conversacion (viewport < 1080): scrim
+/// rgba(0,0,0,0x66/255) que cierra al click fuera y panel a la derecha
+/// (render/chat_info.rs:742-793, render/mod.rs:1500-1503).
+pub fn draw_chat_info_modal(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0x66u32.to_f32() / 255.0))
+    })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_panel)
+    })
+    v.stack("chat-info-modal-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: scrim_st
+    }, { mut v =>
+        v.rect("chat-info-modal-hit", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(ScreenMsg.ChatInfo { msg: wf.app.chat_info.ChatInfoMsg.Close })
+        v.decorative()
+        v.row("chat-info-modal-row", ui.Box {
+            w: .Fill
+            h: .Fill
+            justify: .End
+        }, { mut v =>
+            v.col("chat-info-modal-panel", ui.Box {
+                w: .Fixed { pt: CHAT_INFO_DOCK_WIDTH * scale }
+                h: .Fill
+                style: panel_st
+            }, { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.ChatInfo { msg: wf.app.chat_info.ChatInfoMsg.Close })
+                draw_chat_info_body(mut v, state, ctx)
             })
         })
     })
 }
 
-/// Dibuja la pantalla de llamada: tarjeta de entrante, barra y video.
+/// Decide dock vs modal segun el viewport (CHAT_INFO_DOCK_VIEWPORT = 1080).
+pub fn draw_chat_info_at(
+    mut v: ui.View<ScreenMsg>,
+    state: ScreensState,
+    ctx: ScreenContext,
+    viewport_width: f32,
+) {
+    match chat_info_placement(viewport_width) {
+        .Dock => draw_chat_info_dock(mut v, state, ctx)
+        .Modal => draw_chat_info_modal(mut v, state, ctx)
+    }
+}
+
+/// Dibuja Chat Info: dock derecho en viewports >= 1080 y modal centrado por
+/// debajo, sin wrapper full-page (oraculo render/mod.rs:1500-1503).
+pub fn draw_screen_chat_info(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let viewport_width = v.width()
+    draw_chat_info_at(mut v, state, ctx, viewport_width)
+}
+
+/// Dibuja la capa de llamada sin wrapper full-page: tarjeta de entrante
+/// centrada o barra arriba con el video debajo, flotando sobre los chats
+/// (render/mod.rs:1593-1635).
 pub fn draw_screen_call(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
     let pal = ctx.pal
     let scale = ctx.met.scale
     let catalog = ctx.catalog.clone()
     let store = ctx.store.clone()
     let avatar = ctx.chat_avatar
-    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
-    v.col("screen-call", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
-        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
-        draw_screen_header(mut v, ScreenKind.Call, catalog.clone(), pal, scale)
-        v.col("screen-body-call", ui.Box { w: .Fill, h: .Fill }, { mut v =>
-            let calls = state.calls.clone()
-            match calls.call.clone() {
-                .Some(call) => {
-                    v.col("call-body", ui.Box {
-                        w: .Fill
-                        h: .Fill
-                        align: .Center
-                        justify: .Center
-                        gap: 12.0 * scale
-                        pad: ui.Insets.all(16.0 * scale)
-                    }, { mut v =>
-                        if call.incoming && wf.app.calls.is_incoming_ringing(call.clone()) {
-                            v.scope(
-                                "call-card-scope",
-                                { move m => ScreenMsg.Call { msg: move m } },
-                                { mut child =>
-                                    wf.app.calls.render_call_card(
-                                        mut child,
-                                        store.clone(),
-                                        call.clone(),
-                                        avatar,
-                                        CALL_CARD_WIDTH * scale,
-                                        scale,
-                                        catalog.clone(),
-                                    )
-                                },
+    let calls = state.calls.clone()
+    match calls.call.clone() {
+        .Some(call) => {
+            let ringing = call.incoming && wf.app.calls.is_incoming_ringing(call.clone())
+            if ringing {
+                v.col("screen-call-card-layer", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .Center
+                    justify: .Center
+                    pad: ui.Insets.all(12.0 * scale)
+                }, { mut v =>
+                    v.scope(
+                        "call-card-scope",
+                        { move m => ScreenMsg.Call { msg: move m } },
+                        { mut child =>
+                            wf.app.calls.render_call_card(
+                                mut child,
+                                store.clone(),
+                                call.clone(),
+                                avatar,
+                                CALL_CARD_WIDTH * scale,
+                                scale,
+                                catalog.clone(),
                             )
-                        } else {
-                            v.scope(
-                                "call-bar-scope",
-                                { move m => ScreenMsg.Call { msg: move m } },
-                                { mut child =>
-                                    wf.app.calls.render_call_bar(
-                                        mut child,
-                                        store.clone(),
-                                        call.clone(),
-                                        calls.call_video.clone(),
-                                        avatar,
-                                        scale,
-                                        catalog.clone(),
-                                    )
-                                },
+                        },
+                    )
+                })
+            } else {
+                v.col("screen-call-bar-layer", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 8.0 * scale
+                    align: .Center
+                    pad: ui.Insets { left: 0.0, top: 40.0 * scale, right: 0.0, bottom: 0.0 }
+                }, { mut v =>
+                    v.scope(
+                        "call-bar-scope",
+                        { move m => ScreenMsg.Call { msg: move m } },
+                        { mut child =>
+                            wf.app.calls.render_call_bar(
+                                mut child,
+                                store.clone(),
+                                call.clone(),
+                                calls.call_video.clone(),
+                                avatar,
+                                scale,
+                                catalog.clone(),
                             )
-                            let video = calls.call_video.clone()
-                            if video.camera_on
-                                || video.error.is_some()
-                                || video.remote.is_some()
-                                || video.local.is_some()
-                            {
-                                v.scope(
-                                    "call-video-scope",
-                                    { move m => ScreenMsg.Call { msg: move m } },
-                                    { mut child =>
-                                        wf.app.calls.render_call_video(
-                                            mut child,
-                                            "call-video",
-                                            video,
-                                            scale,
-                                            catalog.clone(),
-                                        )
-                                    },
+                        },
+                    )
+                    let video = calls.call_video.clone()
+                    if video.camera_on
+                        || video.error.is_some()
+                        || video.remote.is_some()
+                        || video.local.is_some()
+                    {
+                        v.scope(
+                            "call-video-scope",
+                            { move m => ScreenMsg.Call { msg: move m } },
+                            { mut child =>
+                                wf.app.calls.render_call_video(
+                                    mut child,
+                                    "call-video",
+                                    video,
+                                    scale,
+                                    catalog.clone(),
                                 )
-                            }
-                        }
-                    })
-                }
-                .None => {
-                    let muted_st = v.style(wf.app.theme.text_style(14.0 * scale, pal.fg_muted))
-                    v.col("call-empty", ui.Box {
-                        w: .Fill
-                        h: .Fill
-                        align: .Center
-                        justify: .Center
-                    }, { mut v =>
-                        v.text("call-empty-label", catalog.t("Call"), muted_st)
-                    })
-                }
+                            },
+                        )
+                    }
+                })
             }
-        })
-    })
+        }
+        .None => {
+            let title_st = v.style(wf.app.theme.semi_style(16.0 * scale, pal.fg))
+            let muted_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.fg_muted))
+            v.col("screen-call", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+            }, { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+                v.col("call-empty", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    justify: .Center
+                    gap: 8.0 * scale
+                    pad: ui.Insets.all(16.0 * scale)
+                }, { mut v =>
+                    v.text("call-empty-title", catalog.t("Call"), title_st)
+                    wf.app.uix.divider_h(mut v, "call-empty-divider", pal.border)
+                    v.text("call-empty-label", catalog.t("Call"), muted_st)
+                })
+            })
+        }
+    }
 }
 
 /// Dibuja los Zaps: visor a pantalla completa, compositor o estado vacio.
@@ -1177,22 +2165,23 @@ pub fn draw_screen_zaps(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: Scr
         let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
         v.col("screen-zaps", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
             v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
-            draw_screen_header(mut v, ScreenKind.Zaps, catalog.clone(), pal, scale)
-            v.col("screen-body-zaps", ui.Box { w: .Fill, h: .Fill }, { mut v =>
-                let muted_st = v.style(wf.app.theme.text_style(14.0 * scale, pal.fg_muted))
-                v.col("zap-empty", ui.Box {
-                    w: .Fill
-                    h: .Fill
-                    align: .Center
-                    justify: .Center
-                    pad: ui.Insets.all(16.0 * scale)
-                }, { mut v =>
-                    v.text(
-                        "zap-empty-label",
-                        catalog.t("Choose a photo or video to send as a Zap"),
-                        muted_st,
-                    )
-                })
+            let title_st = v.style(wf.app.theme.semi_style(16.0 * scale, pal.fg))
+            let muted_st = v.style(wf.app.theme.text_style(14.0 * scale, pal.fg_muted))
+            v.col("zap-empty", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+                gap: 8.0 * scale
+                pad: ui.Insets.all(16.0 * scale)
+            }, { mut v =>
+                v.text("zap-empty-title", catalog.t("Zap"), title_st)
+                wf.app.uix.divider_h(mut v, "zap-empty-divider", pal.border)
+                v.text(
+                    "zap-empty-label",
+                    catalog.t("Choose a photo or video to send as a Zap"),
+                    muted_st,
+                )
             })
         })
     }
@@ -1273,43 +2262,43 @@ pub fn draw_screen_emoji(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: Sc
     })
 }
 
-/// Dibuja Members con el draw real de wf.app.members.
+/// Dibuja el panel de Members acoplado junto a la conversacion (render de
+/// miembros, sin wrapper full-page; members.draw ya no dibuja nada si esta
+/// cerrado o si el chat no es grupo).
 pub fn draw_screen_members(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
     let pal = ctx.pal
     let scale = ctx.met.scale
     let catalog = ctx.catalog.clone()
-    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
-    v.col("screen-members", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+    let members = state.members.clone()
+    let chat_id = ctx.group_chat_id.clone()
+    let is_group = ctx.group_is_group
+    let participants = ctx.participants.clone()
+    let count = ctx.participant_count
+    let avatars = ctx.avatars.clone()
+    v.row("screen-members", ui.Box {
+        w: .Fill
+        h: .Fill
+        justify: .End
+    }, { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
-        draw_screen_header(mut v, ScreenKind.Members, catalog.clone(), pal, scale)
-        v.col("screen-body-members", ui.Box { w: .Fill, h: .Fill }, { mut v =>
-            let members = state.members.clone()
-            let chat_id = ctx.group_chat_id.clone()
-            let is_group = ctx.group_is_group
-            let participants = ctx.participants.clone()
-            let count = ctx.participant_count
-            let avatars = ctx.avatars.clone()
-            v.row("members-row", ui.Box { w: .Fill, h: .Fill }, { mut v =>
-                v.scope(
-                    "members-scope",
-                    { move m => ScreenMsg.Member { msg: move m } },
-                    { mut child =>
-                        wf.app.members.draw(
-                            mut child,
-                            members,
-                            chat_id,
-                            is_group,
-                            participants,
-                            count,
-                            avatars,
-                            pal,
-                            scale,
-                            catalog.clone(),
-                        )
-                    },
+        v.scope(
+            "members-scope",
+            { move m => ScreenMsg.Member { msg: move m } },
+            { mut child =>
+                wf.app.members.draw(
+                    mut child,
+                    members,
+                    chat_id,
+                    is_group,
+                    participants,
+                    count,
+                    avatars,
+                    pal,
+                    scale,
+                    catalog.clone(),
                 )
-            })
-        })
+            },
+        )
     })
 }
 

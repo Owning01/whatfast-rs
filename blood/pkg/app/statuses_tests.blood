@@ -2131,6 +2131,7 @@ test "statuses: status video player state play pause seek expand mute and tick" 
     // Moving past the last status with an active video also returns StopVideo.
     let mv = video_state_with_duration(12u32)
     let _ = open_remote(mut mv, 0u64, "carol@s.whatsapp.net", now);
+    mv.seen_dirty = false
     wf.app.statuses.update(mut mv, wf.app.statuses.StatusMsg.VideoPlay { message_id: "vid-1", path: "C:\\cache\\clip.mp4" }, now + 1i64)
     assert mv.video.playback.active
     match wf.app.statuses.update(mut mv, wf.app.statuses.StatusMsg.MoveViewer { forward: true }, now + 2i64) {
@@ -2239,6 +2240,7 @@ test "statuses: pure tick prunes expired statuses and flags the refresh" {
         b,
     )
     let _ = open_remote(mut exp_state, 0u64, "alice@s.whatsapp.net", now);
+    exp_state.strip.paused = true
     let before_exp = wf.app.statuses.tick(mut exp_state, now + 1000i64)
     assert !before_exp.expired
     assert exp_state.groups.len() == 3u64

@@ -688,3 +688,258 @@ test "screens: draw renders only the active screen" {
         assert v1.node_count() > 4u64
     }
 }
+
+priv fn near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001
+}
+
+test "screens: presentation layout, inline width and state helpers" {
+    provide { wf.platform.WinPlatform } {
+        let kinds = all_kinds()
+        assert kinds.len() == 19u64
+        for i in 0..kinds.len() {
+            let kind = kinds[i]
+            let inline = kind.is_inline()
+            let dock = kind.is_dock()
+            let page = kind.uses_page_header()
+            let overlay = kind.is_overlay()
+            match kind.presentation() {
+                .Inline => assert inline && !dock && !page && !overlay
+                .Dock => assert dock && !inline && !page && overlay
+                .Page => assert page && !inline && !dock && !overlay
+                .Overlay => assert overlay && !inline && !dock && !page
+            }
+            assert kind.is_fullscreen() == !overlay
+        }
+        assert wf.app.screens.ScreenKind.Statuses.presentation() == wf.app.screens.ScreenPresentation.Inline
+        assert wf.app.screens.ScreenKind.Channels.is_inline()
+        assert wf.app.screens.ScreenKind.Newsletters.is_inline()
+        assert wf.app.screens.ScreenKind.Agents.is_inline()
+        assert wf.app.screens.ScreenKind.Archive.is_inline()
+        assert wf.app.screens.ScreenKind.ChatInfo.is_dock()
+        assert wf.app.screens.ScreenKind.Members.is_dock()
+        assert wf.app.screens.ScreenKind.Settings.uses_page_header()
+        assert wf.app.screens.ScreenKind.Privacy.uses_page_header()
+        assert wf.app.screens.ScreenKind.Automations.uses_page_header()
+        assert wf.app.screens.ScreenKind.Autoreply.uses_page_header()
+        assert wf.app.screens.ScreenKind.CommandPalette.is_modal()
+        assert wf.app.screens.ScreenKind.Call.is_overlay()
+        assert wf.app.screens.ScreenKind.ChatInfo.is_overlay()
+
+        assert wf.app.screens.chat_info_placement(1280.0) == wf.app.screens.ChatInfoPlacement.Dock
+        assert wf.app.screens.chat_info_placement(1080.0) == wf.app.screens.ChatInfoPlacement.Dock
+        assert wf.app.screens.chat_info_placement(1079.0) == wf.app.screens.ChatInfoPlacement.Modal
+        assert wf.app.screens.chat_info_placement(1000.0) == wf.app.screens.ChatInfoPlacement.Modal
+        assert wf.app.screens.chat_info_is_docked(1280.0)
+        assert !wf.app.screens.chat_info_is_docked(1000.0)
+
+        let ctx = sample_ctx(false)
+        assert near(wf.app.screens.inline_column_width(ctx.clone()), 312.0)
+        assert near(wf.app.screens.settings_width(ctx.clone()), 360.0)
+        ctx.sidebar_width = 500.0
+        assert near(wf.app.screens.inline_column_width(ctx.clone()), 500.0)
+        assert near(wf.app.screens.settings_width(ctx.clone()), 500.0)
+        ctx.sidebar_width = 100.0
+        assert near(wf.app.screens.inline_column_width(ctx.clone()), 260.0)
+        assert near(wf.app.screens.settings_width(ctx.clone()), 360.0)
+        ctx.sidebar_width = 900.0
+        assert near(wf.app.screens.inline_column_width(ctx.clone()), 560.0)
+        assert near(wf.app.screens.settings_width(ctx.clone()), 900.0)
+
+        let state = wf.app.screens.ScreensState.new()
+        assert !state.has_active()
+        assert state.current().is_none()
+        assert !state.is_inline()
+        assert !state.is_modal()
+
+        state.open(wf.app.screens.ScreenKind.Statuses)
+        assert state.has_active()
+        assert state.is_inline()
+        assert !state.is_modal()
+        assert !state.is_modal_at(1000.0)
+        match state.current() {
+            .Some(kind) => assert kind == wf.app.screens.ScreenKind.Statuses
+            .None => assert false
+        }
+
+        state.open(wf.app.screens.ScreenKind.Members)
+        assert state.members.open
+        assert state.is_open(wf.app.screens.ScreenKind.Members)
+
+        let fresh = wf.app.screens.ScreensState.new()
+        fresh.open_chat_info("c1")
+        assert fresh.is_open(wf.app.screens.ScreenKind.ChatInfo)
+        assert fresh.chat_info.state.is_some()
+        assert fresh.is_modal()
+        assert !fresh.is_modal_at(1280.0)
+        assert fresh.is_modal_at(1000.0)
+        match fresh.chat_info.state.clone() {
+            .Some(info) => assert info.chat_id == "c1"
+            .None => assert false
+        }
+
+        let fresh2 = wf.app.screens.ScreensState.new()
+        fresh2.open_members()
+        assert fresh2.members.open
+        fresh2.open_emoji()
+        assert fresh2.emoji.open
+        assert fresh2.is_open(wf.app.screens.ScreenKind.Emoji)
+    }
+}
+
+test "screens: inline views and panels render in both themes" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let state = wf.app.screens.ScreensState.new()
+        let inline_kinds: Vec<wf.app.screens.ScreenKind> = []
+        inline_kinds.push(wf.app.screens.ScreenKind.Statuses)
+        inline_kinds.push(wf.app.screens.ScreenKind.Channels)
+        inline_kinds.push(wf.app.screens.ScreenKind.Newsletters)
+        inline_kinds.push(wf.app.screens.ScreenKind.Agents)
+        inline_kinds.push(wf.app.screens.ScreenKind.Archive)
+        for i in 0..inline_kinds.len() {
+            let kind = inline_kinds[i]
+            let ctx_light = sample_ctx(true)
+            let v1 = ui.View.new<wf.app.screens.ScreenMsg>(32768u64, 1000.0, 760.0)
+            assert wf.app.screens.draw_inline(mut v1, kind, state.clone(), ctx_light)
+            assert v1.node_count() > 4u64
+
+            let ctx_dark = sample_ctx(false)
+            let v2 = ui.View.new<wf.app.screens.ScreenMsg>(32768u64, 1000.0, 760.0)
+            assert wf.app.screens.draw_inline(mut v2, kind, state.clone(), ctx_dark)
+            assert v2.node_count() > 4u64
+        }
+
+        let v_none = ui.View.new<wf.app.screens.ScreenMsg>(4096u64, 1000.0, 760.0)
+        assert !wf.app.screens.draw_inline(mut v_none, wf.app.screens.ScreenKind.Settings, state.clone(), sample_ctx(false))
+        assert v_none.node_count() == 0u64
+
+        let panel_kinds: Vec<wf.app.screens.ScreenKind> = []
+        panel_kinds.push(wf.app.screens.ScreenKind.Statuses)
+        panel_kinds.push(wf.app.screens.ScreenKind.Channels)
+        panel_kinds.push(wf.app.screens.ScreenKind.Newsletters)
+        panel_kinds.push(wf.app.screens.ScreenKind.Agents)
+        for i in 0..panel_kinds.len() {
+            let kind = panel_kinds[i]
+            let p1 = ui.View.new<wf.app.screens.ScreenMsg>(32768u64, 1000.0, 760.0)
+            assert wf.app.screens.draw_inline_panel(mut p1, kind, state.clone(), sample_ctx(true))
+            assert p1.node_count() > 4u64
+            let p2 = ui.View.new<wf.app.screens.ScreenMsg>(32768u64, 1000.0, 760.0)
+            assert wf.app.screens.draw_inline_panel(mut p2, kind, state.clone(), sample_ctx(false))
+            assert p2.node_count() > 4u64
+        }
+        let p_none = ui.View.new<wf.app.screens.ScreenMsg>(4096u64, 1000.0, 760.0)
+        assert !wf.app.screens.draw_inline_panel(mut p_none, wf.app.screens.ScreenKind.Archive, state.clone(), sample_ctx(false))
+        assert p_none.node_count() == 0u64
+        let p_none2 = ui.View.new<wf.app.screens.ScreenMsg>(4096u64, 1000.0, 760.0)
+        assert !wf.app.screens.draw_inline_panel(mut p_none2, wf.app.screens.ScreenKind.Settings, state.clone(), sample_ctx(false))
+    }
+}
+
+test "screens: chat info docks at 1080 and turns modal below" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let state = wf.app.screens.ScreensState.new()
+        state.open_chat_info("c1")
+
+        let dock = ui.View.new<wf.app.screens.ScreenMsg>(32768u64, 1280.0, 760.0)
+        wf.app.screens.draw_chat_info_at(mut dock, state.clone(), sample_ctx(false), 1280.0)
+        assert dock.node_count() > 4u64
+        let dock_direct = ui.View.new<wf.app.screens.ScreenMsg>(32768u64, 1280.0, 760.0)
+        wf.app.screens.draw_chat_info_dock(mut dock_direct, state.clone(), sample_ctx(true))
+        assert dock_direct.node_count() > 4u64
+
+        let modal = ui.View.new<wf.app.screens.ScreenMsg>(32768u64, 1000.0, 760.0)
+        wf.app.screens.draw_chat_info_at(mut modal, state.clone(), sample_ctx(false), 1000.0)
+        assert modal.node_count() > 4u64
+        let modal_direct = ui.View.new<wf.app.screens.ScreenMsg>(32768u64, 1000.0, 760.0)
+        wf.app.screens.draw_chat_info_modal(mut modal_direct, state.clone(), sample_ctx(true))
+        assert modal_direct.node_count() > 4u64
+
+        let screen_wide = ui.View.new<wf.app.screens.ScreenMsg>(32768u64, 1280.0, 760.0)
+        wf.app.screens.draw_screen_chat_info(mut screen_wide, state.clone(), sample_ctx(false))
+        assert screen_wide.node_count() > 4u64
+        let screen_narrow = ui.View.new<wf.app.screens.ScreenMsg>(32768u64, 1000.0, 760.0)
+        wf.app.screens.draw_screen_chat_info(mut screen_narrow, state.clone(), sample_ctx(false))
+        assert screen_narrow.node_count() > 4u64
+    }
+}
+
+test "screens: settings responsive column renders" {
+    provide { wf.platform.WinPlatform } {
+        let state = wf.app.screens.ScreensState.new()
+        let ctx = sample_ctx(false)
+        ctx.sidebar_width = 520.0
+        let v = ui.View.new<wf.app.screens.ScreenMsg>(32768u64, 1280.0, 760.0)
+        wf.app.screens.draw_settings_responsive(mut v, state.settings.clone(), ctx.clone())
+        assert v.node_count() > 4u64
+        let screen = ui.View.new<wf.app.screens.ScreenMsg>(32768u64, 1280.0, 760.0)
+        wf.app.screens.draw_screen_settings(mut screen, state.clone(), ctx)
+        assert screen.node_count() > 4u64
+    }
+}
+
+test "screens: escape closes layers in oracle order" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let state = wf.app.screens.ScreensState.new()
+        assert !state.handle_escape()
+        assert !state.escape()
+
+        state.active = Option.Some(wf.app.screens.ScreenKind.Settings)
+        state.shortcuts.open = true
+        state.palette.open = true
+        state.statuses.confirm_delete = Option.Some("g1")
+        state.overlays.confirm_logout_open = true
+        state.emoji.open = true
+        state.chat_info.state = Option.Some(wf.app.chat_info.ChatInfoState.new("c1"))
+        wf.app.members.MemberPanelState.set_open(mut state.members, true)
+        let agents: Vec<wf.app.quick_ask.AskAgent> = []
+        wf.app.quick_ask.open(mut state.quick_ask, "c1", agents)
+        state.dev_stats.open = true
+
+        assert state.escape()
+        assert !state.shortcuts.open
+        assert state.palette.open && state.is_open(wf.app.screens.ScreenKind.Settings)
+
+        assert state.handle_escape()
+        assert !state.palette.open
+        assert state.statuses.confirm_delete.is_some()
+
+        assert state.handle_escape()
+        assert state.statuses.confirm_delete.is_none()
+        assert state.overlays.confirm_logout_open
+
+        assert state.handle_escape()
+        assert !state.overlays.confirm_logout_open
+        assert state.emoji.open
+
+        assert state.handle_escape()
+        assert !state.emoji.open
+        assert state.chat_info.state.is_some()
+
+        assert state.handle_escape()
+        assert state.chat_info.state.is_none()
+        assert state.members.open
+
+        assert state.handle_escape()
+        assert !state.members.open
+        assert wf.app.quick_ask.is_open(state.quick_ask)
+
+        assert state.handle_escape()
+        assert !wf.app.quick_ask.is_open(state.quick_ask)
+        assert state.dev_stats.open
+
+        assert state.handle_escape()
+        assert !state.dev_stats.open
+        assert state.is_open(wf.app.screens.ScreenKind.Settings)
+
+        assert state.handle_escape()
+        assert state.active.is_none()
+        assert !state.handle_escape()
+
+        let opened = wf.app.screens.ScreensState.new()
+        opened.open(wf.app.screens.ScreenKind.Emoji)
+        assert opened.emoji.open
+        assert opened.escape()
+        assert !opened.emoji.open
+        assert opened.active.is_none()
+    }
+}
