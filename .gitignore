@@ -50,3 +50,6 @@ desktop.ini
 scratch_*
 
 _build/
+
+# Workspace Blood: vive en su propio repo https://github.com/Owning01/whatfast-blood
+/blood/

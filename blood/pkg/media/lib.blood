@@ -1,3 +1,0 @@
-namespace wf.media
-
-pub const SAMPLE_RATE: u32 = 16000u32

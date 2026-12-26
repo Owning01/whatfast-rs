@@ -1,7 +1,0 @@
-Package {
-    name: "wf.protocol"
-    version: "0.2.32"
-    deps: [
-        Dep { name: "proto", source: .Blood }
-    ]
-}
