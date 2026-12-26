@@ -1,0 +1,83 @@
+namespace wf.app.motion
+
+// Exact animation timings & easing curves ported 1:1 from
+// `crates/whatfast-ui/src/motion.rs`.
+
+pub const QUICK_MS: u64 = 220u64
+pub const DIALOG_MS: u64 = 320u64
+pub const PULSE_MS: u64 = 1200u64
+
+pub const ZAP_BURST_MS: u64 = 280u64
+pub const ZAP_PULSE_MS: u64 = 1200u64
+pub const ZAP_SLIDE_MS: u64 = 240u64
+pub const ZAP_FLASH_MS: u64 = 420u64
+pub const ZAP_PHOTO_MS: u64 = 6000u64
+
+priv const PI: f32 = 3.1415927
+priv const TAU: f32 = 6.2831855
+
+pub fn clamp01(t: f32) -> f32 {
+    if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+}
+
+pub fn ease_out(t_in: f32) -> f32 {
+    let t = clamp01(t_in)
+    let inv = 1.0 - t
+    1.0 - (inv * inv * inv)
+}
+
+pub fn progress_since(now_ms: u64, start_ms: u64, duration_ms: u64) -> f32 {
+    if duration_ms == 0u64 || now_ms <= start_ms {
+        return 0.0
+    }
+    let elapsed = now_ms - start_ms
+    if elapsed >= duration_ms {
+        return 1.0
+    }
+    elapsed.to_f32() / duration_ms.to_f32()
+}
+
+pub fn enter_offset(progress: f32, from_px: f32) -> f32 {
+    let e = ease_out(progress)
+    from_px * (e - 1.0)
+}
+
+pub fn pop_offset(progress: f32, from_px: f32) -> f32 {
+    let e = ease_out(progress)
+    let bounce = e + 0.35 * std.f32.sin(e * PI)
+    from_px * (bounce - 1.0)
+}
+
+pub fn zap_burst_offset(progress: f32, from_px: f32) -> f32 {
+    let e = ease_out(progress)
+    let bounce = e + 0.40 * std.f32.sin(e * PI)
+    from_px * (bounce - 1.0)
+}
+
+pub fn zap_pulse_alpha(now_ms: u64, reduced_motion: bool) -> f32 {
+    if reduced_motion {
+        return 1.0
+    }
+    let phase = (now_ms % ZAP_PULSE_MS).to_f32() / ZAP_PULSE_MS.to_f32()
+    let spark = std.f32.sin(phase * TAU) * 0.5 + 0.5
+    0.62 + 0.38 * spark
+}
+
+pub fn record_pulse_alpha(now_ms: u64, reduced_motion: bool) -> f32 {
+    if reduced_motion {
+        return 1.0
+    }
+    let phase = (now_ms % PULSE_MS).to_f32() / PULSE_MS.to_f32()
+    let wave = std.f32.sin(phase * TAU) * 0.5 + 0.5
+    0.45 + 0.55 * wave
+}
+
+pub fn zap_slide_offset(progress: f32, from_px: f32) -> f32 {
+    let e = ease_out(progress)
+    from_px * (1.0 - e)
+}
+
+pub fn zap_flash_alpha(progress: f32) -> f32 {
+    let p = clamp01(progress)
+    0.55 + 0.45 * p
+}

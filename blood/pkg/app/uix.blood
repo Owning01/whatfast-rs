@@ -1,0 +1,275 @@
+namespace wf.app.uix
+
+// Shared `pkg/ui` layout primitives, text helpers, avatars, pills, icon
+// buttons, toggles, and dividers for Whatfast Blood.
+
+pub fn line_h(size: f32) -> f32 { size * 1.33 }
+
+pub fn boundary_before(text: str, pos: u64) -> u64 {
+    let n = text.len()
+    let i = if pos > n { n } else { pos }
+    while i > 0u64 && (text.byte(i) & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    i
+}
+
+/// Truncates `text` cleanly to at most `max_chars` Unicode scalars with ellipsis.
+pub fn ellipsize_chars(text: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let byte_pos: u64 = 0u64
+    let n = text.len()
+    while byte_pos < n {
+        if count >= max_chars {
+            let cut = if byte_pos > 1u64 { boundary_before(text, byte_pos - 1u64) } else { 0u64 }
+            let out = text[0..cut].clone()
+            out.push("…")
+            return out
+        }
+        let b = text.byte(byte_pos)
+        let step: u64 = if b < 0x80u8 { 1u64 } else if b < 0xE0u8 { 2u64 } else if b < 0xF0u8 { 3u64 } else { 4u64 }
+        byte_pos += step
+        count += 1u64
+    }
+    text.clone()
+}
+
+/// Extracts 1–2 crisp initials from a display name for fallback avatars.
+pub fn initials(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return "?"
+    }
+    let parts = trimmed.split(" ")
+    let out = ""
+    let taken: u64 = 0u64
+    for p in parts {
+        let w = p.trim()
+        if !w.is_empty() && taken < 2u64 {
+            let b = w.byte(0u64)
+            let step: u64 = if b < 0x80u8 { 1u64 } else if b < 0xE0u8 { 2u64 } else if b < 0xF0u8 { 3u64 } else { 4u64 }
+            let end = if step <= w.len() { step } else { w.len() }
+            out.push(std.text.upper(w[0..end]))
+            taken += 1u64
+        }
+    }
+    if out.is_empty() { "?" } else { out }
+}
+
+pub fn divider_h<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+pub fn divider_v<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color) })
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st })
+}
+
+pub fn icon_view<Msg>(mut v: ui.View<Msg>, key: str, size: f32, icon: wf.app.icons.Icon, color: ui.Color, weight: f32) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        wf.app.icons.paint(mut c, size, icon, color, weight)
+    })
+}
+
+/// Rounded square or circular icon button with hover/pressed states.
+pub fn icon_btn<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    box_size: f32,
+    icon_size: f32,
+    icon: wf.app.icons.Icon,
+    fg: ui.Color,
+    bg: Option<ui.Color>,
+    hover_bg: ui.Color,
+    radius: f32,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: bg
+        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(hover_bg)
+        radius: radius
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: box_size }
+        h: .Fixed { pt: box_size }
+        align: .Center
+        justify: .Center
+        style: st
+    }) { mut v =>
+        v.on_click(move msg)
+        icon_view(mut v, "ic", icon_size, icon, fg, 1.7)
+    }
+}
+
+/// Circular avatar with deterministic WhatsApp identity hue + bold initials.
+pub fn avatar_circle<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    seed: str,
+    name: str,
+    size: f32,
+    dark: bool,
+    image_id: ui.ImageId,
+) {
+    if !image_id.is_none() {
+        let clip_st = v.style(ui.Style { radius: size * 0.5 })
+        v.row(key, ui.Box {
+            w: .Fixed { pt: size }
+            h: .Fixed { pt: size }
+            align: .Center
+            justify: .Center
+            style: clip_st
+        }) { mut v =>
+            v.image("img", ui.Size { w: size, h: size }, image_id)
+        }
+        return
+    }
+    let bg = wf.app.theme.identity_color(seed, dark)
+    let st = v.style(ui.Style { bg: .Some(bg), radius: size * 0.5 })
+    let fg = ui.Color.srgb(0x0bu8, 0x14u8, 0x1au8, 1.0)
+    let txt_st = v.style(wf.app.theme.bold_style(size * 0.36, fg))
+    v.row(key, ui.Box {
+        w: .Fixed { pt: size }
+        h: .Fixed { pt: size }
+        align: .Center
+        justify: .Center
+        style: st
+    }) { mut v =>
+        v.text("in", initials(name), txt_st)
+    }
+}
+
+/// Filter pill chip (WhatsApp sidebar filters: Todos, No leídos, Favoritos, Grupos).
+pub fn filter_chip<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    move msg: Msg,
+) {
+    let bg = if active { pal.accent_soft } else { pal.bg_input }
+    let fg = if active { pal.accent } else { pal.fg_muted }
+    let border = if active { pal.accent } else { pal.border }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(pal.bg_hover)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 999.0
+        pad: ui.Insets.xy(11.0 * scale, 4.5 * scale)
+    })
+    let txt = v.style(wf.app.theme.semi_style(12.5 * scale, fg))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("lbl", label, txt)
+    }
+}
+
+/// Green circular unread badge.
+pub fn unread_badge<Msg>(mut v: ui.View<Msg>, key: str, count: u32, pal: wf.app.theme.Palette, scale: f32) {
+    if count == 0u32 {
+        return
+    }
+    let label = if count > 99u32 { "99+" } else { "${count}" }
+    let st = v.style(ui.Style {
+        bg: .Some(pal.accent)
+        radius: 999.0
+        pad: ui.Insets.xy(6.0 * scale, 1.5 * scale)
+    })
+    let txt = v.style(wf.app.theme.bold_style(11.0 * scale, pal.accent_fg))
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 19.0 * scale }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.text("n", label, txt)
+    }
+}
+
+/// Primary or secondary action button.
+pub fn action_btn<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    primary: bool,
+    danger: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    move msg: Msg,
+) {
+    let bg = if danger {
+        pal.danger
+    } else if primary {
+        pal.accent
+    } else {
+        pal.bg_elevated
+    }
+    let fg = if danger {
+        ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 1.0)
+    } else if primary {
+        pal.accent_fg
+    } else {
+        pal.fg
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(if primary { pal.accent_hover } else { pal.bg_hover })
+        border: if primary || danger { .None } else { .Some(pal.border_strong) }
+        border_w: if primary || danger { 0.0 } else { 1.0 }
+        radius: 8.0 * scale
+        pad: ui.Insets.xy(14.0 * scale, 7.0 * scale)
+    })
+    let txt = v.style(wf.app.theme.semi_style(13.0 * scale, fg))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("lbl", label, txt)
+    }
+}
+
+/// Toggle switch row for Settings / Auto-reply.
+pub fn toggle_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    subtitle: str,
+    checked: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    move msg: Msg,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(pal.bg_panel)
+        hover_bg: .Some(pal.bg_hover)
+        radius: 8.0 * scale
+        pad: ui.Insets.xy(12.0 * scale, 10.0 * scale)
+    })
+    let t_st = v.style(wf.app.theme.semi_style(13.5 * scale, pal.fg))
+    let s_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    let track_bg = if checked { pal.accent } else { pal.border_strong }
+    let track_st = v.style(ui.Style {
+        bg: .Some(track_bg)
+        radius: 999.0
+        pad: ui.Insets {
+            left: if checked { 19.0 * scale } else { 3.0 * scale }
+            right: 3.0 * scale
+            top: 3.0 * scale
+            bottom: 3.0 * scale
+        }
+    })
+    let knob_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 1.0))
+        radius: 999.0
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 * scale, style: row_st }) { mut v =>
+        v.on_click(move msg)
+        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 * scale }) { mut v =>
+            v.text("t", title, t_st)
+            if !subtitle.is_empty() {
+                v.text("s", subtitle, s_st)
+            }
+        }
+        v.row("sw", ui.Box { w: .Fixed { pt: 38.0 * scale }, h: .Fixed { pt: 22.0 * scale }, align: .Center, style: track_st }) { mut v =>
+            v.rect("k", ui.Box { w: .Fixed { pt: 16.0 * scale }, h: .Fixed { pt: 16.0 * scale }, style: knob_st })
+        }
+    }
+}

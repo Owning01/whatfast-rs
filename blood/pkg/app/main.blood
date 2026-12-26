@@ -1,0 +1,8 @@
+namespace wf.app
+
+pub fn main() -> u8 {
+    provide { wf.platform.WinPlatform } {
+        let _ = wf.platform.current_pid()
+        0u8
+    }
+}

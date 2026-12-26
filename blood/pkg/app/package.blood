@@ -1,0 +1,20 @@
+Package {
+    name: "wf.app"
+    version: "0.2.32"
+    entry: "wf.app.main"
+    deps: [
+        Dep { name: "wf.i18n", source: .Path { path: "../i18n" } }
+        Dep { name: "wf.assets", source: .Path { path: "../assets" } }
+        Dep { name: "wf.core", source: .Path { path: "../core" } }
+        Dep { name: "wf.protocol", source: .Path { path: "../protocol" } }
+        Dep { name: "wf.model", source: .Path { path: "../model" } }
+        Dep { name: "wf.agents", source: .Path { path: "../agents" } }
+        Dep { name: "wf.auto", source: .Path { path: "../auto" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "wf.platform", source: .Path { path: "../platform" }, allow_ffi: true }
+        Dep { name: "wf.media", source: .Path { path: "../media" }, allow_ffi: true }
+        Dep { name: "wf.mcp", source: .Path { path: "../mcp" }, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+}

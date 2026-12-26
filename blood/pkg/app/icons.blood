@@ -1,0 +1,479 @@
+namespace wf.app.icons
+
+// Sharp vector canvas icons (DPI-independent) + WhatsApp subtle doodle
+// wallpaper canvas + QR matrix renderer.
+
+@derive(Copy, Eq)
+pub enum Icon {
+    Chats
+    Search
+    Statuses
+    Channels
+    Archive
+    Agents
+    Settings
+    AutoReply
+    Plus
+    Split
+    Close
+    Check
+    DoubleCheck
+    Clock
+    Pin
+    Mute
+    Paperclip
+    Emoji
+    Mic
+    Send
+    Zap
+    Camera
+    Video
+    Document
+    Contact
+    Location
+    Poll
+    Download
+    Play
+    Pause
+    Volume
+    Dots
+    Back
+    ChevronDown
+    ChevronLeft
+    ChevronRight
+    ArrowDown
+    Trash
+    Lock
+    Star
+    Reply
+    Forward
+    Copy
+    Refresh
+    Phone
+    VideoCall
+    Info
+    Image
+    Sticker
+    Users
+    Sparkle
+}
+
+priv const PI: f32 = 3.1415927
+priv const TAU: f32 = 6.2831855
+
+priv fn st(ink: ui.Color, w: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: w, ink: ink, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(ink) }
+}
+
+priv fn line(mut c: ui.canvas.Ctx, x1: f32, y1: f32, x2: f32, y2: f32, s: ui.canvas.StrokeStyle) {
+    c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x2, y2), s)
+}
+
+priv fn circle(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, s: ui.canvas.StrokeStyle) {
+    c.arc(ui.canvas.Pt.new(cx, cy), r, 0.0, TAU, s)
+}
+
+priv fn rounded_rect(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, s: ui.canvas.StrokeStyle) {
+    let w = x1 - x0
+    let h = y1 - y0
+    let max_r = if w < h { w * 0.5 } else { h * 0.5 }
+    let rr = if r < 0.0 { 0.0 } else if r > max_r { max_r } else { r }
+    line(mut c, x0 + rr, y0, x1 - rr, y0, s)
+    line(mut c, x1, y0 + rr, x1, y1 - rr, s)
+    line(mut c, x1 - rr, y1, x0 + rr, y1, s)
+    line(mut c, x0, y1 - rr, x0, y0 + rr, s)
+    if rr > 0.2 {
+        c.arc(ui.canvas.Pt.new(x0 + rr, y0 + rr), rr, PI, PI * 1.5, s)
+        c.arc(ui.canvas.Pt.new(x1 - rr, y0 + rr), rr, PI * 1.5, TAU, s)
+        c.arc(ui.canvas.Pt.new(x1 - rr, y1 - rr), rr, 0.0, PI * 0.5, s)
+        c.arc(ui.canvas.Pt.new(x0 + rr, y1 - rr), rr, PI * 0.5, PI, s)
+    }
+}
+
+pub fn paint(mut c: ui.canvas.Ctx, size: f32, icon: Icon, color: ui.Color, weight: f32) {
+    paint_at(mut c, size * 0.5, size * 0.5, size, icon, color, weight)
+}
+
+pub fn paint_at(mut c: ui.canvas.Ctx, cx: f32, cy: f32, size: f32, icon: Icon, color: ui.Color, weight: f32) {
+    let s = size * 0.5
+    let ink = st(color, weight)
+    match icon {
+        .Chats => {
+            rounded_rect(mut c, cx - 0.76 * s, cy - 0.68 * s, cx + 0.76 * s, cy + 0.44 * s, 0.28 * s, ink)
+            line(mut c, cx - 0.40 * s, cy + 0.44 * s, cx - 0.68 * s, cy + 0.78 * s, ink)
+            line(mut c, cx - 0.68 * s, cy + 0.78 * s, cx - 0.06 * s, cy + 0.44 * s, ink)
+            line(mut c, cx - 0.40 * s, cy - 0.20 * s, cx + 0.40 * s, cy - 0.20 * s, ink)
+            line(mut c, cx - 0.40 * s, cy + 0.12 * s, cx + 0.16 * s, cy + 0.12 * s, ink)
+        }
+        .Search => {
+            circle(mut c, cx - 0.12 * s, cy - 0.12 * s, 0.52 * s, ink)
+            line(mut c, cx + 0.26 * s, cy + 0.26 * s, cx + 0.72 * s, cy + 0.72 * s, ink)
+        }
+        .Statuses => {
+            let r = 0.68 * s
+            let pt = ui.canvas.Pt.new(cx, cy)
+            c.arc(pt, r, 0.20, 1.85, ink)
+            c.arc(pt, r, 2.30, 3.95, ink)
+            c.arc(pt, r, 4.40, 6.05, ink)
+            circle(mut c, cx, cy, 0.22 * s, ink)
+        }
+        .Channels => {
+            line(mut c, cx - 0.66 * s, cy - 0.18 * s, cx + 0.44 * s, cy - 0.58 * s, ink)
+            line(mut c, cx + 0.44 * s, cy - 0.58 * s, cx + 0.44 * s, cy + 0.52 * s, ink)
+            line(mut c, cx + 0.44 * s, cy + 0.52 * s, cx - 0.66 * s, cy + 0.18 * s, ink)
+            line(mut c, cx - 0.66 * s, cy - 0.18 * s, cx - 0.66 * s, cy + 0.18 * s, ink)
+            line(mut c, cx - 0.34 * s, cy + 0.26 * s, cx - 0.20 * s, cy + 0.68 * s, ink)
+            c.arc(ui.canvas.Pt.new(cx + 0.54 * s, cy - 0.04 * s), 0.24 * s, -0.7, 0.7, ink)
+        }
+        .Archive => {
+            rounded_rect(mut c, cx - 0.74 * s, cy - 0.68 * s, cx + 0.74 * s, cy - 0.26 * s, 0.12 * s, ink)
+            rounded_rect(mut c, cx - 0.64 * s, cy - 0.26 * s, cx + 0.64 * s, cy + 0.68 * s, 0.14 * s, ink)
+            line(mut c, cx - 0.24 * s, cy + 0.12 * s, cx + 0.24 * s, cy + 0.12 * s, ink)
+        }
+        .Agents => {
+            // Shield with check
+            line(mut c, cx, cy - 0.78 * s, cx + 0.68 * s, cy - 0.46 * s, ink)
+            line(mut c, cx + 0.68 * s, cy - 0.46 * s, cx + 0.58 * s, cy + 0.22 * s, ink)
+            line(mut c, cx + 0.58 * s, cy + 0.22 * s, cx, cy + 0.78 * s, ink)
+            line(mut c, cx, cy + 0.78 * s, cx - 0.58 * s, cy + 0.22 * s, ink)
+            line(mut c, cx - 0.58 * s, cy + 0.22 * s, cx - 0.68 * s, cy - 0.46 * s, ink)
+            line(mut c, cx - 0.68 * s, cy - 0.46 * s, cx, cy - 0.78 * s, ink)
+            line(mut c, cx - 0.26 * s, cy + 0.02 * s, cx - 0.06 * s, cy + 0.24 * s, ink)
+            line(mut c, cx - 0.06 * s, cy + 0.24 * s, cx + 0.30 * s, cy - 0.18 * s, ink)
+        }
+        .AutoReply => {
+            rounded_rect(mut c, cx - 0.68 * s, cy - 0.42 * s, cx + 0.68 * s, cy + 0.56 * s, 0.22 * s, ink)
+            line(mut c, cx, cy - 0.42 * s, cx, cy - 0.74 * s, ink)
+            circle(mut c, cx - 0.28 * s, cy + 0.02 * s, 0.12 * s, ink)
+            circle(mut c, cx + 0.28 * s, cy + 0.02 * s, 0.12 * s, ink)
+            line(mut c, cx - 0.24 * s, cy + 0.32 * s, cx + 0.24 * s, cy + 0.32 * s, ink)
+        }
+        .Settings => {
+            circle(mut c, cx, cy, 0.32 * s, ink)
+            let i: u64 = 0u64
+            while i < 8u64 {
+                let a = i.to_f32() * TAU / 8.0
+                let cs = std.f32.cos(a)
+                let sn = std.f32.sin(a)
+                line(mut c, cx + cs * 0.52 * s, cy + sn * 0.52 * s, cx + cs * 0.78 * s, cy + sn * 0.78 * s, ink)
+                i += 1u64
+            }
+        }
+        .Plus => {
+            line(mut c, cx - 0.58 * s, cy, cx + 0.58 * s, cy, ink)
+            line(mut c, cx, cy - 0.58 * s, cx, cy + 0.58 * s, ink)
+        }
+        .Split => {
+            rounded_rect(mut c, cx - 0.74 * s, cy - 0.60 * s, cx + 0.74 * s, cy + 0.60 * s, 0.16 * s, ink)
+            line(mut c, cx - 0.12 * s, cy - 0.60 * s, cx - 0.12 * s, cy + 0.60 * s, ink)
+        }
+        .Close => {
+            line(mut c, cx - 0.48 * s, cy - 0.48 * s, cx + 0.48 * s, cy + 0.48 * s, ink)
+            line(mut c, cx + 0.48 * s, cy - 0.48 * s, cx - 0.48 * s, cy + 0.48 * s, ink)
+        }
+        .Check => {
+            line(mut c, cx - 0.52 * s, cy + 0.04 * s, cx - 0.12 * s, cy + 0.44 * s, ink)
+            line(mut c, cx - 0.12 * s, cy + 0.44 * s, cx + 0.58 * s, cy - 0.40 * s, ink)
+        }
+        .DoubleCheck => {
+            line(mut c, cx - 0.76 * s, cy + 0.04 * s, cx - 0.40 * s, cy + 0.42 * s, ink)
+            line(mut c, cx - 0.40 * s, cy + 0.42 * s, cx + 0.24 * s, cy - 0.36 * s, ink)
+            line(mut c, cx - 0.18 * s, cy + 0.24 * s, cx + 0.02 * s, cy + 0.42 * s, ink)
+            line(mut c, cx + 0.02 * s, cy + 0.42 * s, cx + 0.74 * s, cy - 0.36 * s, ink)
+        }
+        .Clock => {
+            circle(mut c, cx, cy, 0.68 * s, ink)
+            line(mut c, cx, cy, cx, cy - 0.38 * s, ink)
+            line(mut c, cx, cy, cx + 0.30 * s, cy + 0.16 * s, ink)
+        }
+        .Pin => {
+            line(mut c, cx - 0.34 * s, cy - 0.66 * s, cx + 0.34 * s, cy - 0.66 * s, ink)
+            line(mut c, cx - 0.24 * s, cy - 0.66 * s, cx - 0.44 * s, cy + 0.12 * s, ink)
+            line(mut c, cx + 0.24 * s, cy - 0.66 * s, cx + 0.44 * s, cy + 0.12 * s, ink)
+            line(mut c, cx - 0.52 * s, cy + 0.12 * s, cx + 0.52 * s, cy + 0.12 * s, ink)
+            line(mut c, cx, cy + 0.12 * s, cx, cy + 0.74 * s, ink)
+        }
+        .Mute => {
+            line(mut c, cx - 0.64 * s, cy - 0.24 * s, cx - 0.28 * s, cy - 0.24 * s, ink)
+            line(mut c, cx - 0.28 * s, cy - 0.24 * s, cx + 0.16 * s, cy - 0.62 * s, ink)
+            line(mut c, cx + 0.16 * s, cy - 0.62 * s, cx + 0.16 * s, cy + 0.62 * s, ink)
+            line(mut c, cx + 0.16 * s, cy + 0.62 * s, cx - 0.28 * s, cy + 0.24 * s, ink)
+            line(mut c, cx - 0.28 * s, cy + 0.24 * s, cx - 0.64 * s, cy + 0.24 * s, ink)
+            line(mut c, cx - 0.64 * s, cy - 0.24 * s, cx - 0.64 * s, cy + 0.24 * s, ink)
+            line(mut c, cx + 0.36 * s, cy - 0.24 * s, cx + 0.74 * s, cy + 0.24 * s, ink)
+            line(mut c, cx + 0.74 * s, cy - 0.24 * s, cx + 0.36 * s, cy + 0.24 * s, ink)
+        }
+        .Paperclip => {
+            line(mut c, cx - 0.48 * s, cy + 0.12 * s, cx + 0.28 * s, cy - 0.64 * s, ink)
+            line(mut c, cx + 0.28 * s, cy - 0.64 * s, cx + 0.62 * s, cy - 0.30 * s, ink)
+            line(mut c, cx + 0.62 * s, cy - 0.30 * s, cx - 0.24 * s, cy + 0.56 * s, ink)
+            line(mut c, cx - 0.24 * s, cy + 0.56 * s, cx - 0.56 * s, cy + 0.24 * s, ink)
+            line(mut c, cx - 0.56 * s, cy + 0.24 * s, cx + 0.12 * s, cy - 0.44 * s, ink)
+        }
+        .Emoji => {
+            circle(mut c, cx, cy, 0.72 * s, ink)
+            circle(mut c, cx - 0.24 * s, cy - 0.18 * s, 0.08 * s, ink)
+            circle(mut c, cx + 0.24 * s, cy - 0.18 * s, 0.08 * s, ink)
+            c.arc(ui.canvas.Pt.new(cx, cy + 0.04 * s), 0.36 * s, 0.35, PI - 0.35, ink)
+        }
+        .Mic => {
+            rounded_rect(mut c, cx - 0.26 * s, cy - 0.74 * s, cx + 0.26 * s, cy + 0.12 * s, 0.24 * s, ink)
+            c.arc(ui.canvas.Pt.new(cx, cy - 0.04 * s), 0.52 * s, 0.1, PI - 0.1, ink)
+            line(mut c, cx, cy + 0.48 * s, cx, cy + 0.76 * s, ink)
+            line(mut c, cx - 0.30 * s, cy + 0.76 * s, cx + 0.30 * s, cy + 0.76 * s, ink)
+        }
+        .Send => {
+            line(mut c, cx - 0.68 * s, cy - 0.58 * s, cx + 0.74 * s, cy, ink)
+            line(mut c, cx + 0.74 * s, cy, cx - 0.68 * s, cy + 0.58 * s, ink)
+            line(mut c, cx - 0.68 * s, cy - 0.58 * s, cx - 0.38 * s, cy, ink)
+            line(mut c, cx - 0.38 * s, cy, cx - 0.68 * s, cy + 0.58 * s, ink)
+            line(mut c, cx - 0.38 * s, cy, cx + 0.18 * s, cy, ink)
+        }
+        .Zap => {
+            // Crisp WhatsApp Zap lightning bolt
+            let bolt = st(color, weight * 1.15)
+            line(mut c, cx + 0.14 * s, cy - 0.80 * s, cx - 0.52 * s, cy + 0.06 * s, bolt)
+            line(mut c, cx - 0.52 * s, cy + 0.06 * s, cx + 0.06 * s, cy + 0.06 * s, bolt)
+            line(mut c, cx + 0.06 * s, cy + 0.06 * s, cx - 0.16 * s, cy + 0.80 * s, bolt)
+            line(mut c, cx - 0.16 * s, cy + 0.80 * s, cx + 0.54 * s, cy - 0.08 * s, bolt)
+            line(mut c, cx + 0.54 * s, cy - 0.08 * s, cx - 0.04 * s, cy - 0.08 * s, bolt)
+            line(mut c, cx - 0.04 * s, cy - 0.08 * s, cx + 0.14 * s, cy - 0.80 * s, bolt)
+        }
+        .Camera => {
+            rounded_rect(mut c, cx - 0.74 * s, cy - 0.44 * s, cx + 0.74 * s, cy + 0.62 * s, 0.18 * s, ink)
+            line(mut c, cx - 0.32 * s, cy - 0.44 * s, cx - 0.18 * s, cy - 0.68 * s, ink)
+            line(mut c, cx - 0.18 * s, cy - 0.68 * s, cx + 0.18 * s, cy - 0.68 * s, ink)
+            line(mut c, cx + 0.18 * s, cy - 0.68 * s, cx + 0.32 * s, cy - 0.44 * s, ink)
+            circle(mut c, cx, cy + 0.08 * s, 0.28 * s, ink)
+        }
+        .Video => {
+            rounded_rect(mut c, cx - 0.76 * s, cy - 0.48 * s, cx + 0.24 * s, cy + 0.48 * s, 0.16 * s, ink)
+            line(mut c, cx + 0.24 * s, cy - 0.16 * s, cx + 0.74 * s, cy - 0.44 * s, ink)
+            line(mut c, cx + 0.74 * s, cy - 0.44 * s, cx + 0.74 * s, cy + 0.44 * s, ink)
+            line(mut c, cx + 0.74 * s, cy + 0.44 * s, cx + 0.24 * s, cy + 0.16 * s, ink)
+        }
+        .Document => {
+            rounded_rect(mut c, cx - 0.56 * s, cy - 0.74 * s, cx + 0.56 * s, cy + 0.74 * s, 0.14 * s, ink)
+            line(mut c, cx - 0.28 * s, cy - 0.22 * s, cx + 0.28 * s, cy - 0.22 * s, ink)
+            line(mut c, cx - 0.28 * s, cy + 0.08 * s, cx + 0.28 * s, cy + 0.08 * s, ink)
+            line(mut c, cx - 0.28 * s, cy + 0.38 * s, cx + 0.10 * s, cy + 0.38 * s, ink)
+        }
+        .Contact => {
+            circle(mut c, cx, cy - 0.28 * s, 0.30 * s, ink)
+            c.arc(ui.canvas.Pt.new(cx, cy + 0.72 * s), 0.56 * s, PI + 0.3, TAU - 0.3, ink)
+        }
+        .Location => {
+            circle(mut c, cx, cy - 0.18 * s, 0.46 * s, ink)
+            circle(mut c, cx, cy - 0.18 * s, 0.16 * s, ink)
+            line(mut c, cx - 0.38 * s, cy + 0.10 * s, cx, cy + 0.76 * s, ink)
+            line(mut c, cx + 0.38 * s, cy + 0.10 * s, cx, cy + 0.76 * s, ink)
+        }
+        .Poll => {
+            line(mut c, cx - 0.62 * s, cy - 0.40 * s, cx + 0.48 * s, cy - 0.40 * s, ink)
+            line(mut c, cx - 0.62 * s, cy, cx + 0.70 * s, cy, ink)
+            line(mut c, cx - 0.62 * s, cy + 0.40 * s, cx + 0.14 * s, cy + 0.40 * s, ink)
+        }
+        .Download => {
+            line(mut c, cx, cy - 0.66 * s, cx, cy + 0.34 * s, ink)
+            line(mut c, cx - 0.36 * s, cy, cx, cy + 0.38 * s, ink)
+            line(mut c, cx + 0.36 * s, cy, cx, cy + 0.38 * s, ink)
+            line(mut c, cx - 0.62 * s, cy + 0.66 * s, cx + 0.62 * s, cy + 0.66 * s, ink)
+        }
+        .Play => {
+            line(mut c, cx - 0.36 * s, cy - 0.56 * s, cx + 0.58 * s, cy, ink)
+            line(mut c, cx + 0.58 * s, cy, cx - 0.36 * s, cy + 0.56 * s, ink)
+            line(mut c, cx - 0.36 * s, cy + 0.56 * s, cx - 0.36 * s, cy - 0.56 * s, ink)
+        }
+        .Pause => {
+            line(mut c, cx - 0.28 * s, cy - 0.52 * s, cx - 0.28 * s, cy + 0.52 * s, ink)
+            line(mut c, cx + 0.28 * s, cy - 0.52 * s, cx + 0.28 * s, cy + 0.52 * s, ink)
+        }
+        .Volume => {
+            line(mut c, cx - 0.64 * s, cy - 0.24 * s, cx - 0.28 * s, cy - 0.24 * s, ink)
+            line(mut c, cx - 0.28 * s, cy - 0.24 * s, cx + 0.14 * s, cy - 0.60 * s, ink)
+            line(mut c, cx + 0.14 * s, cy - 0.60 * s, cx + 0.14 * s, cy + 0.60 * s, ink)
+            line(mut c, cx + 0.14 * s, cy + 0.60 * s, cx - 0.28 * s, cy + 0.24 * s, ink)
+            line(mut c, cx - 0.28 * s, cy + 0.24 * s, cx - 0.64 * s, cy + 0.24 * s, ink)
+            line(mut c, cx - 0.64 * s, cy - 0.24 * s, cx - 0.64 * s, cy + 0.24 * s, ink)
+            c.arc(ui.canvas.Pt.new(cx + 0.22 * s, cy), 0.34 * s, -0.7, 0.7, ink)
+            c.arc(ui.canvas.Pt.new(cx + 0.22 * s, cy), 0.56 * s, -0.7, 0.7, ink)
+        }
+        .Dots => {
+            circle(mut c, cx, cy - 0.52 * s, 0.10 * s, ink)
+            circle(mut c, cx, cy, 0.10 * s, ink)
+            circle(mut c, cx, cy + 0.52 * s, 0.10 * s, ink)
+        }
+        .Back => {
+            line(mut c, cx + 0.58 * s, cy, cx - 0.56 * s, cy, ink)
+            line(mut c, cx - 0.16 * s, cy - 0.44 * s, cx - 0.58 * s, cy, ink)
+            line(mut c, cx - 0.16 * s, cy + 0.44 * s, cx - 0.58 * s, cy, ink)
+        }
+        .ChevronDown => {
+            line(mut c, cx - 0.42 * s, cy - 0.18 * s, cx, cy + 0.24 * s, ink)
+            line(mut c, cx, cy + 0.24 * s, cx + 0.42 * s, cy - 0.18 * s, ink)
+        }
+        .ChevronLeft => {
+            line(mut c, cx + 0.18 * s, cy - 0.42 * s, cx - 0.24 * s, cy, ink)
+            line(mut c, cx - 0.24 * s, cy, cx + 0.18 * s, cy + 0.42 * s, ink)
+        }
+        .ChevronRight => {
+            line(mut c, cx - 0.18 * s, cy - 0.42 * s, cx + 0.24 * s, cy, ink)
+            line(mut c, cx + 0.24 * s, cy, cx - 0.18 * s, cy + 0.42 * s, ink)
+        }
+        .ArrowDown => {
+            line(mut c, cx, cy - 0.54 * s, cx, cy + 0.52 * s, ink)
+            line(mut c, cx - 0.38 * s, cy + 0.14 * s, cx, cy + 0.54 * s, ink)
+            line(mut c, cx + 0.38 * s, cy + 0.14 * s, cx, cy + 0.54 * s, ink)
+        }
+        .Trash => {
+            line(mut c, cx - 0.62 * s, cy - 0.48 * s, cx + 0.62 * s, cy - 0.48 * s, ink)
+            line(mut c, cx - 0.24 * s, cy - 0.72 * s, cx + 0.24 * s, cy - 0.72 * s, ink)
+            rounded_rect(mut c, cx - 0.48 * s, cy - 0.48 * s, cx + 0.48 * s, cy + 0.72 * s, 0.12 * s, ink)
+            line(mut c, cx - 0.16 * s, cy - 0.18 * s, cx - 0.16 * s, cy + 0.42 * s, ink)
+            line(mut c, cx + 0.16 * s, cy - 0.18 * s, cx + 0.16 * s, cy + 0.42 * s, ink)
+        }
+        .Lock => {
+            rounded_rect(mut c, cx - 0.56 * s, cy - 0.10 * s, cx + 0.56 * s, cy + 0.70 * s, 0.16 * s, ink)
+            c.arc(ui.canvas.Pt.new(cx, cy - 0.14 * s), 0.34 * s, PI, TAU, ink)
+        }
+        .Star => {
+            let i: u64 = 0u64
+            while i < 5u64 {
+                let a1 = (i.to_f32() * TAU / 5.0) - (PI * 0.5)
+                let a2 = ((i + 2u64).to_f32() * TAU / 5.0) - (PI * 0.5)
+                line(mut c, cx + std.f32.cos(a1) * 0.70 * s, cy + std.f32.sin(a1) * 0.70 * s, cx + std.f32.cos(a2) * 0.70 * s, cy + std.f32.sin(a2) * 0.70 * s, ink)
+                i += 1u64
+            }
+        }
+        .Reply => {
+            line(mut c, cx - 0.58 * s, cy - 0.10 * s, cx - 0.18 * s, cy - 0.50 * s, ink)
+            line(mut c, cx - 0.58 * s, cy - 0.10 * s, cx - 0.18 * s, cy + 0.30 * s, ink)
+            line(mut c, cx - 0.54 * s, cy - 0.10 * s, cx + 0.36 * s, cy - 0.10 * s, ink)
+            c.arc(ui.canvas.Pt.new(cx + 0.36 * s, cy + 0.24 * s), 0.34 * s, -PI * 0.5, 0.3, ink)
+        }
+        .Forward => {
+            line(mut c, cx + 0.58 * s, cy - 0.10 * s, cx + 0.18 * s, cy - 0.50 * s, ink)
+            line(mut c, cx + 0.58 * s, cy - 0.10 * s, cx + 0.18 * s, cy + 0.30 * s, ink)
+            line(mut c, cx + 0.54 * s, cy - 0.10 * s, cx - 0.36 * s, cy - 0.10 * s, ink)
+            c.arc(ui.canvas.Pt.new(cx - 0.36 * s, cy + 0.24 * s), 0.34 * s, PI - 0.3, PI * 1.5, ink)
+        }
+        .Copy => {
+            rounded_rect(mut c, cx - 0.34 * s, cy - 0.34 * s, cx + 0.66 * s, cy + 0.66 * s, 0.14 * s, ink)
+            line(mut c, cx - 0.66 * s, cy + 0.30 * s, cx - 0.66 * s, cy - 0.66 * s, ink)
+            line(mut c, cx - 0.66 * s, cy - 0.66 * s, cx + 0.30 * s, cy - 0.66 * s, ink)
+        }
+        .Refresh => {
+            c.arc(ui.canvas.Pt.new(cx, cy), 0.58 * s, 0.4, TAU - 0.4, ink)
+            line(mut c, cx + 0.44 * s, cy - 0.64 * s, cx + 0.58 * s, cy - 0.22 * s, ink)
+            line(mut c, cx + 0.58 * s, cy - 0.22 * s, cx + 0.16 * s, cy - 0.28 * s, ink)
+        }
+        .Phone => {
+            line(mut c, cx - 0.54 * s, cy - 0.58 * s, cx - 0.20 * s, cy - 0.24 * s, ink)
+            line(mut c, cx + 0.24 * s, cy + 0.20 * s, cx + 0.58 * s, cy + 0.54 * s, ink)
+            c.arc(ui.canvas.Pt.new(cx + 0.34 * s, cy - 0.34 * s), 0.88 * s, PI * 0.55, PI * 0.95, ink)
+        }
+        .VideoCall => {
+            rounded_rect(mut c, cx - 0.74 * s, cy - 0.46 * s, cx + 0.22 * s, cy + 0.46 * s, 0.16 * s, ink)
+            line(mut c, cx + 0.22 * s, cy - 0.16 * s, cx + 0.74 * s, cy - 0.44 * s, ink)
+            line(mut c, cx + 0.74 * s, cy - 0.44 * s, cx + 0.74 * s, cy + 0.44 * s, ink)
+            line(mut c, cx + 0.74 * s, cy + 0.44 * s, cx + 0.22 * s, cy + 0.16 * s, ink)
+        }
+        .Info => {
+            circle(mut c, cx, cy, 0.70 * s, ink)
+            circle(mut c, cx, cy - 0.30 * s, 0.06 * s, ink)
+            line(mut c, cx, cy - 0.04 * s, cx, cy + 0.40 * s, ink)
+        }
+        .Image => {
+            rounded_rect(mut c, cx - 0.72 * s, cy - 0.58 * s, cx + 0.72 * s, cy + 0.58 * s, 0.16 * s, ink)
+            circle(mut c, cx - 0.28 * s, cy - 0.18 * s, 0.14 * s, ink)
+            line(mut c, cx - 0.58 * s, cy + 0.46 * s, cx - 0.08 * s, cy - 0.02 * s, ink)
+            line(mut c, cx - 0.08 * s, cy - 0.02 * s, cx + 0.26 * s, cy + 0.26 * s, ink)
+            line(mut c, cx + 0.12 * s, cy + 0.16 * s, cx + 0.44 * s, cy - 0.16 * s, ink)
+            line(mut c, cx + 0.44 * s, cy - 0.16 * s, cx + 0.62 * s, cy + 0.46 * s, ink)
+        }
+        .Sticker => {
+            rounded_rect(mut c, cx - 0.68 * s, cy - 0.68 * s, cx + 0.68 * s, cy + 0.68 * s, 0.26 * s, ink)
+            line(mut c, cx + 0.16 * s, cy + 0.68 * s, cx + 0.68 * s, cy + 0.16 * s, ink)
+            circle(mut c, cx - 0.20 * s, cy - 0.14 * s, 0.08 * s, ink)
+            circle(mut c, cx + 0.20 * s, cy - 0.14 * s, 0.08 * s, ink)
+        }
+        .Users => {
+            circle(mut c, cx - 0.22 * s, cy - 0.28 * s, 0.26 * s, ink)
+            c.arc(ui.canvas.Pt.new(cx - 0.22 * s, cy + 0.64 * s), 0.46 * s, PI + 0.3, TAU - 0.3, ink)
+            circle(mut c, cx + 0.36 * s, cy - 0.22 * s, 0.20 * s, ink)
+            c.arc(ui.canvas.Pt.new(cx + 0.36 * s, cy + 0.62 * s), 0.38 * s, PI + 0.4, TAU - 0.3, ink)
+        }
+        .Sparkle => {
+            line(mut c, cx, cy - 0.74 * s, cx, cy + 0.74 * s, ink)
+            line(mut c, cx - 0.74 * s, cy, cx + 0.74 * s, cy, ink)
+            line(mut c, cx - 0.36 * s, cy - 0.36 * s, cx + 0.36 * s, cy + 0.36 * s, ink)
+            line(mut c, cx + 0.36 * s, cy - 0.36 * s, cx - 0.36 * s, cy + 0.36 * s, ink)
+        }
+    }
+}
+
+/// Paints a subtle WhatsApp-style repeating doodle pattern over the chat canvas.
+pub fn paint_wallpaper_doodles(mut c: ui.canvas.Ctx, w: f32, h: f32, dark: bool) {
+    let tint = if dark {
+        ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 0.045)
+    } else {
+        ui.Color.srgb(0x11u8, 0x1bu8, 0x21u8, 0.055)
+    }
+    let step: f32 = 128.0
+    let row: u64 = 0u64
+    let y: f32 = 36.0
+    while y < h + 40.0 {
+        let col: u64 = 0u64
+        let x: f32 = if (row % 2u64) == 0u64 { 36.0 } else { 100.0 }
+        while x < w + 40.0 {
+            let kind = (row * 5u64 + col * 3u64) % 7u64
+            let ic = match kind {
+                0u64 => Icon.Chats
+                1u64 => Icon.Star
+                2u64 => Icon.Emoji
+                3u64 => Icon.Camera
+                4u64 => Icon.Zap
+                5u64 => Icon.Mic
+                _ => Icon.Sparkle
+            }
+            paint_at(mut c, x, y, 26.0, ic, tint, 1.4)
+            x += step
+            col += 1u64
+        }
+        y += step * 0.85
+        row += 1u64
+    }
+}
+
+/// Paints a deterministic scannable-style QR matrix for pairing code strings.
+pub fn paint_qr_matrix(mut c: ui.canvas.Ctx, side: f32, payload: str, fg: ui.Color) {
+    let n: u64 = 25u64
+    let pad: f32 = side * 0.08
+    let cell = (side - pad * 2.0) / n.to_f32()
+    // Butt caps are the encoder's `0` (only `CAP_ROUND`/`CAP_DASH` exist in ui 0.0.23).
+    let stroke = ui.canvas.StrokeStyle { width: cell * 0.92, ink: fg, caps: 0u32, ..ui.canvas.StrokeStyle.plain(fg) }
+    let seed: u64 = 0xcbf2_9ce4_8422_2325u64
+    for i in 0..payload.len() {
+        seed = std.u64.wrapping_mul(seed ^ payload.byte(i).to_u64(), 0x1000_0000_01b3u64)
+    }
+    for r in 0..n {
+        for col in 0..n {
+            let in_tl = r < 7u64 && col < 7u64
+            let in_tr = r < 7u64 && col >= n - 7u64
+            let in_bl = r >= n - 7u64 && col < 7u64
+            let on = if in_tl || in_tr || in_bl {
+                let lr = if r >= n - 7u64 { r - (n - 7u64) } else { r }
+                let lc = if col >= n - 7u64 { col - (n - 7u64) } else { col }
+                lr == 0u64 || lr == 6u64 || lc == 0u64 || lc == 6u64 || (lr >= 2u64 && lr <= 4u64 && lc >= 2u64 && lc <= 4u64)
+            } else {
+                let mix = std.u64.wrapping_mul(seed ^ (r * 131u64 + col * 17u64), 0x9e37_79b9_7f4a_7c15u64)
+                ((mix >> 29u64) & 1u64) == 1u64
+            }
+            if on {
+                let x = pad + col.to_f32() * cell
+                let y = pad + (r.to_f32() + 0.5) * cell
+                line(mut c, x, y, x + cell * 0.94, y, stroke)
+            }
+        }
+    }
+}

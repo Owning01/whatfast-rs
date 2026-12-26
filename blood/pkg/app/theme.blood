@@ -1,0 +1,301 @@
+namespace wf.app.theme
+
+// Palette, CSS color parser, WhatsApp/Zap accents, and scaled UI metrics
+// mirroring `crates/whatfast-ui/src/tokens.rs` 1:1.
+
+pub const MIN_UI_SCALE: f32 = 1.0
+pub const MAX_UI_SCALE: f32 = 1.5
+pub const UI_SCALE_STEP: f32 = 0.1
+pub const DEFAULT_UI_SCALE: f32 = 1.0
+
+pub const BASE_UI_FONT_SIZE: f32 = 14.0
+pub const BASE_MONO_FONT_SIZE: f32 = 12.5
+
+pub const TITLEBAR_HEIGHT: f32 = 38.0
+pub const HEADER_HEIGHT: f32 = 56.0
+pub const COMPOSER_HEIGHT: f32 = 60.0
+pub const NAV_RAIL_WIDTH: f32 = 56.0
+pub const CHAT_LIST_WIDTH: f32 = 312.0
+pub const CHAT_LIST_MIN_WIDTH: f32 = 260.0
+
+// Zap electric-emerald accents (1:1 from `render/zaps.rs`)
+pub fn zap_green() -> ui.Color { ui.Color.srgb(0x10u8, 0xb9u8, 0x81u8, 1.0) }
+pub fn zap_bright() -> ui.Color { ui.Color.srgb(0x34u8, 0xd3u8, 0x99u8, 1.0) }
+pub fn zap_glow() -> ui.Color { ui.Color.srgb(0x6eu8, 0xe7u8, 0xb7u8, 1.0) }
+pub fn zap_backdrop() -> ui.Color { ui.Color.srgb(0x05u8, 0x0au8, 0x08u8, 0.96) }
+pub fn zap_soft_bg() -> ui.Color { ui.Color.srgb(0x10u8, 0xb9u8, 0x81u8, 0.24) }
+pub fn read_tick_blue() -> ui.Color { ui.Color.srgb(0x53u8, 0xbdu8, 0xebu8, 1.0) }
+pub fn transparent() -> ui.Color { ui.Color.clear() }
+
+@derive(Copy)
+pub struct Radii {
+    pub sm: f32
+    pub md: f32
+    pub lg: f32
+    pub full: f32
+}
+
+@derive(Copy)
+pub struct Metrics {
+    pub scale: f32
+    pub radii: Radii
+    pub titlebar_h: f32
+    pub header_h: f32
+    pub composer_h: f32
+    pub nav_rail_w: f32
+    pub chat_list_w: f32
+    pub chat_list_min_w: f32
+    pub font_ui: f32
+    pub font_mono: f32
+}
+
+pub fn normalize_scale(raw: f32) -> f32 {
+    let clamped = if raw < MIN_UI_SCALE { MIN_UI_SCALE } else if raw > MAX_UI_SCALE { MAX_UI_SCALE } else { raw }
+    let tenths = ((clamped * 10.0) + 0.5).to_u64()
+    tenths.to_f32() / 10.0
+}
+
+pub fn metrics(scale_in: f32, style: wf.core.theme.ThemeVisualStyle) -> Metrics {
+    let s = normalize_scale(scale_in)
+    let r = match style {
+        .Modern => Radii { sm: 6.0 * s, md: 8.0 * s, lg: 12.0 * s, full: 999.0 }
+        .Skeuomorphic => Radii { sm: 5.0 * s, md: 7.0 * s, lg: 9.0 * s, full: 999.0 }
+    }
+    Metrics {
+        scale: s
+        radii: r
+        titlebar_h: TITLEBAR_HEIGHT * s
+        header_h: HEADER_HEIGHT * s
+        composer_h: COMPOSER_HEIGHT * s
+        nav_rail_w: NAV_RAIL_WIDTH * s
+        chat_list_w: CHAT_LIST_WIDTH * s
+        chat_list_min_w: CHAT_LIST_MIN_WIDTH * s
+        font_ui: BASE_UI_FONT_SIZE * s
+        font_mono: BASE_MONO_FONT_SIZE * s
+    }
+}
+
+@derive(Copy)
+pub struct Palette {
+    pub is_dark: bool
+    pub bg_app: ui.Color
+    pub bg_panel: ui.Color
+    pub bg_rail: ui.Color
+    pub bg_elevated: ui.Color
+    pub bg_hover: ui.Color
+    pub bg_active: ui.Color
+    pub bg_input: ui.Color
+    pub bg_overlay: ui.Color
+    pub bg_chat: ui.Color
+    pub border: ui.Color
+    pub border_strong: ui.Color
+    pub border_focus: ui.Color
+    pub fg: ui.Color
+    pub fg_muted: ui.Color
+    pub fg_subtle: ui.Color
+    pub fg_inverted: ui.Color
+    pub accent: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_fg: ui.Color
+    pub accent_soft: ui.Color
+    pub bubble_in_bg: ui.Color
+    pub bubble_in_fg: ui.Color
+    pub bubble_out_bg: ui.Color
+    pub bubble_out_fg: ui.Color
+    pub quote_bar: ui.Color
+    pub success: ui.Color
+    pub warning: ui.Color
+    pub danger: ui.Color
+    pub info: ui.Color
+}
+
+pub fn theme_for_id(id: str) -> wf.core.theme.Theme {
+    let key = if id.is_empty() { "whatsapp-dark" } else { id }
+    wf.core.theme.find_builtin_theme(key) ?? wf.core.theme.find_builtin_theme("whatsapp-dark") ?? wf.core.theme.default_theme()
+}
+
+pub fn palette_from_theme(t: wf.core.theme.Theme) -> Palette {
+    let dark = t.appearance is .Dark
+    let tk = t.tokens
+    let bg_app = parse_color(tk.bg_app, ui.Color.srgb(0x16u8, 0x17u8, 0x17u8, 1.0))
+    let bg_panel = parse_color(tk.bg_panel, ui.Color.srgb(0x1du8, 0x1fu8, 0x1fu8, 1.0))
+    let bg_rail = if dark {
+        ui.Color.srgb(0x11u8, 0x13u8, 0x14u8, 1.0)
+    } else {
+        ui.Color.srgb(0xe8u8, 0xecu8, 0xefu8, 1.0)
+    }
+    let bg_chat = if dark {
+        ui.Color.srgb(0x0bu8, 0x14u8, 0x1au8, 1.0)
+    } else {
+        ui.Color.srgb(0xefu8, 0xeau8, 0xe2u8, 1.0)
+    }
+    Palette {
+        is_dark: dark
+        bg_app: bg_app
+        bg_panel: bg_panel
+        bg_rail: bg_rail
+        bg_elevated: parse_color(tk.bg_elevated, ui.Color.srgb(0x2eu8, 0x2fu8, 0x2fu8, 1.0))
+        bg_hover: parse_color(tk.bg_hover, ui.Color.srgb(0x23u8, 0x24u8, 0x25u8, 1.0))
+        bg_active: parse_color(tk.bg_active, ui.Color.srgb(0x2au8, 0x2bu8, 0x2cu8, 1.0))
+        bg_input: parse_color(tk.bg_input, ui.Color.srgb(0x2eu8, 0x2fu8, 0x2fu8, 1.0))
+        bg_overlay: parse_color(tk.bg_overlay, ui.Color.srgb(0u8, 0u8, 0u8, 0.72))
+        bg_chat: bg_chat
+        border: parse_color(tk.border, ui.Color.srgb(0x2eu8, 0x2fu8, 0x2fu8, 1.0))
+        border_strong: parse_color(tk.border_strong, ui.Color.srgb(0x3du8, 0x3eu8, 0x3fu8, 1.0))
+        border_focus: parse_color(tk.border_focus, ui.Color.srgb(0x21u8, 0xc0u8, 0x63u8, 1.0))
+        fg: parse_color(tk.fg, ui.Color.srgb(0xfau8, 0xfau8, 0xfau8, 1.0))
+        fg_muted: parse_color(tk.fg_muted, ui.Color.srgb(0xa2u8, 0xa2u8, 0xa2u8, 1.0))
+        fg_subtle: parse_color(tk.fg_subtle, ui.Color.srgb(0x7au8, 0x7au8, 0x7au8, 1.0))
+        fg_inverted: parse_color(tk.fg_inverted, ui.Color.srgb(0x0bu8, 0x14u8, 0x1au8, 1.0))
+        accent: parse_color(tk.accent, ui.Color.srgb(0x21u8, 0xc0u8, 0x63u8, 1.0))
+        accent_hover: parse_color(tk.accent_hover, ui.Color.srgb(0x2eu8, 0xd0u8, 0x72u8, 1.0))
+        accent_fg: parse_color(tk.accent_fg, ui.Color.srgb(0x0bu8, 0x14u8, 0x1au8, 1.0))
+        accent_soft: parse_color(tk.accent_soft, ui.Color.srgb(0x21u8, 0xc0u8, 0x63u8, 0.22))
+        bubble_in_bg: parse_color(tk.bubble_in_bg, ui.Color.srgb(0x24u8, 0x26u8, 0x26u8, 1.0))
+        bubble_in_fg: parse_color(tk.bubble_in_fg, ui.Color.srgb(0xfau8, 0xfau8, 0xfau8, 1.0))
+        bubble_out_bg: parse_color(tk.bubble_out_bg, ui.Color.srgb(0x14u8, 0x4du8, 0x37u8, 1.0))
+        bubble_out_fg: parse_color(tk.bubble_out_fg, ui.Color.srgb(0xe9u8, 0xedu8, 0xefu8, 1.0))
+        quote_bar: parse_color(tk.quote_bar, ui.Color.srgb(0x21u8, 0xc0u8, 0x63u8, 1.0))
+        success: parse_color(tk.success, ui.Color.srgb(0x21u8, 0xc0u8, 0x63u8, 1.0))
+        warning: parse_color(tk.warning, ui.Color.srgb(0xf7u8, 0xb9u8, 0x55u8, 1.0))
+        danger: parse_color(tk.danger, ui.Color.srgb(0xffu8, 0x61u8, 0x66u8, 1.0))
+        info: parse_color(tk.info, ui.Color.srgb(0x53u8, 0xbdu8, 0xebu8, 1.0))
+    }
+}
+
+pub fn palette_for_id(id: str) -> Palette {
+    palette_from_theme(theme_for_id(id))
+}
+
+/// Deterministic pleasant avatar & group sender color from any JID or name.
+pub fn identity_color(seed: str, dark: bool) -> ui.Color {
+    let h: u64 = 5381u64
+    let i: u64 = 0u64
+    let n = seed.len()
+    while i < n {
+        h = std.u64.wrapping_add(std.u64.wrapping_mul(h, 33u64), seed.byte(i).to_u64())
+        i += 1u64
+    }
+    let idx = h % 12u64
+    if dark {
+        match idx {
+            0u64 => ui.Color.srgb(0x53u8, 0xbdu8, 0xebu8, 1.0)
+            1u64 => ui.Color.srgb(0x34u8, 0xd3u8, 0x99u8, 1.0)
+            2u64 => ui.Color.srgb(0xfbu8, 0xbfu8, 0x24u8, 1.0)
+            3u64 => ui.Color.srgb(0xf4u8, 0x72u8, 0xb6u8, 1.0)
+            4u64 => ui.Color.srgb(0xa7u8, 0x8bu8, 0xfau8, 1.0)
+            5u64 => ui.Color.srgb(0xfbu8, 0x92u8, 0x3cu8, 1.0)
+            6u64 => ui.Color.srgb(0x2du8, 0xd4u8, 0xbfu8, 1.0)
+            7u64 => ui.Color.srgb(0x60u8, 0xa5u8, 0xfau8, 1.0)
+            8u64 => ui.Color.srgb(0xa3u8, 0xe6u8, 0x35u8, 1.0)
+            9u64 => ui.Color.srgb(0xf8u8, 0x71u8, 0x71u8, 1.0)
+            10u64 => ui.Color.srgb(0x38u8, 0xbdu8, 0xf8u8, 1.0)
+            _ => ui.Color.srgb(0xe8u8, 0x79u8, 0xf9u8, 1.0)
+        }
+    } else {
+        match idx {
+            0u64 => ui.Color.srgb(0x02u8, 0x7eu8, 0xb5u8, 1.0)
+            1u64 => ui.Color.srgb(0x05u8, 0x96u8, 0x69u8, 1.0)
+            2u64 => ui.Color.srgb(0xb4u8, 0x53u8, 0x09u8, 1.0)
+            3u64 => ui.Color.srgb(0xbdu8, 0x18u8, 0x5du8, 1.0)
+            4u64 => ui.Color.srgb(0x6du8, 0x28u8, 0xd9u8, 1.0)
+            5u64 => ui.Color.srgb(0xc2u8, 0x41u8, 0x0cu8, 1.0)
+            6u64 => ui.Color.srgb(0x0fu8, 0x76u8, 0x6eu8, 1.0)
+            7u64 => ui.Color.srgb(0x1du8, 0x4eu8, 0xd8u8, 1.0)
+            8u64 => ui.Color.srgb(0x4du8, 0x7cu8, 0x0fu8, 1.0)
+            9u64 => ui.Color.srgb(0xb9u8, 0x1cu8, 0x1cu8, 1.0)
+            10u64 => ui.Color.srgb(0x03u8, 0x69u8, 0xa1u8, 1.0)
+            _ => ui.Color.srgb(0xa2u8, 0x1cu8, 0xafu8, 1.0)
+        }
+    }
+}
+
+/// Parses `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)` or `rgba(...)`.
+pub fn parse_color(raw: str, fallback: ui.Color) -> ui.Color {
+    let s = raw.trim()
+    if s.starts_with("#") {
+        let hex = s[1..s.len()]
+        if hex.len() == 6u64 {
+            let r = hex_byte(hex, 0u64)
+            let g = hex_byte(hex, 2u64)
+            let b = hex_byte(hex, 4u64)
+            return ui.Color.srgb(r, g, b, 1.0)
+        }
+        if hex.len() == 8u64 {
+            let r = hex_byte(hex, 0u64)
+            let g = hex_byte(hex, 2u64)
+            let b = hex_byte(hex, 4u64)
+            let a = hex_byte(hex, 6u64).to_f32() / 255.0
+            return ui.Color.srgb(r, g, b, a)
+        }
+        if hex.len() == 3u64 {
+            let r = hex_nibble(hex.byte(0u64)) * 17u8
+            let g = hex_nibble(hex.byte(1u64)) * 17u8
+            let b = hex_nibble(hex.byte(2u64)) * 17u8
+            return ui.Color.srgb(r, g, b, 1.0)
+        }
+        return fallback
+    }
+    if s.starts_with("rgba(") && s.ends_with(")") {
+        let inner = s[5..s.len() - 1u64].clone()
+        let parts = inner.split(",")
+        if parts.len() == 4u64 {
+            let r = parse_u8_clamped(parts[0].trim())
+            let g = parse_u8_clamped(parts[1].trim())
+            let b = parse_u8_clamped(parts[2].trim())
+            let a = parse_alpha(parts[3].trim())
+            return ui.Color.srgb(r, g, b, a)
+        }
+    }
+    if s.starts_with("rgb(") && s.ends_with(")") {
+        let inner = s[4..s.len() - 1u64].clone()
+        let parts = inner.split(",")
+        if parts.len() == 3u64 {
+            let r = parse_u8_clamped(parts[0].trim())
+            let g = parse_u8_clamped(parts[1].trim())
+            let b = parse_u8_clamped(parts[2].trim())
+            return ui.Color.srgb(r, g, b, 1.0)
+        }
+    }
+    fallback
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= 0x30u8 && b <= 0x39u8 { return b - 0x30u8 }
+    if b >= 0x61u8 && b <= 0x66u8 { return 10u8 + (b - 0x61u8) }
+    if b >= 0x41u8 && b <= 0x46u8 { return 10u8 + (b - 0x41u8) }
+    0u8
+}
+
+priv fn hex_byte(s: str, off: u64) -> u8 {
+    (hex_nibble(s.byte(off)) << 4u8) | hex_nibble(s.byte(off + 1u64))
+}
+
+priv fn parse_u8_clamped(s: str) -> u8 {
+    let v = try { std.num.parse_u64(s)? } catch { _ => 0u64 }
+    if v > 255u64 { 255u8 } else { v.to_u8() }
+}
+
+priv fn parse_alpha(s: str) -> f32 {
+    let f = try { std.num.parse_f64(s)? } catch { _ => 1.0 }
+    let a = f.to_f32()
+    if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }
+}
+
+// ---- font styles -----------------------------------------------------------
+
+pub fn text_style(size: f32, color: ui.Color) -> ui.Style {
+    ui.Style.plain().with_color(color).with_font(ui.Font.sized(size, ui.FACE_REGULAR))
+}
+
+pub fn semi_style(size: f32, color: ui.Color) -> ui.Style {
+    ui.Style.plain().with_color(color).with_font(ui.Font.sized(size, ui.FACE_SEMIBOLD))
+}
+
+pub fn bold_style(size: f32, color: ui.Color) -> ui.Style {
+    ui.Style.plain().with_color(color).with_font(ui.Font.sized(size, ui.FACE_BOLD))
+}
+
+pub fn mono_style(size: f32, color: ui.Color) -> ui.Style {
+    ui.Style.plain().with_color(color).with_font(ui.Font.sized(size, ui.FACE_MONO))
+}
