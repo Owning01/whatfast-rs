@@ -1,0 +1,1858 @@
+namespace wf.app.attachments
+
+// La tarjeta de los adjuntos de los mensajes.
+//
+// Port 1:1 de `crates/whatfast-ui/src/attachments.rs`, adaptado a funciones
+// libres (sin el struct Whatfast). Los helpers puros que viven en
+// `video.rs` / `audio.rs` y que usa esta tarjeta (tamanos de caja, deteccion
+// de video y WAVE_BARS) están portados acá también.
+//
+// Los formatos de bytes, duración y reloj ya viven en
+// `wf.core.message_format`: se reexportan desde este namespace para no
+// duplicar reglas.
+//
+// El dibujo usa `ui.View<Msg>` con `Palette`, `Catalog` y los íconos de
+// `wf.app.icons`. Lo que dependía del estado de la app (reproductor de voz,
+// reproductor de video, cache de imágenes, fallas de descarga) llega como
+// parámetros explícitos.
+
+// ---------------------------------------------------------------------------
+// Constantes de la tarjeta (attachments.rs)
+// ---------------------------------------------------------------------------
+
+/// El ancho de la tarjeta de un adjunto, antes de la escala.
+pub const CARD_WIDTH: f32 = 300.0
+
+/// El lado del círculo del ícono de la tarjeta, antes de la escala.
+pub const ICON_SIZE: f32 = 40.0
+
+/// El lado del glifo del ícono de la tarjeta, antes de la escala.
+pub const GLYPH_SIZE: f32 = 23.0
+
+/// El lado del ícono de la descarga, antes de la escala.
+pub const DOWNLOAD_SIZE: f32 = 20.0
+
+/// El espacio entre las piezas de la tarjeta, antes de la escala.
+pub const CARD_GAP: f32 = 10.0
+
+/// El padding de la tarjeta, antes de la escala.
+pub const CARD_PADDING: f32 = 10.0
+
+/// El tamaño del nombre del archivo, antes de la escala.
+pub const NAME_SIZE: f32 = 16.0
+
+/// El tamaño de la línea de detalles del archivo, antes de la escala.
+pub const DETAILS_SIZE: f32 = 11.5
+
+/// El tamaño de la línea de error, antes de la escala.
+pub const ERROR_SIZE: f32 = 11.5
+
+/// El alto del reproductor de un audio enviado como archivo.
+pub const AUDIO_FILE_HEIGHT: f32 = 58.0
+
+/// El círculo de reproducir de un audio enviado como archivo.
+pub const AUDIO_FILE_ICON: f32 = 38.0
+
+/// El naranja con el que se marcan los audios que no son notas de voz.
+pub const AUDIO_FILE_ACCENT: u32 = 0xf59c3du32
+
+/// El alto de la fila de los datos del video, antes de la escala.
+pub const VIDEO_META_HEIGHT: f32 = 40.0
+
+/// El espacio entre la caja del video y su fila de datos, antes de la escala.
+pub const VIDEO_META_GAP: f32 = 6.0
+
+// ---------------------------------------------------------------------------
+// Constantes de video.rs / audio.rs usadas por la tarjeta
+// ---------------------------------------------------------------------------
+
+/// El ancho máximo de la caja del video en la burbuja, antes de la escala.
+pub const BUBBLE_MAX_WIDTH: f32 = 420.0
+
+/// El alto máximo de la caja del video en la burbuja, antes de la escala.
+pub const BUBBLE_MAX_HEIGHT: f32 = 320.0
+
+/// El ancho de la caja del video en el visor de los estados.
+pub const STATUS_MAX_WIDTH: f32 = 800.0
+
+/// El alto de la caja del video en el visor de los estados.
+pub const STATUS_MAX_HEIGHT: f32 = 640.0
+
+/// La proporción de la caja cuando el mensaje no trae el tamaño del video.
+pub const DEFAULT_ASPECT: f32 = 16.0 / 9.0
+
+/// Las barras que pinta la onda de la burbuja (audio.rs).
+pub const WAVE_BARS: u64 = 32u64
+
+/// Las velocidades por las que pasa el chip de la nota de voz (audio.rs).
+pub const SPEEDS: [f32; 3] = [1.0, 1.5, 2.0]
+
+/// El alto de relleno de una barra de la onda cuando no hay muestras.
+pub const WAVE_DEFAULT_HEIGHT: f32 = 0.45
+
+// ---------------------------------------------------------------------------
+// Constantes de ubicaciones.rs (tarjetas de contacto y ubicación)
+// ---------------------------------------------------------------------------
+
+/// El lado del círculo del ícono de una tarjeta de contacto o ubicación.
+pub const CONTENT_BADGE_SIZE: f32 = 40.0
+
+/// El lado del ícono de una tarjeta de contacto o ubicación.
+pub const CONTENT_ICON_SIZE: f32 = 22.0
+
+/// El espacio que una tarjeta de contacto o ubicación deja debajo.
+pub const CONTENT_CARD_MARGIN: f32 = 5.0
+
+/// El espacio entre el título y el subtítulo de una tarjeta de contacto o ubicación.
+pub const CONTENT_META_GAP: f32 = 3.0
+
+// ---------------------------------------------------------------------------
+// Utilidades numéricas
+// ---------------------------------------------------------------------------
+
+priv fn fmin32(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) { return b }
+    if std.f32.is_nan(b) { return a }
+    if a < b { a } else { b }
+}
+
+priv fn fmax32(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) { return b }
+    if std.f32.is_nan(b) { return a }
+    if a > b { a } else { b }
+}
+
+priv fn clamp01(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn rgb_hex(rgb: u32, alpha: f32) -> ui.Color {
+    let r = ((rgb >> 16u32) & 255u32).to_u8()
+    let g = ((rgb >> 8u32) & 255u32).to_u8()
+    let b = (rgb & 255u32).to_u8()
+    ui.Color.srgb(r, g, b, alpha)
+}
+
+priv fn white() -> ui.Color {
+    ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// video.rs: detección y tamaños de caja
+// ---------------------------------------------------------------------------
+
+/// Si el adjunto es un video que se puede reproducir en la burbuja.
+pub fn is_video(attachment: wf.protocol.AttachmentContent) -> bool {
+    !attachment.voice_note && attachment.mime_type.starts_with("video/")
+}
+
+/// Si el adjunto es un video animado (GIF).
+pub fn is_gif(attachment: wf.protocol.AttachmentContent) -> bool {
+    is_video(attachment.clone()) && attachment.animated
+}
+
+/// Si el adjunto es un audio (nota de voz o archivo de audio).
+pub fn is_audio(attachment: wf.protocol.AttachmentContent) -> bool {
+    let mime = std.text.ascii_lower_str(attachment.mime_type)
+    attachment.kind == "audio" || mime.starts_with("audio/")
+}
+
+/// Si el adjunto es una nota de voz.
+pub fn is_voice_note(attachment: wf.protocol.AttachmentContent) -> bool {
+    attachment.voice_note
+}
+
+/// Si el adjunto es un documento (ni video, ni audio, ni nota de voz).
+pub fn is_document(attachment: wf.protocol.AttachmentContent) -> bool {
+    !is_video(attachment.clone())
+        && !is_audio(attachment.clone())
+        && !attachment.voice_note
+        && !is_sticker(attachment)
+}
+
+/// Si el adjunto se anuncia como sticker (kind "sticker").
+///
+/// El sticker de WhatsApp viaja en `ImageContent.sticker`; esta detección
+/// cubre el caso en que el backend lo mande como adjunto.
+pub fn is_sticker(attachment: wf.protocol.AttachmentContent) -> bool {
+    attachment.kind == "sticker"
+}
+
+/// Si la imagen es un sticker (`ImageContent.sticker`).
+pub fn is_sticker_image(image: wf.protocol.ImageContent) -> bool {
+    image.sticker
+}
+
+/// Si la imagen es un GIF: animada y no es sticker.
+pub fn is_gif_image(image: wf.protocol.ImageContent) -> bool {
+    image.animated && !image.sticker
+}
+
+/// Si la imagen es una foto común: ni sticker ni animada.
+pub fn is_photo_image(image: wf.protocol.ImageContent) -> bool {
+    !image.sticker && !image.animated
+}
+
+/// La caja del video en la burbuja: la proporción del archivo, topada por el
+/// ancho y el alto de la referencia.
+pub fn video_box_size(width: u32, height: u32, scale: f32) -> (f32, f32) {
+    fit_box(width, height, scale, BUBBLE_MAX_WIDTH, BUBBLE_MAX_HEIGHT)
+}
+
+/// La caja del video de un estado: crece más allá del ancho de una burbuja
+/// pero nunca más allá del lugar que tiene el visor.
+pub fn status_box_size(
+    width: u32,
+    height: u32,
+    scale: f32,
+    max_width: f32,
+    max_height: f32,
+) -> (f32, f32) {
+    let limit_w = fmax32(STATUS_MAX_WIDTH * scale, 1.0)
+    let limit_h = fmax32(STATUS_MAX_HEIGHT * scale, 1.0)
+    let mw = fmax32(fmin32(limit_w, max_width), 1.0)
+    let mh = fmax32(fmin32(limit_h, max_height), 1.0)
+    fit_box_px(width, height, mw, mh)
+}
+
+/// La caja del video en el visor que llena la ventana.
+pub fn viewer_box_size(
+    width: u32,
+    height: u32,
+    max_width: f32,
+    max_height: f32,
+) -> (f32, f32) {
+    let mw = fmax32(max_width, 1.0)
+    let mh = fmax32(max_height, 1.0)
+    let source_width: f32 = if width == 0u32 || height == 0u32 {
+        DEFAULT_ASPECT
+    } else {
+        width.to_f32()
+    }
+    let source_height: f32 = if width == 0u32 || height == 0u32 {
+        1.0
+    } else {
+        height.to_f32()
+    }
+    let scale_to_fit = fmin32(mw / source_width, mh / source_height)
+    (
+        fmax32(source_width * scale_to_fit, 1.0),
+        fmax32(source_height * scale_to_fit, 1.0),
+    )
+}
+
+/// La caja con la proporción del archivo, con los máximos ya escalados.
+pub fn fit_box(
+    width: u32,
+    height: u32,
+    scale: f32,
+    max_width: f32,
+    max_height: f32,
+) -> (f32, f32) {
+    let mw = fmax32(max_width * scale, 1.0)
+    let mh = fmax32(max_height * scale, 1.0)
+    fit_box_px(width, height, mw, mh)
+}
+
+/// La caja con la proporción del archivo dentro de límites en píxeles.
+pub fn fit_box_px(
+    width: u32,
+    height: u32,
+    max_width: f32,
+    max_height: f32,
+) -> (f32, f32) {
+    let source_width: f32 = if width == 0u32 || height == 0u32 {
+        DEFAULT_ASPECT
+    } else {
+        width.to_f32()
+    }
+    let source_height: f32 = if width == 0u32 || height == 0u32 {
+        1.0
+    } else {
+        height.to_f32()
+    }
+    let scale_to_fit = fmin32(max_width / source_width, max_height / source_height)
+    (
+        fmax32(source_width * scale_to_fit, 1.0),
+        fmax32(source_height * scale_to_fit, 1.0),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Presencia de archivos y estados de reproducción
+// ---------------------------------------------------------------------------
+
+/// Si el archivo del adjunto está en el disco.
+///
+/// El oracle consulta la cache de presencia de `Store`; el `wf.model.Store`
+/// portado todavía no tiene ese campo, así que la presencia se consulta en el
+/// sistema de archivos.
+pub fn media_exists(_store: wf.model.Store, path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Si la nota se puede reproducir acá: es nota de voz y su archivo está en el
+/// disco.
+pub fn is_playable_voice_note(
+    store: wf.model.Store,
+    attachment: wf.protocol.AttachmentContent,
+) -> bool needs { std.sys.Fs } {
+    attachment.voice_note
+        && !attachment.local_path.is_empty()
+        && media_exists(store, attachment.local_path)
+}
+
+/// Si un audio enviado como archivo se puede reproducir acá.
+pub fn is_playable_audio_file(
+    store: wf.model.Store,
+    attachment: wf.protocol.AttachmentContent,
+) -> bool needs { std.sys.Fs } {
+    if attachment.voice_note
+        || attachment.local_path.is_empty()
+        || !media_exists(store, attachment.local_path)
+    {
+        return false
+    }
+    let mime = std.text.ascii_lower_str(attachment.mime_type)
+    let name = std.text.ascii_lower_str(attachment.file_name)
+    let audio = attachment.kind == "audio" || mime.starts_with("audio/")
+    let decodable = mime.starts_with("audio/ogg")
+        || mime.starts_with("audio/wav")
+        || mime.starts_with("audio/x-wav")
+        || mime.starts_with("audio/mpeg")
+        || mime.starts_with("audio/mp4")
+        || mime.starts_with("audio/flac")
+        || mime.starts_with("audio/vorbis")
+        || ends_with_any(name, [".wav", ".mp3", ".ogg", ".oga", ".opus", ".flac", ".m4a", ".mp4"])
+    audio && decodable
+}
+
+priv fn ends_with_any(text: str, suffixes: [str; 8]) -> bool {
+    for suffix in suffixes {
+        if text.ends_with(suffix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Si un audio todavía tiene que pedirse: el archivo no está en el disco.
+pub fn audio_needs_download(
+    store: wf.model.Store,
+    attachment: wf.protocol.AttachmentContent,
+) -> bool needs { std.sys.Fs } {
+    attachment.kind == "audio" && !media_exists(store, attachment.local_path)
+}
+
+// ---------------------------------------------------------------------------
+// Formatos (los tres primeros ya viven en wf.core.message_format)
+// ---------------------------------------------------------------------------
+
+/// El tamaño de un archivo en forma legible.
+pub fn format_bytes(bytes: u64) -> str {
+    wf.core.message_format.format_bytes(bytes)
+}
+
+/// La duración de un archivo en forma legible.
+pub fn format_duration(seconds: u32) -> str {
+    wf.core.message_format.format_duration(seconds)
+}
+
+/// El reloj de una nota: `0:07`, también cuando el sonido no empezó.
+pub fn format_clock(seconds: f32) -> str {
+    wf.core.message_format.format_clock(seconds)
+}
+
+/// El chip de la velocidad de la nota: `1x`, `1.5x` o `2x`.
+pub fn format_speed(speed: f32) -> str {
+    let rounded = std.f32.round(speed)
+    let diff = std.f32.abs(speed - rounded)
+    if diff < 0.01 {
+        "${rounded.to_u32()}x"
+    } else {
+        let out = std.text.with_capacity(16u64)
+        std.text.push_f32_shortest(mut out, speed)
+        out.push("x")
+        out
+    }
+}
+
+/// El segundo al que apunta una barra de la onda: la primera barra es el
+/// inicio y la última el final.
+pub fn wave_seek_seconds(duration: f32, bar: u64, bars: u64) -> f32 {
+    if bars <= 1u64 || duration <= 0.0 {
+        return 0.0
+    }
+    let clamped = min_u64(bar, bars - 1u64)
+    duration * clamped.to_f32() / (bars - 1u64).to_f32()
+}
+
+// ---------------------------------------------------------------------------
+// Metadatos del adjunto
+// ---------------------------------------------------------------------------
+
+/// La etiqueta de un adjunto cuando el mensaje no trae nombre propio.
+pub fn attachment_label(
+    attachment: wf.protocol.AttachmentContent,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    if attachment.voice_note {
+        return catalog.t("Voice message")
+    }
+    let key = match attachment.kind {
+        "video" if attachment.animated => "GIF",
+        "video" => "Video",
+        "audio" => "Audio",
+        _ => "Document",
+    }
+    catalog.t(key)
+}
+
+/// El nombre que muestra la tarjeta de un adjunto.
+pub fn attachment_name(
+    attachment: wf.protocol.AttachmentContent,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    let trimmed = attachment.file_name.trim()
+    if trimmed.is_empty() {
+        attachment_label(attachment, catalog)
+    } else {
+        trimmed.clone()
+    }
+}
+
+/// La línea de detalles de un adjunto: tamaño, duración y tipo de archivo.
+pub fn attachment_details(
+    attachment: wf.protocol.AttachmentContent,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    let mime = std.text.ascii_lower_str(attachment.mime_type.trim())
+    let readable = match mime {
+        "" => "",
+        "application/octet-stream" => "",
+        "application/zip" => catalog.t("ZIP file"),
+        "application/x-zip-compressed" => catalog.t("ZIP file"),
+        "multipart/x-zip" => catalog.t("ZIP file"),
+        "text/html" => "HTML".clone(),
+        "application/xhtml+xml" => "HTML".clone(),
+        "application/pdf" => "PDF".clone(),
+        "text/plain" => "TXT".clone(),
+        _ => attachment.mime_type.trim().clone(),
+    }
+    let pieces: Vec<str> = []
+    let size_text = format_bytes(attachment.file_size)
+    if !size_text.is_empty() {
+        pieces.push(size_text)
+    }
+    let duration_text = format_duration(attachment.duration_seconds)
+    if !duration_text.is_empty() {
+        pieces.push(duration_text)
+    }
+    if !readable.is_empty() {
+        pieces.push(readable)
+    }
+    std.text.join(pieces, " · ")
+}
+
+/// El texto de la burbuja de un mensaje.
+pub fn bubble_text(message: wf.protocol.Message) -> str {
+    match message.content {
+        .Some(.Attachment(attachment)) => attachment.caption.clone(),
+        _ => wf.model.message_text(message),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Alturas para la medida de los mensajes
+// ---------------------------------------------------------------------------
+
+/// El alto de la tarjeta de un adjunto.
+pub fn card_height(scale: f32, failed: bool) -> f32 {
+    let card = (ICON_SIZE + CARD_PADDING * 2.0) * scale + 2.0
+    if failed {
+        card + (ERROR_SIZE + 6.0) * scale
+    } else {
+        card
+    }
+}
+
+/// El alto del reproductor de una nota de voz.
+pub fn voice_note_height(scale: f32) -> f32 {
+    ICON_SIZE * scale + 2.0
+}
+
+/// El alto del reproductor de video: la caja con la forma del archivo y la
+/// fila de los datos.
+pub fn video_height(attachment: wf.protocol.AttachmentContent, scale: f32) -> f32 {
+    let size = video_box_size(attachment.width, attachment.height, scale)
+    size.1 + (VIDEO_META_HEIGHT + VIDEO_META_GAP) * scale + 2.0
+}
+
+/// El alto que la tarjeta del adjunto de un mensaje suma a la burbuja.
+///
+/// El oracle consultaba `self.attachment_failures`; acá el estado de falla
+/// llega como `failed`.
+pub fn attachment_height(
+    store: wf.model.Store,
+    message: wf.protocol.Message,
+    scale: f32,
+    failed: bool,
+) -> f32 needs { std.sys.Fs } {
+    let attachment = match message.content {
+        .Some(.Attachment(attachment)) => attachment,
+        _ => return 0.0,
+    }
+    if is_playable_voice_note(store, attachment.clone()) {
+        return voice_note_height(scale)
+    }
+    if is_playable_audio_file(store, attachment.clone()) {
+        return AUDIO_FILE_HEIGHT * scale
+    }
+    if is_video(attachment.clone()) {
+        return video_height(attachment, scale)
+    }
+    card_height(scale, failed)
+}
+
+/// La extensión de un archivo y el color de su insignia, si es mostrable.
+///
+/// port: la extensión en mayúsculas de hasta cinco caracteres y los colores
+/// de la tabla de la tarjeta del oracle.
+pub fn extension_badge(file_name: str) -> Option<(str, u32)> {
+    let bytes: [u8] = file_name
+    let dot: u64 = 0u64
+    let found = false
+    let i = 0u64
+    while i < bytes.len {
+        if bytes[i] == 46u8 {
+            dot = i
+            found = true
+        }
+        i += 1u64
+    }
+    if !found || dot == 0u64 || dot + 1u64 >= bytes.len {
+        return .None
+    }
+    let tail = file_name[dot + 1u64..bytes.len].clone()
+    let ext = std.text.ascii_upper_str(tail)
+    if ext.is_empty() || ext.len() > 5u64 {
+        return .None
+    }
+    let color: u32 = match ext {
+        "PDF" => 0xdc2626u32,
+        "ZIP" => 0xd97706u32,
+        "RAR" => 0xd97706u32,
+        "7Z" => 0xd97706u32,
+        "TAR" => 0xd97706u32,
+        "GZ" => 0xd97706u32,
+        "DOC" => 0x2563ebu32,
+        "DOCX" => 0x2563ebu32,
+        "ODT" => 0x2563ebu32,
+        "XLS" => 0x16a34au32,
+        "XLSX" => 0x16a34au32,
+        "CSV" => 0x16a34au32,
+        "PPT" => 0xea580cu32,
+        "PPTX" => 0xea580cu32,
+        "MP3" => 0x7c3aedu32,
+        "WAV" => 0x7c3aedu32,
+        "OGG" => 0x7c3aedu32,
+        "FLAC" => 0x7c3aedu32,
+        _ => 0x4b5563u32,
+    }
+    .Some((ext, color))
+}
+
+// ---------------------------------------------------------------------------
+// Tarjetas de contacto y ubicación (ubicaciones.rs)
+// ---------------------------------------------------------------------------
+
+/// El título de la tarjeta de una ubicación.
+pub fn location_title(
+    location: wf.protocol.LocationContent,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    if !location.name.is_empty() {
+        return location.name.clone()
+    }
+    if location.live {
+        catalog.t("Live location")
+    } else {
+        catalog.t("Location")
+    }
+}
+
+/// El subtítulo de la tarjeta de una ubicación: la dirección o las
+/// coordenadas con cinco decimales.
+pub fn location_subtitle(location: wf.protocol.LocationContent) -> str {
+    if !location.address.is_empty() {
+        return location.address.clone()
+    }
+    "${fixed5(location.latitude)}, ${fixed5(location.longitude)}"
+}
+
+/// La dirección que abre la ubicación: la URL segura o el link de
+/// OpenStreetMap.
+pub fn location_target(location: wf.protocol.LocationContent) -> str {
+    if wf.app.text.is_safe_web_url(location.url.clone()) {
+        return location.url.clone()
+    }
+    "https://www.openstreetmap.org/?mlat=${coord_text(location.latitude)}&mlon=${coord_text(location.longitude)}"
+}
+
+/// Una coordenada como la escribe el Display de Rust: \`1\` y no \`1.0\`.
+priv fn coord_text(value: f64) -> str {
+    let out = std.text.with_capacity(32u64)
+    std.text.push_f64_shortest_compact(mut out, value)
+    out
+}
+
+/// Una coordenada con cinco decimales, redondeando las mitades hacia afuera
+/// como `Number.prototype.toFixed(5)`.
+pub fn fixed5(value: f64) -> str {
+    if std.f64.is_nan(value) {
+        return "NaN".clone()
+    }
+    if !std.f64.is_finite(value) {
+        if value < 0.0 {
+            return "-inf".clone()
+        }
+        return "inf".clone()
+    }
+    let sign = if value < 0.0 { "-" } else { "" }
+    let scaled = std.f64.abs(value) * 100_000.0
+    if scaled >= 1e15 {
+        return "${value}"
+    }
+    let units = std.f64.floor(scaled + 0.5).to_u64()
+    let whole = units / 100_000u64
+    let frac = units % 100_000u64
+    "${sign}${whole}.${pad5(frac)}"
+}
+
+priv fn pad5(value: u64) -> str {
+    if value < 10u64 {
+        "0000${value}"
+    } else if value < 100u64 {
+        "000${value}"
+    } else if value < 1_000u64 {
+        "00${value}"
+    } else if value < 10_000u64 {
+        "0${value}"
+    } else {
+        "${value}"
+    }
+}
+
+priv struct ContactInfo {
+    name: str
+    phone: Option<str>
+}
+
+/// Las líneas de una vCard, pegando las continuaciones que empiezan con
+/// espacio a la línea anterior.
+priv fn vcard_lines(vcard: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let normalized = std.text.replace(vcard, "\r\n", "\n")
+    for raw in normalized.split("\n") {
+        if raw.starts_with(" ") {
+            if !lines.is_empty() {
+                let last = lines.len() - 1u64
+                let joined = "${lines[last]}${raw[1u64..raw.len()].clone()}"
+                lines[last] = joined
+            }
+            continue
+        }
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            lines.push(trimmed.clone())
+        }
+    }
+    lines
+}
+
+priv fn split_once_opt(s: str, sep: str) -> Option<(str, str)> {
+    let at: Option<u64> = try {
+        .Some(std.text.find(s.clone(), sep)?)
+    } catch {
+        _ => .None
+    }
+    match at {
+        .Some(pos) => {
+            let before = s[0u64..pos].clone()
+            let after = s[pos + sep.len()..s.len()].clone()
+            .Some((before, after))
+        },
+        .None => .None,
+    }
+}
+
+priv fn contact_info(contact: wf.protocol.ContactContent) -> ContactInfo {
+    let name = ""
+    let phone: Option<str> = .None
+    for line in vcard_lines(contact.vcard.clone()) {
+        let upper = std.text.ascii_upper_str(line.clone())
+        if upper.starts_with("FN:") {
+            name = line[3u64..line.len()].trim().clone()
+        } else if upper.starts_with("TEL") {
+            match split_once_opt(line.clone(), ":") {
+                .Some(pair) => {
+                    let params = pair.0.clone()
+                    let value = pair.1.clone()
+                    for parameter in params.split(";") {
+                        let p = parameter.trim()
+                        if p.starts_with("waid=") {
+                            let waid = p[5u64..p.len()].trim()
+                            if !waid.is_empty() {
+                                phone = .Some(waid.clone())
+                            }
+                        }
+                    }
+                    match phone {
+                        .None => {
+                            let digits = ""
+                            for ch in value.chars() {
+                                if ch >= 48u32 && ch <= 57u32 {
+                                    digits.push_char(ch)
+                                }
+                            }
+                            if digits.len() >= 5u64 {
+                                phone = .Some(digits)
+                            }
+                        },
+                        .Some(_) => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    let final_name = if !name.is_empty() {
+        name
+    } else {
+        contact.display_name.clone()
+    }
+    ContactInfo { name: final_name, phone: phone }
+}
+
+/// El título de la tarjeta de un contacto: su nombre o "Contact".
+pub fn contact_title(
+    contact: wf.protocol.ContactContent,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    let info = contact_info(contact)
+    if info.name.trim().is_empty() {
+        catalog.t("Contact")
+    } else {
+        info.name
+    }
+}
+
+/// El subtítulo de la tarjeta de un contacto: el teléfono o "Shared contact".
+pub fn contact_subtitle(
+    contact: wf.protocol.ContactContent,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    let info = contact_info(contact)
+    match info.phone {
+        .Some(phone) => wf.core.phone.format(phone),
+        .None => catalog.t("Shared contact"),
+    }
+}
+
+/// Las iniciales del nombre, para el círculo de la tarjeta.
+pub fn contact_initials(name: str) -> str {
+    let initials = ""
+    let taken = 0u64
+    for word in name.split_whitespace() {
+        if taken >= 2u64 {
+            break
+        }
+        for ch in word.chars() {
+            initials.push(std.text.upper(std.text.from_scalar(ch)))
+            taken += 1u64
+            break
+        }
+    }
+    if initials.is_empty() {
+        return "?".clone()
+    }
+    initials
+}
+
+/// Si el contenido de un mensaje se dibuja como tarjeta y no como texto.
+pub fn is_card_content(content: wf.protocol.Message_Content) -> bool {
+    match content {
+        .Location(_) => true,
+        .Contacts(_) => true,
+        _ => false,
+    }
+}
+
+/// El alto que las tarjetas de un contacto o una ubicación suman a la
+/// burbuja, antes de la escala.
+pub fn content_card_height(content: wf.protocol.Message_Content, scale: f32) -> f32 {
+    let cards: u64 = match content {
+        .Location(_) => 1u64,
+        .Contacts(contacts) => contacts.contacts.len(),
+        _ => 0u64,
+    }
+    if cards == 0u64 {
+        return 0.0
+    }
+    let card = CONTENT_BADGE_SIZE + CARD_PADDING * 2.0 + 2.0 + CONTENT_CARD_MARGIN
+    let gaps = (cards - 1u64).to_f32() * CONTENT_CARD_MARGIN
+    (cards.to_f32() * card + gaps) * scale
+}
+
+// ---------------------------------------------------------------------------
+// Vista: estado explícito de reproducción
+// ---------------------------------------------------------------------------
+
+/// El estado visible de una nota de voz o de un audio enviado como archivo.
+@derive(Copy)
+pub struct VoiceView {
+    pub active: bool
+    pub playing: bool
+    pub position: f32
+    pub duration: f32
+    pub speed: f32
+}
+
+/// El estado visible del reproductor de video.
+@derive(Copy)
+pub struct VideoView {
+    pub playing: bool
+    pub waiting: bool
+    pub position: f32
+    pub duration: f32
+    pub frame: ui.ImageId
+    pub on_dark: bool
+}
+
+/// Lo mínimo que necesita la tarjeta de un adjunto para elegir su variante.
+@derive(Copy)
+pub struct AttachmentCardView {
+    pub playable_voice: bool
+    pub playable_audio: bool
+    pub downloaded: bool
+    pub voice: VoiceView
+    pub video: VideoView
+}
+
+pub fn VoiceView.idle(attachment: wf.protocol.AttachmentContent) -> VoiceView {
+    VoiceView {
+        active: false
+        playing: false
+        position: 0.0
+        duration: attachment.duration_seconds.to_f32()
+        speed: 1.0
+    }
+}
+
+pub fn VideoView.idle(attachment: wf.protocol.AttachmentContent) -> VideoView {
+    VideoView {
+        playing: false
+        waiting: false
+        position: 0.0
+        duration: attachment.duration_seconds.to_f32()
+        frame: ui.ImageId.none()
+        on_dark: false
+    }
+}
+
+pub fn AttachmentCardView.idle(
+    attachment: wf.protocol.AttachmentContent,
+) -> AttachmentCardView {
+    AttachmentCardView {
+        playable_voice: false
+        playable_audio: false
+        downloaded: false
+        voice: VoiceView.idle(attachment.clone())
+        video: VideoView.idle(attachment)
+    }
+}
+
+/// Arma la vista de la tarjeta consultando la presencia de los archivos.
+pub fn AttachmentCardView.for_attachment(
+    store: wf.model.Store,
+    attachment: wf.protocol.AttachmentContent,
+    downloaded: bool,
+) -> AttachmentCardView needs { std.sys.Fs } {
+    let voice = is_playable_voice_note(store, attachment.clone())
+    let audio = is_playable_audio_file(store, attachment.clone())
+    AttachmentCardView {
+        playable_voice: voice
+        playable_audio: audio
+        downloaded: downloaded
+        voice: VoiceView.idle(attachment.clone())
+        video: VideoView.idle(attachment)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vista: tarjetas
+// ---------------------------------------------------------------------------
+
+priv fn truncated(text: str, max_chars: u64) -> str {
+    wf.app.uix.ellipsize_chars(text, max_chars)
+}
+
+/// El círculo del ícono de la tarjeta, con el glifo del tipo de archivo.
+pub fn render_attachment_icon<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    attachment: wf.protocol.AttachmentContent,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let glyph: wf.app.icons.Icon = match attachment.kind {
+        "audio" => .Mic,
+        "video" => .Video,
+        _ => .Document,
+    }
+    let st = v.style(ui.Style { bg: .Some(pal.accent_soft), radius: 999.0 })
+    let side = ICON_SIZE * scale
+    v.row(key, ui.Box {
+        w: .Fixed { pt: side }
+        h: .Fixed { pt: side }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        wf.app.uix.icon_view(mut v, "glyph", GLYPH_SIZE * scale, glyph, pal.accent, 1.7)
+    })
+}
+
+/// La tarjeta de un documento: el círculo del ícono, la insignia de la
+/// extensión, el nombre, los detalles y la flecha de descarga.
+pub fn render_document_card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    attachment: wf.protocol.AttachmentContent,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    downloaded: bool,
+    failure: str,
+    move on_open: Option<Msg>,
+    move on_save: Option<Msg>,
+) {
+    let name = truncated(attachment_name(attachment.clone(), catalog.clone()), 28u64)
+    let details = truncated(attachment_details(attachment.clone(), catalog.clone()), 42u64)
+    let badge = extension_badge(attachment.file_name.clone())
+    let card_bg = pal.fg.with_alpha(0.05)
+    let upload = downloaded || attachment.downloadable
+    let card_st = v.style(ui.Style {
+        bg: .Some(card_bg)
+        hover_bg: .Some(pal.bg_hover)
+        pressed_bg: .Some(pal.bg_active)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 6.0 * scale
+        pad: ui.Insets.all(CARD_PADDING * scale)
+    })
+    let name_st = v.style(wf.app.theme.semi_style(NAME_SIZE * scale, pal.fg))
+    let details_st = v.style(wf.app.theme.text_style(DETAILS_SIZE * scale, pal.fg_muted))
+    let save_st = v.style(ui.Style {
+        hover_bg: .Some(pal.bg_hover)
+        pressed_bg: .Some(pal.bg_active)
+        radius: 6.0 * scale
+        pad: ui.Insets.all(4.0 * scale)
+    })
+    v.col(key, ui.Box { w: .Hug, h: .Hug }, { mut v =>
+        match on_open {
+            .Some(msg) => v.on_click(move msg),
+            .None => (),
+        }
+        v.row("card", ui.Box {
+            w: .Fixed { pt: CARD_WIDTH * scale }
+            h: .Hug
+            align: .Center
+            gap: CARD_GAP * scale
+            style: card_st
+        }, { mut v =>
+            render_attachment_icon(mut v, "icon", attachment.clone(), pal, scale)
+            match badge {
+                .Some(pair) => {
+                    let badge_st = v.style(ui.Style {
+                        bg: .Some(rgb_hex(pair.1, 1.0))
+                        radius: 4.0 * scale
+                        pad: ui.Insets.xy(6.0 * scale, 2.0 * scale)
+                    })
+                    let badge_text = v.style(wf.app.theme.bold_style(10.0 * scale, white()))
+                    v.row("badge", ui.Box {
+                        w: .Hug
+                        h: .Hug
+                        align: .Center
+                        justify: .Center
+                        style: badge_st
+                    }, { mut v =>
+                        v.text("ext", pair.0.clone(), badge_text)
+                    })
+                },
+                .None => (),
+            }
+            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, { mut v =>
+                v.text("name", name.clone(), name_st)
+                v.text("details", details.clone(), details_st)
+            })
+            if upload {
+                v.row("save", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    align: .Center
+                    justify: .Center
+                    style: save_st
+                }, { mut v =>
+                    match on_save {
+                        .Some(msg) => v.on_click(move msg),
+                        .None => (),
+                    }
+                    wf.app.uix.icon_view(mut v, "ic", DOWNLOAD_SIZE * scale, .Download, pal.fg_muted, 1.7)
+                })
+            }
+        })
+        if !failure.is_empty() {
+            let err_st = v.style(wf.app.theme.text_style(ERROR_SIZE * scale, pal.danger))
+            v.row("err", ui.Box {
+                w: .Fixed { pt: CARD_WIDTH * scale }
+                h: .Hug
+                align: .Center
+                gap: 6.0 * scale
+                pad: ui.Insets { left: 0.0, top: 4.0 * scale, right: 0.0, bottom: 0.0 }
+            }, { mut v =>
+                wf.app.uix.icon_view(mut v, "ic", 14.0 * scale, .Info, pal.danger, 1.7)
+                v.text("msg", failure.clone(), err_st)
+            })
+        }
+    })
+}
+
+/// La burbuja de una nota de voz: chip de velocidad, botón de play, barras
+/// de onda, duración y botón de guardar.
+pub fn render_voice_note<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    attachment: wf.protocol.AttachmentContent,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    view: VoiceView,
+    wave: [f32],
+    move on_play: Option<Msg>,
+    move on_save: Option<Msg>,
+) {
+    let duration = if view.active && view.duration > 0.0 {
+        view.duration
+    } else {
+        attachment.duration_seconds.to_f32()
+    }
+    let progress = if duration > 0.0 {
+        clamp01(view.position / duration)
+    } else {
+        0.0
+    }
+    let bars: Vec<f32> = []
+    if wave.len() == 0u64 {
+        let i: u64 = 0u64
+        while i < WAVE_BARS {
+            bars.push(WAVE_DEFAULT_HEIGHT)
+            i += 1u64
+        }
+    } else {
+        for i in 0..wave.len() {
+            bars.push(wave[i])
+        }
+    }
+    let bar_count = bars.len()
+    let played = std.f32.floor(progress * bar_count.to_f32()).to_u64()
+    let played_color = pal.fg
+    let rest_color = pal.fg.scale_alpha(0.35)
+    let chip_color = pal.fg.with_alpha(0.08)
+    let hover_color = pal.fg.with_alpha(0.10)
+    let row_st = v.style(ui.Style { border: .Some(ui.Color.clear()), border_w: 1.0 })
+    let chip_st = v.style(ui.Style {
+        bg: .Some(chip_color)
+        hover_bg: .Some(hover_color)
+        radius: 999.0
+    })
+    let chip_text = v.style(wf.app.theme.semi_style(12.0 * scale, played_color))
+    let wave_st = v.style(ui.Style { clip_children: true })
+    let played_st = v.style(ui.Style { bg: .Some(played_color), radius: 999.0 })
+    let rest_st = v.style(ui.Style { bg: .Some(rest_color), radius: 999.0 })
+    let clock_st = v.style(wf.app.theme.text_style(DETAILS_SIZE * scale, rest_color))
+    let save_st = v.style(ui.Style {
+        hover_bg: .Some(hover_color)
+        pressed_bg: .Some(hover_color)
+        radius: 6.0 * scale
+        pad: ui.Insets.all(4.0 * scale)
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: CARD_WIDTH * scale }
+        h: .Fixed { pt: ICON_SIZE * scale }
+        align: .Center
+        gap: CARD_GAP * scale
+        style: row_st
+    }, { mut v =>
+        v.row("speed", ui.Box {
+            w: .Fixed { pt: 46.0 * scale }
+            h: .Fixed { pt: 28.0 * scale }
+            align: .Center
+            justify: .Center
+            style: chip_st
+        }, { mut v =>
+            v.text("sp", format_speed(view.speed), chip_text)
+        })
+        v.row("play", ui.Box {
+            w: .Fixed { pt: 26.0 * scale }
+            h: .Fixed { pt: 26.0 * scale }
+            align: .Center
+            justify: .Center
+        }, { mut v =>
+            match on_play {
+                .Some(msg) => v.on_click(move msg),
+                .None => (),
+            }
+            let glyph: wf.app.icons.Icon = if view.playing { .Pause } else { .Play }
+            wf.app.uix.icon_view(mut v, "ic", 22.0 * scale, glyph, played_color, 1.7)
+        })
+        v.row("wave", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: ICON_SIZE * scale }
+            align: .Center
+            gap: 0.0
+            style: wave_st
+        }, { mut v =>
+            let i: u64 = 0u64
+            while i < bar_count {
+                let height = bars[i]
+                let tall = (6.0 + 24.0 * height) * scale
+                let bar_style = if i < played { played_st } else { rest_st }
+                v.row("vb-${i}", ui.Box {
+                    w: .Fixed { pt: 5.0 * scale }
+                    h: .Fixed { pt: ICON_SIZE * scale }
+                    align: .Center
+                    justify: .Center
+                }, { mut v =>
+                    v.rect("bar", ui.Box {
+                        w: .Fixed { pt: 3.0 * scale }
+                        h: .Fixed { pt: tall }
+                        style: bar_style
+                    })
+                })
+                i += 1u64
+            }
+        })
+        v.text("clock", format_clock(if view.active { view.position } else { duration }), clock_st)
+        v.row("save", ui.Box {
+            w: .Hug
+            h: .Hug
+            align: .Center
+            justify: .Center
+            style: save_st
+        }, { mut v =>
+            match on_save {
+                .Some(msg) => v.on_click(move msg),
+                .None => (),
+            }
+            wf.app.uix.icon_view(mut v, "ic", DOWNLOAD_SIZE * scale, .Download, rest_color, 1.7)
+        })
+    })
+}
+
+/// El reproductor de un audio enviado como archivo: círculo naranja, nombre,
+/// barra de progreso y duración.
+pub fn render_audio_file<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    attachment: wf.protocol.AttachmentContent,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    view: VoiceView,
+    move on_play: Option<Msg>,
+    move on_save: Option<Msg>,
+) {
+    let duration = if view.active && view.duration > 0.0 {
+        view.duration
+    } else {
+        attachment.duration_seconds.to_f32()
+    }
+    let progress = if duration > 0.0 {
+        clamp01(view.position / duration)
+    } else {
+        0.0
+    }
+    let name = truncated(attachment_name(attachment.clone(), catalog.clone()), 28u64)
+    let accent = rgb_hex(AUDIO_FILE_ACCENT, 1.0)
+    let track = pal.fg.with_alpha(0.12)
+    let muted = pal.fg_muted
+    let bars: u64 = 24u64
+    let played = std.f32.floor(progress * bars.to_f32()).to_u64()
+    let row_st = v.style(ui.Style {
+        bg: .Some(accent.with_alpha(0.10))
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 6.0 * scale
+        pad: ui.Insets { left: 10.0 * scale, top: 0.0, right: 10.0 * scale, bottom: 0.0 }
+    })
+    let play_st = v.style(ui.Style { bg: .Some(accent), radius: 999.0 })
+    let name_st = v.style(wf.app.theme.semi_style(NAME_SIZE * scale, pal.fg))
+    let clock_st = v.style(wf.app.theme.text_style(DETAILS_SIZE * scale, muted))
+    let accent_st = v.style(ui.Style { bg: .Some(accent), radius: 999.0 })
+    let track_st = v.style(ui.Style { bg: .Some(track), radius: 999.0 })
+    let save_st = v.style(ui.Style {
+        hover_bg: .Some(pal.bg_hover)
+        pressed_bg: .Some(pal.bg_active)
+        radius: 6.0 * scale
+        pad: ui.Insets.all(4.0 * scale)
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: CARD_WIDTH * scale }
+        h: .Fixed { pt: AUDIO_FILE_HEIGHT * scale }
+        align: .Center
+        gap: CARD_GAP * scale
+        style: row_st
+    }, { mut v =>
+        v.row("play", ui.Box {
+            w: .Fixed { pt: AUDIO_FILE_ICON * scale }
+            h: .Fixed { pt: AUDIO_FILE_ICON * scale }
+            align: .Center
+            justify: .Center
+            style: play_st
+        }, { mut v =>
+            match on_play {
+                .Some(msg) => v.on_click(move msg),
+                .None => (),
+            }
+            let glyph: wf.app.icons.Icon = if view.playing { .Pause } else { .Play }
+            wf.app.uix.icon_view(mut v, "ic", 20.0 * scale, glyph, white(), 1.7)
+        })
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 4.0 * scale }, { mut v =>
+            v.text("name", name.clone(), name_st)
+            v.row("line", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 * scale }, { mut v =>
+                v.row("seek", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: 5.0 * scale }
+                    align: .Center
+                    gap: 1.0 * scale
+                }, { mut v =>
+                    let i: u64 = 0u64
+                    while i < bars {
+                        let bar_style = if i < played { accent_st } else { track_st }
+                        v.rect("ab-${i}", ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: 5.0 * scale }
+                            style: bar_style
+                        })
+                        i += 1u64
+                    }
+                })
+                v.text("clock", format_clock(if view.active { view.position } else { duration }), clock_st)
+            })
+        })
+        v.row("save", ui.Box {
+            w: .Hug
+            h: .Hug
+            align: .Center
+            justify: .Center
+            style: save_st
+        }, { mut v =>
+            match on_save {
+                .Some(msg) => v.on_click(move msg),
+                .None => (),
+            }
+            wf.app.uix.icon_view(mut v, "ic", DOWNLOAD_SIZE * scale, .Download, muted, 1.7)
+        })
+    })
+}
+
+priv fn video_seek_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    width: f32,
+    progress: f32,
+    scale: f32,
+    track_color: ui.Color,
+    fill_color: ui.Color,
+) {
+    let track_w = if width > 22.0 * scale { width - 22.0 * scale } else { 1.0 }
+    let fill_w = track_w * clamp01(progress)
+    let rest_w = track_w - fill_w
+    let bar_st = v.style(ui.Style {
+        bg: .Some(rgb_hex(0x000000u32, 0.4))
+        pad: ui.Insets { left: 6.0 * scale, top: 4.0 * scale, right: 6.0 * scale, bottom: 4.0 * scale }
+    })
+    let fill_st = v.style(ui.Style { bg: .Some(fill_color), radius: 999.0 })
+    let rest_st = v.style(ui.Style { bg: .Some(track_color), radius: 999.0 })
+    let h = 3.5 * scale
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Center
+        style: bar_st
+    }, { mut v =>
+        v.row("track", ui.Box {
+            w: .Fixed { pt: track_w }
+            h: .Fixed { pt: h }
+            align: .Center
+        }, { mut v =>
+            if fill_w > 0.0 {
+                v.rect("fill", ui.Box {
+                    w: .Fixed { pt: fill_w }
+                    h: .Fixed { pt: h }
+                    style: fill_st
+                })
+            }
+            if rest_w > 0.0 {
+                v.rect("rest", ui.Box {
+                    w: .Fixed { pt: rest_w }
+                    h: .Fixed { pt: h }
+                    style: rest_st
+                })
+            }
+        })
+    })
+}
+
+/// El reproductor de video de la burbuja: la caja con la proporción del
+/// archivo, el botón de play, la barra de tiempo y la fila de datos.
+pub fn render_video<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    attachment: wf.protocol.AttachmentContent,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    view: VideoView,
+    error: str,
+    move on_play: Option<Msg>,
+    move on_save: Option<Msg>,
+    move on_expand: Option<Msg>,
+) {
+    let size = video_box_size(attachment.width, attachment.height, scale)
+    let width = size.0
+    let height = size.1
+    let muted = if view.on_dark {
+        white().with_alpha(0.70)
+    } else {
+        pal.fg_muted
+    }
+    let accent = if view.on_dark { white() } else { pal.accent }
+    let hovered = if view.on_dark {
+        white().with_alpha(0.13)
+    } else {
+        pal.bg_hover
+    }
+    let danger = if view.on_dark {
+        rgb_hex(0xff8a8au32, 1.0)
+    } else {
+        pal.danger
+    }
+    let title_color = if view.on_dark { white() } else { pal.fg }
+    let position = if view.playing || view.position > 0.0 {
+        view.position
+    } else {
+        0.0
+    }
+    let duration = if view.duration > 0.0 {
+        view.duration
+    } else {
+        attachment.duration_seconds.to_f32()
+    }
+    let progress = if duration > 0.0 {
+        clamp01(position / duration)
+    } else {
+        0.0
+    }
+    let title = if view.waiting {
+        catalog.t("Downloading the video")
+    } else {
+        attachment_name(attachment.clone(), catalog.clone())
+    }
+    let outer_st = v.style(ui.Style {})
+    let frame_st = v.style(ui.Style {
+        bg: .Some(rgb_hex(0x0f0f0fu32, 1.0))
+        radius: 6.0 * scale
+        clip_children: true
+    })
+    let circle_st = v.style(ui.Style {
+        bg: .Some(rgb_hex(0x000000u32, 0.65))
+        radius: 999.0
+    })
+    let meta_st = v.style(ui.Style {
+        pad: ui.Insets { left: 0.0, top: VIDEO_META_GAP * scale, right: 0.0, bottom: 0.0 }
+    })
+    let title_st = v.style(wf.app.theme.semi_style(NAME_SIZE * scale, title_color))
+    let details_st = v.style(wf.app.theme.text_style(DETAILS_SIZE * scale, muted))
+    let icon_btn_st = v.style(ui.Style {
+        hover_bg: .Some(hovered)
+        pressed_bg: .Some(hovered)
+        radius: 6.0 * scale
+        pad: ui.Insets.all(4.0 * scale)
+    })
+    let seek_track = white().with_alpha(0.27)
+    v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Hug, style: outer_st }, { mut v =>
+        v.stack("frame", ui.Box {
+            w: .Fixed { pt: width }
+            h: .Fixed { pt: height }
+            style: frame_st
+        }, { mut v =>
+            match on_play {
+                .Some(msg) => v.on_click(move msg),
+                .None => (),
+            }
+            if !view.frame.is_none() {
+                v.image("img", ui.Size { w: width, h: height }, view.frame)
+            } else {
+                v.row("empty", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .Center
+                    justify: .Center
+                }, { mut v =>
+                    wf.app.uix.icon_view(mut v, "ic", 38.0 * scale, .Video, muted, 1.7)
+                })
+            }
+            v.row("playwrap", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+            }, { mut v =>
+                v.row("circle", ui.Box {
+                    w: .Fixed { pt: 54.0 * scale }
+                    h: .Fixed { pt: 54.0 * scale }
+                    align: .Center
+                    justify: .Center
+                    style: circle_st
+                }, { mut v =>
+                    let glyph: wf.app.icons.Icon = if view.playing { .Pause } else { .Play }
+                    wf.app.uix.icon_view(mut v, "ic", 24.0 * scale, glyph, white(), 1.7)
+                })
+            })
+            v.col("bottom", ui.Box {
+                w: .Fill
+                h: .Fill
+                justify: .End
+            }, { mut v =>
+                video_seek_row(mut v, "seek", width, progress, scale, seek_track, accent)
+            })
+        })
+        v.row("meta", ui.Box {
+            w: .Fixed { pt: width }
+            h: .Fixed { pt: (VIDEO_META_HEIGHT + VIDEO_META_GAP) * scale }
+            align: .Center
+            gap: CARD_GAP * scale
+            style: meta_st
+        }, { mut v =>
+            v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, { mut v =>
+                v.text("name", truncated(title.clone(), 30u64), title_st)
+                v.text("time", "${format_clock(position)} / ${format_clock(duration)}", details_st)
+            })
+            if !attachment.local_path.is_empty() || attachment.downloadable {
+                v.row("save", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    align: .Center
+                    justify: .Center
+                    style: icon_btn_st
+                }, { mut v =>
+                    match on_save {
+                        .Some(msg) => v.on_click(move msg),
+                        .None => (),
+                    }
+                    wf.app.uix.icon_view(mut v, "ic", DOWNLOAD_SIZE * scale, .Download, muted, 1.7)
+                })
+            }
+            v.row("expand", ui.Box {
+                w: .Hug
+                h: .Hug
+                align: .Center
+                justify: .Center
+                style: icon_btn_st
+            }, { mut v =>
+                match on_expand {
+                    .Some(msg) => v.on_click(move msg),
+                    .None => (),
+                }
+                wf.app.uix.icon_view(mut v, "ic", DOWNLOAD_SIZE * scale, .ChevronRight, muted, 1.7)
+            })
+        })
+        if !error.is_empty() {
+            let err_st = v.style(wf.app.theme.text_style(ERROR_SIZE * scale, danger))
+            v.text("error", error.clone(), err_st)
+        }
+    })
+}
+
+/// La tarjeta de una foto, de un sticker o de un GIF.
+///
+/// port: la caja con la proporción de la imagen, el borde redondeado y el
+/// texto de espera del oracle. El sticker no lleva fondo; el GIF lleva la
+/// insignia con su etiqueta.
+pub fn render_image_card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    image: wf.protocol.ImageContent,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    max_width: f32,
+    image_id: ui.ImageId,
+    catalog: wf.i18n.Catalog,
+    move on_open: Option<Msg>,
+) {
+    let size = wf.app.helpers.image_render_size(image.clone(), scale, max_width)
+    let width = size.0
+    let height = size.1
+    let sticker = image.sticker
+    let gif = image.animated && !image.sticker
+    let box_bg: Option<ui.Color> = if sticker { .None } else { .Some(pal.bg_elevated) }
+    let box_st = v.style(ui.Style {
+        bg: box_bg
+        radius: 6.0 * scale
+        clip_children: true
+    })
+    let placeholder_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    let placeholder = if image.downloadable {
+        if sticker {
+            catalog.t("Loading the sticker…")
+        } else {
+            catalog.t("Loading the photo…")
+        }
+    } else if sticker {
+        catalog.t("That sticker is no longer available")
+    } else {
+        catalog.t("Photo is no longer available")
+    }
+    v.stack(key, ui.Box {
+        w: .Fixed { pt: width }
+        h: .Fixed { pt: height }
+        style: box_st
+    }, { mut v =>
+        match on_open {
+            .Some(msg) => v.on_click(move msg),
+            .None => (),
+        }
+        if !image_id.is_none() {
+            v.image("img", ui.Size { w: width, h: height }, image_id)
+        } else {
+            v.row("placeholder", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+                pad: ui.Insets.xy(12.0 * scale, 12.0 * scale)
+            }, { mut v =>
+                v.text("label", placeholder.clone(), placeholder_st)
+            })
+        }
+        if gif {
+            let badge_st = v.style(ui.Style {
+                bg: .Some(rgb_hex(0x000000u32, 0.65))
+                radius: 4.0 * scale
+                pad: ui.Insets.xy(6.0 * scale, 2.0 * scale)
+            })
+            let badge_text = v.style(wf.app.theme.bold_style(10.0 * scale, white()))
+            v.row("gifwrap", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Start
+                justify: .Start
+                pad: ui.Insets.all(6.0 * scale)
+            }, { mut v =>
+                v.row("badge", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    align: .Center
+                    justify: .Center
+                    style: badge_st
+                }, { mut v =>
+                    v.text("label", catalog.t("GIF"), badge_text)
+                })
+            })
+        }
+    })
+}
+
+priv fn render_content_icon<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: wf.app.icons.Icon,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let st = v.style(ui.Style { bg: .Some(pal.accent_soft), radius: 999.0 })
+    let side = CONTENT_BADGE_SIZE * scale
+    v.row(key, ui.Box {
+        w: .Fixed { pt: side }
+        h: .Fixed { pt: side }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        wf.app.uix.icon_view(mut v, "ic", CONTENT_ICON_SIZE * scale, icon, pal.accent, 1.7)
+    })
+}
+
+/// La tarjeta de una ubicación.
+pub fn render_location_card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    location: wf.protocol.LocationContent,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    move on_click: Option<Msg>,
+) {
+    let title = truncated(location_title(location.clone(), catalog.clone()), 30u64)
+    let subtitle = truncated(location_subtitle(location), 36u64)
+    let wrap_st = v.style(ui.Style {
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: CONTENT_CARD_MARGIN * scale }
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        hover_bg: .Some(pal.bg_hover)
+        pressed_bg: .Some(pal.bg_active)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 6.0 * scale
+        pad: ui.Insets.all(CARD_PADDING * scale)
+    })
+    let meta_st = v.style(ui.Style { pad: ui.Insets { top: CONTENT_META_GAP * scale } })
+    let title_st = v.style(wf.app.theme.semi_style(14.0 * scale, pal.fg))
+    let subtitle_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_subtle))
+    v.col(key, ui.Box {
+        w: .Fixed { pt: CARD_WIDTH * scale }
+        h: .Hug
+        style: wrap_st
+    }, { mut v =>
+        v.row("card", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            gap: CARD_GAP * scale
+            style: card_st
+        }, { mut v =>
+            match on_click {
+                .Some(msg) => v.on_click(move msg),
+                .None => (),
+            }
+            render_content_icon(mut v, "icon", .Pin, pal, scale)
+            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, { mut v =>
+                v.text("title", title.clone(), title_st)
+                v.col("sub", ui.Box { w: .Fill, h: .Hug, style: meta_st }, { mut v =>
+                    v.text("subtitle", subtitle.clone(), subtitle_st)
+                })
+            })
+        })
+    })
+}
+
+/// La tarjeta de un contacto: círculo con iniciales, nombre y teléfono.
+pub fn render_contact_card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    contact: wf.protocol.ContactContent,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    move on_click: Option<Msg>,
+) {
+    let title = truncated(contact_title(contact.clone(), catalog.clone()), 30u64)
+    let subtitle = truncated(contact_subtitle(contact, catalog), 36u64)
+    let initials = contact_initials(title.clone())
+    let wrap_st = v.style(ui.Style {
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: CONTENT_CARD_MARGIN * scale }
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        hover_bg: .Some(pal.bg_hover)
+        pressed_bg: .Some(pal.bg_active)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 6.0 * scale
+        pad: ui.Insets.all(CARD_PADDING * scale)
+    })
+    let badge_st = v.style(ui.Style { bg: .Some(pal.accent_soft), radius: 999.0 })
+    let initials_st = v.style(wf.app.theme.semi_style(14.0 * scale, pal.accent))
+    let meta_st = v.style(ui.Style { pad: ui.Insets { top: CONTENT_META_GAP * scale } })
+    let title_st = v.style(wf.app.theme.semi_style(14.0 * scale, pal.fg))
+    let subtitle_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_subtle))
+    let side = CONTENT_BADGE_SIZE * scale
+    v.col(key, ui.Box {
+        w: .Fixed { pt: CARD_WIDTH * scale }
+        h: .Hug
+        style: wrap_st
+    }, { mut v =>
+        v.row("card", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            gap: CARD_GAP * scale
+            style: card_st
+        }, { mut v =>
+            match on_click {
+                .Some(msg) => v.on_click(move msg),
+                .None => (),
+            }
+            v.row("badge", ui.Box {
+                w: .Fixed { pt: side }
+                h: .Fixed { pt: side }
+                align: .Center
+                justify: .Center
+                style: badge_st
+            }, { mut v =>
+                v.text("initials", initials.clone(), initials_st)
+            })
+            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, { mut v =>
+                v.text("title", title.clone(), title_st)
+                v.col("sub", ui.Box { w: .Fill, h: .Hug, style: meta_st }, { mut v =>
+                    v.text("subtitle", subtitle.clone(), subtitle_st)
+                })
+            })
+        })
+    })
+}
+
+/// Las tarjetas de todos los contactos de un mensaje.
+pub fn render_contacts_cards<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    contacts: wf.protocol.ContactsContent,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 0.0 }, { mut v =>
+        let i: u64 = 0u64
+        while i < contacts.contacts.len() {
+            let item_key = "${key}-${i}"
+            let no_click: Option<Msg> = .None
+            render_contact_card(
+                mut v,
+                item_key,
+                contacts.contacts[i].clone(),
+                pal,
+                scale,
+                catalog.clone(),
+                no_click,
+            )
+            i += 1u64
+        }
+    })
+}
+
+/// La tarjeta del contenido de un mensaje cuando es una ubicación o un
+/// contacto; para cualquier otro contenido no dibuja nada.
+pub fn render_content_card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    content: wf.protocol.Message_Content,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    move on_click: Option<Msg>,
+) {
+    match content {
+        .Location(location) => render_location_card(mut v, key, location, pal, scale, catalog, on_click),
+        .Contacts(contacts) => {
+            if contacts.contacts.len() == 1u64 {
+                render_contact_card(
+                    mut v,
+                    key,
+                    contacts.contacts[0u64].clone(),
+                    pal,
+                    scale,
+                    catalog,
+                    on_click,
+                )
+            } else {
+                render_contacts_cards(mut v, key, contacts, pal, scale, catalog)
+            }
+        },
+        _ => (),
+    }
+}
+
+/// La tarjeta del adjunto de un mensaje: elige nota de voz, audio enviado
+/// como archivo, video o documento, como el `render_attachment_card` del
+/// oracle.
+pub fn render_attachment_card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    attachment: wf.protocol.AttachmentContent,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    card: AttachmentCardView,
+    failure: str,
+    move on_open: Option<Msg>,
+    move on_play: Option<Msg>,
+    move on_save: Option<Msg>,
+    move on_expand: Option<Msg>,
+) {
+    if card.playable_voice {
+        let empty: Vec<f32> = []
+        render_voice_note(
+            mut v,
+            key,
+            attachment,
+            pal,
+            scale,
+            card.voice,
+            empty.view_of(),
+            on_play,
+            on_save,
+        )
+    } else if card.playable_audio {
+        render_audio_file(
+            mut v,
+            key,
+            attachment,
+            pal,
+            scale,
+            catalog,
+            card.voice,
+            on_play,
+            on_save,
+        )
+    } else if is_video(attachment.clone()) {
+        render_video(
+            mut v,
+            key,
+            attachment,
+            pal,
+            scale,
+            catalog,
+            card.video,
+            failure,
+            on_play,
+            on_save,
+            on_expand,
+        )
+    } else {
+        render_document_card(
+            mut v,
+            key,
+            attachment,
+            pal,
+            scale,
+            catalog,
+            card.downloaded,
+            failure,
+            on_open,
+            on_save,
+        )
+    }
+}

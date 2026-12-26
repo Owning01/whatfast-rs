@@ -1,0 +1,961 @@
+namespace wf.app.attachments_tests
+
+// Tests de wf.app.attachments: detección de tipos, etiquetas, nombres y
+// detalles, formatos, tamaños de caja, alturas, tarjetas de contacto y
+// ubicación, y smoke render de cada tarjeta en un ui.View.
+
+priv fn approx(a: f32, b: f32) -> bool {
+    let diff = a - b
+    if diff < 0.0 {
+        diff = -diff
+    }
+    diff < 0.0001
+}
+
+priv fn approx64(a: f64, b: f64) -> bool {
+    let diff = a - b
+    if diff < 0.0 {
+        diff = -diff
+    }
+    diff < 0.000001
+}
+
+priv fn att(kind: str, mime: str, name: str) -> wf.protocol.AttachmentContent {
+    wf.protocol.AttachmentContent {
+        kind: kind.clone()
+        mime_type: mime.clone()
+        file_name: name.clone()
+    }
+}
+
+priv fn pdf_attachment() -> wf.protocol.AttachmentContent {
+    wf.protocol.AttachmentContent {
+        kind: "document"
+        mime_type: "application/pdf"
+        file_name: "informe.pdf"
+        file_size: 1_048_576u64
+        downloadable: true
+    }
+}
+
+priv fn msg_with(content: wf.protocol.Message_Content) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: "m-1"
+        chat_id: "chat-1"
+        content: .Some(content.clone())
+    }
+}
+
+priv fn write_dummy(path: str) -> bool needs { std.sys.Fs } {
+    let data: Vec<u8> = []
+    data.push(1u8)
+    try {
+        std.sys.Fs.write(path, data)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+test "attachments constants and type detection match the oracle" {
+    assert wf.app.attachments.CARD_WIDTH == 300.0
+    assert wf.app.attachments.ICON_SIZE == 40.0
+    assert wf.app.attachments.GLYPH_SIZE == 23.0
+    assert wf.app.attachments.DOWNLOAD_SIZE == 20.0
+    assert wf.app.attachments.CARD_GAP == 10.0
+    assert wf.app.attachments.CARD_PADDING == 10.0
+    assert wf.app.attachments.NAME_SIZE == 16.0
+    assert wf.app.attachments.DETAILS_SIZE == 11.5
+    assert wf.app.attachments.ERROR_SIZE == 11.5
+    assert wf.app.attachments.AUDIO_FILE_HEIGHT == 58.0
+    assert wf.app.attachments.AUDIO_FILE_ICON == 38.0
+    assert wf.app.attachments.AUDIO_FILE_ACCENT == 0xf59c3du32
+    assert wf.app.attachments.VIDEO_META_HEIGHT == 40.0
+    assert wf.app.attachments.VIDEO_META_GAP == 6.0
+    assert wf.app.attachments.BUBBLE_MAX_WIDTH == 420.0
+    assert wf.app.attachments.BUBBLE_MAX_HEIGHT == 320.0
+    assert wf.app.attachments.STATUS_MAX_WIDTH == 800.0
+    assert wf.app.attachments.STATUS_MAX_HEIGHT == 640.0
+    assert approx(wf.app.attachments.DEFAULT_ASPECT, 16.0 / 9.0)
+    assert wf.app.attachments.WAVE_BARS == 32u64
+    assert wf.app.attachments.SPEEDS == [1.0, 1.5, 2.0]
+    assert wf.app.attachments.WAVE_DEFAULT_HEIGHT == 0.45
+    assert wf.app.attachments.CONTENT_BADGE_SIZE == 40.0
+    assert wf.app.attachments.CONTENT_ICON_SIZE == 22.0
+    assert wf.app.attachments.CONTENT_CARD_MARGIN == 5.0
+    assert wf.app.attachments.CONTENT_META_GAP == 3.0
+
+    let video = att("video", "video/mp4", "clip.mp4")
+    assert wf.app.attachments.is_video(video.clone())
+    assert !wf.app.attachments.is_gif(video.clone())
+    assert !wf.app.attachments.is_audio(video.clone())
+    assert !wf.app.attachments.is_voice_note(video.clone())
+    assert !wf.app.attachments.is_document(video.clone())
+    assert !wf.app.attachments.is_sticker(video.clone())
+
+    let gif = wf.protocol.AttachmentContent {
+        kind: "video"
+        mime_type: "video/mp4"
+        file_name: "funny.mp4"
+        animated: true
+    }
+    assert wf.app.attachments.is_video(gif.clone())
+    assert wf.app.attachments.is_gif(gif.clone())
+    assert !wf.app.attachments.is_gif(video.clone())
+
+    let muted_video = wf.protocol.AttachmentContent {
+        kind: "video"
+        mime_type: "video/mp4"
+        voice_note: true
+    }
+    assert !wf.app.attachments.is_video(muted_video)
+
+    let voice = wf.protocol.AttachmentContent {
+        kind: "audio"
+        mime_type: "audio/ogg; codecs=opus"
+        voice_note: true
+    }
+    assert wf.app.attachments.is_audio(voice.clone())
+    assert wf.app.attachments.is_voice_note(voice.clone())
+    assert !wf.app.attachments.is_video(voice.clone())
+    assert !wf.app.attachments.is_document(voice.clone())
+
+    let audio_doc = att("document", "audio/mpeg", "song.bin")
+    assert wf.app.attachments.is_audio(audio_doc.clone())
+    assert !wf.app.attachments.is_document(audio_doc)
+    assert wf.app.attachments.is_audio(att("audio", "application/octet-stream", "x"))
+
+    let doc = att("document", "application/pdf", "a.pdf")
+    assert wf.app.attachments.is_document(doc.clone())
+    assert !wf.app.attachments.is_audio(doc.clone())
+    assert !wf.app.attachments.is_video(doc)
+
+    let sticker_att = att("sticker", "image/webp", "s.webp")
+    assert wf.app.attachments.is_sticker(sticker_att)
+    assert !wf.app.attachments.is_document(att("sticker", "image/webp", "s.webp"))
+
+    let sticker_img = wf.protocol.ImageContent { sticker: true, animated: true }
+    assert wf.app.attachments.is_sticker_image(sticker_img.clone())
+    assert !wf.app.attachments.is_gif_image(sticker_img.clone())
+    assert !wf.app.attachments.is_photo_image(sticker_img)
+
+    let gif_img = wf.protocol.ImageContent { animated: true }
+    assert !wf.app.attachments.is_sticker_image(gif_img.clone())
+    assert wf.app.attachments.is_gif_image(gif_img.clone())
+    assert !wf.app.attachments.is_photo_image(gif_img)
+
+    let photo_img = wf.protocol.ImageContent {}
+    assert wf.app.attachments.is_photo_image(photo_img.clone())
+    assert !wf.app.attachments.is_gif_image(photo_img.clone())
+    assert !wf.app.attachments.is_sticker_image(photo_img)
+}
+
+test "attachments formats and wave seek match the oracle" {
+    assert wf.app.attachments.format_bytes(0u64) == ""
+    assert wf.app.attachments.format_bytes(1u64) == "1 B"
+    assert wf.app.attachments.format_bytes(1024u64) == "1.0 KB"
+    assert wf.app.attachments.format_bytes(10_240u64) == "10 KB"
+    assert wf.app.attachments.format_bytes(1_572_864u64) == "1.5 MB"
+    assert wf.app.attachments.format_bytes(10_737_418_240u64) == "10 GB"
+
+    assert wf.app.attachments.format_duration(0u32) == ""
+    assert wf.app.attachments.format_duration(7u32) == "0:07"
+    assert wf.app.attachments.format_duration(61u32) == "1:01"
+    assert wf.app.attachments.format_duration(3600u32) == "1:00:00"
+    assert wf.app.attachments.format_duration(3661u32) == "1:01:01"
+
+    assert wf.app.attachments.format_clock(0.0) == "0:00"
+    assert wf.app.attachments.format_clock(7.0) == "0:07"
+    assert wf.app.attachments.format_clock(59.6) == "1:00"
+    assert wf.app.attachments.format_clock(65.2) == "1:05"
+    assert wf.app.attachments.format_clock(-5.0) == "0:00"
+    assert wf.app.attachments.format_clock(3661.4) == "61:01"
+
+    assert wf.app.attachments.format_speed(1.0) == "1x"
+    assert wf.app.attachments.format_speed(1.5) == "1.5x"
+    assert wf.app.attachments.format_speed(2.0) == "2x"
+    assert wf.app.attachments.format_speed(1.004) == "1x"
+    assert wf.app.attachments.format_speed(1.25) == "1.25x"
+
+    assert wf.app.attachments.wave_seek_seconds(10.0, 0u64, 5u64) == 0.0
+    assert approx(wf.app.attachments.wave_seek_seconds(10.0, 1u64, 5u64), 2.5)
+    assert approx(wf.app.attachments.wave_seek_seconds(10.0, 4u64, 5u64), 10.0)
+    assert approx(wf.app.attachments.wave_seek_seconds(10.0, 9u64, 5u64), 10.0)
+    assert wf.app.attachments.wave_seek_seconds(10.0, 2u64, 1u64) == 0.0
+    assert wf.app.attachments.wave_seek_seconds(0.0, 2u64, 5u64) == 0.0
+    assert wf.app.attachments.wave_seek_seconds(-1.0, 2u64, 5u64) == 0.0
+}
+
+test "attachments labels names and details follow the oracle" {
+    let cat = wf.i18n.Catalog.fallback()
+
+    let voice = wf.protocol.AttachmentContent { kind: "audio", voice_note: true }
+    assert wf.app.attachments.attachment_label(voice.clone(), cat.clone()) == "Voice message"
+    let video_gif = wf.protocol.AttachmentContent { kind: "video", animated: true }
+    assert wf.app.attachments.attachment_label(video_gif, cat.clone()) == "GIF"
+    assert wf.app.attachments.attachment_label(att("video", "video/mp4", "v.mp4"), cat.clone()) == "Video"
+    assert wf.app.attachments.attachment_label(att("audio", "audio/wav", "a.wav"), cat.clone()) == "Audio"
+    assert wf.app.attachments.attachment_label(att("document", "application/pdf", "a.pdf"), cat.clone()) == "Document"
+
+    let named = att("document", "application/pdf", "  report.pdf  ")
+    assert wf.app.attachments.attachment_name(named, cat.clone()) == "report.pdf"
+    assert wf.app.attachments.attachment_name(voice.clone(), cat.clone()) == "Voice message"
+    assert wf.app.attachments.attachment_name(att("video", "video/mp4", "   "), cat.clone()) == "Video"
+
+    let pdf = wf.protocol.AttachmentContent {
+        kind: "document"
+        mime_type: "application/pdf"
+        file_name: "informe.pdf"
+        file_size: 1_048_576u64
+    }
+    assert wf.app.attachments.attachment_details(pdf, cat.clone()) == "1.0 MB · PDF"
+
+    let ogg = wf.protocol.AttachmentContent {
+        kind: "audio"
+        mime_type: "audio/ogg; codecs=opus"
+        file_name: "nota.ogg"
+        file_size: 512u64
+        duration_seconds: 65u32
+    }
+    assert wf.app.attachments.attachment_details(ogg, cat.clone()) == "512 B · 1:05 · audio/ogg; codecs=opus"
+
+    let zip = wf.protocol.AttachmentContent {
+        kind: "document"
+        mime_type: " APPLICATION/ZIP "
+        file_size: 2048u64
+    }
+    assert wf.app.attachments.attachment_details(zip, cat.clone()) == "2.0 KB · ZIP file"
+
+    let empty = wf.protocol.AttachmentContent { kind: "document", mime_type: "application/octet-stream" }
+    assert wf.app.attachments.attachment_details(empty, cat.clone()) == ""
+
+    assert wf.app.attachments.attachment_details(
+        wf.protocol.AttachmentContent { kind: "document", mime_type: "text/html", file_size: 100u64 },
+        cat.clone(),
+    ) == "100 B · HTML"
+    assert wf.app.attachments.attachment_details(
+        wf.protocol.AttachmentContent { kind: "document", mime_type: "text/plain", file_size: 100u64 },
+        cat.clone(),
+    ) == "100 B · TXT"
+    assert wf.app.attachments.attachment_details(
+        wf.protocol.AttachmentContent { kind: "document", mime_type: " Application/Unknown " },
+        cat.clone(),
+    ) == "Application/Unknown"
+
+    let caption = msg_with(wf.protocol.Message_Content.Attachment(wf.protocol.AttachmentContent {
+        kind: "document"
+        caption: "Mirá esto"
+    }))
+    assert wf.app.attachments.bubble_text(caption) == "Mirá esto"
+    let no_caption = msg_with(wf.protocol.Message_Content.Attachment(wf.protocol.AttachmentContent {
+        kind: "document"
+        caption: ""
+        file_name: "a.pdf"
+    }))
+    assert wf.app.attachments.bubble_text(no_caption) == ""
+    let text_msg = msg_with(wf.protocol.Message_Content.Text(wf.protocol.TextContent { text: "Hola" }))
+    assert wf.app.attachments.bubble_text(text_msg) == "Hola"
+    let revoked = wf.protocol.Message { id: "m", chat_id: "c", revoked: true }
+    assert wf.app.attachments.bubble_text(revoked) == "This message was deleted"
+}
+
+test "attachments playable voice and audio file detection checks the disk" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-attachments")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let store = wf.model.Store.new()
+        let voice_path = wf.model.join_path(dir.clone(), "voice.ogg")
+        let audio_path = wf.model.join_path(dir.clone(), "song.mp3")
+        assert write_dummy(voice_path.clone())
+        assert write_dummy(audio_path.clone())
+        let missing = wf.model.join_path(dir.clone(), "missing.ogg")
+
+        let voice = wf.protocol.AttachmentContent {
+            kind: "audio"
+            mime_type: "audio/ogg; codecs=opus"
+            file_name: "nota.ogg"
+            local_path: voice_path.clone()
+            duration_seconds: 7u32
+            voice_note: true
+        }
+        assert wf.app.attachments.is_playable_voice_note(store, voice.clone())
+        assert !wf.app.attachments.is_playable_audio_file(store, voice.clone())
+        assert !wf.app.attachments.audio_needs_download(store, voice.clone())
+
+        let missing_voice = wf.protocol.AttachmentContent {
+            kind: "audio"
+            mime_type: "audio/ogg"
+            local_path: missing.clone()
+            voice_note: true
+        }
+        assert !wf.app.attachments.is_playable_voice_note(store, missing_voice.clone())
+        let empty_voice = wf.protocol.AttachmentContent {
+            kind: "audio"
+            mime_type: "audio/ogg"
+            local_path: ""
+            voice_note: true
+        }
+        assert !wf.app.attachments.is_playable_voice_note(store, empty_voice)
+        let not_voice = wf.protocol.AttachmentContent {
+            kind: "audio"
+            mime_type: "audio/ogg"
+            local_path: voice_path.clone()
+            voice_note: false
+        }
+        assert !wf.app.attachments.is_playable_voice_note(store, not_voice.clone())
+        assert wf.app.attachments.is_playable_audio_file(store, not_voice)
+
+        let audio = wf.protocol.AttachmentContent {
+            kind: "audio"
+            mime_type: "application/octet-stream"
+            file_name: "song.mp3"
+            local_path: audio_path.clone()
+            voice_note: false
+        }
+        assert wf.app.attachments.is_playable_audio_file(store, audio.clone())
+
+        let doc_with_audio_ext = wf.protocol.AttachmentContent {
+            kind: "document"
+            mime_type: "application/octet-stream"
+            file_name: "song.mp3"
+            local_path: audio_path.clone()
+            voice_note: false
+        }
+        assert !wf.app.attachments.is_playable_audio_file(store, doc_with_audio_ext)
+
+        let doc_with_audio_mime = wf.protocol.AttachmentContent {
+            kind: "document"
+            mime_type: "AUDIO/MPEG"
+            file_name: "x.bin"
+            local_path: audio_path.clone()
+            voice_note: false
+        }
+        assert wf.app.attachments.is_playable_audio_file(store, doc_with_audio_mime)
+
+        let amr = wf.protocol.AttachmentContent {
+            kind: "audio"
+            mime_type: "audio/amr"
+            file_name: "nota.amr"
+            local_path: audio_path.clone()
+            voice_note: false
+        }
+        assert !wf.app.attachments.is_playable_audio_file(store, amr)
+
+        let missing_audio = wf.protocol.AttachmentContent {
+            kind: "audio"
+            mime_type: "audio/mpeg"
+            local_path: missing.clone()
+            voice_note: false
+        }
+        assert wf.app.attachments.audio_needs_download(store, missing_audio.clone())
+        assert !wf.app.attachments.is_playable_audio_file(store, missing_audio)
+        let missing_video = wf.protocol.AttachmentContent {
+            kind: "video"
+            mime_type: "video/mp4"
+            local_path: missing.clone()
+        }
+        assert !wf.app.attachments.audio_needs_download(store, missing_video)
+
+        let voice_msg = msg_with(wf.protocol.Message_Content.Attachment(voice.clone()))
+        assert wf.app.attachments.attachment_height(store, voice_msg, 1.0, false) == 42.0
+        assert wf.app.attachments.attachment_height(store, voice_msg, 1.5, false) == 62.0
+
+        let audio_msg = msg_with(wf.protocol.Message_Content.Attachment(audio.clone()))
+        assert wf.app.attachments.attachment_height(store, audio_msg, 1.0, false) == 58.0
+        assert wf.app.attachments.attachment_height(store, audio_msg, 1.5, false) == 87.0
+
+        let doc_msg = msg_with(wf.protocol.Message_Content.Attachment(pdf_attachment()))
+        assert wf.app.attachments.attachment_height(store, doc_msg.clone(), 1.0, false) == 62.0
+        assert wf.app.attachments.attachment_height(store, doc_msg, 1.0, true) == 79.5
+
+        let video = wf.protocol.AttachmentContent {
+            kind: "video"
+            mime_type: "video/mp4"
+            file_name: "clip.mp4"
+            width: 1920u32
+            height: 1080u32
+            local_path: ""
+        }
+        let video_msg = msg_with(wf.protocol.Message_Content.Attachment(video))
+        assert approx(wf.app.attachments.attachment_height(store, video_msg, 1.0, false), 284.25)
+
+        let text_msg = msg_with(wf.protocol.Message_Content.Text(wf.protocol.TextContent { text: "hola" }))
+        assert wf.app.attachments.attachment_height(store, text_msg, 1.0, false) == 0.0
+    }
+}
+
+test "attachments box sizes follow video proportions and caps" {
+    let a = wf.app.attachments.video_box_size(1920u32, 1080u32, 1.0)
+    assert approx(a.0, 420.0) && approx(a.1, 236.25)
+    let b = wf.app.attachments.video_box_size(100u32, 50u32, 1.0)
+    assert approx(b.0, 420.0) && approx(b.1, 210.0)
+    let c = wf.app.attachments.video_box_size(1000u32, 1000u32, 1.5)
+    assert approx(c.0, 480.0) && approx(c.1, 480.0)
+    let d = wf.app.attachments.video_box_size(0u32, 0u32, 1.0)
+    assert approx(d.0, 420.0) && approx(d.1, 236.25)
+
+    let f = wf.app.attachments.fit_box(100u32, 50u32, 2.0, 420.0, 320.0)
+    assert approx(f.0, 840.0) && approx(f.1, 420.0)
+    let p = wf.app.attachments.fit_box_px(16u32, 9u32, 160.0, 90.0)
+    assert approx(p.0, 160.0) && approx(p.1, 90.0)
+    let tiny = wf.app.attachments.fit_box_px(100u32, 50u32, 1.0, 1.0)
+    assert approx(tiny.0, 1.0) && approx(tiny.1, 1.0)
+
+    let s1 = wf.app.attachments.status_box_size(0u32, 0u32, 1.0, 10_000.0, 10_000.0)
+    assert approx(s1.0, 800.0) && approx(s1.1, 450.0)
+    let s2 = wf.app.attachments.status_box_size(1000u32, 500u32, 1.0, 200.0, 100.0)
+    assert approx(s2.0, 200.0) && approx(s2.1, 100.0)
+    let s3 = wf.app.attachments.status_box_size(1000u32, 1000u32, 1.0, 2000.0, 100.0)
+    assert approx(s3.0, 100.0) && approx(s3.1, 100.0)
+
+    let v1 = wf.app.attachments.viewer_box_size(1000u32, 500u32, 400.0, 300.0)
+    assert approx(v1.0, 400.0) && approx(v1.1, 200.0)
+    let v2 = wf.app.attachments.viewer_box_size(0u32, 0u32, 500.0, 300.0)
+    assert approx(v2.0, 500.0) && approx(v2.1, 281.25)
+    let v3 = wf.app.attachments.viewer_box_size(0u32, 0u32, 0.0, 0.0)
+    assert approx(v3.0, 1.0) && approx(v3.1, 1.0)
+}
+
+test "attachments heights follow card voice video and content rules" {
+    assert wf.app.attachments.card_height(1.0, false) == 62.0
+    assert wf.app.attachments.card_height(1.0, true) == 79.5
+    assert wf.app.attachments.card_height(1.5, false) == 92.0
+    assert approx(wf.app.attachments.card_height(1.5, true), 118.25)
+    assert wf.app.attachments.voice_note_height(1.0) == 42.0
+    assert wf.app.attachments.voice_note_height(1.5) == 62.0
+
+    let video = wf.protocol.AttachmentContent {
+        kind: "video"
+        mime_type: "video/mp4"
+        width: 1920u32
+        height: 1080u32
+    }
+    assert approx(wf.app.attachments.video_height(video, 1.0), 284.25)
+
+    let location = wf.protocol.Message_Content.Location(wf.protocol.LocationContent {
+        latitude: 1.0
+        longitude: 2.0
+    })
+    assert wf.app.attachments.is_card_content(location.clone())
+    assert wf.app.attachments.content_card_height(location.clone(), 1.0) == 67.0
+    assert wf.app.attachments.content_card_height(location, 1.5) == 100.5
+
+    let contacts = wf.protocol.Message_Content.Contacts(wf.protocol.ContactsContent {
+        contacts: [
+            wf.protocol.ContactContent { display_name: "Ana" },
+            wf.protocol.ContactContent { display_name: "Juan" },
+        ]
+    })
+    assert wf.app.attachments.is_card_content(contacts.clone())
+    assert wf.app.attachments.content_card_height(contacts, 1.0) == 139.0
+
+    let text = wf.protocol.Message_Content.Text(wf.protocol.TextContent { text: "hola" })
+    assert !wf.app.attachments.is_card_content(text.clone())
+    assert wf.app.attachments.content_card_height(text, 1.0) == 0.0
+}
+
+test "attachments contact and location metadata match the oracle" {
+    let cat = wf.i18n.Catalog.fallback()
+
+    let place = wf.protocol.LocationContent {
+        latitude: -26.8242f64
+        longitude: -65.2226f64
+        name: "Parque"
+        address: "Av. 1"
+        url: "https://maps.example/x"
+        live: false
+    }
+    assert wf.app.attachments.location_title(place.clone(), cat.clone()) == "Parque"
+    assert wf.app.attachments.location_subtitle(place.clone()) == "Av. 1"
+    assert wf.app.attachments.location_target(place) == "https://maps.example/x"
+
+    let nameless = wf.protocol.LocationContent {
+        latitude: -26.8242f64
+        longitude: -65.2226f64
+        live: true
+    }
+    assert wf.app.attachments.location_title(nameless.clone(), cat.clone()) == "Live location"
+    assert wf.app.attachments.location_subtitle(nameless.clone()) == "-26.82420, -65.22260"
+    let target = wf.app.attachments.location_target(nameless)
+    assert target.starts_with("https://www.openstreetmap.org/?mlat=")
+    let plain = wf.protocol.LocationContent { latitude: 1.0, longitude: 2.0 }
+    assert wf.app.attachments.location_title(plain.clone(), cat.clone()) == "Location"
+    assert wf.app.attachments.location_target(plain) == "https://www.openstreetmap.org/?mlat=1&mlon=2"
+
+    assert wf.app.attachments.fixed5(0.0) == "0.00000"
+    assert wf.app.attachments.fixed5(12.3) == "12.30000"
+    assert wf.app.attachments.fixed5(1.234565) == "1.23456"
+    assert wf.app.attachments.fixed5(2.5) == "2.50000"
+    assert wf.app.attachments.fixed5(-0.000005) == "-0.00001"
+    assert wf.app.attachments.fixed5(-26.8242) == "-26.82420"
+
+    let vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Juan Pérez\r\nTEL;type=CELL;waid=549381550101:+54 9 381 550-101\r\nEND:VCARD"
+    let juan = wf.protocol.ContactContent { display_name: "Juan", vcard: vcard }
+    assert wf.app.attachments.contact_title(juan.clone(), cat.clone()) == "Juan Pérez"
+    assert wf.app.attachments.contact_subtitle(juan.clone(), cat.clone()) == "+54 938 155-0101"
+    assert wf.app.attachments.contact_initials("juan perez") == "JP"
+    assert wf.app.attachments.contact_initials("ana") == "A"
+    assert wf.app.attachments.contact_initials("") == "?"
+
+    let folded = "BEGIN:VCARD\nFN:Ana Gómez\nTEL;type=CELL;\n waid=5493816041868:+54\nEND:VCARD"
+    let ana = wf.protocol.ContactContent { display_name: "Otra", vcard: folded }
+    assert wf.app.attachments.contact_title(ana.clone(), cat.clone()) == "Ana Gómez"
+    assert wf.app.attachments.contact_subtitle(ana, cat.clone()) == "+54 9 381 604-1868"
+
+    let digits_only = wf.protocol.ContactContent { vcard: "BEGIN:VCARD\nTEL:5493816041868\nEND:VCARD" }
+    assert wf.app.attachments.contact_title(digits_only.clone(), cat.clone()) == "Contact"
+    assert wf.app.attachments.contact_subtitle(digits_only, cat.clone()) == "+54 9 381 604-1868"
+
+    let no_phone = wf.protocol.ContactContent { display_name: "Sin Tel" }
+    assert wf.app.attachments.contact_title(no_phone.clone(), cat.clone()) == "Sin Tel"
+    assert wf.app.attachments.contact_subtitle(no_phone, cat) == "Shared contact"
+}
+
+test "attachments extension badge colors follow the table" {
+    let pdf = wf.app.attachments.extension_badge("report.pdf")
+    match pdf {
+        .Some(pair) => {
+            assert pair.0 == "PDF"
+            assert pair.1 == 0xdc2626u32
+        },
+        .None => assert false,
+    }
+    match wf.app.attachments.extension_badge("archive.TAR") {
+        .Some(pair) => {
+            assert pair.0 == "TAR"
+            assert pair.1 == 0xd97706u32
+        },
+        .None => assert false,
+    }
+    match wf.app.attachments.extension_badge("doc.docx") {
+        .Some(pair) => {
+            assert pair.0 == "DOCX"
+            assert pair.1 == 0x2563ebu32
+        },
+        .None => assert false,
+    }
+    match wf.app.attachments.extension_badge("budget.xlsx") {
+        .Some(pair) => {
+            assert pair.0 == "XLSX"
+            assert pair.1 == 0x16a34au32
+        },
+        .None => assert false,
+    }
+    match wf.app.attachments.extension_badge("slides.pptx") {
+        .Some(pair) => {
+            assert pair.0 == "PPTX"
+            assert pair.1 == 0xea580cu32
+        },
+        .None => assert false,
+    }
+    match wf.app.attachments.extension_badge("song.flac") {
+        .Some(pair) => {
+            assert pair.0 == "FLAC"
+            assert pair.1 == 0x7c3aedu32
+        },
+        .None => assert false,
+    }
+    match wf.app.attachments.extension_badge("notes.xyz") {
+        .Some(pair) => {
+            assert pair.0 == "XYZ"
+            assert pair.1 == 0x4b5563u32
+        },
+        .None => assert false,
+    }
+    assert wf.app.attachments.extension_badge("noext") is .None
+    assert wf.app.attachments.extension_badge(".gitignore") is .None
+    assert wf.app.attachments.extension_badge("file.") is .None
+    assert wf.app.attachments.extension_badge("a.toolongext") is .None
+}
+
+test "attachments cards render in a ui view" {
+    let pal = wf.app.theme.palette_for_id("whatsapp-dark")
+    let cat = wf.i18n.Catalog.fallback()
+    let v = ui.View.new<u64>(512u64, 800.0, 600.0)
+
+    let n0 = v.node_count()
+    wf.app.attachments.render_document_card(
+        mut v,
+        "doc",
+        pdf_attachment(),
+        pal,
+        1.0,
+        cat.clone(),
+        true,
+        "",
+        .None,
+        .None,
+    )
+    let n1 = v.node_count()
+    assert n1 > n0
+
+    wf.app.attachments.render_document_card(
+        mut v,
+        "doc-failed",
+        att("document", "application/zip", "sin-extension"),
+        pal,
+        1.0,
+        cat.clone(),
+        false,
+        "No se pudo descargar",
+        .None,
+        .None,
+    )
+    let n2 = v.node_count()
+    assert n2 > n1
+
+    wf.app.attachments.render_attachment_icon(mut v, "icon", att("audio", "audio/ogg", "a.ogg"), pal, 1.0)
+    let n3 = v.node_count()
+    assert n3 > n2
+
+    let voice_att = wf.protocol.AttachmentContent {
+        kind: "audio"
+        mime_type: "audio/ogg; codecs=opus"
+        file_name: "nota.ogg"
+        duration_seconds: 8u32
+        voice_note: true
+    }
+    let wave: Vec<f32> = [0.2, 0.5, 0.9, 0.4, 0.3, 0.8, 0.6, 0.1]
+    let voice_view = wf.app.attachments.VoiceView {
+        active: true
+        playing: true
+        position: 2.0
+        duration: 8.0
+        speed: 1.5
+    }
+    wf.app.attachments.render_voice_note(
+        mut v,
+        "voice",
+        voice_att.clone(),
+        pal,
+        1.0,
+        voice_view,
+        wave.view_of(),
+        .None,
+        .None,
+    )
+    let n4 = v.node_count()
+    assert n4 > n3
+
+    let empty_wave: Vec<f32> = []
+    wf.app.attachments.render_voice_note(
+        mut v,
+        "voice-empty",
+        voice_att,
+        pal,
+        1.0,
+        wf.app.attachments.VoiceView.idle(voice_att),
+        empty_wave.view_of(),
+        .None,
+        .None,
+    )
+    let n5 = v.node_count()
+    assert n5 > n4
+
+    let audio_att = wf.protocol.AttachmentContent {
+        kind: "audio"
+        mime_type: "audio/mpeg"
+        file_name: "cancion.mp3"
+        duration_seconds: 200u32
+        voice_note: false
+    }
+    let audio_view = wf.app.attachments.VoiceView {
+        active: true
+        playing: false
+        position: 30.0
+        duration: 200.0
+        speed: 1.0
+    }
+    wf.app.attachments.render_audio_file(
+        mut v,
+        "audio",
+        audio_att.clone(),
+        pal,
+        1.0,
+        cat.clone(),
+        audio_view,
+        .None,
+        .None,
+    )
+    let n6 = v.node_count()
+    assert n6 > n5
+
+    let video_att = wf.protocol.AttachmentContent {
+        kind: "video"
+        mime_type: "video/mp4"
+        file_name: "clip.mp4"
+        width: 1280u32
+        height: 720u32
+        duration_seconds: 30u32
+        downloadable: true
+    }
+    let video_view = wf.app.attachments.VideoView {
+        playing: true
+        waiting: false
+        position: 5.0
+        duration: 30.0
+        frame: ui.ImageId.none()
+        on_dark: false
+    }
+    wf.app.attachments.render_video(
+        mut v,
+        "video",
+        video_att.clone(),
+        pal,
+        1.0,
+        cat.clone(),
+        video_view,
+        "No se pudo reproducir",
+        .None,
+        .None,
+        .None,
+    )
+    let n7 = v.node_count()
+    assert n7 > n6
+
+    let video_dark = wf.app.attachments.VideoView {
+        playing: false
+        waiting: true
+        position: 0.0
+        duration: 0.0
+        frame: ui.ImageId.none()
+        on_dark: true
+    }
+    wf.app.attachments.render_video(
+        mut v,
+        "video-dark",
+        video_att,
+        pal,
+        1.0,
+        cat.clone(),
+        video_dark,
+        "",
+        .None,
+        .None,
+        .None,
+    )
+    let n8 = v.node_count()
+    assert n8 > n7
+
+    let photo = wf.protocol.ImageContent { width: 800u32, height: 600u32, downloadable: true }
+    wf.app.attachments.render_image_card(
+        mut v,
+        "photo",
+        photo,
+        pal,
+        1.0,
+        320.0,
+        ui.ImageId.none(),
+        cat.clone(),
+        .None,
+    )
+    let n9 = v.node_count()
+    assert n9 > n8
+    let sticker = wf.protocol.ImageContent { sticker: true, width: 512u32, height: 512u32 }
+    wf.app.attachments.render_image_card(
+        mut v,
+        "sticker",
+        sticker,
+        pal,
+        1.0,
+        320.0,
+        ui.ImageId.none(),
+        cat.clone(),
+        .None,
+    )
+    let n10 = v.node_count()
+    assert n10 > n9
+    let gif = wf.protocol.ImageContent { animated: true, width: 320u32, height: 240u32, downloadable: true }
+    wf.app.attachments.render_image_card(
+        mut v,
+        "gif",
+        gif,
+        pal,
+        1.0,
+        320.0,
+        ui.ImageId.none(),
+        cat.clone(),
+        .None,
+    )
+    let n11 = v.node_count()
+    assert n11 > n10
+
+    let place = wf.protocol.LocationContent {
+        latitude: -26.8242f64
+        longitude: -65.2226f64
+        name: "Parque"
+        address: "Av. 1"
+    }
+    wf.app.attachments.render_location_card(mut v, "loc", place.clone(), pal, 1.0, cat.clone(), .None)
+    let n12 = v.node_count()
+    assert n12 > n11
+
+    let contact = wf.protocol.ContactContent {
+        display_name: "Juan Pérez"
+        vcard: "BEGIN:VCARD\nFN:Juan Pérez\nTEL;waid=549381550101:+54 9 381 550-101\nEND:VCARD"
+    }
+    wf.app.attachments.render_contact_card(mut v, "contact", contact.clone(), pal, 1.0, cat.clone(), .None)
+    let n13 = v.node_count()
+    assert n13 > n12
+
+    let contacts = wf.protocol.ContactsContent { contacts: [contact.clone(), contact] }
+    wf.app.attachments.render_contacts_cards(mut v, "contacts", contacts, pal, 1.0, cat.clone())
+    let n14 = v.node_count()
+    assert n14 > n13
+
+    let content_loc = wf.protocol.Message_Content.Location(place)
+    wf.app.attachments.render_content_card(mut v, "content-loc", content_loc, pal, 1.0, cat.clone(), .None)
+    let n15 = v.node_count()
+    assert n15 > n14
+
+    let contacts = wf.protocol.ContactsContent {
+        contacts: [wf.protocol.ContactContent { display_name: "Ana" }]
+    }
+    let content_contacts = wf.protocol.Message_Content.Contacts(contacts)
+    wf.app.attachments.render_content_card(mut v, "content-contact", content_contacts, pal, 1.0, cat.clone(), .None)
+    let n16 = v.node_count()
+    assert n16 > n15
+
+    let text_content = wf.protocol.Message_Content.Text(wf.protocol.TextContent { text: "hola" })
+    wf.app.attachments.render_content_card(mut v, "content-text", text_content, pal, 1.0, cat.clone(), .None)
+    assert v.node_count() == n16
+
+    // Dispatcher: documento, nota de voz, audio y video.
+    let doc_view = wf.app.attachments.AttachmentCardView.idle(pdf_attachment())
+    let doc_view_downloaded = wf.app.attachments.AttachmentCardView {
+        playable_voice: false
+        playable_audio: false
+        downloaded: true
+        voice: doc_view.voice
+        video: doc_view.video
+    }
+    wf.app.attachments.render_attachment_card(
+        mut v,
+        "dispatch-doc",
+        pdf_attachment(),
+        pal,
+        1.0,
+        cat.clone(),
+        doc_view_downloaded,
+        "",
+        .None,
+        .None,
+        .None,
+        .None,
+    )
+    let n17 = v.node_count()
+    assert n17 > n16
+
+    let base = wf.app.attachments.AttachmentCardView.idle(voice_att)
+    let voice_card = wf.app.attachments.AttachmentCardView {
+        playable_voice: true
+        playable_audio: false
+        downloaded: false
+        voice: base.voice
+        video: base.video
+    }
+    wf.app.attachments.render_attachment_card(
+        mut v,
+        "dispatch-voice",
+        voice_att,
+        pal,
+        1.0,
+        cat.clone(),
+        voice_card,
+        "",
+        .None,
+        .None,
+        .None,
+        .None,
+    )
+    let n18 = v.node_count()
+    assert n18 > n17
+
+    let base_audio = wf.app.attachments.AttachmentCardView.idle(audio_att)
+    let audio_card = wf.app.attachments.AttachmentCardView {
+        playable_voice: false
+        playable_audio: true
+        downloaded: false
+        voice: base_audio.voice
+        video: base_audio.video
+    }
+    wf.app.attachments.render_attachment_card(
+        mut v,
+        "dispatch-audio",
+        audio_att,
+        pal,
+        1.0,
+        cat.clone(),
+        audio_card,
+        "",
+        .None,
+        .None,
+        .None,
+        .None,
+    )
+    let n19 = v.node_count()
+    assert n19 > n18
+
+    let video_base = wf.app.attachments.AttachmentCardView.idle(video_att)
+    let video_card = wf.app.attachments.AttachmentCardView {
+        playable_voice: false
+        playable_audio: false
+        downloaded: false
+        voice: video_base.voice
+        video: video_base.video
+    }
+    wf.app.attachments.render_attachment_card(
+        mut v,
+        "dispatch-video",
+        video_att,
+        pal,
+        1.0,
+        cat,
+        video_card,
+        "",
+        .None,
+        .None,
+        .None,
+        .None,
+    )
+    assert v.node_count() > n19
+}
+
+test "attachments card view for_attachment reads playable flags from disk" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-attachments-view")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let store = wf.model.Store.new()
+        let path = wf.model.join_path(dir.clone(), "voice.ogg")
+        assert write_dummy(path.clone())
+        let voice = wf.protocol.AttachmentContent {
+            kind: "audio"
+            mime_type: "audio/ogg"
+            file_name: "nota.ogg"
+            local_path: path
+            voice_note: true
+        }
+        let view = wf.app.attachments.AttachmentCardView.for_attachment(store, voice, true)
+        assert view.playable_voice
+        assert !view.playable_audio
+        assert view.downloaded
+        assert approx(view.voice.duration, 0.0)
+        assert !view.video.on_dark
+
+        let missing = wf.protocol.AttachmentContent {
+            kind: "audio"
+            mime_type: "audio/mpeg"
+            file_name: "song.mp3"
+            local_path: wf.model.join_path(dir.clone(), "nope.mp3")
+            duration_seconds: 12u32
+            voice_note: false
+        }
+        let view2 = wf.app.attachments.AttachmentCardView.for_attachment(store, missing, false)
+        assert !view2.playable_voice
+        assert !view2.playable_audio
+        assert !view2.downloaded
+        assert approx(view2.video.duration, 12.0)
+    }
+}

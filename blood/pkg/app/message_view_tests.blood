@@ -1,0 +1,758 @@
+namespace wf.app.message_view_tests
+
+// Tests of the pure logic and the drawing of wf.app.message_view:
+// WhatsApp spans, markdown documents, times/ticks, replies, reactions,
+// attachment/location/contact cards and a smoke draw of every content type.
+
+priv fn test_ctx(dark: bool) -> wf.app.message_view.BubbleCtx {
+    wf.app.message_view.BubbleCtx {
+        pal: wf.app.theme.palette_for_id(if dark { "whatsapp-dark" } else { "whatsapp-light" })
+        catalog: wf.i18n.Catalog.fallback()
+    }
+}
+
+priv fn base_msg() -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: "m1"
+        chat_id: "chat-1"
+        sender_id: "549381550102@s.whatsapp.net"
+        sender_name: "Ana"
+        timestamp_ms: 3_600_000i64 + 5i64 * 60_000i64
+        content: .Some(.Text(wf.protocol.TextContent { text: "hola" }))
+    }
+}
+
+priv fn glyph_code(g: Option<wf.app.helpers.StatusGlyph>) -> u8 {
+    match g {
+        .Some(.Clock) => 0u8
+        .Some(.Single) => 1u8
+        .Some(.Double) => 2u8
+        .Some(.Read) => 3u8
+        .Some(.Failed) => 4u8
+        .None => 5u8
+    }
+}
+
+test "message_view: WhatsApp inline runs carry styles, links and mentions" {
+    let bold = wf.app.message_view.format_lines("hola *mundo*", .None)
+    assert bold.len() == 1u64
+    assert bold[0u64].kind == wf.app.message_view.LineKind.Paragraph
+    assert bold[0u64].runs.len() == 2u64
+    assert bold[0u64].runs[0u64].text == "hola "
+    assert !bold[0u64].runs[0u64].bold
+    assert bold[0u64].runs[1u64].text == "mundo"
+    assert bold[0u64].runs[1u64].bold
+    assert wf.app.message_view.run_face(bold[0u64].runs[1u64].clone()) == ui.FACE_BOLD
+    assert wf.app.message_view.run_face(bold[0u64].runs[0u64].clone()) == ui.FACE_REGULAR
+
+    let mixed = wf.app.message_view.format_lines("_cursiva_ ~tachado~ ||secreto|| `x = 1`", .None)
+    assert mixed.len() == 1u64
+    let runs = mixed[0u64].runs
+    let italic = false
+    let strike = false
+    let spoiler = false
+    let code = false
+    for i in 0..runs.len() {
+        if runs[i].text == "cursiva" { italic = runs[i].italic }
+        if runs[i].text == "tachado" { strike = runs[i].strikethrough }
+        if runs[i].text == "secreto" { spoiler = runs[i].spoiler }
+        if runs[i].text == "x = 1" { code = runs[i].inline_code }
+    }
+    assert italic
+    assert strike
+    assert spoiler
+    assert code
+
+    let nested = wf.app.message_view.format_lines("*_x_*", .None)
+    assert nested[0u64].runs.len() == 1u64
+    assert nested[0u64].runs[0u64].bold
+    assert nested[0u64].runs[0u64].italic
+    assert wf.app.message_view.run_face(nested[0u64].runs[0u64].clone()) == ui.FACE_BOLD
+
+    let triple = wf.app.message_view.format_lines("```code```", .None)
+    assert triple[0u64].runs[0u64].monospace
+    assert triple[0u64].runs[0u64].text == "code"
+    assert wf.app.message_view.run_face(triple[0u64].runs[0u64].clone()) == ui.FACE_MONO
+
+    let sentence = wf.app.message_view.format_lines("Mira https://example.com.", .None)
+    assert sentence[0u64].runs.len() == 3u64
+    assert sentence[0u64].runs[1u64].text == "https://example.com"
+    assert sentence[0u64].runs[1u64].link == "https://example.com/"
+    assert sentence[0u64].runs[2u64].text == "."
+
+    let options: Option<Vec<str>> = .Some(["@Ana", "Ana Maria"])
+    let mention_lines = wf.app.message_view.format_lines("@Ana Maria y @AnaX y @Ana!", options)
+    assert mention_lines.len() == 1u64
+    assert mention_lines[0u64].runs.len() == 4u64
+    assert mention_lines[0u64].runs[0u64].mention
+    assert mention_lines[0u64].runs[0u64].text == "@Ana Maria"
+    assert mention_lines[0u64].runs[0u64].mention_name == "Ana Maria"
+    assert mention_lines[0u64].runs[1u64].text == " y @AnaX y "
+    assert !mention_lines[0u64].runs[1u64].mention
+    assert mention_lines[0u64].runs[2u64].text == "@Ana"
+    assert mention_lines[0u64].runs[2u64].mention
+
+    let ctx = test_ctx(true)
+    let link_color = wf.app.message_view.run_color(sentence[0u64].runs[1u64].clone(), ctx.pal.bubble_in_fg, ctx.pal)
+    assert link_color == ctx.pal.info
+    let mention_color = wf.app.message_view.run_color(mention_lines[0u64].runs[0u64].clone(), ctx.pal.bubble_in_fg, ctx.pal)
+    assert mention_color == ctx.pal.accent
+    assert wf.app.message_view.format_lines("", .None).is_empty()
+}
+
+test "message_view: WhatsApp block lines, quotes, lists and code fences" {
+    let source = "> cita\n- item\n1. uno\n\nfinal"
+    let lines = wf.app.message_view.format_lines(source, .None)
+    assert lines.len() == 5u64
+    assert lines[0u64].kind == wf.app.message_view.LineKind.Quote
+    assert lines[0u64].runs[0u64].text == "cita"
+    assert lines[1u64].kind == wf.app.message_view.LineKind.Bullet
+    assert lines[1u64].marker == "•"
+    assert lines[1u64].runs[0u64].text == "item"
+    assert lines[2u64].kind == wf.app.message_view.LineKind.Numbered
+    assert lines[2u64].marker == "1."
+    assert lines[2u64].runs[0u64].text == "uno"
+    assert lines[3u64].kind == wf.app.message_view.LineKind.Spacer
+    assert lines[4u64].kind == wf.app.message_view.LineKind.Paragraph
+    assert lines[4u64].runs[0u64].text == "final"
+
+    let fenced = "antes\n```\nlinea 1\nlinea 2\n```\ndespues"
+    let flines = wf.app.message_view.format_lines(fenced, .None)
+    assert flines.len() == 4u64
+    assert flines[0u64].kind == wf.app.message_view.LineKind.Paragraph
+    assert flines[1u64].kind == wf.app.message_view.LineKind.Code
+    assert flines[1u64].runs[0u64].monospace
+    assert flines[1u64].runs[0u64].text == "linea 1"
+    assert flines[2u64].kind == wf.app.message_view.LineKind.Code
+    assert flines[2u64].runs[0u64].text == "linea 2"
+    assert flines[3u64].kind == wf.app.message_view.LineKind.Paragraph
+    assert flines[3u64].runs[0u64].text == "despues"
+}
+
+test "message_view: markdown documents switch on multiline or long text" {
+    let ctx = test_ctx(true)
+    let source = "# Titulo\n\n```mermaid\nflowchart TD\nA[Inicio] --> B[Fin]\n```\n\nfin"
+    assert !wf.app.message_view.is_multiline_text("hola")
+    assert wf.app.message_view.is_multiline_text("hola\nmundo")
+    assert wf.app.message_view.is_multiline_text("esta linea es bastante larga y pasa los treinta y ocho")
+    assert !wf.app.message_view.use_document("hola\nmundo", ctx)
+    assert !wf.app.message_view.use_document("# Hola", ctx)
+    assert wf.app.message_view.use_document(source.clone(), ctx)
+
+    match wf.app.message_view.document_parts_for(source.clone(), .None) {
+        .Some(parts) => {
+            assert parts.len() >= 2u64
+            match parts[0u64].clone() {
+                .Html { html } => assert html.starts_with("<h1>"),
+                _ => assert false,
+            }
+        }
+        .None => assert false,
+    }
+    assert wf.app.message_view.document_parts_for("hola\nmundo", .None) is .None
+
+    let plain = wf.app.message_view.BubbleCtx {
+        pal: ctx.pal
+        catalog: wf.i18n.Catalog.fallback()
+        rich_documents: false
+    }
+    assert !wf.app.message_view.use_document(source.clone(), plain)
+
+    // Nested markdown tables and lists still build document parts.
+    let rich = "# Lista\n\n- uno\n- dos\n\n| A | B |\n|---|---|\n| 1 | 2 |"
+    match wf.app.message_view.document_parts_for(rich, .None) {
+        .Some(parts) => assert !parts.is_empty(),
+        .None => assert false,
+    }
+}
+
+test "message_view: bubble text rules per content type" {
+    let c = wf.i18n.Catalog.fallback()
+    let revoked = wf.protocol.Message { revoked: true }
+    assert wf.app.message_view.bubble_text_of(revoked, c) == c.t("This message was deleted")
+
+    let text = base_msg()
+    assert wf.app.message_view.bubble_text_of(text.clone(), c) == "hola"
+
+    let image = wf.protocol.Message {
+        content: .Some(.Image(wf.protocol.ImageContent { caption: "foto" }))
+    }
+    assert wf.app.message_view.bubble_text_of(image.clone(), c) == "foto"
+    assert !wf.app.message_view.is_sticker(image)
+    let sticker = wf.protocol.Message {
+        content: .Some(.Image(wf.protocol.ImageContent { caption: "stk", sticker: true }))
+    }
+    assert wf.app.message_view.is_sticker(sticker.clone())
+    assert wf.app.message_view.bubble_text_of(sticker, c) == ""
+
+    let attachment = wf.protocol.Message {
+        content: .Some(.Attachment(wf.protocol.AttachmentContent { caption: "ver", file_name: "doc.pdf" }))
+    }
+    assert wf.app.message_view.bubble_text_of(attachment, c) == "ver"
+    let attachment_no_caption = wf.protocol.Message {
+        content: .Some(.Attachment(wf.protocol.AttachmentContent { file_name: "doc.pdf" }))
+    }
+    assert wf.app.message_view.bubble_text_of(attachment_no_caption, c) == ""
+
+    let poll = wf.protocol.Message {
+        content: .Some(.Poll(wf.protocol.PollContent { question: "Pizza?" }))
+    }
+    assert wf.app.message_view.bubble_text_of(poll, c) == ""
+    let location = wf.protocol.Message {
+        content: .Some(.Location(wf.protocol.LocationContent { name: "Plaza" }))
+    }
+    assert wf.app.message_view.bubble_text_of(location, c) == ""
+    let contacts = wf.protocol.Message {
+        content: .Some(.Contacts(wf.protocol.ContactsContent {}))
+    }
+    assert wf.app.message_view.bubble_text_of(contacts, c) == ""
+
+    assert wf.app.message_view.is_card_content(.Some(.Location(wf.protocol.LocationContent {})))
+    assert wf.app.message_view.is_card_content(.Some(.Contacts(wf.protocol.ContactsContent {})))
+    assert !wf.app.message_view.is_card_content(.Some(.Text(wf.protocol.TextContent {})))
+    assert !wf.app.message_view.is_card_content(.None)
+
+    let view_once = wf.protocol.Message {
+        content: .Some(.Unsupported(wf.protocol.UnsupportedContent { type_name: "view_once", fallback_text: "x" }))
+    }
+    assert wf.app.message_view.is_view_once(view_once.clone())
+    assert wf.app.message_view.bubble_text_of(view_once, c) == ""
+    let unsupported = wf.protocol.Message {
+        content: .Some(.Unsupported(wf.protocol.UnsupportedContent { fallback_text: "no soportado" }))
+    }
+    assert wf.app.message_view.bubble_text_of(unsupported, c) == "no soportado"
+    let interactive = wf.protocol.Message {
+        content: .Some(.Interactive(wf.protocol.InteractiveContent { text: "menu" }))
+    }
+    assert wf.app.message_view.bubble_text_of(interactive, c) == "menu"
+    let bot = wf.protocol.Message {
+        content: .Some(.Bot(wf.protocol.BotContent { text: "bot dice" }))
+    }
+    assert wf.app.message_view.bubble_text_of(bot, c) == "bot dice"
+    let empty = wf.protocol.Message {}
+    assert wf.app.message_view.bubble_text_of(empty, c) == "Unsupported message"
+
+    let own_notice = wf.protocol.Message { from_me: true }
+    assert wf.app.message_view.view_once_notice(own_notice, c) == c.t("You sent a view once message. For added privacy, it can only be opened on your phone.")
+    let other_notice = wf.protocol.Message {}
+    assert wf.app.message_view.view_once_notice(other_notice, c) == c.t("You received a view once message. For added privacy, you can only open it on your phone.")
+}
+
+test "message_view: time, edited, forwarded and status ticks" {
+    let ctx = test_ctx(true)
+    let c = ctx.catalog
+    let m = base_msg()
+    assert wf.app.message_view.bubble_time_of(m.clone(), ctx) == "01:05"
+    let shifted = wf.app.message_view.BubbleCtx {
+        pal: ctx.pal
+        catalog: wf.i18n.Catalog.fallback()
+        tz_offset_min: 330i32
+    }
+    assert wf.app.message_view.bubble_time_of(m.clone(), shifted) == "06:35"
+    let west = wf.app.message_view.BubbleCtx {
+        pal: ctx.pal
+        catalog: wf.i18n.Catalog.fallback()
+        tz_offset_min: -180i32
+    }
+    assert wf.app.message_view.bubble_time_of(m.clone(), west) == "22:05"
+
+    assert wf.app.message_view.meta_label(m.clone(), c) == ""
+    let edited = wf.protocol.Message { edited: true }
+    assert wf.app.message_view.meta_label(edited, c) == c.t("edited")
+    assert wf.app.message_view.forwarded_label(m.clone(), c) is .None
+    let forwarded = wf.protocol.Message { forwarding_score: 2u32 }
+    match wf.app.message_view.forwarded_label(forwarded, c) {
+        .Some(label) => assert label == c.t("Forward"),
+        .None => assert false,
+    }
+
+    assert glyph_code(wf.app.message_view.status_glyph_of(m.clone())) == 5u8
+    match wf.app.message_view.status_glyph_of(m.clone()) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+    assert glyph_code(wf.app.message_view.status_glyph_of(wf.protocol.Message { from_me: true, status: .Pending })) == 0u8
+    assert glyph_code(wf.app.message_view.status_glyph_of(wf.protocol.Message { from_me: true, status: .Sent })) == 1u8
+    assert glyph_code(wf.app.message_view.status_glyph_of(wf.protocol.Message { from_me: true, status: .Delivered })) == 2u8
+    assert glyph_code(wf.app.message_view.status_glyph_of(wf.protocol.Message { from_me: true, status: .Read })) == 3u8
+    assert glyph_code(wf.app.message_view.status_glyph_of(wf.protocol.Message { from_me: true, status: .Failed })) == 4u8
+    assert glyph_code(wf.app.message_view.status_glyph_of(wf.protocol.Message { from_me: true, status: .Unspecified })) == 5u8
+    assert glyph_code(wf.app.message_view.status_glyph_of(wf.protocol.Message { from_me: false, status: .Read })) == 5u8
+
+    let pal = ctx.pal
+    let meta = pal.fg_muted
+    assert wf.app.message_view.status_color(.Read, pal, meta) == wf.app.theme.read_tick_blue()
+    assert wf.app.message_view.status_color(.Failed, pal, meta) == pal.danger
+    assert wf.app.message_view.status_color(.Double, pal, meta) == meta
+    assert wf.app.message_view.status_icon(.Clock) == wf.app.icons.Icon.Clock
+    assert wf.app.message_view.status_icon(.Single) == wf.app.icons.Icon.Check
+    assert wf.app.message_view.status_icon(.Double) == wf.app.icons.Icon.DoubleCheck
+    assert wf.app.message_view.status_icon(.Read) == wf.app.icons.Icon.DoubleCheck
+    assert wf.app.message_view.status_icon(.Failed) == wf.app.icons.Icon.Info
+}
+
+test "message_view: reply preview, status replies and status mentions" {
+    let c = wf.i18n.Catalog.fallback()
+    let base = test_ctx(false)
+    let plain = wf.protocol.Message {}
+    assert wf.app.message_view.reply_meta(plain, base) is .None
+
+    let replied = wf.protocol.Message { reply_to_message_id: "m0" }
+    match wf.app.message_view.reply_meta(replied.clone(), base) {
+        .Some(meta) => {
+            assert meta.0 == c.t("Original message")
+            assert meta.1 == c.t("Message unavailable")
+        }
+        .None => assert false,
+    }
+    let partial = wf.app.message_view.BubbleCtx {
+        pal: base.pal
+        catalog: wf.i18n.Catalog.fallback()
+        reply_author: .Some("Bruno")
+    }
+    match wf.app.message_view.reply_meta(replied.clone(), partial) {
+        .Some(meta) => {
+            assert meta.0 == "Bruno"
+            assert meta.1 == c.t("Message unavailable")
+        }
+        .None => assert false,
+    }
+    let with_ctx = wf.app.message_view.BubbleCtx {
+        pal: base.pal
+        catalog: wf.i18n.Catalog.fallback()
+        reply_author: .Some("Bruno")
+        reply_preview: .Some("Hola que tal")
+    }
+    match wf.app.message_view.reply_meta(replied.clone(), with_ctx) {
+        .Some(meta) => {
+            assert meta.0 == "Bruno"
+            assert meta.1 == "Hola que tal"
+        }
+        .None => assert false,
+    }
+
+    let status = wf.protocol.Message { reply_to_message_id: "s1" }
+    let status_ctx = wf.app.message_view.BubbleCtx {
+        pal: base.pal
+        catalog: wf.i18n.Catalog.fallback()
+        status_reply: true
+    }
+    match wf.app.message_view.reply_meta(status, status_ctx) {
+        .Some(meta) => {
+            assert meta.0 == c.t("Status")
+            assert meta.1 == c.t("Status unavailable")
+        }
+        .None => assert false,
+    }
+    let status_ctx2 = wf.app.message_view.BubbleCtx {
+        pal: base.pal
+        catalog: wf.i18n.Catalog.fallback()
+        status_reply: true
+        reply_preview: .Some("Mi estado")
+    }
+    match wf.app.message_view.reply_meta(wf.protocol.Message { reply_to_message_id: "s1" }, status_ctx2) {
+        .Some(meta) => assert meta.1 == "Mi estado",
+        .None => assert false,
+    }
+
+    let mention_other = wf.protocol.Message { reply_to_message_id: "s1", status_mention: true }
+    let mention_ctx = wf.app.message_view.BubbleCtx {
+        pal: base.pal
+        catalog: wf.i18n.Catalog.fallback()
+        reply_author: .Some("Ana")
+    }
+    match wf.app.message_view.reply_meta(mention_other, mention_ctx) {
+        .Some(meta) => {
+            assert meta.0 == "Ana"
+            assert meta.1 == ""
+        }
+        .None => assert false,
+    }
+    let mention_own = wf.protocol.Message { from_me: true, reply_to_message_id: "s1", status_mention: true }
+    match wf.app.message_view.reply_meta(mention_own, base) {
+        .Some(meta) => {
+            assert meta.0 == c.t("Your status")
+            assert meta.1 == ""
+        }
+        .None => assert false,
+    }
+    let mention_only = wf.protocol.Message { status_mention: true }
+    match wf.app.message_view.reply_meta(mention_only, base) {
+        .Some(meta) => assert meta.0 == c.t("Status"),
+        .None => assert false,
+    }
+}
+
+test "message_view: sender names for group bubbles" {
+    let ctx = test_ctx(true)
+    let named = wf.protocol.Message { sender_name: "  Ana  ", sender_id: "549381550102@s.whatsapp.net" }
+    assert wf.app.message_view.sender_display_name(named.clone(), ctx) == "Ana"
+    let phone_only = wf.protocol.Message { sender_phone_number: "549381550102" }
+    assert wf.app.message_view.sender_display_name(phone_only.clone(), ctx) == "+54 938 155-0102"
+    assert wf.app.message_view.sender_shows_phone(phone_only, ctx.catalog.t("Unknown contact"))
+    let with_fallback = wf.app.message_view.BubbleCtx {
+        pal: ctx.pal
+        catalog: wf.i18n.Catalog.fallback()
+        sender_name: "Desde directorio"
+    }
+    let bare = wf.protocol.Message { sender_id: "549381550102@s.whatsapp.net" }
+    assert wf.app.message_view.sender_display_name(bare, with_fallback) == "Desde directorio"
+    let id_only = wf.protocol.Message { sender_id: "549381550102@s.whatsapp.net" }
+    assert wf.app.message_view.sender_display_name(id_only, ctx) == "549381550102"
+    let nobody = wf.protocol.Message {}
+    assert wf.app.message_view.sender_display_name(nobody, ctx) == ctx.catalog.t("Unknown contact")
+    let named_msg = wf.protocol.Message { sender_name: "Ana", sender_phone_number: "549381550102" }
+    assert !wf.app.message_view.sender_shows_phone(named_msg, "Ana")
+}
+
+test "message_view: reactions aggregate by emoji and label counts" {
+    let reactions: Vec<wf.protocol.Reaction> = []
+    reactions.push(wf.protocol.Reaction { emoji: "👍" })
+    reactions.push(wf.protocol.Reaction { emoji: "😂" })
+    reactions.push(wf.protocol.Reaction { emoji: "👍", from_me: true })
+    reactions.push(wf.protocol.Reaction { emoji: "" })
+    let m = wf.protocol.Message { reactions: reactions }
+    let counts = wf.app.message_view.reaction_counts(m)
+    assert counts.len() == 2u64
+    assert counts[0u64].emoji == "👍"
+    assert counts[0u64].count == 2u32
+    assert counts[0u64].from_me
+    assert counts[1u64].emoji == "😂"
+    assert counts[1u64].count == 1u32
+    assert !counts[1u64].from_me
+    assert wf.app.message_view.reaction_label(counts[0u64].clone()) == "👍 2"
+    assert wf.app.message_view.reaction_label(counts[1u64].clone()) == "😂"
+    let empty = wf.protocol.Message {}
+    assert wf.app.message_view.reaction_counts(empty).is_empty()
+}
+
+test "message_view: attachment labels, names, details and extension badges" {
+    let c = wf.i18n.Catalog.fallback()
+    assert wf.core.message_format.format_bytes(1536u64) == "1.5 KB"
+    assert wf.core.message_format.format_bytes(512u64) == "512 B"
+    assert wf.core.message_format.format_bytes(0u64) == ""
+    assert wf.core.message_format.format_duration(65u32) == "1:05"
+    assert wf.core.message_format.format_duration(3725u32) == "1:02:05"
+    assert wf.core.message_format.format_duration(0u32) == ""
+
+    let voice = wf.protocol.AttachmentContent { kind: "audio", voice_note: true }
+    assert wf.app.message_view.attachment_label(voice.clone(), c) == c.t("Voice message")
+    assert wf.app.message_view.attachment_name(voice, c) == c.t("Voice message")
+    let gif = wf.protocol.AttachmentContent { kind: "video", animated: true }
+    assert wf.app.message_view.attachment_label(gif, c) == c.t("GIF")
+    let video = wf.protocol.AttachmentContent { kind: "video" }
+    assert wf.app.message_view.attachment_label(video, c) == c.t("Video")
+    let audio = wf.protocol.AttachmentContent { kind: "audio" }
+    assert wf.app.message_view.attachment_label(audio, c) == c.t("Audio")
+    let doc = wf.protocol.AttachmentContent { kind: "document" }
+    assert wf.app.message_view.attachment_label(doc.clone(), c) == c.t("Document")
+    assert wf.app.message_view.attachment_name(doc.clone(), c) == c.t("Document")
+
+    let named = wf.protocol.AttachmentContent { kind: "document", file_name: "  Reporte final.pdf  " }
+    assert wf.app.message_view.attachment_name(named, c) == "Reporte final.pdf"
+
+    let default_attachment = wf.protocol.AttachmentContent {
+        kind: "document"
+        file_name: "Reporte.pdf"
+        mime_type: "application/octet-stream"
+        file_size: 1536u64
+    }
+    assert wf.app.message_view.attachment_details(default_attachment, c) == "1.5 KB"
+    let full = wf.protocol.AttachmentContent {
+        kind: "document"
+        file_size: 1536u64
+        duration_seconds: 65u32
+        mime_type: "application/pdf"
+    }
+    assert wf.app.message_view.attachment_details(full, c) == "1.5 KB · 1:05 · PDF"
+    assert wf.app.message_view.attachment_details(wf.protocol.AttachmentContent { mime_type: "application/zip" }, c) == c.t("ZIP file")
+    assert wf.app.message_view.attachment_details(wf.protocol.AttachmentContent { mime_type: "application/x-zip-compressed" }, c) == c.t("ZIP file")
+    assert wf.app.message_view.attachment_details(wf.protocol.AttachmentContent { mime_type: "text/html" }, c) == "HTML"
+    assert wf.app.message_view.attachment_details(wf.protocol.AttachmentContent { mime_type: "text/plain" }, c) == "TXT"
+    assert wf.app.message_view.attachment_details(wf.protocol.AttachmentContent { mime_type: "application/x-custom" }, c) == "application/x-custom"
+
+    assert wf.app.message_view.attachment_badge_ext("Reporte.pdf") == "PDF"
+    assert wf.app.message_view.attachment_badge_ext("archivo.tar.gz") == "GZ"
+    assert wf.app.message_view.attachment_badge_ext("C:\\tmp\\a.docx") == "DOCX"
+    assert wf.app.message_view.attachment_badge_ext("sin_extension") == ""
+    assert wf.app.message_view.attachment_badge_ext("carpeta.con.punto/archivo") == ""
+    assert wf.app.message_view.attachment_badge_ext("muy.largeext") == ""
+    assert wf.app.message_view.attachment_badge_ext("mal.ext x") == ""
+    assert wf.app.message_view.attachment_badge_ext("") == ""
+    assert wf.app.message_view.attachment_badge_ext("a.") == ""
+
+    assert wf.app.message_view.attachment_icon(wf.protocol.AttachmentContent { kind: "audio" }) == wf.app.icons.Icon.Mic
+    assert wf.app.message_view.attachment_icon(wf.protocol.AttachmentContent { kind: "video" }) == wf.app.icons.Icon.Video
+    assert wf.app.message_view.attachment_icon(doc) == wf.app.icons.Icon.Document
+
+    let pal = test_ctx(true).pal
+    assert wf.app.message_view.attachment_badge_color("PDF", pal) == pal.danger
+    assert wf.app.message_view.attachment_badge_color("ZIP", pal) == pal.warning
+    assert wf.app.message_view.attachment_badge_color("DOCX", pal) == pal.info
+    assert wf.app.message_view.attachment_badge_color("XLSX", pal) == pal.success
+    assert wf.app.message_view.attachment_badge_color("MP3", pal) == pal.accent
+    assert wf.app.message_view.attachment_badge_color("BIN", pal) == pal.bg_active
+}
+
+test "message_view: location and contact cards parse fields and vCards" {
+    let c = wf.i18n.Catalog.fallback()
+    let place = wf.protocol.LocationContent {
+        name: "Obelisco"
+        address: "Av. 9 de Julio"
+        latitude: -34.6037
+        longitude: -58.3816
+    }
+    assert wf.app.message_view.location_title(place.clone(), c) == "Obelisco"
+    assert wf.app.message_view.location_subtitle(place.clone()) == "Av. 9 de Julio"
+    assert wf.app.message_view.location_target(place.clone()) == "https://www.openstreetmap.org/?mlat=-34.6037&mlon=-58.3816"
+
+    let live = wf.protocol.LocationContent { live: true, latitude: -34.6, longitude: -58.3816 }
+    assert wf.app.message_view.location_title(live.clone(), c) == c.t("Live location")
+    assert wf.app.message_view.location_subtitle(live.clone()) == "-34.60000, -58.38160"
+    assert wf.app.message_view.location_target(live.clone()) == "https://www.openstreetmap.org/?mlat=-34.6&mlon=-58.3816"
+
+    let bare = wf.protocol.LocationContent { latitude: 1.0, longitude: 2.0 }
+    assert wf.app.message_view.location_title(bare.clone(), c) == c.t("Location")
+    assert wf.app.message_view.location_subtitle(bare.clone()) == "1.00000, 2.00000"
+    let unsafe = wf.protocol.LocationContent { url: "javascript:alert(1)", latitude: 1.0, longitude: 2.0 }
+    assert wf.app.message_view.location_target(unsafe) == "https://www.openstreetmap.org/?mlat=1&mlon=2"
+    let safe = wf.protocol.LocationContent { url: "https://maps.example/place" }
+    assert wf.app.message_view.location_target(safe) == "https://maps.example/place"
+    assert wf.app.message_view.fixed5(1.000005) == "1.00001"
+    assert wf.app.message_view.fixed5(-0.0) == "0.00000"
+    assert wf.app.message_view.fixed5(12.5) == "12.50000"
+
+    let vcard = "BEGIN:VCARD\r\nFN:Ana María\r\nTEL;type=CELL;waid=549381550102:549381550102\r\nEND:VCARD"
+    let contact = wf.protocol.ContactContent { display_name: "Display", vcard: vcard }
+    let info = wf.app.message_view.contact_info(contact.clone())
+    assert info.name == "Ana María"
+    match info.phone {
+        .Some(p) => assert p == "549381550102",
+        .None => assert false,
+    }
+    assert wf.app.message_view.contact_title(contact.clone(), c) == "Ana María"
+    assert wf.app.message_view.contact_subtitle(contact.clone(), c) == "+54 938 155-0102"
+
+    let folded = wf.protocol.ContactContent {
+        display_name: "Fallback"
+        vcard: "BEGIN:VCARD\r\nFN:Ana\r\n  Maria\r\nTEL;type=CELL:+54 9 381 550-102\r\nEND:VCARD"
+    }
+    let folded_info = wf.app.message_view.contact_info(folded.clone())
+    assert folded_info.name == "Ana Maria"
+    match folded_info.phone {
+        .Some(p) => assert p == "549381550102",
+        .None => assert false,
+    }
+    let display_only = wf.protocol.ContactContent { display_name: "Solo Nombre" }
+    assert wf.app.message_view.contact_title(display_only.clone(), c) == "Solo Nombre"
+    assert wf.app.message_view.contact_subtitle(display_only, c) == c.t("Shared contact")
+    let empty = wf.protocol.ContactContent {}
+    assert wf.app.message_view.contact_title(empty, c) == c.t("Contact")
+    assert wf.app.message_view.contact_initials("Ana María López") == "AM"
+    assert wf.app.message_view.contact_initials("  ") == "?"
+    assert wf.app.message_view.contact_initials("Bruno") == "B"
+    assert wf.app.message_view.vcard_lines("FN:Ana\r\n  Maria\r\n\r\nTEL:1").len() == 2u64
+}
+
+test "message_view: bot picture side clamps count and keeps a minimum" {
+    let wide = wf.app.message_view.bot_pictures_side(3u64, 300.0, 1.0)
+    assert wide > 90.0 && wide < 100.0
+    let single = wf.app.message_view.bot_pictures_side(0u64, 300.0, 1.0)
+    assert single == 300.0
+    let clamped = wf.app.message_view.bot_pictures_side(9u64, 300.0, 1.0)
+    assert clamped == wide
+    let tiny = wf.app.message_view.bot_pictures_side(3u64, 50.0, 1.0)
+    assert tiny == 40.0
+}
+
+priv fn sample_messages() -> Vec<wf.protocol.Message> {
+    let list: Vec<wf.protocol.Message> = []
+    let formatted = "Hola *mundo* _cursiva_ ~tachado~ ||secreto|| `código`\n> cita\n- item\n1. uno\n\nMira https://example.com"
+    let preview = wf.protocol.LinkPreview {
+        url: "https://example.com/nota"
+        title: "Una nota"
+        description: "Descripción de la nota"
+    }
+    list.push(wf.protocol.Message {
+        id: "m-text"
+        chat_id: "c"
+        sender_name: "Ana"
+        timestamp_ms: 3_600_000i64 + 5i64 * 60_000i64
+        content: .Some(.Text(wf.protocol.TextContent { text: formatted, link_preview: .Some(preview) }))
+    })
+    let doc_text = "# Título\n\n```mermaid\nflowchart TD\nA[Inicio] --> B[Fin]\n```\n\n- uno\n- dos\n\n| A | B |\n|---|---|\n| 1 | 2 |"
+    list.push(wf.protocol.Message {
+        id: "m-doc"
+        chat_id: "c"
+        from_me: true
+        edited: true
+        timestamp_ms: 3_660_000i64
+        status: .Read
+        content: .Some(.Text(wf.protocol.TextContent { text: doc_text }))
+    })
+    list.push(wf.protocol.Message {
+        id: "m-rev"
+        chat_id: "c"
+        revoked: true
+        timestamp_ms: 3_700_000i64
+        status: .Delivered
+    })
+    list.push(wf.protocol.Message {
+        id: "m-vo"
+        chat_id: "c"
+        content: .Some(.Unsupported(wf.protocol.UnsupportedContent { type_name: "view_once" }))
+    })
+    list.push(wf.protocol.Message {
+        id: "m-unsup"
+        chat_id: "c"
+        content: .Some(.Unsupported(wf.protocol.UnsupportedContent { fallback_text: "Mensaje no soportado" }))
+    })
+    list.push(wf.protocol.Message {
+        id: "m-img"
+        chat_id: "c"
+        content: .Some(.Image(wf.protocol.ImageContent {
+            caption: "Una foto"
+            width: 800u32
+            height: 600u32
+            downloadable: true
+            mime_type: "image/jpeg"
+        }))
+    })
+    list.push(wf.protocol.Message {
+        id: "m-stk"
+        chat_id: "c"
+        content: .Some(.Image(wf.protocol.ImageContent {
+            sticker: true
+            width: 512u32
+            height: 512u32
+        }))
+    })
+    list.push(wf.protocol.Message {
+        id: "m-att"
+        chat_id: "c"
+        content: .Some(.Attachment(wf.protocol.AttachmentContent {
+            kind: "document"
+            file_name: "Informe.pdf"
+            mime_type: "application/pdf"
+            file_size: 204800u64
+            caption: "Adjunto"
+            downloadable: true
+        }))
+    })
+    list.push(wf.protocol.Message {
+        id: "m-voice"
+        chat_id: "c"
+        content: .Some(.Attachment(wf.protocol.AttachmentContent {
+            kind: "audio"
+            voice_note: true
+            duration_seconds: 7u32
+            local_path: "nota.ogg"
+        }))
+    })
+    list.push(wf.protocol.Message {
+        id: "m-loc"
+        chat_id: "c"
+        content: .Some(.Location(wf.protocol.LocationContent {
+            name: "Plaza"
+            address: "Centro"
+            latitude: -34.6
+            longitude: -58.38
+            live: true
+        }))
+    })
+    let contact_list: Vec<wf.protocol.ContactContent> = []
+    contact_list.push(wf.protocol.ContactContent {
+        display_name: "Bruno"
+        vcard: "BEGIN:VCARD\r\nFN:Bruno Salazar\r\nTEL;waid=549381550102:549381550102\r\nEND:VCARD"
+    })
+    contact_list.push(wf.protocol.ContactContent { display_name: "Carla" })
+    list.push(wf.protocol.Message {
+        id: "m-contacts"
+        chat_id: "c"
+        content: .Some(.Contacts(wf.protocol.ContactsContent { contacts: contact_list }))
+    })
+    let options: Vec<wf.protocol.PollOption> = []
+    options.push(wf.protocol.PollOption { name: "Sí", vote_count: 3u32, selected_by_me: true })
+    options.push(wf.protocol.PollOption { name: "No", vote_count: 1u32 })
+    list.push(wf.protocol.Message {
+        id: "m-poll"
+        chat_id: "c"
+        content: .Some(.Poll(wf.protocol.PollContent {
+            question: "¿Vamos?"
+            options: options
+            selectable_options_count: 1u32
+            total_voters: 4u32
+        }))
+    })
+    let inter_opts: Vec<wf.protocol.InteractiveOption> = []
+    inter_opts.push(wf.protocol.InteractiveOption {
+        label: "Ver menú"
+        description: "Platos del día"
+        section: "Opciones"
+    })
+    inter_opts.push(wf.protocol.InteractiveOption { label: "Hablar", section: "Opciones" })
+    list.push(wf.protocol.Message {
+        id: "m-inter"
+        chat_id: "c"
+        content: .Some(.Interactive(wf.protocol.InteractiveContent {
+            text: "Elegí una opción"
+            options: inter_opts
+            button_text: "Menú"
+        }))
+    })
+    let pics: Vec<wf.protocol.BotPicture> = []
+    pics.push(wf.protocol.BotPicture { url: "https://example.com/a.png", width: 100u32, height: 100u32 })
+    pics.push(wf.protocol.BotPicture { url: "https://example.com/b.png" })
+    list.push(wf.protocol.Message {
+        id: "m-bot"
+        chat_id: "c"
+        content: .Some(.Bot(wf.protocol.BotContent {
+            text: "Respuesta del bot"
+            pictures: pics
+        }))
+    })
+    let reactions: Vec<wf.protocol.Reaction> = []
+    reactions.push(wf.protocol.Reaction { emoji: "👍", from_me: true })
+    reactions.push(wf.protocol.Reaction { emoji: "👍" })
+    reactions.push(wf.protocol.Reaction { emoji: "❤️" })
+    list.push(wf.protocol.Message {
+        id: "m-rich"
+        chat_id: "c"
+        sender_name: "Bruno"
+        timestamp_ms: 3_700_000i64
+        edited: true
+        forwarding_score: 2u32
+        reply_to_message_id: "m-text"
+        reactions: reactions
+        content: .Some(.Text(wf.protocol.TextContent {
+            text: "Hola\nesto es una respuesta larga para probar el documento"
+        }))
+    })
+    list
+}
+
+test "message_view: every content type draws into a ui view without panicking" {
+    let msgs = sample_messages()
+    let ctx = wf.app.message_view.BubbleCtx {
+        pal: wf.app.theme.palette_for_id("whatsapp-dark")
+        catalog: wf.i18n.Catalog.fallback()
+        is_group: true
+        reply_author: .Some("Ana")
+        reply_preview: .Some("Hola mundo")
+    }
+    let v = ui.View.new<u64>(512u64, 480.0, 1200.0)
+    for i in 0..msgs.len() {
+        wf.app.message_view.bubble(mut v, "b-${i}", msgs[i].clone(), ctx)
+    }
+    assert v.node_count() > 100u64
+
+    let light = wf.app.message_view.BubbleCtx {
+        pal: wf.app.theme.palette_for_id("whatsapp-light")
+        catalog: wf.i18n.Catalog.fallback()
+    }
+    let v2 = ui.View.new<u64>(256u64, 480.0, 900.0)
+    for i in 0..msgs.len() {
+        wf.app.message_view.bubble(mut v2, "l-${i}", msgs[i].clone(), light)
+    }
+    assert v2.node_count() > 50u64
+}

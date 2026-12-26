@@ -1,0 +1,1898 @@
+namespace wf.app.message_view
+
+// La burbuja de un mensaje de WhatsApp sobre ui.View<Msg>.
+//
+// Port de `crates/whatfast-ui/src/render/message.rs`, de las tarjetas de
+// `attachments.rs` y `ubicaciones.rs`, y de las reglas puras de
+// `whatfast-model/src/model.rs` (reacciones, vista previa). Los textos
+// visibles salen de `wf.i18n.Catalog`; los colores, de
+// `wf.app.theme.Palette`.
+//
+// El dibujo usa ui 0.0.23: no hay texto enriquecido inline (cada tramo con
+// formato es un nodo de texto), ni posicion absoluta para la colita de la
+// burbuja. Ver el reporte de la tarea.
+
+// ---------------------------------------------------------------------------
+// Constantes (1:1 con el oraculo cuando existen)
+// ---------------------------------------------------------------------------
+
+/// El ancho maximo de una burbuja cuando el contexto no fija otro.
+pub const MAX_BUBBLE_WIDTH: f32 = 520.0
+
+/// El radio de las esquinas de la burbuja.
+pub const BUBBLE_RADIUS: f32 = 12.0
+
+/// La esquina aguda de la primera burbuja de un bloque del mismo remitente.
+pub const BUBBLE_CLUSTER_CORNER: f32 = 2.0
+
+/// El aire horizontal de la burbuja, en pixeles antes de la escala.
+pub const BUBBLE_PAD_X: f32 = 12.0
+
+/// El aire vertical de una burbuja que abre bloque.
+pub const BUBBLE_PAD_Y: f32 = 5.0
+
+/// El aire vertical de una burbuja que continua un bloque.
+pub const BUBBLE_PAD_Y_TIGHT: f32 = 3.5
+
+/// El tamano del texto del mensaje.
+pub const BUBBLE_FONT_SIZE: f32 = 13.5
+
+/// El tamano de la hora, la tilde y las etiquetas de la burbuja.
+pub const META_FONT_SIZE: f32 = 10.5
+
+/// El ancho de las tarjetas de adjunto, ubicacion y contacto (`CARD_WIDTH`).
+pub const CARD_WIDTH: f32 = 300.0
+
+/// El aire de las tarjetas.
+pub const CARD_PADDING: f32 = 10.0
+
+/// La separacion entre el icono y el texto de una tarjeta.
+pub const CARD_GAP: f32 = 10.0
+
+/// La separacion entre dos tarjetas de contactos.
+pub const CARD_MARGIN: f32 = 5.0
+
+/// El diametro del circulo del icono de una tarjeta.
+pub const CARD_BADGE_SIZE: f32 = 40.0
+
+/// El tamano del icono dentro del circulo.
+pub const CARD_ICON_SIZE: f32 = 22.0
+
+/// El ancho de la tarjeta de una encuesta (`320 * scale` en el oraculo).
+pub const POLL_WIDTH: f32 = 320.0
+
+/// Las fotos de un bot que se dibujan como maximo.
+pub const BOT_PICTURES_MAX: u64 = 3u64
+
+/// El ancho de la tarjeta de un mensaje de visualizacion unica.
+pub const VIEW_ONCE_WIDTH: f32 = 280.0
+
+/// El diametro del globo del "1" de visualizacion unica.
+pub const VIEW_ONCE_BADGE: f32 = 22.0
+
+/// El ancho minimo de la cita de una respuesta.
+pub const QUOTE_MIN_WIDTH: f32 = 180.0
+
+/// La extension mas larga que cabe en la chapita de un adjunto.
+pub const ATTACHMENT_BADGE_EXT_MAX: u64 = 5u64
+
+/// El largo de la vista previa de una cita, como `message_preview`.
+pub const PREVIEW_MAX_CHARS: u64 = 96u64
+
+// ---------------------------------------------------------------------------
+// Contexto de la burbuja
+// ---------------------------------------------------------------------------
+
+/// Lo que la burbuja necesita del tema, del idioma y del hilo.
+///
+/// `sender_name` es el nombre ya resuelto por el llamador (directorio o chat)
+/// cuando el mensaje no lo trae; `reply_author` y `reply_preview` son el autor
+/// y el texto del mensaje citado (el oraculo los busca en el store).
+pub struct BubbleCtx {
+    pub pal: wf.app.theme.Palette
+    pub catalog: wf.i18n.Catalog
+    pub scale: f32 = 1.0
+    pub is_group: bool = false
+    pub sender_name: str = ""
+    pub sender_color: Option<ui.Color> = .None
+    pub reply_author: Option<str> = .None
+    pub reply_preview: Option<str> = .None
+    pub tz_offset_min: i32 = 0i32
+    pub rich_documents: bool = true
+    pub starts_cluster: bool = true
+    pub status_reply: bool = false
+    pub image_id: ui.ImageId = ui.ImageId.none()
+    pub mention_names: Vec<str> = []
+    pub max_width: f32 = MAX_BUBBLE_WIDTH
+}
+
+/// La escala saneada del contexto: una escala no positiva vale 1.
+pub fn effective_scale(ctx: BubbleCtx) -> f32 {
+    if ctx.scale > 0.0 && std.f32.is_finite(ctx.scale) {
+        ctx.scale
+    } else {
+        1.0
+    }
+}
+
+/// El ancho disponible para el contenido de la burbuja, en pixeles.
+pub fn text_width(ctx: BubbleCtx) -> f32 {
+    let scale = effective_scale(ctx)
+    let max_w = if ctx.max_width > 0.0 { ctx.max_width } else { MAX_BUBBLE_WIDTH }
+    let w = max_w - 2.0 * BUBBLE_PAD_X * scale
+    if w < 80.0 { 80.0 } else { w }
+}
+
+/// Las menciones del chat como opciones del parser, o `None` si no hay.
+pub fn mention_options(ctx: BubbleCtx) -> Option<Vec<str>> {
+    if ctx.mention_names.is_empty() {
+        .None
+    } else {
+        .Some(ctx.mention_names.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Texto con formato de WhatsApp y documentos markdown
+// ---------------------------------------------------------------------------
+
+/// Un tramo de texto con el formato inline que le toca.
+pub struct TextRun {
+    pub text: str = ""
+    pub bold: bool = false
+    pub italic: bool = false
+    pub strikethrough: bool = false
+    pub monospace: bool = false
+    pub inline_code: bool = false
+    pub spoiler: bool = false
+    pub link: str = ""
+    pub mention: bool = false
+    pub mention_name: str = ""
+}
+
+/// La clase de una linea del mensaje.
+@derive(Copy, Eq)
+pub enum LineKind {
+    Paragraph
+    Quote
+    Bullet
+    Numbered
+    Code
+    Spacer
+}
+
+/// Una linea del mensaje ya partida en tramos con formato.
+pub struct FormatLine {
+    pub kind: LineKind = .Paragraph
+    pub marker: str = ""
+    pub runs: Vec<TextRun> = []
+}
+
+priv fn run_with_styles(
+    text: str,
+    styles: Vec<wf.core.whatsapp_formatting.WhatsAppInlineStyle>,
+) -> TextRun {
+    let run = TextRun { text: text.clone() }
+    for style in styles {
+        match style {
+            .Bold => run.bold = true,
+            .Italic => run.italic = true,
+            .Strikethrough => run.strikethrough = true,
+            .Monospace => run.monospace = true,
+            .InlineCode => run.inline_code = true,
+            .Spoiler => run.spoiler = true,
+        }
+    }
+    run
+}
+
+priv fn runs_of(segments: Vec<wf.core.whatsapp_formatting.WhatsAppInlineSegment>) -> Vec<TextRun> {
+    let runs: Vec<TextRun> = []
+    for segment in segments {
+        match segment {
+            .Text { text, styles } => {
+                let run = run_with_styles(text.clone(), styles)
+                if !run.text.is_empty() {
+                    runs.push(run)
+                }
+            }
+            .Link { text, href, styles } => {
+                let run = run_with_styles(text.clone(), styles)
+                run.link = href.clone()
+                if !run.text.is_empty() {
+                    runs.push(run)
+                }
+            }
+            .Mention { text, mention, styles } => {
+                let run = run_with_styles(text.clone(), styles)
+                run.mention = true
+                run.mention_name = mention.clone()
+                if !run.text.is_empty() {
+                    runs.push(run)
+                }
+            }
+        }
+    }
+    runs
+}
+
+/// Parte un texto en lineas con formato con el mismo parser de WhatsApp que
+/// usa el oraculo (negrita, cursiva, tachado, monoespaciado, codigo inline,
+/// spoiler, enlaces, menciones, citas, listas, bloques de codigo y lineas en
+/// blanco).
+pub fn format_lines(text: str, mentions: Option<Vec<str>>) -> Vec<FormatLine> {
+    let options = wf.core.whatsapp_formatting.WhatsAppParseOptions { mentions: mentions.clone() }
+    let blocks = wf.core.whatsapp_formatting.parse_whatsapp_text(text, options)
+    let lines: Vec<FormatLine> = []
+    for block in blocks {
+        match block {
+            .Paragraph { segments } => {
+                lines.push(FormatLine { kind: .Paragraph, runs: runs_of(segments) })
+            }
+            .Quote { segments } => {
+                lines.push(FormatLine { kind: .Quote, runs: runs_of(segments) })
+            }
+            .BulletListItem { segments } => {
+                lines.push(FormatLine {
+                    kind: .Bullet
+                    marker: "•"
+                    runs: runs_of(segments)
+                })
+            }
+            .NumberedListItem { number, segments } => {
+                lines.push(FormatLine {
+                    kind: .Numbered
+                    marker: "${number}."
+                    runs: runs_of(segments)
+                })
+            }
+            .CodeBlock { text: code } => {
+                if code.is_empty() {
+                    lines.push(FormatLine { kind: .Code })
+                } else {
+                    for row in code.split("\n") {
+                        let runs: Vec<TextRun> = []
+                        runs.push(TextRun { text: row.clone(), monospace: true })
+                        lines.push(FormatLine { kind: .Code, runs: runs })
+                    }
+                }
+            }
+            .BlankLine => {
+                lines.push(FormatLine { kind: .Spacer })
+            }
+        }
+    }
+    lines
+}
+
+/// La cara tipografica de un tramo (ui 0.0.23 no tiene cursiva real: la
+/// cursiva usa la cara liviana y el tachado baja el contraste).
+pub fn run_face(run: TextRun) -> u8 {
+    if run.bold {
+        return ui.FACE_BOLD
+    }
+    if run.italic {
+        return ui.FACE_LIGHT
+    }
+    if run.monospace || run.inline_code {
+        return ui.FACE_MONO
+    }
+    if run.mention {
+        return ui.FACE_SEMIBOLD
+    }
+    ui.FACE_REGULAR
+}
+
+/// El color de un tramo: enlace en el azul de info, mencion en el acento,
+/// spoiler oculto y tachado atenuado.
+pub fn run_color(run: TextRun, fg: ui.Color, pal: wf.app.theme.Palette) -> ui.Color {
+    if !run.link.is_empty() {
+        return pal.info
+    }
+    if run.mention {
+        return pal.accent
+    }
+    if run.spoiler {
+        return fg.with_alpha(0.18)
+    }
+    if run.strikethrough {
+        return fg.with_alpha(0.72)
+    }
+    fg
+}
+
+/// Si una linea es lo bastante larga o tiene saltos para probar el camino de
+/// documento markdown, como `is_multiline` del oraculo.
+pub fn is_multiline_text(text: str) -> bool {
+    text.contains("\n") || std.text.char_count(text) > 38u64
+}
+
+/// Las partes markdown de un texto (port de `document::parts`).
+pub fn document_parts_for(text: str, mentions: Option<Vec<str>>) -> Option<Vec<wf.core.markdown.Part>> {
+    wf.app.document.parts(text, mentions)
+}
+
+/// Si la burbuja dibuja el texto como documento markdown/diagramas.
+pub fn use_document(text: str, ctx: BubbleCtx) -> bool {
+    if !ctx.rich_documents || !is_multiline_text(text) {
+        return false
+    }
+    wf.app.document.parts(text, mention_options(ctx)).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Reglas puras del mensaje
+// ---------------------------------------------------------------------------
+
+/// Si el contenido es una tarjeta (ubicacion o contactos).
+pub fn is_card_content(content: Option<wf.protocol.Message_Content>) -> bool {
+    match content {
+        .Some(.Location(_)) => true,
+        .Some(.Contacts(_)) => true,
+        _ => false,
+    }
+}
+
+/// Si el mensaje es el aviso de visualizacion unica de WhatsApp.
+pub fn is_view_once(m: wf.protocol.Message) -> bool {
+    match m.content.clone() {
+        .Some(.Unsupported(unsupported)) => unsupported.type_name == "view_once",
+        _ => false,
+    }
+}
+
+/// Si el mensaje es un sticker.
+pub fn is_sticker(m: wf.protocol.Message) -> bool {
+    match m.content.clone() {
+        .Some(.Image(image)) => image.sticker,
+        _ => false,
+    }
+}
+
+/// El texto que va en el cuerpo de la burbuja, con las mismas reglas del
+/// oraculo: eliminado, sticker/vista unica/encuesta vacios, tarjetas vacias y
+/// en adjuntos solo la epigrafe (la tarjeta ya dice el nombre del archivo).
+pub fn bubble_text_of(m: wf.protocol.Message, catalog: wf.i18n.Catalog) -> str {
+    if m.revoked {
+        return catalog.t("This message was deleted")
+    }
+    if is_sticker(m) || is_view_once(m) {
+        return ""
+    }
+    match m.content.clone() {
+        .Some(.Poll(_)) => return "",
+        .Some(.Location(_)) => return "",
+        .Some(.Contacts(_)) => return "",
+        .Some(.Attachment(attachment)) => return attachment.caption.clone(),
+        _ => (),
+    }
+    wf.model.message_text(m)
+}
+
+/// La etiqueta de reenvio de una burbuja, o `None` si no fue reenviada.
+pub fn forwarded_label(m: wf.protocol.Message, catalog: wf.i18n.Catalog) -> Option<str> {
+    if m.forwarding_score > 0u32 {
+        .Some(catalog.t("Forward"))
+    } else {
+        .None
+    }
+}
+
+/// La marca de editado (`edited`) o vacia.
+pub fn meta_label(m: wf.protocol.Message, catalog: wf.i18n.Catalog) -> str {
+    if m.edited {
+        catalog.t("edited")
+    } else {
+        ""
+    }
+}
+
+/// El glifo de estado de una burbuja: solo los mensajes propios lo llevan.
+pub fn status_glyph_of(m: wf.protocol.Message) -> Option<wf.app.helpers.StatusGlyph> {
+    if m.from_me {
+        wf.app.helpers.message_status_glyph(m.status.clone())
+    } else {
+        .None
+    }
+}
+
+/// El color de la tilde: azul para leido, peligro para fallo, apagado el resto.
+pub fn status_color(
+    glyph: wf.app.helpers.StatusGlyph,
+    pal: wf.app.theme.Palette,
+    meta_fg: ui.Color,
+) -> ui.Color {
+    match glyph {
+        .Read => wf.app.theme.read_tick_blue(),
+        .Failed => pal.danger,
+        _ => meta_fg,
+    }
+}
+
+/// El icono de la tilde de estado.
+pub fn status_icon(glyph: wf.app.helpers.StatusGlyph) -> wf.app.icons.Icon {
+    match glyph {
+        .Clock => .Clock,
+        .Single => .Check,
+        .Double => .DoubleCheck,
+        .Read => .DoubleCheck,
+        .Failed => .Info,
+    }
+}
+
+/// La hora de la burbuja en la zona del contexto.
+pub fn bubble_time_of(m: wf.protocol.Message, ctx: BubbleCtx) -> str {
+    wf.core.message_format.bubble_time_label(m.timestamp_ms, ctx.tz_offset_min)
+}
+
+/// El aviso de un mensaje de visualizacion unica (texto de las locales).
+pub fn view_once_notice(m: wf.protocol.Message, catalog: wf.i18n.Catalog) -> str {
+    if m.from_me {
+        catalog.t("You sent a view once message. For added privacy, it can only be opened on your phone.")
+    } else {
+        catalog.t("You received a view once message. For added privacy, you can only open it on your phone.")
+    }
+}
+
+/// El nombre visible del remitente de un mensaje de grupo.
+pub fn sender_display_name(m: wf.protocol.Message, ctx: BubbleCtx) -> str {
+    let name = m.sender_name.trim()
+    if !name.is_empty() {
+        return name.clone()
+    }
+    let phone = m.sender_phone_number.trim()
+    if !phone.is_empty() {
+        return wf.core.phone.format(phone)
+    }
+    let fallback = ctx.sender_name.trim()
+    if !fallback.is_empty() {
+        return fallback.clone()
+    }
+    let sender_id = m.sender_id.trim()
+    if !sender_id.is_empty() {
+        let user = wf.core.phone.jid_user(sender_id)
+        if !user.is_empty() {
+            return user
+        }
+        return sender_id.clone()
+    }
+    ctx.catalog.t("Unknown contact")
+}
+
+/// Si el nombre del remitente tiene que mostrar ademas su telefono.
+pub fn sender_shows_phone(m: wf.protocol.Message, sender_name: str) -> bool {
+    let phone_raw = m.sender_phone_number.trim()
+    if phone_raw.is_empty() || !m.sender_name.trim().is_empty() {
+        return false
+    }
+    wf.core.phone.format(phone_raw) != sender_name
+}
+
+/// El autor y la vista previa de la cita de una respuesta.
+///
+/// port: la cita de un estado muestra solo a quien lo escribio; la cita
+/// normal muestra autor y texto, o "Original message" / "Message unavailable"
+/// cuando el mensaje ya no esta.
+pub fn reply_meta(m: wf.protocol.Message, ctx: BubbleCtx) -> Option<(str, str)> {
+    if m.reply_to_message_id.is_empty() && !m.status_mention {
+        return .None
+    }
+    if ctx.status_reply || m.status_mention {
+        if m.status_mention {
+            let author = if m.from_me {
+                ctx.catalog.t("Your status")
+            } else {
+                match ctx.reply_author.clone() {
+                    .Some(name) => name,
+                    .None => {
+                        let fallback = ctx.sender_name.trim()
+                        if !fallback.is_empty() {
+                            fallback.clone()
+                        } else {
+                            ctx.catalog.t("Status")
+                        }
+                    }
+                }
+            }
+            return .Some((author, ""))
+        }
+        let status_author = match ctx.reply_author.clone() {
+            .Some(name) => name,
+            .None => ctx.catalog.t("Status"),
+        }
+        let status_preview = match ctx.reply_preview.clone() {
+            .Some(text) => text,
+            .None => ctx.catalog.t("Status unavailable"),
+        }
+        return .Some((status_author, status_preview))
+    }
+    let author = match ctx.reply_author.clone() {
+        .Some(name) => name,
+        .None => ctx.catalog.t("Original message"),
+    }
+    let preview = match ctx.reply_preview.clone() {
+        .Some(text) => text,
+        .None => ctx.catalog.t("Message unavailable"),
+    }
+    .Some((author, preview))
+}
+
+// ---------------------------------------------------------------------------
+// Reacciones
+// ---------------------------------------------------------------------------
+
+/// La cuenta de un emoji en las reacciones de un mensaje.
+pub struct ReactionCount {
+    pub emoji: str = ""
+    pub count: u32 = 0
+    pub from_me: bool = false
+}
+
+/// Agrupa las reacciones por emoji como `reaction_counts` del modelo.
+pub fn reaction_counts(m: wf.protocol.Message) -> Vec<ReactionCount> {
+    let counts: Vec<ReactionCount> = []
+    for i in 0..m.reactions.len() {
+        let reaction = m.reactions[i].clone()
+        if reaction.emoji.is_empty() {
+            continue
+        }
+        let found: Option<u64> = .None
+        let k: u64 = 0u64
+        while k < counts.len() && found is .None {
+            if counts[k].emoji == reaction.emoji {
+                found = .Some(k)
+            }
+            k += 1u64
+        }
+        match found {
+            .Some(index) => {
+                counts[index].count += 1u32
+                if reaction.from_me {
+                    counts[index].from_me = true
+                }
+            }
+            .None => {
+                counts.push(ReactionCount {
+                    emoji: reaction.emoji.clone()
+                    count: 1u32
+                    from_me: reaction.from_me
+                })
+            }
+        }
+    }
+    counts
+}
+
+/// El texto de una chapita de reaccion: el emoji, y la cuenta si hay mas de una.
+pub fn reaction_label(count: ReactionCount) -> str {
+    if count.count <= 1u32 {
+        count.emoji.clone()
+    } else {
+        "${count.emoji} ${count.count}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adjuntos
+// ---------------------------------------------------------------------------
+
+/// La clase legible de un adjunto sin nombre de archivo.
+pub fn attachment_label(attachment: wf.protocol.AttachmentContent, catalog: wf.i18n.Catalog) -> str {
+    if attachment.voice_note {
+        return catalog.t("Voice message")
+    }
+    if attachment.kind == "video" && attachment.animated {
+        return catalog.t("GIF")
+    }
+    if attachment.kind == "video" {
+        return catalog.t("Video")
+    }
+    if attachment.kind == "audio" {
+        return catalog.t("Audio")
+    }
+    catalog.t("Document")
+}
+
+/// El nombre de la tarjeta: el del archivo o la clase legible.
+pub fn attachment_name(attachment: wf.protocol.AttachmentContent, catalog: wf.i18n.Catalog) -> str {
+    let name = attachment.file_name.trim()
+    if name.is_empty() {
+        attachment_label(attachment, catalog)
+    } else {
+        name.clone()
+    }
+}
+
+/// El tipo de archivo legible; el MIME generico no dice nada y se omite.
+pub fn readable_mime(mime_type: str, catalog: wf.i18n.Catalog) -> str {
+    let lowered = std.text.ascii_lower_str(mime_type.trim())
+    if lowered.is_empty() || lowered == "application/octet-stream" {
+        return ""
+    }
+    if lowered == "application/zip" || lowered == "application/x-zip-compressed" || lowered == "multipart/x-zip" {
+        return catalog.t("ZIP file")
+    }
+    if lowered == "text/html" || lowered == "application/xhtml+xml" {
+        return "HTML"
+    }
+    if lowered == "application/pdf" {
+        return "PDF"
+    }
+    if lowered == "text/plain" {
+        return "TXT"
+    }
+    mime_type.trim().clone()
+}
+
+/// La linea de detalles de un adjunto: tamano, duracion y tipo, unidos con
+/// un punto medio, omitiendo los vacios.
+pub fn attachment_details(attachment: wf.protocol.AttachmentContent, catalog: wf.i18n.Catalog) -> str {
+    let size = wf.core.message_format.format_bytes(attachment.file_size)
+    let duration = wf.core.message_format.format_duration(attachment.duration_seconds)
+    let mime = readable_mime(attachment.mime_type, catalog)
+    let out = ""
+    if !size.is_empty() {
+        out.push(size)
+    }
+    if !duration.is_empty() {
+        if !out.is_empty() {
+            out.push(" · ")
+        }
+        out.push(duration)
+    }
+    if !mime.is_empty() {
+        if !out.is_empty() {
+            out.push(" · ")
+        }
+        out.push(mime)
+    }
+    out
+}
+
+/// La extension en mayusculas para la chapita del adjunto, o vacia si no hay,
+/// si es muy larga o si tiene separadores.
+pub fn attachment_badge_ext(file_name: str) -> str {
+    let trimmed = file_name.trim()
+    let n = trimmed.len()
+    if n == 0u64 {
+        return ""
+    }
+    let base_start = 0u64
+    let i = 0u64
+    while i < n {
+        let b = trimmed.byte(i)
+        if b == 47u8 || b == 92u8 {
+            base_start = i + 1u64
+        }
+        i += 1u64
+    }
+    let base = trimmed[base_start..n].clone()
+    let m = base.len()
+    let dot = 0u64
+    let found_dot = false
+    let j = 0u64
+    while j < m {
+        if base.byte(j) == 46u8 {
+            dot = j
+            found_dot = true
+        }
+        j += 1u64
+    }
+    if !found_dot || dot + 1u64 >= m {
+        return ""
+    }
+    let ext = base[dot + 1u64..m].clone()
+    if ext.len() > ATTACHMENT_BADGE_EXT_MAX {
+        return ""
+    }
+    for k in 0..ext.len() {
+        let b = ext.byte(k)
+        if b <= 32u8 || b == 47u8 || b == 92u8 {
+            return ""
+        }
+    }
+    std.text.ascii_upper_str(ext)
+}
+
+/// El icono del circulo de un adjunto.
+pub fn attachment_icon(attachment: wf.protocol.AttachmentContent) -> wf.app.icons.Icon {
+    if attachment.kind == "audio" || attachment.voice_note {
+        return .Mic
+    }
+    if attachment.kind == "video" {
+        return .Video
+    }
+    .Document
+}
+
+/// El color de la chapita de la extension, tomado del tema.
+pub fn attachment_badge_color(ext: str, pal: wf.app.theme.Palette) -> ui.Color {
+    if ext == "PDF" {
+        return pal.danger
+    }
+    if ext == "ZIP" || ext == "RAR" || ext == "7Z" || ext == "TAR" || ext == "GZ" {
+        return pal.warning
+    }
+    if ext == "DOC" || ext == "DOCX" || ext == "ODT" {
+        return pal.info
+    }
+    if ext == "XLS" || ext == "XLSX" || ext == "CSV" {
+        return pal.success
+    }
+    if ext == "PPT" || ext == "PPTX" {
+        return pal.warning
+    }
+    if ext == "MP3" || ext == "WAV" || ext == "OGG" || ext == "FLAC" {
+        return pal.accent
+    }
+    pal.bg_active
+}
+
+// ---------------------------------------------------------------------------
+// Ubicaciones y contactos
+// ---------------------------------------------------------------------------
+
+priv fn pad5(value: u64) -> str {
+    if value < 10u64 {
+        "0000${value}"
+    } else if value < 100u64 {
+        "000${value}"
+    } else if value < 1000u64 {
+        "00${value}"
+    } else if value < 10000u64 {
+        "0${value}"
+    } else {
+        "${value}"
+    }
+}
+
+/// Una coordenada con cinco decimales, redondeando las mitades lejos de cero
+/// como `toFixed(5)` del origen.
+pub fn fixed5(value: f64) -> str {
+    if !std.f64.is_finite(value) {
+        return std.text.fmt_f64_fixed(value, 5u64)
+    }
+    let negative = value < 0.0
+    let abs = if negative { -value } else { value }
+    let scaled = abs * 100_000.0
+    if scaled >= 1.0e15 {
+        return std.text.fmt_f64_fixed(value, 5u64)
+    }
+    let units = std.f64.floor(scaled + 0.5).to_u64()
+    let whole = units / 100_000u64
+    let frac = units % 100_000u64
+    let sign = if negative { "-" } else { "" }
+    "${sign}${whole}.${pad5(frac)}"
+}
+
+/// El titulo de la tarjeta de ubicacion.
+pub fn location_title(location: wf.protocol.LocationContent, catalog: wf.i18n.Catalog) -> str {
+    if !location.name.is_empty() {
+        return location.name.clone()
+    }
+    if location.live {
+        catalog.t("Live location")
+    } else {
+        catalog.t("Location")
+    }
+}
+
+/// El subtitulo de la tarjeta: la direccion o las coordenadas.
+pub fn location_subtitle(location: wf.protocol.LocationContent) -> str {
+    if !location.address.is_empty() {
+        return location.address.clone()
+    }
+    "${fixed5(location.latitude)}, ${fixed5(location.longitude)}"
+}
+
+/// Una coordenada como la escribe el Display de Rust: 1 y no 1.0.
+pub fn coord_text(value: f64) -> str {
+    let out = ""
+    out.push_f64_shortest(value)
+    if out.ends_with(".0") {
+        let end = out.len() - 2u64
+        return out[0u64..end].clone()
+    }
+    out
+}
+
+/// La direccion que abre la ubicacion: la URL segura o el mapa de OSM.
+pub fn location_target(location: wf.protocol.LocationContent) -> str {
+    if wf.app.text.is_safe_web_url(location.url) {
+        return location.url.clone()
+    }
+    "https://www.openstreetmap.org/?mlat=${coord_text(location.latitude)}&mlon=${coord_text(location.longitude)}"
+}
+
+/// El nombre y el telefono de la vCard de un contacto.
+pub struct ContactInfo {
+    pub name: str = ""
+    pub phone: Option<str> = .None
+}
+
+/// Las lineas de una vCard, pegando las continuaciones que empiezan con espacio.
+pub fn vcard_lines(vcard: str) -> Vec<str> {
+    let normalized = vcard.replace("\r\n", "\n")
+    let lines: Vec<str> = []
+    for raw_line in normalized.split("\n") {
+        let raw = raw_line.clone()
+        if raw.starts_with(" ") {
+            if !lines.is_empty() {
+                let tail = raw[1u64..raw.len()].clone()
+                lines[lines.len() - 1u64].push(tail)
+            }
+            continue
+        }
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            lines.push(trimmed.clone())
+        }
+    }
+    lines
+}
+
+/// El nombre y el telefono de la vCard, como `contact_info` del oraculo.
+pub fn contact_info(contact: wf.protocol.ContactContent) -> ContactInfo {
+    let name = ""
+    let phone: Option<str> = .None
+    for line in vcard_lines(contact.vcard) {
+        let upper = std.text.ascii_upper_str(line)
+        if upper.starts_with("FN:") {
+            name = line[3u64..line.len()].trim().clone()
+            continue
+        }
+        if !upper.starts_with("TEL") {
+            continue
+        }
+        let colon_opt: Option<u64> = try {
+            .Some(std.text.find(line, ":")?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match colon_opt {
+            .Some(colon) => {
+                let params = line[0u64..colon].clone()
+                let value = line[colon + 1u64..line.len()].clone()
+                for param in params.split(";") {
+                    let trimmed = param.trim()
+                    if trimmed.starts_with("waid=") {
+                        let waid = trimmed[5u64..trimmed.len()].trim().clone()
+                        if !waid.is_empty() {
+                            phone = .Some(waid)
+                        }
+                    }
+                }
+                if phone is .None {
+                    let digits = ""
+                    for character in value.chars() {
+                        if character >= '0' && character <= '9' {
+                            digits.push_char(character)
+                        }
+                    }
+                    if digits.len() >= 5u64 {
+                        phone = .Some(digits)
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+    let final_name = if !name.is_empty() {
+        name
+    } else {
+        contact.display_name.clone()
+    }
+    ContactInfo { name: final_name, phone: phone }
+}
+
+/// El titulo de la tarjeta de un contacto: su nombre o "Contact".
+pub fn contact_title(contact: wf.protocol.ContactContent, catalog: wf.i18n.Catalog) -> str {
+    let info = contact_info(contact)
+    if info.name.trim().is_empty() {
+        catalog.t("Contact")
+    } else {
+        info.name
+    }
+}
+
+/// El subtitulo de la tarjeta: el telefono formateado o "Shared contact".
+pub fn contact_subtitle(contact: wf.protocol.ContactContent, catalog: wf.i18n.Catalog) -> str {
+    match contact_info(contact).phone {
+        .Some(phone) => wf.core.phone.format(phone),
+        .None => catalog.t("Shared contact"),
+    }
+}
+
+/// Las hasta dos iniciales del nombre para el circulo de la tarjeta.
+pub fn contact_initials(name: str) -> str {
+    let out = ""
+    let count = 0u64
+    for word in name.split_whitespace() {
+        if count >= 2u64 {
+            break
+        }
+        if word.is_empty() {
+            continue
+        }
+        let first = word[0u64..std.text.scalar_len(word.byte(0u64))].clone()
+        out.push(std.text.upper(first))
+        count += 1u64
+    }
+    if out.is_empty() {
+        out.push("?")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo
+// ---------------------------------------------------------------------------
+
+/// El lado de una foto de la respuesta de un bot.
+pub fn bot_pictures_side(count: u64, width: f32, scale: f32) -> f32 {
+    let n = if count < 1u64 {
+        1u64
+    } else if count > BOT_PICTURES_MAX {
+        BOT_PICTURES_MAX
+    } else {
+        count
+    }
+    let gap = 4.0 * scale
+    let total_gap = gap * (n - 1u64).to_f32()
+    let each = (width - total_gap) / n.to_f32()
+    let floor = 40.0 * scale
+    if each < floor { floor } else { each }
+}
+
+/// Dibuja la burbuja completa de un mensaje.
+pub fn bubble<Msg>(mut v: ui.View<Msg>, key: str, m: wf.protocol.Message, ctx: BubbleCtx) {
+    let own = m.from_me
+    let justify = if own { ui.Justify.End } else { ui.Justify.Start }
+    v.row(key.clone(), ui.Box { w: .Fill, h: .Hug, justify: justify }, { mut v =>
+        bubble_surface(mut v, "${key}-b", m.clone(), ctx)
+    })
+}
+
+priv fn bubble_surface<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    m: wf.protocol.Message,
+    ctx: BubbleCtx,
+) {
+    let pal = ctx.pal
+    let scale = effective_scale(ctx)
+    let own = m.from_me
+    let sticker = is_sticker(m.clone())
+    let fg = if own { pal.bubble_out_fg } else { pal.bubble_in_fg }
+    let bg = if own { pal.bubble_out_bg } else { pal.bubble_in_bg }
+    let meta_fg = if own { pal.bubble_out_fg.with_alpha(0.72) } else { pal.fg_muted }
+    let max_w = if ctx.max_width > 0.0 { ctx.max_width } else { MAX_BUBBLE_WIDTH }
+    let radius = BUBBLE_RADIUS * scale
+    let corner = BUBBLE_CLUSTER_CORNER * scale
+    let radii: Option<ui.CornerRadii> = if sticker || !ctx.starts_cluster {
+        .None
+    } else if own {
+        .Some(ui.CornerRadii { tl: radius, tr: corner, br: radius, bl: radius })
+    } else {
+        .Some(ui.CornerRadii { tl: corner, tr: radius, br: radius, bl: radius })
+    }
+    let pad_y = if ctx.starts_cluster { BUBBLE_PAD_Y } else { BUBBLE_PAD_Y_TIGHT }
+    let pad = if sticker {
+        ui.Insets.zero()
+    } else {
+        ui.Insets.xy(BUBBLE_PAD_X * scale, pad_y * scale)
+    }
+    let bg_opt: Option<ui.Color> = if sticker { .None } else { .Some(bg) }
+    let bubble_st = v.style(ui.Style {
+        bg: bg_opt
+        radius: if sticker { 0.0 } else { radius }
+        radii: radii
+        pad: pad
+        clip_children: true
+    })
+    v.col("${key}-col", ui.Box {
+        w: .Hug
+        h: .Hug
+        max_w: max_w
+        gap: 4.0 * scale
+        style: bubble_st
+    }, { mut v =>
+        if ctx.is_group && !own {
+            sender_header(mut v, "${key}-sender", m.clone(), ctx)
+        }
+        if m.forwarding_score > 0u32 {
+            forwarded_badge(mut v, "${key}-fwd", ctx)
+        }
+        match reply_meta(m.clone(), ctx) {
+            .Some(meta) => quote_block(mut v, "${key}-quote", meta, ctx, fg, meta_fg),
+            .None => (),
+        }
+        if is_view_once(m.clone()) {
+            view_once_block(mut v, "${key}-viewonce", m.clone(), ctx, fg, meta_fg)
+        }
+        match m.content.clone() {
+            .Some(.Text(text_content)) => match text_content.link_preview.clone() {
+                .Some(preview) => link_preview_block(mut v, "${key}-link", preview, ctx, fg, meta_fg),
+                .None => (),
+            },
+            .Some(.Image(image)) => image_block(mut v, "${key}-image", image, ctx, meta_fg),
+            .Some(.Attachment(attachment)) => {
+                attachment_block(mut v, "${key}-att", attachment, ctx, fg, meta_fg)
+            }
+            .Some(.Location(location)) => location_block(mut v, "${key}-loc", location, ctx, fg, meta_fg),
+            .Some(.Contacts(contacts)) => contacts_block(mut v, "${key}-contacts", contacts, ctx, fg, meta_fg),
+            .Some(.Poll(poll)) => poll_block(mut v, "${key}-poll", poll, ctx, fg, meta_fg),
+            .Some(.Interactive(interactive)) => {
+                if !interactive.options.is_empty() {
+                    interactive_block(mut v, "${key}-inter", interactive, ctx, fg, meta_fg)
+                }
+            }
+            .Some(.Bot(bot)) => {
+                if !bot.pictures.is_empty() {
+                    bot_block(mut v, "${key}-bot", bot, ctx, meta_fg)
+                }
+            }
+            _ => (),
+        }
+        let text = bubble_text_of(m.clone(), ctx.catalog)
+        if !text.is_empty() {
+            if m.revoked {
+                let deleted_st = v.style(wf.app.theme.text_style(BUBBLE_FONT_SIZE * scale, pal.fg_muted))
+                v.text("${key}-deleted", text.clone(), deleted_st)
+            } else if use_document(text.clone(), ctx) {
+                match wf.app.document.parts(text.clone(), mention_options(ctx)) {
+                    .Some(parts) => {
+                        let doc_style = wf.app.document.DocumentStyle {
+                            scale: scale
+                            font_size: BUBBLE_FONT_SIZE * scale
+                            text: fg
+                            muted: meta_fg
+                            border: pal.border
+                            surface: pal.bg_elevated
+                            accent: pal.accent
+                            dark: pal.is_dark
+                        }
+                        wf.app.document.render_document(mut v, "${key}-doc", parts, doc_style, ctx.catalog)
+                    }
+                    .None => draw_formatted(mut v, "${key}-text", text.clone(), ctx, fg),
+                }
+            } else {
+                draw_formatted(mut v, "${key}-text", text.clone(), ctx, fg)
+            }
+        }
+        meta_row(mut v, "${key}-meta", m.clone(), ctx, meta_fg)
+        let reactions = reaction_counts(m.clone())
+        if !reactions.is_empty() {
+            reactions_row(mut v, "${key}-rx", reactions, ctx, fg)
+        }
+    })
+}
+
+priv fn sender_header<Msg>(mut v: ui.View<Msg>, key: str, m: wf.protocol.Message, ctx: BubbleCtx) {
+    let scale = effective_scale(ctx)
+    let name = sender_display_name(m.clone(), ctx)
+    let seed = if !m.sender_id.trim().is_empty() {
+        m.sender_id.trim().clone()
+    } else {
+        name.clone()
+    }
+    let color = match ctx.sender_color {
+        .Some(c) => c,
+        .None => wf.app.theme.identity_color(seed, ctx.pal.is_dark),
+    }
+    let name_st = v.style(wf.app.theme.semi_style(12.0 * scale, color))
+    let show_phone = sender_shows_phone(m.clone(), name.clone())
+    let phone_st = v.style(wf.app.theme.text_style(10.5 * scale, ctx.pal.fg_muted))
+    let phone_text = wf.core.phone.format(m.sender_phone_number.trim().clone())
+    v.row("${key}-row", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 * scale }, { mut v =>
+        v.text_box("${key}-name", name.clone(), ui.Sizing.Hug, ui.Sizing.Hug, name_st)
+        if show_phone {
+            v.text_box("${key}-phone", phone_text.clone(), ui.Sizing.Hug, ui.Sizing.Hug, phone_st)
+        }
+    })
+}
+
+priv fn forwarded_badge<Msg>(mut v: ui.View<Msg>, key: str, ctx: BubbleCtx) {
+    let scale = effective_scale(ctx)
+    let muted = ctx.pal.fg_muted
+    let label = ctx.catalog.t("Forward")
+    let st = v.style(wf.app.theme.semi_style(11.0 * scale, muted))
+    v.row("${key}-row", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 * scale }, { mut v =>
+        wf.app.uix.icon_view(mut v, "${key}-ic", 12.0 * scale, .Forward, muted, 1.6)
+        v.text_box("${key}-label", label.clone(), ui.Sizing.Hug, ui.Sizing.Hug, st)
+    })
+}
+
+priv fn quote_block<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    meta: (str, str),
+    ctx: BubbleCtx,
+    fg: ui.Color,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let pal = ctx.pal
+    let author = meta.0
+    let preview = wf.app.helpers.one_line(meta.1.clone())
+    let row_st = v.style(ui.Style {
+        bg: .Some(pal.bg_overlay.with_alpha(0.22))
+        radius: 8.0 * scale
+        clip_children: true
+    })
+    let bar_st = v.style(ui.Style { bg: .Some(pal.quote_bar), radius: 2.0 * scale })
+    let author_st = v.style(wf.app.theme.semi_style(11.5 * scale, pal.accent))
+    let preview_st = v.style(wf.app.theme.text_style(12.0 * scale, meta_fg))
+    let bar_h = if preview.is_empty() { 16.0 * scale } else { 32.0 * scale }
+    let max_w = text_width(ctx)
+    v.row("${key}-row", ui.Box {
+        w: .Fill
+        h: .Hug
+        min_w: QUOTE_MIN_WIDTH * scale
+        max_w: max_w
+        align: .Center
+        style: row_st
+    }, { mut v =>
+        v.rect("${key}-bar", ui.Box {
+            w: .Fixed { pt: 4.0 * scale }
+            h: .Fixed { pt: bar_h }
+            style: bar_st
+        })
+        v.col("${key}-col", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 1.0 * scale
+            pad: ui.Insets {
+                left: 8.0 * scale
+                right: 10.0 * scale
+                top: 5.0 * scale
+                bottom: 5.0 * scale
+            }
+        }, { mut v =>
+            v.text("${key}-author", author.clone(), author_st)
+            if !preview.is_empty() {
+                v.text("${key}-preview", preview.clone(), preview_st)
+            }
+        })
+    })
+}
+
+priv fn view_once_block<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    m: wf.protocol.Message,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let c = ctx.catalog
+    let notice = view_once_notice(m.clone(), c)
+    let notice_st = v.style(wf.app.theme.text_style(12.5 * scale, fg))
+    let link_st = v.style(wf.app.theme.semi_style(12.0 * scale, ctx.pal.accent))
+    let badge_st = v.style(ui.Style {
+        border: .Some(meta_fg)
+        border_w: 1.0
+        radius: VIEW_ONCE_BADGE * scale * 0.5
+        pad: ui.Insets.xy(6.0 * scale, 1.0 * scale)
+    })
+    let one_st = v.style(wf.app.theme.text_style(10.5 * scale, meta_fg))
+    let max_w = text_width(ctx)
+    v.row("${key}-row", ui.Box {
+        w: .Fill
+        h: .Hug
+        max_w: max_w
+        align: .Start
+        gap: 8.0 * scale
+    }, { mut v =>
+        v.row("${key}-badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: badge_st }, { mut v =>
+            v.text_box("${key}-one", "1", ui.Sizing.Hug, ui.Sizing.Hug, one_st)
+        })
+        v.col("${key}-col", ui.Box { w: .Fill, h: .Hug, gap: 3.0 * scale }, { mut v =>
+            v.text("${key}-notice", notice.clone(), notice_st)
+            v.text("${key}-link", c.t("More information"), link_st)
+        })
+    })
+}
+
+priv fn image_block<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    image: wf.protocol.ImageContent,
+    ctx: BubbleCtx,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let pal = ctx.pal
+    let dims = wf.app.helpers.image_render_size(image.clone(), scale, text_width(ctx))
+    let w = dims.0
+    let h = dims.1
+    if !ctx.image_id.is_none() {
+        let clip_st = v.style(ui.Style { radius: 8.0 * scale, clip_children: true })
+        v.row("${key}-imgrow", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: clip_st }, { mut v =>
+            v.image("${key}-img", ui.Size { w: w, h: h }, ctx.image_id)
+        })
+        return
+    }
+    let sticker = image.sticker
+    let bg: Option<ui.Color> = if sticker { .None } else { .Some(pal.bg_elevated) }
+    let box_st = v.style(ui.Style { bg: bg, radius: 8.0 * scale })
+    let c = ctx.catalog
+    let label = if image.downloadable {
+        if sticker {
+            c.t("Loading the sticker.")
+        } else {
+            c.t("Loading the photo.")
+        }
+    } else if sticker {
+        c.t("That sticker is no longer available")
+    } else {
+        c.t("Photo is no longer available")
+    }
+    let icon = if sticker { wf.app.icons.Icon.Sticker } else { wf.app.icons.Icon.Image }
+    let label_st = v.style(wf.app.theme.text_style(11.5 * scale, meta_fg))
+    let min_h = if h < 96.0 * scale { 96.0 * scale } else { h }
+    v.col("${key}-ph", ui.Box {
+        w: .Fixed { pt: w }
+        h: .Fixed { pt: min_h }
+        align: .Center
+        justify: .Center
+        gap: 6.0 * scale
+        pad: ui.Insets.xy(8.0 * scale, 4.0 * scale)
+        style: box_st
+    }, { mut v =>
+        wf.app.uix.icon_view(mut v, "${key}-ic", 26.0 * scale, icon, meta_fg, 1.6)
+        v.text_box("${key}-label", label.clone(), ui.Sizing.Hug, ui.Sizing.Hug, label_st)
+    })
+}
+
+priv fn link_preview_block<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    preview: wf.protocol.LinkPreview,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let pal = ctx.pal
+    let host = wf.app.text.link_preview_host(preview.url.clone())
+    let title = if preview.title.trim().is_empty() {
+        host.clone()
+    } else {
+        preview.title.trim().clone()
+    }
+    let description = wf.app.helpers.one_line(preview.description.clone())
+    let max_w = text_width(ctx)
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.all(10.0 * scale)
+    })
+    let title_st = v.style(wf.app.theme.semi_style(12.5 * scale, fg))
+    let desc_st = v.style(wf.app.theme.text_style(11.5 * scale, meta_fg))
+    let host_st = v.style(wf.app.theme.text_style(10.5 * scale, meta_fg))
+    v.col("${key}-card", ui.Box {
+        w: .Fill
+        h: .Hug
+        max_w: max_w
+        gap: 3.0 * scale
+        style: card_st
+    }, { mut v =>
+        v.text("${key}-title", title.clone(), title_st)
+        if !description.is_empty() {
+            v.text("${key}-desc", description.clone(), desc_st)
+        }
+        v.text("${key}-host", host.clone(), host_st)
+    })
+}
+
+priv fn attachment_icon_badge<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    attachment: wf.protocol.AttachmentContent,
+    ctx: BubbleCtx,
+) {
+    let scale = effective_scale(ctx)
+    let pal = ctx.pal
+    let st = v.style(ui.Style { bg: .Some(pal.accent_soft), radius: CARD_BADGE_SIZE * scale * 0.5 })
+    let icon = attachment_icon(attachment.clone())
+    v.row("${key}-row", ui.Box {
+        w: .Fixed { pt: CARD_BADGE_SIZE * scale }
+        h: .Fixed { pt: CARD_BADGE_SIZE * scale }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        wf.app.uix.icon_view(mut v, "${key}-ic", CARD_ICON_SIZE * scale, icon, pal.accent, 1.7)
+    })
+}
+
+priv fn attachment_block<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    attachment: wf.protocol.AttachmentContent,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let pal = ctx.pal
+    let c = ctx.catalog
+    let name = attachment_name(attachment.clone(), c)
+    let details = attachment_details(attachment.clone(), c)
+    let ext = attachment_badge_ext(attachment.file_name.clone())
+    let max_w = text_width(ctx)
+    let width = if CARD_WIDTH * scale < max_w { CARD_WIDTH * scale } else { max_w }
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.fg.with_alpha(0.05))
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.all(CARD_PADDING * scale)
+    })
+    let name_st = v.style(wf.app.theme.semi_style(13.5 * scale, fg))
+    let details_st = v.style(wf.app.theme.text_style(11.0 * scale, meta_fg))
+    let badge_bg = attachment_badge_color(ext.clone(), pal)
+    let ext_st = v.style(ui.Style {
+        bg: .Some(badge_bg)
+        radius: 4.0 * scale
+        pad: ui.Insets.xy(5.0 * scale, 2.0 * scale)
+    })
+    let ext_txt = v.style(wf.app.theme.bold_style(10.0 * scale, pal.bubble_out_fg))
+    let has_download = !attachment.local_path.is_empty() || attachment.downloadable
+    v.row("${key}-card", ui.Box {
+        w: .Fixed { pt: width }
+        h: .Hug
+        max_w: max_w
+        align: .Center
+        gap: CARD_GAP * scale
+        style: card_st
+    }, { mut v =>
+        attachment_icon_badge(mut v, "${key}-badge", attachment.clone(), ctx)
+        if !ext.is_empty() {
+            v.row("${key}-ext", ui.Box { w: .Hug, h: .Hug, align: .Center, style: ext_st }, { mut v =>
+                v.text_box("${key}-ext-t", ext.clone(), ui.Sizing.Hug, ui.Sizing.Hug, ext_txt)
+            })
+        }
+        v.col("${key}-meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 * scale }, { mut v =>
+            v.text("${key}-name", name.clone(), name_st)
+            if !details.is_empty() {
+                v.text("${key}-details", details.clone(), details_st)
+            }
+        })
+        if has_download {
+            wf.app.uix.icon_view(mut v, "${key}-dl", 18.0 * scale, .Download, meta_fg, 1.6)
+        }
+    })
+}
+
+priv fn location_block<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    location: wf.protocol.LocationContent,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let pal = ctx.pal
+    let c = ctx.catalog
+    let title = location_title(location.clone(), c)
+    let subtitle = location_subtitle(location.clone())
+    let max_w = text_width(ctx)
+    let width = if CARD_WIDTH * scale < max_w { CARD_WIDTH * scale } else { max_w }
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.all(CARD_PADDING * scale)
+    })
+    let badge_st = v.style(ui.Style { bg: .Some(pal.accent_soft), radius: CARD_BADGE_SIZE * scale * 0.5 })
+    let title_st = v.style(wf.app.theme.semi_style(13.5 * scale, fg))
+    let sub_st = v.style(wf.app.theme.text_style(11.0 * scale, meta_fg))
+    v.row("${key}-card", ui.Box {
+        w: .Fixed { pt: width }
+        h: .Hug
+        max_w: max_w
+        align: .Center
+        gap: CARD_GAP * scale
+        style: card_st
+    }, { mut v =>
+        v.row("${key}-badge", ui.Box {
+            w: .Fixed { pt: CARD_BADGE_SIZE * scale }
+            h: .Fixed { pt: CARD_BADGE_SIZE * scale }
+            align: .Center
+            justify: .Center
+            style: badge_st
+        }, { mut v =>
+            wf.app.uix.icon_view(mut v, "${key}-ic", CARD_ICON_SIZE * scale, .Location, pal.accent, 1.7)
+        })
+        v.col("${key}-meta", ui.Box { w: .Fill, h: .Hug, gap: 3.0 * scale }, { mut v =>
+            v.text("${key}-title", title.clone(), title_st)
+            v.text("${key}-sub", subtitle.clone(), sub_st)
+        })
+    })
+}
+
+priv fn contacts_block<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    contacts: wf.protocol.ContactsContent,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    v.col("${key}-cards", ui.Box { w: .Fill, h: .Hug, gap: CARD_MARGIN * scale }, { mut v =>
+        for i in 0..contacts.contacts.len() {
+            contact_card_view(mut v, "${key}-c-${i}", contacts.contacts[i].clone(), ctx, fg, meta_fg)
+        }
+    })
+}
+
+priv fn contact_card_view<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    contact: wf.protocol.ContactContent,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let pal = ctx.pal
+    let title = contact_title(contact.clone(), ctx.catalog)
+    let subtitle = contact_subtitle(contact.clone(), ctx.catalog)
+    let initials = contact_initials(title.clone())
+    let max_w = text_width(ctx)
+    let width = if CARD_WIDTH * scale < max_w { CARD_WIDTH * scale } else { max_w }
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.all(CARD_PADDING * scale)
+    })
+    let badge_st = v.style(ui.Style { bg: .Some(pal.accent_soft), radius: CARD_BADGE_SIZE * scale * 0.5 })
+    let initials_st = v.style(wf.app.theme.semi_style(13.5 * scale, pal.accent))
+    let title_st = v.style(wf.app.theme.semi_style(13.5 * scale, fg))
+    let sub_st = v.style(wf.app.theme.text_style(11.0 * scale, meta_fg))
+    v.row("${key}-card", ui.Box {
+        w: .Fixed { pt: width }
+        h: .Hug
+        max_w: max_w
+        align: .Center
+        gap: CARD_GAP * scale
+        style: card_st
+    }, { mut v =>
+        v.row("${key}-badge", ui.Box {
+            w: .Fixed { pt: CARD_BADGE_SIZE * scale }
+            h: .Fixed { pt: CARD_BADGE_SIZE * scale }
+            align: .Center
+            justify: .Center
+            style: badge_st
+        }, { mut v =>
+            v.text_box("${key}-in", initials.clone(), ui.Sizing.Hug, ui.Sizing.Hug, initials_st)
+        })
+        v.col("${key}-meta", ui.Box { w: .Fill, h: .Hug, gap: 3.0 * scale }, { mut v =>
+            v.text("${key}-title", title.clone(), title_st)
+            v.text("${key}-sub", subtitle.clone(), sub_st)
+        })
+    })
+}
+
+priv fn poll_block<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    poll: wf.protocol.PollContent,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let single = poll.selectable_options_count <= 1u32
+    let hint = if single {
+        ctx.catalog.t("Select one option")
+    } else {
+        ctx.catalog.t("Select one or more options")
+    }
+    let max_w = text_width(ctx)
+    let width = if POLL_WIDTH * scale < max_w { POLL_WIDTH * scale } else { max_w }
+    let q_st = v.style(wf.app.theme.bold_style(14.0 * scale, fg))
+    let hint_st = v.style(wf.app.theme.text_style(11.0 * scale, meta_fg))
+    v.col("${key}-poll", ui.Box {
+        w: .Fixed { pt: width }
+        h: .Hug
+        max_w: max_w
+        gap: 6.0 * scale
+        pad: ui.Insets.xy(2.0 * scale, 2.0 * scale)
+    }, { mut v =>
+        v.text("${key}-q", poll.question.clone(), q_st)
+        v.text("${key}-hint", hint.clone(), hint_st)
+        for i in 0..poll.options.len() {
+            poll_option_view(mut v, "${key}-o-${i}", poll.options[i].clone(), single, ctx, fg, meta_fg)
+        }
+    })
+}
+
+priv fn poll_option_view<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    option: wf.protocol.PollOption,
+    single: bool,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let pal = ctx.pal
+    let selected = option.selected_by_me
+    let border = if selected { pal.accent } else { pal.border }
+    let bg = if selected { pal.accent_soft } else { pal.bg_elevated }
+    let row_st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.xy(10.0 * scale, 8.0 * scale)
+    })
+    let mark_bg: Option<ui.Color> = if selected { .Some(pal.accent) } else { .None }
+    let mark_border = if selected { pal.accent } else { pal.fg_muted }
+    let mark_st = v.style(ui.Style {
+        bg: mark_bg
+        border: .Some(mark_border)
+        border_w: 1.0
+        radius: if single { 8.0 * scale } else { 4.0 * scale }
+    })
+    let name_st = if selected {
+        v.style(wf.app.theme.semi_style(13.0 * scale, fg))
+    } else {
+        v.style(wf.app.theme.text_style(13.0 * scale, fg))
+    }
+    let count_st = v.style(wf.app.theme.text_style(11.0 * scale, meta_fg))
+    let count_text = "${option.vote_count}"
+    v.row("${key}-row", ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Center
+        gap: 8.0 * scale
+        style: row_st
+    }, { mut v =>
+        v.rect("${key}-mark", ui.Box {
+            w: .Fixed { pt: 16.0 * scale }
+            h: .Fixed { pt: 16.0 * scale }
+            style: mark_st
+        })
+        v.text("${key}-name", option.name.clone(), name_st)
+        if option.vote_count > 0u32 {
+            v.text_box("${key}-count", count_text.clone(), ui.Sizing.Hug, ui.Sizing.Hug, count_st)
+        }
+    })
+}
+
+priv fn interactive_block<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    interactive: wf.protocol.InteractiveContent,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let max_w = text_width(ctx)
+    let width = if POLL_WIDTH * scale < max_w { POLL_WIDTH * scale } else { max_w }
+    let sec_st = v.style(wf.app.theme.text_style(11.0 * scale, meta_fg))
+    v.col("${key}-opts", ui.Box { w: .Fixed { pt: width }, h: .Hug, max_w: max_w, gap: 6.0 * scale }, { mut v =>
+        let last_section = ""
+        for i in 0..interactive.options.len() {
+            let option = interactive.options[i].clone()
+            if !option.section.is_empty() && option.section != last_section {
+                last_section = option.section.clone()
+                v.text("${key}-sec-${i}", option.section.clone(), sec_st)
+            }
+            interactive_option_view(mut v, "${key}-o-${i}", option, ctx, fg, meta_fg)
+        }
+    })
+}
+
+priv fn interactive_option_view<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    option: wf.protocol.InteractiveOption,
+    ctx: BubbleCtx,
+    _fg: ui.Color,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let pal = ctx.pal
+    let row_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.xy(10.0 * scale, 8.0 * scale)
+    })
+    let label_st = v.style(wf.app.theme.semi_style(13.0 * scale, pal.accent))
+    let desc_st = v.style(wf.app.theme.text_style(11.0 * scale, meta_fg))
+    v.col("${key}-card", ui.Box { w: .Fill, h: .Hug, gap: 2.0 * scale, style: row_st }, { mut v =>
+        v.text("${key}-label", option.label.clone(), label_st)
+        if !option.description.is_empty() {
+            v.text("${key}-desc", option.description.clone(), desc_st)
+        }
+    })
+}
+
+priv fn bot_block<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    bot: wf.protocol.BotContent,
+    ctx: BubbleCtx,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let count = if bot.pictures.len() > BOT_PICTURES_MAX { BOT_PICTURES_MAX } else { bot.pictures.len() }
+    let side = bot_pictures_side(count, text_width(ctx), scale)
+    v.row("${key}-pics", ui.Box { w: .Fill, h: .Hug, gap: 4.0 * scale }, { mut v =>
+        for i in 0..count {
+            bot_picture_tile(mut v, "${key}-pic-${i}", side, ctx, meta_fg)
+        }
+    })
+}
+
+priv fn bot_picture_tile<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    side: f32,
+    ctx: BubbleCtx,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let st = v.style(ui.Style { bg: .Some(ctx.pal.bg_elevated), radius: 8.0 * scale })
+    v.row("${key}-tile", ui.Box {
+        w: .Fixed { pt: side }
+        h: .Fixed { pt: side }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        wf.app.uix.icon_view(mut v, "${key}-ic", 18.0 * scale, .Image, meta_fg, 1.6)
+    })
+}
+
+priv fn reactions_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    reactions: Vec<ReactionCount>,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    v.row("${key}-row", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 * scale }, { mut v =>
+        for i in 0..reactions.len() {
+            reaction_chip_view(mut v, "${key}-chip-${i}", reactions[i].clone(), ctx, fg)
+        }
+    })
+}
+
+priv fn reaction_chip_view<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    reaction: ReactionCount,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let pal = ctx.pal
+    let border = if reaction.from_me { pal.accent } else { pal.border }
+    let bg = if reaction.from_me { pal.accent_soft } else { pal.bg_elevated }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 999.0
+        pad: ui.Insets.xy(7.0 * scale, 2.0 * scale)
+    })
+    let label = reaction_label(reaction.clone())
+    let txt = v.style(wf.app.theme.text_style(11.0 * scale, fg))
+    v.row("${key}-row", ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }, { mut v =>
+        v.text_box("${key}-txt", label.clone(), ui.Sizing.Hug, ui.Sizing.Hug, txt)
+    })
+}
+
+priv fn meta_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    m: wf.protocol.Message,
+    ctx: BubbleCtx,
+    meta_fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let pal = ctx.pal
+    let time = bubble_time_of(m.clone(), ctx)
+    let edited = meta_label(m.clone(), ctx.catalog)
+    let glyph = status_glyph_of(m.clone())
+    let edited_st = v.style(wf.app.theme.text_style(META_FONT_SIZE * scale, meta_fg))
+    let time_st = v.style(wf.app.theme.text_style(META_FONT_SIZE * scale, meta_fg))
+    v.row("${key}-row", ui.Box {
+        w: .Fill
+        h: .Hug
+        justify: .End
+        align: .Center
+        gap: 3.0 * scale
+    }, { mut v =>
+        if !edited.is_empty() {
+            v.text_box("${key}-edited", edited.clone(), ui.Sizing.Hug, ui.Sizing.Hug, edited_st)
+        }
+        v.text_box("${key}-time", time.clone(), ui.Sizing.Hug, ui.Sizing.Hug, time_st)
+        match glyph {
+            .Some(g) => {
+                let color = status_color(g, pal, meta_fg)
+                let icon = status_icon(g)
+                wf.app.uix.icon_view(mut v, "${key}-tick", 13.0 * scale, icon, color, 1.7)
+            }
+            .None => (),
+        }
+    })
+}
+
+priv fn draw_formatted<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+) {
+    let lines = format_lines(text, mention_options(ctx))
+    let scale = effective_scale(ctx)
+    v.col("${key}-fmt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 * scale }, { mut v =>
+        for i in 0..lines.len() {
+            draw_format_line(mut v, "${key}-l-${i}", lines[i].clone(), ctx, fg)
+        }
+    })
+}
+
+priv fn draw_format_line<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    line: FormatLine,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let pal = ctx.pal
+    match line.kind {
+        .Spacer => {
+            v.spacer("${key}-sp", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 4.0 * scale })
+        }
+        .Code => {
+            let code_st = v.style(ui.Style {
+                bg: .Some(fg.with_alpha(0.10))
+                radius: 4.0 * scale
+                pad: ui.Insets.xy(6.0 * scale, 2.0 * scale)
+            })
+            let body = if line.runs.is_empty() {
+                " ".clone()
+            } else {
+                line.runs[0u64].text.clone()
+            }
+            let run = TextRun { text: body.clone(), monospace: true }
+            let st = run_style(mut v, run, ctx, fg)
+            v.row("${key}-code", ui.Box { w: .Fill, h: .Hug, style: code_st }, { mut v =>
+                v.text("${key}-codet", body.clone(), st)
+            })
+        }
+        .Quote => {
+            let quote_st = v.style(ui.Style {
+                bg: .Some(pal.bg_overlay.with_alpha(0.20))
+                radius: 6.0 * scale
+                pad: ui.Insets {
+                    left: 8.0 * scale
+                    right: 6.0 * scale
+                    top: 3.0 * scale
+                    bottom: 3.0 * scale
+                }
+            })
+            let quote_fg = fg.with_alpha(0.82)
+            v.row("${key}-quote", ui.Box { w: .Fill, h: .Hug, style: quote_st }, { mut v =>
+                draw_runs(mut v, "${key}-q", line.runs.clone(), ctx, quote_fg)
+            })
+        }
+        .Bullet => {
+            draw_marked_line(mut v, key.clone(), line.clone(), "•".clone(), ctx, fg)
+        }
+        .Numbered => {
+            draw_marked_line(mut v, key.clone(), line.clone(), line.marker.clone(), ctx, fg)
+        }
+        .Paragraph => {
+            draw_runs(mut v, key.clone(), line.runs.clone(), ctx, fg)
+        }
+    }
+}
+
+priv fn draw_marked_line<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    line: FormatLine,
+    marker: str,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+) {
+    let scale = effective_scale(ctx)
+    let marker_st = v.style(wf.app.theme.text_style(BUBBLE_FONT_SIZE * scale, fg.with_alpha(0.8)))
+    v.row("${key}-mark", ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Start
+        gap: 6.0 * scale
+    }, { mut v =>
+        v.text_box("${key}-m", marker.clone(), ui.Sizing.Hug, ui.Sizing.Hug, marker_st)
+        draw_runs(mut v, "${key}-r", line.runs.clone(), ctx, fg)
+    })
+}
+
+priv fn draw_runs<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    runs: Vec<TextRun>,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+) {
+    if runs.is_empty() {
+        return
+    }
+    if runs.len() == 1u64 {
+        let run = runs[0u64].clone()
+        let st = run_style(mut v, run.clone(), ctx, fg)
+        v.text("${key}-t", run.text.clone(), st)
+        return
+    }
+    v.row("${key}-r", ui.Box { w: .Fill, h: .Hug, align: .Start, gap: 0.0 }, { mut v =>
+        for j in 0..runs.len() {
+            let run = runs[j].clone()
+            if run.text.is_empty() {
+                continue
+            }
+            let st = run_style(mut v, run.clone(), ctx, fg)
+            v.text_box("${key}-s-${j}", run.text.clone(), ui.Sizing.Hug, ui.Sizing.Hug, st)
+        }
+    })
+}
+
+priv fn run_style<Msg>(
+    mut v: ui.View<Msg>,
+    run: TextRun,
+    ctx: BubbleCtx,
+    fg: ui.Color,
+) -> ui.StyleId {
+    let scale = effective_scale(ctx)
+    let size_base = BUBBLE_FONT_SIZE * scale
+    let size = if run.monospace || run.inline_code {
+        size_base * 0.92
+    } else {
+        size_base
+    }
+    let color = run_color(run.clone(), fg, ctx.pal)
+    let bg: Option<ui.Color> = if run.inline_code {
+        .Some(fg.with_alpha(0.10))
+    } else if run.spoiler {
+        .Some(fg.with_alpha(0.22))
+    } else {
+        .None
+    }
+    let radius = if run.inline_code || run.spoiler { 4.0 * scale } else { 0.0 }
+    let pad = if run.inline_code {
+        ui.Insets.xy(3.0 * scale, 1.0 * scale)
+    } else {
+        ui.Insets.unset()
+    }
+    v.style(ui.Style {
+        color: .Some(color)
+        font: ui.Font.sized(size, run_face(run))
+        bg: bg
+        radius: radius
+        pad: pad
+    })
+}
