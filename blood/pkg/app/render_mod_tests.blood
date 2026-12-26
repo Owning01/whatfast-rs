@@ -1952,3 +1952,366 @@ test "render_mod: draw toasts and root overlays in light and dark" {
         assert render_nodes(lock.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
     }
 }
+
+// ---------------------------------------------------------------------------
+// Scene + FakeShell: geometria real, scopes cableados y temas
+// ---------------------------------------------------------------------------
+
+priv struct RenderApp {
+    state: wf.app.render_mod.RenderState
+    pal: wf.app.theme.Palette
+    catalog: wf.i18n.Catalog
+}
+
+priv fn render_scene_of(
+    state: wf.app.render_mod.RenderState,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+    w: f32,
+    h: f32,
+) -> ui.Scene<wf.app.render_mod.RenderMsg> needs { std.sys.Fs, wf.platform.WinPlatform } {
+    let scene = ui.Scene.open<wf.app.render_mod.RenderMsg>(4096u64, w, h)
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let app = RenderApp {
+        state: state.clone()
+        pal: pal.clone()
+        catalog: catalog.clone()
+    }
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, { app, mut v =>
+        wf.app.render_mod.draw(
+            mut v,
+            app.state.clone(),
+            app.pal.clone(),
+            app.catalog.clone(),
+        )
+    })
+    scene
+}
+
+priv fn assert_rect_some(scene: ui.Scene<wf.app.render_mod.RenderMsg>, id: ui.Id, what: str) {
+    match scene.rect_of(id) {
+        Option.Some(rect) => {
+            assert rect.w > 0.0
+            assert rect.h > 0.0
+        },
+        Option.None => {
+            let _ = what
+            assert false
+        },
+    }
+}
+
+test "render_mod: Scene draws autoreply and automations scopes" {
+    provide { std.sys.MemFs, wf.platform.WinPlatform } {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let root = ui.Id.root().child("render-root")
+
+    let baseline = render_scene_of(base_state(), dark.clone(), cat.clone(), 1400.0, 900.0)
+    let base_nodes = baseline.node_count()
+    assert base_nodes > 20u64
+    let auto_scope = root.child("render-overlays").child("autoreply-scope")
+    assert baseline.rect_of(auto_scope.child("autoreply-panel-layer")) is Option.None
+    let automations_scope = root.child("render-overlays").child("automations-scope")
+    assert baseline.rect_of(automations_scope.child("automations-panel-layer")) is Option.None
+
+    let auto_state = base_state()
+    auto_state.show_autoreply = true
+    let auto_scene = render_scene_of(auto_state, dark.clone(), cat.clone(), 1400.0, 900.0)
+    assert auto_scene.node_count() > base_nodes
+    let auto_panel = auto_scope
+        .child("autoreply-panel-layer")
+        .child("autoreply-panel-scroll")
+        .child("autoreply-panel")
+    assert_rect_some(auto_scene, auto_panel, "autoreply-panel")
+
+    let automations_state = base_state()
+    automations_state.show_automations = true
+    let automations_scene = render_scene_of(
+        automations_state,
+        dark.clone(),
+        cat.clone(),
+        1400.0,
+        900.0,
+    )
+    assert automations_scene.node_count() > base_nodes
+    let automations_panel = automations_scope
+        .child("automations-panel-layer")
+        .child("automations-panel-scroll")
+        .child("automations-panel")
+    assert_rect_some(automations_scene, automations_panel, "automations-panel")
+
+    // En la vista de agentes el panel de automatizaciones se dibuja debajo.
+    let agents_state = base_state()
+    agents_state.sidebar_view = wf.app.navrail.SidebarView.Agents
+    agents_state.show_automations = true
+    let agents_scene = render_scene_of(agents_state, dark, cat, 1400.0, 900.0)
+    let agents_panel = root
+        .child("chats-root-agents")
+        .child("agents-area")
+        .child("automations-tray")
+        .child("automations-scope")
+        .child("automations-panel")
+    assert_rect_some(agents_scene, agents_panel, "automations-panel en agentes")
+    }
+}
+
+test "render_mod: settings keeps NavRail visible and follows the active palette" {
+    provide { std.sys.MemFs, wf.platform.WinPlatform } {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+    let root = ui.Id.root().child("render-root")
+    let nav_id = root.child("chats-root").child("navrail-scope").child("nav-rail")
+    let settings_id = root
+        .child("render-overlays")
+        .child("settings-panel-scope")
+        .child("settings-panel-layer")
+        .child("settings-panel-scroll")
+        .child("settings-root")
+
+    let state = base_state()
+    state.sidebar_view = wf.app.navrail.SidebarView.Settings
+
+    let scene_dark = render_scene_of(state.clone(), dark.clone(), cat.clone(), 1400.0, 900.0)
+    match scene_dark.rect_of(nav_id) {
+        Option.Some(rect) => {
+            assert approx(rect.x, 0.0)
+            assert approx(rect.w, 56.0)
+            assert approx(rect.h, 900.0)
+        },
+        Option.None => assert false,
+    }
+    match scene_dark.rect_of(settings_id) {
+        Option.Some(rect) => {
+            // El panel arranca a la derecha del riel: no lo tapa.
+            assert rect.x >= 56.0 - 0.001
+            assert rect.w > 400.0
+        },
+        Option.None => assert false,
+    }
+
+    let scene_light = render_scene_of(state.clone(), light.clone(), cat.clone(), 1400.0, 900.0)
+    match scene_light.rect_of(settings_id) {
+        Option.Some(rect) => {
+            assert rect.x >= 56.0 - 0.001
+            assert rect.w > 400.0
+        },
+        Option.None => assert false,
+    }
+
+    // El estado que recibe el panel se alinea con la paleta activa.
+    let default_state = wf.app.render_mod.RenderState.new().settings.clone()
+    let adjusted_light = wf.app.render_mod.settings_state_for_palette(
+        default_state.clone(),
+        light,
+    )
+    assert wf.app.settings_panel.resolved_theme_id(adjusted_light.settings.theme_id.clone())
+        == "whatsapp-light"
+    assert wf.app.settings_panel.is_light(adjusted_light.settings.clone())
+    let adjusted_dark = wf.app.render_mod.settings_state_for_palette(
+        adjusted_light.clone(),
+        dark,
+    )
+    assert wf.app.settings_panel.resolved_theme_id(adjusted_dark.settings.theme_id.clone())
+        == "whatsapp-dark"
+    assert !wf.app.settings_panel.is_light(adjusted_dark.settings.clone())
+    }
+}
+
+test "render_mod: layout geometry matches NavRail, sidebar, tabs, wallpaper and chat info" {
+    provide { std.sys.MemFs, wf.platform.WinPlatform } {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let root = ui.Id.root().child("render-root")
+    let chats = root.child("chats-root")
+
+    let state = base_state()
+    let _ = wf.model.Store.select_chat(mut state.store, "c1".clone())
+    let scene = render_scene_of(state.clone(), dark.clone(), cat.clone(), 1400.0, 900.0)
+    let nav_id = chats.child("navrail-scope").child("nav-rail")
+    match scene.rect_of(nav_id) {
+        Option.Some(rect) => {
+            assert approx(rect.x, 0.0)
+            assert approx(rect.w, 56.0)
+        },
+        Option.None => assert false,
+    }
+    let sidebar_id = chats.child("chats-sidebar-column")
+    match scene.rect_of(sidebar_id) {
+        Option.Some(rect) => {
+            assert rect.x >= 56.0 - 0.001
+            assert rect.w >= 300.0
+            assert rect.w <= 312.0 + 0.001
+        },
+        Option.None => assert false,
+    }
+    let main_id = chats.child("main-area-row").child("main-center-column")
+    let tab_row = main_id.child("tab-strip-row")
+    match scene.rect_of(tab_row) {
+        Option.Some(rect) => {
+            assert approx(rect.h, 40.0)
+        },
+        Option.None => assert false,
+    }
+    let conversation_id = main_id
+        .child("conversation-row")
+        .child("conversation-column")
+        .child("conversation-scope")
+        .child("conversation")
+    match scene.rect_of(conversation_id) {
+        Option.Some(rect) => {
+            assert approx(rect.w, 1400.0 - 56.0 - 312.0)
+            assert approx(rect.h, 900.0 - 40.0)
+        },
+        Option.None => assert false,
+    }
+
+    // Fondo Pattern: el wallpaper de glifos sutiles queda dibujado.
+    let wallpaper_id = conversation_id
+        .child("messages-area")
+        .child("message-stage")
+        .child("wallpaper-pattern")
+    assert_rect_some(scene, wallpaper_id, "wallpaper-pattern")
+    let no_bg = state.clone()
+    no_bg.settings.settings.chat_background = wf.model.ChatBackground.None
+    let no_bg_scene = render_scene_of(no_bg, dark.clone(), cat.clone(), 1400.0, 900.0)
+    assert no_bg_scene.rect_of(wallpaper_id) is Option.None
+
+    // ChatInfo: acoplado desde 1080 px, superpuesto por debajo.
+    let with_info = state.clone()
+    with_info.chat_info.state = Option.Some(wf.app.chat_info.ChatInfoState.new("c1".clone()))
+    let wide = render_scene_of(with_info.clone(), dark.clone(), cat.clone(), 1200.0, 800.0)
+    let dock_id = chats.child("main-area-row").child("chat-info-dock")
+    match wide.rect_of(dock_id) {
+        Option.Some(rect) => {
+            assert approx(rect.w, wf.app.render_mod.CHAT_INFO_DOCK_WIDTH)
+        },
+        Option.None => assert false,
+    }
+    let overlay_id = root.child("render-overlays").child("chat-info-overlay-layer")
+    assert wide.rect_of(overlay_id) is Option.None
+
+    let narrow = render_scene_of(with_info, dark, cat, 900.0, 700.0)
+    assert narrow.rect_of(dock_id) is Option.None
+    assert_rect_some(
+        narrow,
+        overlay_id.child("chat-info-scope").child("chat-info-panel"),
+        "chat-info-overlay",
+    )
+    }
+}
+
+test "render_mod: Scene draws recovery button, pairing QR, album and zap pile" {
+    provide { std.sys.MemFs, wf.platform.WinPlatform } {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let root = ui.Id.root().child("render-root")
+
+    // Pantalla fatal con boton de recuperacion.
+    let fatal = wf.app.render_mod.RenderState.new()
+    fatal.screen = wf.app.navigation.Screen.Fatal
+    fatal.fatal_error = Option.Some("Sin backend".clone())
+    let fatal_scene = render_scene_of(fatal, dark.clone(), cat.clone(), 1100.0, 720.0)
+    let restart = root
+        .child("screen-fatal-scope")
+        .child("recovery-root")
+        .child("recovery-action")
+        .child("hard-restart-backend")
+    assert_rect_some(fatal_scene, restart, "hard-restart-backend")
+
+    // Starting usa el mismo centro con recuperacion.
+    let starting = wf.app.render_mod.RenderState.new()
+    starting.screen = wf.app.navigation.Screen.Starting
+    let starting_scene = render_scene_of(starting, dark.clone(), cat.clone(), 1100.0, 720.0)
+    let starting_restart = root
+        .child("screen-starting-scope")
+        .child("recovery-root")
+        .child("recovery-action")
+        .child("hard-restart-backend")
+    assert_rect_some(starting_scene, starting_restart, "starting restart")
+
+    // Pairing con QR dibujado.
+    let pairing = wf.app.render_mod.RenderState.new()
+    pairing.screen = wf.app.navigation.Screen.Pairing
+    pairing.overlays.pairing.qr_code = "https://example.invalid/qr".clone()
+    pairing.overlays.pairing.status = wf.app.overlays.PairingStatus.Qr
+    pairing.overlays.pairing.qr_expires_at_ms = BASE_MS + 60_000i64
+    let pairing_scene = render_scene_of(pairing, dark.clone(), cat.clone(), 1100.0, 720.0)
+    let qr_id = root
+        .child("screen-pairing-scope")
+        .child("pairing-root")
+        .child("pairing-qr")
+    assert_rect_some(pairing_scene, qr_id, "pairing-qr")
+
+    // Conversacion con album de 3 fotos y pila de 2 Zaps activos.
+    let album_state = base_state()
+    let _ = wf.model.Store.select_chat(mut album_state.store, "c1".clone())
+    let album_scene = render_scene_of(album_state, dark.clone(), cat.clone(), 1400.0, 900.0)
+    let conversation_id = root
+        .child("chats-root")
+        .child("main-area-row")
+        .child("main-center-column")
+        .child("conversation-row")
+        .child("conversation-column")
+        .child("conversation-scope")
+        .child("conversation")
+    let album_id = conversation_id
+        .child("messages-area")
+        .child("message-stage")
+        .child("messages-list")
+        .child("album-row-2")
+        .child("album-2-root")
+    assert_rect_some(album_scene, album_id, "album-2-root")
+
+    let zap_state = base_state()
+    let _ = wf.model.Store.select_chat(mut zap_state.store, "c1".clone())
+    let far = BASE_MS + 86_400_000i64
+    let zaps: Vec<wf.protocol.Message> = []
+    zaps.push(zap_msg("z1", "ana@s.whatsapp.net", false, BASE_MS, far))
+    zaps.push(zap_msg("z2", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, far))
+    zap_state.store.set_messages("c1", zaps.clone())
+    let zap_scene = render_scene_of(zap_state, dark, cat, 1400.0, 900.0)
+    let pile_id = conversation_id
+        .child("messages-area")
+        .child("message-stage")
+        .child("messages-list")
+        .child("zap-pile-0")
+    assert_rect_some(zap_scene, pile_id, "zap-pile-0")
+    }
+}
+
+test "render_mod: ChatDisplayRow groups three photos and two active zaps" {
+    let now = BASE_MS + 3_600_000i64
+    let far = BASE_MS + 86_400_000i64
+
+    let photos: Vec<wf.protocol.Message> = []
+    photos.push(image_msg("p1", "ana@s.whatsapp.net", false, BASE_MS, ""))
+    photos.push(image_msg("p2", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, ""))
+    photos.push(image_msg("p3", "ana@s.whatsapp.net", false, BASE_MS + 2000i64, ""))
+    let photo_rows = wf.app.render_mod.photo_albums(photos.clone(), now, 0i32)
+    assert photo_rows.len() == 1u64
+    match photo_rows[0u64].clone() {
+        .PhotoAlbum { indices } => {
+            assert indices.len() == 3u64
+            assert indices[0u64] == 0u64
+            assert indices[2u64] == 2u64
+        },
+        _ => assert false,
+    }
+
+    let zaps: Vec<wf.protocol.Message> = []
+    zaps.push(zap_msg("z1", "ana@s.whatsapp.net", false, BASE_MS, far))
+    zaps.push(zap_msg("z2", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, far))
+    let zap_rows = wf.app.render_mod.photo_albums(zaps.clone(), now, 0i32)
+    assert zap_rows.len() == 1u64
+    match zap_rows[0u64].clone() {
+        .ZapPile { indices } => {
+            assert indices.len() == 2u64
+            assert indices[0u64] == 0u64
+            assert indices[1u64] == 1u64
+        },
+        _ => assert false,
+    }
+}
