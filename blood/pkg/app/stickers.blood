@@ -1,0 +1,716 @@
+namespace wf.app.stickers
+
+// La bandeja de la biblioteca de stickers sobre el compositor
+// (port 1:1 de `crates/whatfast-ui/src/stickers.rs`).
+//
+// El diseno es el de la referencia del cliente de escritorio de WhatsApp: una
+// caja flotante sobre el compositor, con la fila de los packs, el buscador,
+// la grilla de stickers y las tres pestanas del pie. Los datos no viven aca:
+// los packs llegan del store de la aplicacion y el panel solo los dibuja.
+// Las tres acciones que necesita ya existen en la app: cargar la biblioteca,
+// enviar un sticker de la biblioteca y elegir un sticker.
+
+pub const TRAY_HEIGHT: f32 = 380.0
+pub const TRAY_WIDTH: f32 = 474.0
+pub const CELL_SIZE: f32 = 76.0
+pub const TAB_SIZE: f32 = 34.0
+pub const CELL_GAP: f32 = 6.0
+pub const CELL_PADDING: f32 = 2.0
+pub const COMPOSER_GAP: f32 = 8.0
+pub const GRID_PADDING_X: f32 = 10.0
+pub const GRID_PADDING_TOP: f32 = 10.0
+pub const GRID_PADDING_BOTTOM: f32 = 18.0
+pub const SEARCH_PLACEHOLDER: str = "Search in the WhatsApp sticker store"
+
+/// Los textos fijos de la bandeja.
+pub const EMPTY_TITLE: str = "No stickers yet."
+pub const EMPTY_DESCRIPTION: str = "Stickers you have sent or received appear here, along with anything you have favourited."
+pub const NO_STICKERS_FILTERED: str = "No stickers found."
+pub const CREATE_LABEL: str = "Create"
+pub const RETRY_LABEL: str = "Retry"
+
+/// El estado de la bandeja de stickers.
+pub struct StickerTrayState {
+    /// El pack que esta abierto en la bandeja.
+    pub active_pack_id: str = ""
+    /// El sticker que se esta enviando ahora mismo.
+    pub sending: str = ""
+    /// Si la biblioteca ya fue pedida.
+    pub requested: bool = false
+    /// El texto del buscador de la bandeja.
+    pub query: str = ""
+}
+
+/// Un mensaje de la bandeja de stickers.
+pub enum StickerMsg {
+    SearchChanged { text: str }
+    SelectPack { pack_id: str }
+    PickSticker { pack_id: str, sticker_id: str }
+    SendFinished
+    Retry
+    Create
+    SelectTab { tab: wf.app.emoji_panel.ComposerTab }
+}
+
+/// Lo que la bandeja le pide al dueno del estado.
+pub enum StickerAction {
+    None
+    LoadLibrary
+    SendSticker { pack_id: str, sticker_id: str }
+    ChooseSticker
+    TabSelected { tab: wf.app.emoji_panel.ComposerTab }
+}
+
+/// El pack que esta abierto en la bandeja: el elegido, o el primero cuando la
+/// eleccion ya no esta (los packs se recargan de vez en cuando).
+pub fn active_pack(packs: Vec<wf.protocol.StickerPack>, active_pack_id: str) -> Option<wf.protocol.StickerPack> {
+    if packs.is_empty() {
+        return Option.None
+    }
+    for i in 0..packs.len() {
+        if packs[i].id == active_pack_id {
+            return Option.Some(packs[i].clone())
+        }
+    }
+    Option.Some(packs[0u64].clone())
+}
+
+/// El indice del pack activo dentro de la lista, si hay alguno.
+pub fn active_pack_index(packs: Vec<wf.protocol.StickerPack>, active_pack_id: str) -> Option<u64> {
+    if packs.is_empty() {
+        return Option.None
+    }
+    for i in 0..packs.len() {
+        if packs[i].id == active_pack_id {
+            return Option.Some(i)
+        }
+    }
+    Option.Some(0u64)
+}
+
+/// La etiqueta de un pack en la tira de pestanas: las dos primeras letras en
+/// mayusculas (1:1 con el origen).
+pub fn pack_label(name: str) -> str {
+    let out: str = ""
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let n = name.len()
+    while i < n && count < 2u64 {
+        let b = name.byte(i)
+        let step: u64 = if b < 128u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
+        let end = if i + step <= n { i + step } else { n }
+        out.push(name[i..end])
+        i = end
+        count += 1u64
+    }
+    std.text.upper(out)
+}
+
+/// La clave de traduccion de un pack incorporado, cuando el nombre es uno de
+/// ellos. Los packs agregados por el usuario conservan la etiqueta corta.
+pub fn pack_i18n_key(value: str) -> Option<str> {
+    if value == "From your chats" || value == "all" {
+        return Option.Some("From your chats".clone())
+    }
+    if value == "Favorites" || value == "Favorite" || value == "Favourites" || value == "Favourite" || value == "Favoritos" || value == "FA" || value == "favorites" {
+        return Option.Some("Favorites".clone())
+    }
+    if value == "Recent" || value == "Recents" || value == "Recently used" || value == "Recientes" || value == "RE" || value == "recent" {
+        return Option.Some("Recent".clone())
+    }
+    if value == "Frequent" || value == "Frequently used" || value == "Frecuentes" || value == "FR" || value == "frequent" {
+        return Option.Some("Frequent".clone())
+    }
+    Option.None
+}
+
+/// La clave de traduccion de un pack: por nombre y, si no, por id.
+pub fn pack_label_key(pack: wf.protocol.StickerPack) -> Option<str> {
+    match pack_i18n_key(pack.name.clone()) {
+        Option.Some(key) => Option.Some(key)
+        Option.None => pack_i18n_key(pack.id.clone())
+    }
+}
+
+/// El texto de una pestana de pack: el nombre traducido de los packs
+/// incorporados o la etiqueta corta del origen.
+pub fn pack_tab_label(pack: wf.protocol.StickerPack, catalog: wf.i18n.Catalog) -> str {
+    match pack_label_key(pack.clone()) {
+        Option.Some(key) => catalog.t(key)
+        Option.None => pack_label(pack.name.clone())
+    }
+}
+
+/// El texto de ayuda (tooltip) de una pestana de pack.
+pub fn pack_tab_tooltip(pack: wf.protocol.StickerPack, catalog: wf.i18n.Catalog) -> str {
+    match pack_label_key(pack.clone()) {
+        Option.Some(key) => catalog.t(key)
+        Option.None => pack.name.clone()
+    }
+}
+
+/// Si un sticker responde al texto del buscador. Los stickers del protocolo
+/// todavia no llevan nombre, asi que la busqueda mira el id.
+pub fn sticker_matches(sticker: wf.protocol.Sticker, query: str) -> bool {
+    let q = query.trim()
+    if q.is_empty() {
+        return true
+    }
+    let needle = std.text.lower(q)
+    std.text.lower(sticker.id).contains(needle)
+}
+
+/// Los stickers de la lista que responden a la consulta.
+pub fn filter_stickers(stickers: Vec<wf.protocol.Sticker>, query: str) -> Vec<wf.protocol.Sticker> {
+    let out: Vec<wf.protocol.Sticker> = []
+    for i in 0..stickers.len() {
+        if sticker_matches(stickers[i].clone(), query) {
+            out.push(stickers[i].clone())
+        }
+    }
+    out
+}
+
+/// El camino de la copia local de un sticker del pack, si existe.
+pub fn sticker_local_path(pack: wf.protocol.StickerPack, sticker_id: str) -> Option<str> {
+    for i in 0..pack.stickers.len() {
+        if pack.stickers[i].id == sticker_id {
+            if !pack.stickers[i].local_path.is_empty() {
+                return Option.Some(pack.stickers[i].local_path.clone())
+            }
+            return Option.None
+        }
+    }
+    Option.None
+}
+
+/// Cuantas columnas entran en el ancho de la bandeja a una escala dada.
+pub fn columns_for_width(width: f32, scale: f32) -> u64 {
+    let s = if scale <= 0.0 { 1.0 } else { scale }
+    let usable = width * s - GRID_PADDING_X * 2.0 * s
+    if usable <= 0.0 {
+        return 0u64
+    }
+    let cell = CELL_SIZE * s
+    let gap = CELL_GAP * s
+    if cell <= 0.0 {
+        return 0u64
+    }
+    let cols = ((usable + gap) / (cell + gap)).to_u64()
+    if cols == 0u64 { 1u64 } else { cols }
+}
+
+/// Las columnas de la grilla de stickers con las medidas del diseno.
+pub fn grid_columns() -> u64 {
+    columns_for_width(TRAY_WIDTH, 1.0)
+}
+
+/// Una celda de la grilla: el boton de crear o un sticker de la lista
+/// filtrada (por su indice en ella).
+pub enum StickerSlot {
+    Create
+    Sticker { index: u64 }
+}
+
+/// Arma las filas de la grilla: el boton de crear ocupa la primera celda y
+/// despues siguen los stickers filtrados.
+pub fn grid_slots(filtered_count: u64, columns: u64) -> Vec<Vec<StickerSlot>> {
+    let width = if columns == 0u64 { 1u64 } else { columns }
+    let rows: Vec<Vec<StickerSlot>> = []
+    let total = filtered_count + 1u64
+    let start: u64 = 0u64
+    while start < total {
+        let row: Vec<StickerSlot> = []
+        let col: u64 = 0u64
+        while col < width && start + col < total {
+            let at = start + col
+            if at == 0u64 {
+                row.push(StickerSlot.Create)
+            } else {
+                row.push(StickerSlot.Sticker { index: at - 1u64 })
+            }
+            col += 1u64
+        }
+        rows.push(row)
+        start += width
+    }
+    rows
+}
+
+/// Si la bandeja tiene que pedir la biblioteca en este dibujo.
+pub fn needs_load(state: StickerTrayState, pack_count: u64, library_loading: bool) -> bool {
+    pack_count == 0u64 && !library_loading && !state.requested
+}
+
+/// Marca el pedido de la biblioteca cuando corresponde y devuelve la accion.
+pub fn ensure_loaded(mut state: StickerTrayState, pack_count: u64, library_loading: bool) -> StickerAction {
+    if !needs_load(state.clone(), pack_count, library_loading) {
+        return StickerAction.None
+    }
+    state.requested = true
+    StickerAction.LoadLibrary
+}
+
+/// Limpia el sticker en envio (el final del turno del origen).
+pub fn finish_sending(mut state: StickerTrayState) {
+    state.sending = "".clone()
+}
+
+/// Procesa un mensaje de la bandeja y devuelve lo que el dueno debe hacer.
+pub fn update(mut state: StickerTrayState, move msg: StickerMsg) -> StickerAction {
+    match move msg {
+        .SearchChanged { text } => {
+            state.query = text
+            StickerAction.None
+        },
+        .SelectPack { pack_id } => {
+            state.active_pack_id = pack_id
+            StickerAction.None
+        },
+        .PickSticker { pack_id, sticker_id } => {
+            if !state.sending.is_empty() {
+                return StickerAction.None
+            }
+            state.sending = sticker_id.clone()
+            StickerAction.SendSticker { pack_id: pack_id, sticker_id: sticker_id }
+        },
+        .SendFinished => {
+            state.sending = "".clone()
+            StickerAction.None
+        },
+        .Retry => {
+            state.requested = false
+            StickerAction.LoadLibrary
+        },
+        .Create => StickerAction.ChooseSticker,
+        .SelectTab { tab } => StickerAction.TabSelected { tab: tab },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo (ui.View)
+// ---------------------------------------------------------------------------
+
+/// Dibuja la bandeja de stickers: pestanas de packs, buscador, grilla (o el
+/// aviso de vacio) y las tres pestanas del pie.
+///
+/// `images` traduce el id de un sticker a la imagen ya resuelta por el
+/// renderer; sin imagen, la celda muestra el marcador de posicion.
+pub fn draw(
+    mut v: ui.View<StickerMsg>,
+    state: StickerTrayState,
+    packs: Vec<wf.protocol.StickerPack>,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let active_id = state.active_pack_id.clone()
+    let active = active_pack(packs.clone(), active_id.clone())
+    let sending = state.sending.clone()
+    let query = state.query.clone()
+    let tray_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 12.0 * scale
+        shadow_blur: 24.0 * scale
+        shadow_dy: 4.0 * scale
+        shadow_alpha: 0.18
+        clip_children: true
+    })
+    v.col("sticker-tray", ui.Box {
+        w: .Fixed { pt: TRAY_WIDTH * scale }
+        h: .Fixed { pt: TRAY_HEIGHT * scale }
+        justify: .End
+        style: tray_st
+    }, { mut v =>
+        draw_tabs(mut v, packs.clone(), active_id.clone(), pal, scale, catalog.clone())
+        draw_search(mut v, query.clone(), pal, scale, catalog.clone())
+        draw_body(mut v, active_id.clone(), active, sending.clone(), query.clone(), images, pal, scale, catalog.clone())
+        draw_tray_tabs(mut v, wf.app.emoji_panel.ComposerTab.Sticker, pal, scale, catalog.clone())
+    })
+}
+
+/// La tira de pestanas de los packs.
+priv fn draw_tabs(
+    mut v: ui.View<StickerMsg>,
+    packs: Vec<wf.protocol.StickerPack>,
+    active_id: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    if packs.is_empty() {
+        return
+    }
+    let active_index = match active_pack_index(packs.clone(), active_id) {
+        Option.Some(ix) => ix
+        Option.None => 0u64
+    }
+    v.row("sticker-tab-strip", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 2.0 * scale
+        align: .Center
+        pad: ui.Insets.xy(8.0 * scale, 6.0 * scale)
+    }, { mut v =>
+        for i in 0..packs.len() {
+            let pack = packs[i].clone()
+            let selected = i == active_index
+            let pack_id = pack.id.clone()
+            let label = pack_tab_label(pack.clone(), catalog.clone())
+            let bg: Option<ui.Color> = if selected { Option.Some(pal.accent.with_alpha(0.16)) } else { Option.None }
+            let fg = if selected { pal.fg } else { pal.fg_muted }
+            let tab_st = v.style(ui.Style {
+                bg: bg
+                hover_bg: .Some(pal.bg_hover)
+                radius: 6.0 * scale
+            })
+            let txt_st = v.style(wf.app.theme.semi_style(11.5 * scale, fg))
+            let line_color = if selected { pal.accent } else { ui.Color.clear() }
+            let line_st = v.style(ui.Style { bg: .Some(line_color), radius: 1.0 })
+            let key = "sticker-pack-tab-${i}"
+            v.col(key, ui.Box {
+                w: .Hug
+                h: .Fixed { pt: TAB_SIZE * scale }
+                align: .Center
+                justify: .Center
+                gap: 2.0 * scale
+                pad: ui.Insets.xy(6.0 * scale, 0.0)
+                style: tab_st
+            }, { mut v =>
+                v.on_click(StickerMsg.SelectPack { pack_id: pack_id.clone() })
+                v.text("label", label.clone(), txt_st)
+                if selected {
+                    v.rect("line", ui.Box {
+                        w: .Fixed { pt: 16.0 * scale }
+                        h: .Fixed { pt: 2.0 }
+                        style: line_st
+                    })
+                }
+            })
+        }
+    })
+    wf.app.uix.divider_h(mut v, "sticker-tabs-div", pal.border)
+}
+
+/// El campo de busqueda con la lupa adentro, como en la referencia.
+priv fn draw_search(
+    mut v: ui.View<StickerMsg>,
+    query: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let placeholder = catalog.t(SEARCH_PLACEHOLDER)
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.accent)
+        border_w: 1.0
+        radius: 999.0
+        pad: ui.Insets.xy(12.0 * scale, 8.0 * scale)
+        color: .Some(pal.fg)
+        font: ui.Font.sized(13.0 * scale, ui.FACE_REGULAR)
+    })
+    let spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 36.0 * scale }
+        font: .Some(ui.Font.sized(13.0 * scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+    v.row("sticker-search-wrap", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 8.0 * scale
+        align: .Center
+        pad: ui.Insets { left: 12.0 * scale, top: 8.0 * scale, right: 12.0 * scale, bottom: 8.0 * scale }
+    }, { mut v =>
+        wf.app.uix.icon_view(mut v, "sticker-search-icon", 16.0 * scale, .Search, pal.fg_muted, 1.6)
+        v.field("sticker-search", placeholder.clone(), query.clone(), spec) { move value =>
+            StickerMsg.SearchChanged { text: move value }
+        }
+    })
+}
+
+/// La grilla de los stickers del pack abierto, o el mensaje de vacio.
+priv fn draw_body(
+    mut v: ui.View<StickerMsg>,
+    active_id: str,
+    active: Option<wf.protocol.StickerPack>,
+    sending: str,
+    query: str,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let pack = match active {
+        Option.Some(value) => value,
+        Option.None => {
+            draw_empty(mut v, pal, scale, catalog.clone())
+            return
+        },
+    }
+    if pack.stickers.is_empty() {
+        draw_empty(mut v, pal, scale, catalog.clone())
+        return
+    }
+    let stickers = filter_stickers(pack.stickers.clone(), query.clone())
+    let cols = grid_columns()
+    let slots = grid_slots(stickers.len(), cols)
+    let scroll_st = v.style(ui.Style { bg: .None })
+    v.scroll("sticker-grid", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets { left: GRID_PADDING_X * scale, top: GRID_PADDING_TOP * scale, right: GRID_PADDING_X * scale, bottom: GRID_PADDING_BOTTOM * scale }
+        gap: CELL_GAP * scale
+        style: scroll_st
+    }, { mut v =>
+        for r in 0..slots.len() {
+            let rowslots = slots[r].clone()
+            let row_key = "sticker-grid-row-${r}"
+            v.row(row_key, ui.Box {
+                w: .Fill
+                h: .Fixed { pt: CELL_SIZE * scale }
+                gap: CELL_GAP * scale
+                align: .Start
+            }, { mut v =>
+                for c in 0..rowslots.len() {
+                    match rowslots[c].clone() {
+                        .Create => draw_create(mut v, pal, scale, catalog.clone()),
+                        .Sticker { index } => {
+                            if index < stickers.len() {
+                                let sticker = stickers[index].clone()
+                                let local = sticker_local_path(pack.clone(), sticker.id.clone())
+                                draw_sticker_cell(mut v, sticker, local, index, active_id.clone(), sending.clone(), images.clone(), pal, scale)
+                            }
+                        },
+                    }
+                }
+            })
+        }
+        if stickers.is_empty() {
+            let msg_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.fg_muted))
+            v.row("sticker-no-results-row", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Start
+            }, { mut v =>
+                v.text("sticker-no-results", catalog.t(NO_STICKERS_FILTERED), msg_st)
+            })
+        }
+    })
+}
+
+/// La primera celda de la grilla: el boton que convierte una foto de la
+/// computadora en un sticker.
+priv fn draw_create(
+    mut v: ui.View<StickerMsg>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let st = v.style(ui.Style {
+        hover_bg: .Some(pal.bg_hover)
+        radius: 6.0 * scale
+    })
+    let label_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg))
+    v.col("sticker-create", ui.Box {
+        w: .Fixed { pt: CELL_SIZE * scale }
+        h: .Fixed { pt: CELL_SIZE * scale }
+        align: .Center
+        justify: .Center
+        gap: 4.0 * scale
+        style: st
+    }, { mut v =>
+        v.on_click(StickerMsg.Create)
+        wf.app.uix.icon_view(mut v, "ic", 24.0 * scale, .Plus, pal.accent, 1.8)
+        v.text("label", catalog.t(CREATE_LABEL), label_st)
+    })
+}
+
+/// Una celda de sticker: si tiene copia local y el renderer resolvio su
+/// imagen, la pinta; si no, deja el marcador de posicion.
+priv fn draw_sticker_cell(
+    mut v: ui.View<StickerMsg>,
+    sticker: wf.protocol.Sticker,
+    local: Option<str>,
+    index: u64,
+    active_id: str,
+    sending: str,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let busy = sending == sticker.id
+    let opacity = if busy { 0.5 } else { 1.0 }
+    let st = v.style(ui.Style {
+        hover_bg: .Some(pal.bg_hover)
+        radius: 6.0 * scale
+        pad: ui.Insets.all(CELL_PADDING * scale)
+        opacity: opacity
+    })
+    let sticker_id = sticker.id.clone()
+    let pack_id = active_id.clone()
+    let inner = (CELL_SIZE - 2.0 * CELL_PADDING) * scale
+    let key = "sticker-cell-${index}"
+    let image_opt: Option<ui.ImageId> = match local {
+        Option.Some(_) => images.lookup(sticker.id.clone()),
+        Option.None => Option.None,
+    }
+    v.row(key, ui.Box {
+        w: .Fixed { pt: CELL_SIZE * scale }
+        h: .Fixed { pt: CELL_SIZE * scale }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        v.on_click(StickerMsg.PickSticker { pack_id: pack_id.clone(), sticker_id: sticker_id.clone() })
+        match image_opt {
+            Option.Some(image_id) => {
+                if !image_id.is_none() {
+                    v.image("img", ui.Size { w: inner, h: inner }, image_id)
+                } else {
+                    draw_sticker_placeholder(mut v, inner, pal, scale)
+                }
+            },
+            Option.None => draw_sticker_placeholder(mut v, inner, pal, scale),
+        }
+    })
+}
+
+priv fn draw_sticker_placeholder(mut v: ui.View<StickerMsg>, side: f32, pal: wf.app.theme.Palette, scale: f32) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.bg_hover)
+        radius: 6.0 * scale
+    })
+    v.row("ph", ui.Box {
+        w: .Fixed { pt: side }
+        h: .Fixed { pt: side }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        wf.app.uix.icon_view(mut v, "ic", 20.0 * scale, .Sticker, pal.fg_muted, 1.7)
+    })
+}
+
+/// El mensaje de la bandeja cuando no hay nada que mostrar.
+priv fn draw_empty(
+    mut v: ui.View<StickerMsg>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let text_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.fg_muted))
+    let desc_st = v.style(wf.app.theme.text_style(12.5 * scale, pal.fg_muted))
+    let btn_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        hover_bg: .Some(pal.bg_hover)
+        border: .Some(pal.border_strong)
+        border_w: 1.0
+        radius: 6.0 * scale
+        pad: ui.Insets.xy(10.0 * scale, 4.0 * scale)
+    })
+    let btn_txt = v.style(wf.app.theme.semi_style(12.0 * scale, pal.fg))
+    v.col("sticker-empty", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        gap: 8.0 * scale
+        pad: ui.Insets.all(20.0 * scale)
+    }, { mut v =>
+        v.text("title", catalog.t(EMPTY_TITLE), text_st)
+        v.text_box("desc", catalog.t(EMPTY_DESCRIPTION), ui.Sizing.Fill, ui.Sizing.Hug, desc_st)
+        v.row("sticker-retry", ui.Box {
+            w: .Hug
+            h: .Hug
+            align: .Center
+            justify: .Center
+            style: btn_st
+        }, { mut v =>
+            v.on_click(StickerMsg.Retry)
+            v.text("lbl", catalog.t(RETRY_LABEL), btn_txt)
+        })
+    })
+}
+
+/// El pie de la bandeja: las tres pestanas (emojis, GIF y stickers), las
+/// mismas del panel de emojis.
+priv fn draw_tray_tabs(
+    mut v: ui.View<StickerMsg>,
+    active: wf.app.emoji_panel.ComposerTab,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    wf.app.uix.divider_h(mut v, "sticker-foot-div", pal.border)
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        radius: 999.0
+        pad: ui.Insets.all(3.0 * scale)
+    })
+    v.row("sticker-foot-tabs", ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.xy(0.0, 8.0 * scale)
+    }, { mut v =>
+        v.row("sticker-foot-pill", ui.Box {
+            w: .Hug
+            h: .Hug
+            gap: 2.0 * scale
+            align: .Center
+            style: pill_st
+        }, { mut v =>
+            draw_foot_tab(mut v, wf.app.emoji_panel.ComposerTab.Emoji, active, pal, scale, catalog.clone())
+            draw_foot_tab(mut v, wf.app.emoji_panel.ComposerTab.Gif, active, pal, scale, catalog.clone())
+            draw_foot_tab(mut v, wf.app.emoji_panel.ComposerTab.Sticker, active, pal, scale, catalog.clone())
+        })
+    })
+}
+
+priv fn draw_foot_tab(
+    mut v: ui.View<StickerMsg>,
+    tab: wf.app.emoji_panel.ComposerTab,
+    active: wf.app.emoji_panel.ComposerTab,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let is_active = tab == active
+    let bg: Option<ui.Color> = if is_active { Option.Some(pal.accent.with_alpha(0.18)) } else { Option.None }
+    let st = v.style(ui.Style {
+        bg: bg
+        hover_bg: .Some(pal.bg_hover)
+        radius: 999.0
+    })
+    let fg = if is_active { pal.accent } else { pal.fg_muted }
+    let w = wf.app.emoji_panel.TAB_WIDTH * scale
+    let h = wf.app.emoji_panel.TAB_SIZE * scale
+    let key = match tab {
+        .Emoji => "sticker-foot-tab-emoji",
+        .Gif => "sticker-foot-tab-gif",
+        .Sticker => "sticker-foot-tab-sticker",
+    }
+    v.row(key, ui.Box {
+        w: .Fixed { pt: w }
+        h: .Fixed { pt: h }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        v.on_click(StickerMsg.SelectTab { tab: tab })
+        match tab {
+            .Emoji => wf.app.uix.icon_view(mut v, "ic", 18.0 * scale, .Emoji, fg, 1.7),
+            .Gif => {
+                let txt = v.style(wf.app.theme.semi_style(12.0 * scale, fg))
+                v.text("lbl", catalog.t("GIF"), txt)
+            },
+            .Sticker => wf.app.uix.icon_view(mut v, "ic", 18.0 * scale, .Sticker, fg, 1.7),
+        }
+    })
+}

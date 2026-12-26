@@ -1,0 +1,385 @@
+namespace wf.app.quick_ask_tests
+
+// Tests of wf.app.quick_ask: constants, headless agent selection from
+// agents.db, context lines and limits, state transitions, update messages and
+// the card smoke render in a ui.View.
+
+priv fn text_message(id: str, sender: str, from_me: bool, text: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "chat"
+        sender_name: sender.clone()
+        from_me: from_me
+        content: .Some(.Text(wf.protocol.TextContent { text: text.clone() }))
+    }
+}
+
+priv fn same_strs(actual: Vec<str>, expected: [str]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn opt_is(value: Option<str>, expected: str) -> bool {
+    match value {
+        .Some(v) => v == expected,
+        .None => false,
+    }
+}
+
+priv fn agents_two() -> Vec<wf.app.quick_ask.AskAgent> {
+    let list: Vec<wf.app.quick_ask.AskAgent> = []
+    list.push(wf.app.quick_ask.AskAgent { id: "claude-code", name: "Claude Code" })
+    list.push(wf.app.quick_ask.AskAgent { id: "codex", name: "Codex" })
+    list
+}
+
+priv fn seed_agents(path: str) -> bool needs { std.sys.Fs } {
+    let db = wf.auto.open(path.clone()) catch {
+        _ => return false
+    }
+    defer wf.auto.close(move db)
+    let grant = wf.auto.Grant.default()
+    let writes: Result<(), ()> = try {
+        wf.auto.connect_agent(mut db, "claude-code", "desktop", grant.clone(), "s1", 1_000)?
+        wf.auto.connect_agent(mut db, "vscode", "desktop", grant.clone(), "s2", 2_000)?
+        wf.auto.connect_agent(mut db, "codex", "desktop", grant.clone(), "s3", 3_000)?
+        wf.auto.connect_agent(mut db, "opencode", "desktop", grant.clone(), "s4", 4_000)?
+        wf.auto.connect_agent(mut db, "nope", "desktop", grant.clone(), "s5", 5_000)?
+        wf.auto.revoke(mut db, "codex", 6_000)?
+        Result.Ok(())
+    } catch {
+        _ => Result.Err(())
+    }
+    writes.is_ok()
+}
+
+test "quick_ask: constants and labels match the oracle" {
+    assert wf.app.quick_ask.CONTEXT_MESSAGES == 60u64
+    assert wf.app.quick_ask.CONTEXT_CHARS == 6_000u64
+    assert wf.app.quick_ask.CARD_WIDTH == 420.0
+    assert wf.app.quick_ask.CARD_TOP == 120.0
+    assert wf.app.quick_ask.CARD_RIGHT == 20.0
+    assert wf.app.quick_ask.TEXT_ASK_AGENT == "Ask an agent"
+    assert wf.app.quick_ask.TEXT_CLOSE == "×"
+    assert wf.app.quick_ask.TEXT_CONNECT_AGENT == "Connect an agent first."
+    assert wf.app.quick_ask.TEXT_PLACEHOLDER == "Ask about this chat"
+    assert wf.app.quick_ask.TEXT_SUMMARIZE_UNREAD == "Summarize unread"
+    assert wf.app.quick_ask.TEXT_ASK == "Ask"
+    assert wf.app.quick_ask.TEXT_THINKING == "Thinking…"
+    assert wf.app.quick_ask.TEXT_CANCEL == "Cancel"
+    assert wf.app.quick_ask.TEXT_SUMMARY_PROMPT == "Summarize the unread messages concisely and suggest a reply."
+    assert wf.app.quick_ask.TEXT_YOU == "You"
+    assert wf.app.quick_ask.TEXT_UNKNOWN_CONTACT == "Unknown contact"
+}
+
+test "quick_ask: headless agents read agents.db and filter live, known and run-capable" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-quick-ask")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", dir.clone())
+
+        // Without a database there are no agents.
+        let empty = wf.app.quick_ask.headless_agents()
+        assert empty.is_empty()
+
+        let path = wf.app.quick_ask.agents_database_path()
+        assert path == std.path.join(dir.clone(), "agents.db")
+        assert seed_agents(path.clone())
+
+        let agents = wf.app.quick_ask.headless_agents()
+        assert agents.len() == 2u64
+        assert agents[0u64].id == "claude-code"
+        assert agents[0u64].name == "Claude Code"
+        assert agents[1u64].id == "opencode"
+        assert agents[1u64].name == "OpenCode"
+
+        // The pure filter agrees with the rows read from disk.
+        let db2 = wf.auto.open(path.clone())?
+        defer wf.auto.close(move db2)
+        let rows = wf.auto.list_agents(mut db2)?
+        let filtered = wf.app.quick_ask.agents_from_rows(rows)
+        assert filtered.len() == 2u64
+        assert filtered[0u64].id == "claude-code"
+        assert filtered[1u64].id == "opencode"
+    }
+}
+
+test "quick_ask: question context normalizes senders, skips empty and reverses to oldest first" {
+    let cat = wf.i18n.Catalog.fallback()
+    let messages: Vec<wf.protocol.Message> = []
+    messages.push(text_message("m1", "Ana", false, " Hola   mundo "))
+    messages.push(text_message("m2", "Me", true, " Que tal "))
+    messages.push(text_message("m3", "   ", false, "Sin nombre"))
+    messages.push(wf.protocol.Message { id: "m4", sender_name: "X", content: .None })
+    messages.push(text_message("m5", "Me", true, "   "))
+    messages.push(text_message("m6", "Beto", false, "Último\n mensaje"))
+    let context = wf.app.quick_ask.question_context(messages.clone(), cat.clone())
+    assert same_strs(context, [
+        "Ana: Hola mundo",
+        "You: Que tal",
+        "Unknown contact: Sin nombre",
+        "Beto: Último mensaje",
+    ])
+
+    // Only the newest 60 messages are considered.
+    let many: Vec<wf.protocol.Message> = []
+    for i in 0..65u64 {
+        many.push(text_message("m", "S", false, "t${i}"))
+    }
+    let limited = wf.app.quick_ask.question_context(many.clone(), cat.clone())
+    assert limited.len() == 60u64
+    assert limited[0u64] == "S: t5"
+    assert limited[59u64] == "S: t64"
+
+    // A long line ends the context after the newest lines that fit; a single
+    // line longer than the limit still goes whole.
+    let long_text: str = ""
+    for i in 0..1300u64 {
+        long_text.push("x")
+    }
+    let long_msgs: Vec<wf.protocol.Message> = []
+    for i in 0..10u64 {
+        long_msgs.push(text_message("m", "Ana", false, long_text.clone()))
+    }
+    let clipped = wf.app.quick_ask.question_context(long_msgs.clone(), cat.clone())
+    assert clipped.len() == 4u64
+    assert std.text.char_count(clipped[0u64]) == 1305u64
+
+    let huge_text: str = ""
+    for i in 0..6500u64 {
+        huge_text.push("y")
+    }
+    let huge: Vec<wf.protocol.Message> = []
+    huge.push(text_message("m", "Ana", false, huge_text.clone()))
+    let one = wf.app.quick_ask.question_context(huge.clone(), cat.clone())
+    assert one.len() == 1u64
+    assert std.text.char_count(one[0u64]) == 6505u64
+}
+
+test "quick_ask: state open, select, take question, answer, fail and cancel" {
+    let cat = wf.i18n.Catalog.fallback()
+    let state = wf.app.quick_ask.QuickAskState.new()
+    assert !wf.app.quick_ask.is_open(state)
+    assert !wf.app.quick_ask.is_waiting(state)
+    assert wf.app.quick_ask.question_text(state.clone()) == ""
+    match wf.app.quick_ask.take_question(mut state) {
+        .None => (),
+        _ => assert false,
+    }
+
+    let agents = agents_two()
+    wf.app.quick_ask.open(mut state, "c1", agents.clone())
+    assert wf.app.quick_ask.is_open(state)
+    assert opt_is(state.chat_id.clone(), "c1")
+    assert opt_is(state.agent.clone(), "claude-code")
+    assert state.question == ""
+    assert state.agents.len() == 2u64
+    match wf.app.quick_ask.take_question(mut state) {
+        .None => (),
+        _ => assert false,
+    }
+
+    // Selecting an agent only accepts one of the connected agents.
+    wf.app.quick_ask.select(mut state, "codex")
+    assert opt_is(state.agent.clone(), "codex")
+    wf.app.quick_ask.select(mut state, "missing")
+    assert opt_is(state.agent.clone(), "codex")
+
+    let a1 = wf.app.quick_ask.update(mut state, wf.app.quick_ask.QuickAskMsg.QuestionChanged { text: "  Hola  " }, cat.clone())
+    match a1 {
+        .None => (),
+        _ => assert false,
+    }
+    assert wf.app.quick_ask.question_text(state.clone()) == "Hola"
+    match wf.app.quick_ask.take_question(mut state) {
+        .Some(req) => {
+            assert req.agent == "codex"
+            assert req.chat_id == "c1"
+            assert req.question == "Hola"
+        }
+        .None => assert false,
+    }
+    assert wf.app.quick_ask.is_waiting(state)
+    assert opt_is(state.pending.clone(), "c1")
+    // A second question does not leave while one is in flight.
+    match wf.app.quick_ask.take_question(mut state) {
+        .None => (),
+        _ => assert false,
+    }
+    // The answer closes the card and returns the pair.
+    match wf.app.quick_ask.take_answer(mut state, "Respuesta") {
+        .Some(pair) => {
+            assert pair.0 == "c1"
+            assert pair.1 == "Respuesta"
+        }
+        .None => assert false,
+    }
+    assert !wf.app.quick_ask.is_open(state)
+    assert !wf.app.quick_ask.is_waiting(state)
+    match wf.app.quick_ask.take_answer(mut state, "tarde") {
+        .None => (),
+        _ => assert false,
+    }
+
+    // Reopening keeps the last agent while it is still connected, otherwise
+    // it lands on the first one.
+    wf.app.quick_ask.open(mut state, "c2", agents.clone())
+    assert opt_is(state.agent.clone(), "codex")
+    let only_codex: Vec<wf.app.quick_ask.AskAgent> = []
+    only_codex.push(wf.app.quick_ask.AskAgent { id: "codex", name: "Codex" })
+    wf.app.quick_ask.open(mut state, "c3", only_codex.clone())
+    assert opt_is(state.agent.clone(), "codex")
+    wf.app.quick_ask.open(mut state, "c4", agents.clone())
+    assert opt_is(state.agent.clone(), "codex")
+    let only_claude: Vec<wf.app.quick_ask.AskAgent> = []
+    only_claude.push(wf.app.quick_ask.AskAgent { id: "claude-code", name: "Claude Code" })
+    wf.app.quick_ask.open(mut state, "c5", only_claude.clone())
+    assert opt_is(state.agent.clone(), "claude-code")
+    let none: Vec<wf.app.quick_ask.AskAgent> = []
+    wf.app.quick_ask.open(mut state, "c6", none.clone())
+    assert state.agent.is_none()
+    wf.app.quick_ask.select(mut state, "codex")
+    assert state.agent.is_none()
+    state.question = "Hola"
+    match wf.app.quick_ask.take_question(mut state) {
+        .None => (),
+        _ => assert false,
+    }
+
+    // mark_pending, fail, cancel and close.
+    wf.app.quick_ask.open(mut state, "c7", agents.clone())
+    wf.app.quick_ask.mark_pending(mut state, "c9")
+    assert opt_is(state.pending.clone(), "c9")
+    wf.app.quick_ask.fail(mut state, "sin red")
+    assert !wf.app.quick_ask.is_waiting(state)
+    assert opt_is(state.error.clone(), "sin red")
+    assert wf.app.quick_ask.is_open(state)
+    wf.app.quick_ask.cancel(mut state)
+    assert state.pending.is_none()
+    assert state.error.is_none()
+    assert wf.app.quick_ask.is_open(state)
+    wf.app.quick_ask.close(mut state)
+    assert !wf.app.quick_ask.is_open(state)
+    assert opt_is(state.chat_id.clone(), "") == false
+    assert state.chat_id.is_none()
+}
+
+test "quick_ask: update Ask, SummarizeUnread, Cancel and Close" {
+    let cat = wf.i18n.Catalog.fallback()
+    let state = wf.app.quick_ask.QuickAskState.new()
+    let agents = agents_two()
+    wf.app.quick_ask.open(mut state, "c1", agents.clone())
+
+    // Ask with an empty field does nothing.
+    let empty = wf.app.quick_ask.update(mut state, wf.app.quick_ask.QuickAskMsg.Ask, cat.clone())
+    match empty {
+        .None => (),
+        _ => assert false,
+    }
+
+    // Summarize unread fills the translated prompt and submits it.
+    let summarized = wf.app.quick_ask.update(mut state, wf.app.quick_ask.QuickAskMsg.SummarizeUnread, cat.clone())
+    match summarized {
+        .Submit { request } => {
+            assert request.question == wf.i18n.Catalog.t(cat.clone(), wf.app.quick_ask.TEXT_SUMMARY_PROMPT)
+            assert request.agent == "claude-code"
+            assert request.chat_id == "c1"
+        }
+        _ => assert false,
+    }
+    assert wf.app.quick_ask.is_waiting(state)
+    assert opt_is(state.pending.clone(), "c1")
+
+    let cancelled = wf.app.quick_ask.update(mut state, wf.app.quick_ask.QuickAskMsg.Cancel, cat.clone())
+    match cancelled {
+        .Cancelled => (),
+        _ => assert false,
+    }
+    assert !wf.app.quick_ask.is_waiting(state)
+    assert state.error.is_none()
+    assert wf.app.quick_ask.is_open(state)
+
+    // A typed question goes with the Ask message.
+    let changed = wf.app.quick_ask.update(mut state, wf.app.quick_ask.QuickAskMsg.QuestionChanged { text: "  ¿Precio?  " }, cat.clone())
+    match changed {
+        .None => (),
+        _ => assert false,
+    }
+    let asked = wf.app.quick_ask.update(mut state, wf.app.quick_ask.QuickAskMsg.Ask, cat.clone())
+    match asked {
+        .Submit { request } => {
+            assert request.question == "¿Precio?"
+            assert request.chat_id == "c1"
+        }
+        _ => assert false,
+    }
+    let again = wf.app.quick_ask.update(mut state, wf.app.quick_ask.QuickAskMsg.Ask, cat.clone())
+    match again {
+        .None => (),
+        _ => assert false,
+    }
+
+    let selected = wf.app.quick_ask.update(mut state, wf.app.quick_ask.QuickAskMsg.SelectAgent { id: "codex" }, cat.clone())
+    match selected {
+        .None => (),
+        _ => assert false,
+    }
+    assert opt_is(state.agent.clone(), "codex")
+    wf.app.quick_ask.fail(mut state, "error")
+    wf.app.quick_ask.select(mut state, "claude-code")
+    assert state.error.is_none()
+
+    let closed = wf.app.quick_ask.update(mut state, wf.app.quick_ask.QuickAskMsg.Close, cat.clone())
+    match closed {
+        .Closed => (),
+        _ => assert false,
+    }
+    assert !wf.app.quick_ask.is_open(state)
+    assert state.pending.is_none()
+    assert state.error.is_none()
+}
+
+test "quick_ask: draw builds card with agents, waiting, error and empty agents" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let state = wf.app.quick_ask.QuickAskState.new()
+    wf.app.quick_ask.open(mut state, "c1", agents_two())
+    state.question = "¿Qué pasó?"
+    let v = ui.View.new<wf.app.quick_ask.QuickAskMsg>(2048u64, 800.0, 700.0)
+    wf.app.quick_ask.draw(state.clone(), dark, 1.0, cat.clone(), mut v)
+    let base_nodes = v.node_count()
+    assert base_nodes > 12u64
+
+    // Waiting and error rows add nodes.
+    state.pending = .Some("c1")
+    state.error = .Some("sin red".clone())
+    let v2 = ui.View.new<wf.app.quick_ask.QuickAskMsg>(2048u64, 800.0, 700.0)
+    wf.app.quick_ask.draw(state.clone(), dark, 1.0, cat.clone(), mut v2)
+    assert v2.node_count() > base_nodes
+
+    // Single agent: no selector row, light theme, scaled.
+    let one: Vec<wf.app.quick_ask.AskAgent> = []
+    one.push(wf.app.quick_ask.AskAgent { id: "codex", name: "Codex" })
+    let single = wf.app.quick_ask.QuickAskState.new()
+    wf.app.quick_ask.open(mut single, "c2", one.clone())
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+    let v3 = ui.View.new<wf.app.quick_ask.QuickAskMsg>(2048u64, 800.0, 700.0)
+    wf.app.quick_ask.draw(single.clone(), light, 1.25, cat.clone(), mut v3)
+    assert v3.node_count() > 8u64
+
+    // No agents: only header and "Connect an agent first." (plus error if any).
+    let empty = wf.app.quick_ask.QuickAskState.new()
+    wf.app.quick_ask.open(mut empty, "c3", Vec.new<wf.app.quick_ask.AskAgent>())
+    empty.error = .Some("error".clone())
+    let v4 = ui.View.new<wf.app.quick_ask.QuickAskMsg>(256u64, 480.0, 400.0)
+    wf.app.quick_ask.draw(empty.clone(), dark, 1.0, cat.clone(), mut v4)
+    assert v4.node_count() > 3u64
+}

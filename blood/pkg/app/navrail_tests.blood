@@ -1,0 +1,395 @@
+﻿namespace wf.app.navrail_tests
+
+// Tests of wf.app.navrail: constantes, acciones, etiquetas, iconos, matriz de
+// botones por estado, update y smoke de dibujo en ui.View.
+
+priv fn near(a: f32, b: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= 0.0001
+}
+
+priv fn linked(scale: f32) -> wf.app.navrail.NavRail {
+    let state = wf.app.navrail.NavRail.new(scale)
+    state.set_link(wf.app.navrail.LinkState.Linked)
+    state
+}
+
+priv fn active_of(state: wf.app.navrail.NavRail, action: wf.app.navrail.NavAction) -> bool {
+    match state.button_of(action) {
+        .Some(button) => button.active,
+        .None => false,
+    }
+}
+
+priv fn badge_of(state: wf.app.navrail.NavRail, action: wf.app.navrail.NavAction) -> u32 {
+    match state.button_of(action) {
+        .Some(button) => button.badge,
+        .None => 0u32,
+    }
+}
+
+priv fn dot_of(state: wf.app.navrail.NavRail, action: wf.app.navrail.NavAction) -> bool {
+    match state.button_of(action) {
+        .Some(button) => button.dot,
+        .None => false,
+    }
+}
+
+test "navrail: constants, scale, width, labels, icons and badge text match the oracle" {
+    assert near(wf.app.navrail.RAIL_WIDTH, 56.0)
+    assert near(wf.app.navrail.BUTTON_SIZE, 40.0)
+    assert near(wf.app.navrail.BUTTON_GAP, 7.0)
+    assert near(wf.app.navrail.RAIL_PADDING, 12.0)
+    assert near(wf.app.navrail.CHATS_ICON_SIZE, 22.0)
+    assert near(wf.app.navrail.ICON_SIZE, 20.0)
+
+    // Normalizacion de la escala.
+    assert near(wf.app.navrail.normalized_scale(1.24), 1.2)
+    assert near(wf.app.navrail.normalized_scale(1.25), 1.3)
+    assert near(wf.app.navrail.normalized_scale(0.5), 1.0)
+    assert near(wf.app.navrail.normalized_scale(2.0), 1.5)
+    assert near(wf.app.navrail.normalized_scale(std.f32.NAN), 1.0)
+    assert near(wf.app.navrail.column_width(1.0), 56.0)
+    assert near(wf.app.navrail.column_width(1.25), 72.8)
+    assert near(wf.app.navrail.column_width(0.5), 56.0)
+    assert near(wf.app.navrail.column_width(2.0), 84.0)
+    assert near(wf.app.navrail.column_width(std.f32.NAN), 56.0)
+
+    // Badge: "99+" cuando pasa de 99 (distinto del tope 99 de las pestanas).
+    assert wf.app.navrail.badge_label(0u32) == "0"
+    assert wf.app.navrail.badge_label(1u32) == "1"
+    assert wf.app.navrail.badge_label(99u32) == "99"
+    assert wf.app.navrail.badge_label(100u32) == "99+"
+    assert wf.app.navrail.badge_label(150u32) == "99+"
+
+    // Orden de las acciones arriba y abajo.
+    let top = wf.app.navrail.top_actions()
+    assert top.len() == 5u64
+    assert top[0u64] == wf.app.navrail.NavAction.Chats
+    assert top[1u64] == wf.app.navrail.NavAction.Search
+    assert top[2u64] == wf.app.navrail.NavAction.States
+    assert top[3u64] == wf.app.navrail.NavAction.Channels
+    assert top[4u64] == wf.app.navrail.NavAction.Agents
+    let bottom = wf.app.navrail.bottom_actions()
+    assert bottom.len() == 3u64
+    assert bottom[0u64] == wf.app.navrail.NavAction.Archived
+    assert bottom[1u64] == wf.app.navrail.NavAction.Privacy
+    assert bottom[2u64] == wf.app.navrail.NavAction.Settings
+
+    // Glifos y tamanos.
+    assert wf.app.navrail.NavAction.Chats.icon() == wf.app.icons.Icon.Chats
+    assert wf.app.navrail.NavAction.Search.icon() == wf.app.icons.Icon.Search
+    assert wf.app.navrail.NavAction.States.icon() == wf.app.icons.Icon.Statuses
+    assert wf.app.navrail.NavAction.Channels.icon() == wf.app.icons.Icon.Channels
+    assert wf.app.navrail.NavAction.Agents.icon() == wf.app.icons.Icon.Agents
+    assert wf.app.navrail.NavAction.Archived.icon() == wf.app.icons.Icon.Archive
+    assert wf.app.navrail.NavAction.Privacy.icon() == wf.app.icons.Icon.Lock
+    assert wf.app.navrail.NavAction.Settings.icon() == wf.app.icons.Icon.Settings
+    assert near(wf.app.navrail.NavAction.Chats.icon_size(), 22.0)
+    assert near(wf.app.navrail.NavAction.Search.icon_size(), 20.0)
+    assert near(wf.app.navrail.NavAction.States.icon_size(), 20.0)
+    assert near(wf.app.navrail.NavAction.Channels.icon_size(), 20.0)
+    assert near(wf.app.navrail.NavAction.Agents.icon_size(), 20.0)
+    assert near(wf.app.navrail.NavAction.Archived.icon_size(), 20.0)
+    assert near(wf.app.navrail.NavAction.Privacy.icon_size(), 20.0)
+    assert near(wf.app.navrail.NavAction.Settings.icon_size(), 20.0)
+
+    // Claves y etiquetas traducidas del catalogo.
+    let cat = wf.i18n.Catalog.fallback()
+    assert wf.app.navrail.NavAction.Chats.label_key() == "Chats"
+    assert wf.app.navrail.NavAction.Search.label_key() == "Quick search (Ctrl+K)"
+    assert wf.app.navrail.NavAction.States.label_key() == "States"
+    assert wf.app.navrail.NavAction.Channels.label_key() == "Channels"
+    assert wf.app.navrail.NavAction.Agents.label_key() == "Agents"
+    assert wf.app.navrail.NavAction.Archived.label_key() == "Archived"
+    assert wf.app.navrail.NavAction.Privacy.label_key() == "Privacy architecture"
+    assert wf.app.navrail.NavAction.Settings.label_key() == "Settings"
+    assert wf.app.navrail.NavAction.Chats.label(cat.clone()) == cat.t("Chats")
+    assert wf.app.navrail.NavAction.Search.label(cat.clone()) == cat.t("Quick search (Ctrl+K)")
+    assert wf.app.navrail.NavAction.States.label(cat.clone()) == cat.t("States")
+    assert wf.app.navrail.NavAction.Channels.label(cat.clone()) == cat.t("Channels")
+    assert wf.app.navrail.NavAction.Agents.label(cat.clone()) == cat.t("Agents")
+    assert wf.app.navrail.NavAction.Archived.label(cat.clone()) == cat.t("Archived")
+    assert wf.app.navrail.NavAction.Privacy.label(cat.clone()) == cat.t("Privacy architecture")
+    assert wf.app.navrail.NavAction.Settings.label(cat.clone()) == cat.t("Settings")
+    assert wf.app.navrail.NavAction.Privacy.label(cat.clone()) == "Privacy architecture"
+
+    // Estado inicial.
+    let state = wf.app.navrail.NavRail.new(1.25)
+    assert state.link == wf.app.navrail.LinkState.Pairing
+    assert state.sidebar_open
+    assert state.view == wf.app.navrail.SidebarView.Chats
+    assert state.unread == 0u32
+    assert !state.states_unseen
+    assert near(state.scale, 1.3)
+    assert near(wf.app.navrail.NavRail.new(0.5).scale, 1.0)
+    assert near(wf.app.navrail.NavRail.new(9.0).scale, 1.5)
+}
+
+test "navrail: top and bottom button matrix across link, sidebar, view, unread and dot" {
+    // Mientras vincula: Chats activo pero deshabilitado; Agentes y Ajustes habilitados.
+    let pairing = wf.app.navrail.NavRail.new(1.0)
+    let top = pairing.top_buttons()
+    let bottom = pairing.bottom_buttons()
+    assert top.len() == 5u64
+    assert bottom.len() == 3u64
+    assert top[0u64].action == wf.app.navrail.NavAction.Chats
+    assert top[0u64].active
+    assert !top[0u64].enabled
+    assert top[0u64].badge == 0u32
+    assert !top[0u64].dot
+    assert top[1u64].action == wf.app.navrail.NavAction.Search
+    assert !top[1u64].active && !top[1u64].enabled
+    assert top[2u64].action == wf.app.navrail.NavAction.States
+    assert !top[2u64].active && !top[2u64].enabled && !top[2u64].dot
+    assert top[3u64].action == wf.app.navrail.NavAction.Channels
+    assert !top[3u64].active && !top[3u64].enabled
+    assert top[4u64].action == wf.app.navrail.NavAction.Agents
+    assert !top[4u64].active && top[4u64].enabled
+    assert bottom[0u64].action == wf.app.navrail.NavAction.Archived
+    assert !bottom[0u64].active && !bottom[0u64].enabled
+    assert bottom[1u64].action == wf.app.navrail.NavAction.Privacy
+    assert !bottom[1u64].active && !bottom[1u64].enabled
+    assert bottom[2u64].action == wf.app.navrail.NavAction.Settings
+    assert !bottom[2u64].active && bottom[2u64].enabled
+    assert !pairing.is_enabled(wf.app.navrail.NavAction.Chats)
+    assert !pairing.is_enabled(wf.app.navrail.NavAction.Search)
+    assert !pairing.is_enabled(wf.app.navrail.NavAction.States)
+    assert !pairing.is_enabled(wf.app.navrail.NavAction.Channels)
+    assert pairing.is_enabled(wf.app.navrail.NavAction.Agents)
+    assert !pairing.is_enabled(wf.app.navrail.NavAction.Archived)
+    assert !pairing.is_enabled(wf.app.navrail.NavAction.Privacy)
+    assert pairing.is_enabled(wf.app.navrail.NavAction.Settings)
+
+    // Con enlace: todos los botones habilitados.
+    let state = linked(1.0)
+    assert state.is_enabled(wf.app.navrail.NavAction.Chats)
+    assert state.is_enabled(wf.app.navrail.NavAction.Search)
+    assert state.is_enabled(wf.app.navrail.NavAction.States)
+    assert state.is_enabled(wf.app.navrail.NavAction.Channels)
+    assert state.is_enabled(wf.app.navrail.NavAction.Agents)
+    assert state.is_enabled(wf.app.navrail.NavAction.Archived)
+    assert state.is_enabled(wf.app.navrail.NavAction.Privacy)
+    assert state.is_enabled(wf.app.navrail.NavAction.Settings)
+
+    // Vista Estados con el panel abierto: solo Estados activo.
+    state.set_view(wf.app.navrail.SidebarView.States)
+    assert state.button_of(wf.app.navrail.NavAction.States).is_some()
+    assert state.button_of(wf.app.navrail.NavAction.States) == .Some(wf.app.navrail.NavButton {
+        action: wf.app.navrail.NavAction.States,
+        active: true,
+        enabled: true,
+        badge: 0u32,
+        dot: false,
+    })
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Chats)
+    assert active_of(state.clone(), wf.app.navrail.NavAction.States)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Channels)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Agents)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Archived)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Settings)
+
+    // Canales, Agentes, Archivados y Chats se activan cada uno en su vista.
+    state.set_view(wf.app.navrail.SidebarView.Channels)
+    assert active_of(state.clone(), wf.app.navrail.NavAction.Channels)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.States)
+    state.set_view(wf.app.navrail.SidebarView.Agents)
+    assert active_of(state.clone(), wf.app.navrail.NavAction.Agents)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Channels)
+    state.set_view(wf.app.navrail.SidebarView.Archived)
+    assert active_of(state.clone(), wf.app.navrail.NavAction.Archived)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Agents)
+    state.set_view(wf.app.navrail.SidebarView.Chats)
+    assert active_of(state.clone(), wf.app.navrail.NavAction.Chats)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Archived)
+
+    // Panel colapsado: ningun boton de vista queda activo...
+    state.set_view(wf.app.navrail.SidebarView.States)
+    state.set_sidebar_open(false)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.States)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Chats)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Channels)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Agents)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Archived)
+    // ...pero Ajustes ignora sidebar_open.
+    state.set_view(wf.app.navrail.SidebarView.Settings)
+    assert active_of(state.clone(), wf.app.navrail.NavAction.Settings)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Chats)
+    state.set_sidebar_open(true)
+    assert active_of(state.clone(), wf.app.navrail.NavAction.Settings)
+    // Chats con el panel abierto vuelve a estar activo.
+    state.set_view(wf.app.navrail.SidebarView.Chats)
+    assert active_of(state.clone(), wf.app.navrail.NavAction.Chats)
+
+    // Sin leer y punto de estados.
+    state.set_unread(7u32)
+    assert badge_of(state.clone(), wf.app.navrail.NavAction.Chats) == 7u32
+    assert badge_of(state.clone(), wf.app.navrail.NavAction.States) == 0u32
+    state.set_unread(150u32)
+    assert badge_of(state.clone(), wf.app.navrail.NavAction.Chats) == 150u32
+    state.set_states_unseen(true)
+    assert dot_of(state.clone(), wf.app.navrail.NavAction.States)
+    assert !dot_of(state.clone(), wf.app.navrail.NavAction.Chats)
+    assert !dot_of(state.clone(), wf.app.navrail.NavAction.Search)
+    state.set_states_unseen(false)
+    assert !dot_of(state.clone(), wf.app.navrail.NavAction.States)
+
+    // Activo aunque deshabilitado: vista Estados durante la vinculacion.
+    let pairing_states = wf.app.navrail.NavRail.new(1.0)
+    pairing_states.set_view(wf.app.navrail.SidebarView.States)
+    assert active_of(pairing_states.clone(), wf.app.navrail.NavAction.States)
+    assert !pairing_states.is_enabled(wf.app.navrail.NavAction.States)
+}
+
+test "navrail: update selects enabled actions and applies state transitions" {
+    let state = wf.app.navrail.NavRail.new(1.0)
+
+    // Vinculando: las acciones deshabilitadas no salen; Agentes y Ajustes si.
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Privacy },
+    ) is .None
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Agents },
+    ) == .Some(wf.app.navrail.NavAction.Agents)
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Settings },
+    ) == .Some(wf.app.navrail.NavAction.Settings)
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Chats },
+    ) is .None
+
+    // SetLink habilita el resto.
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.SetLink { link: wf.app.navrail.LinkState.Linked },
+    ) is .None
+    assert state.link == wf.app.navrail.LinkState.Linked
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Privacy },
+    ) == .Some(wf.app.navrail.NavAction.Privacy)
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Chats },
+    ) == .Some(wf.app.navrail.NavAction.Chats)
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Search },
+    ) == .Some(wf.app.navrail.NavAction.Search)
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Archived },
+    ) == .Some(wf.app.navrail.NavAction.Archived)
+
+    // SetSidebarOpen.
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.SetSidebarOpen { open: false },
+    ) is .None
+    assert !state.sidebar_open
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Chats)
+    wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.SetSidebarOpen { open: true },
+    )
+    assert state.sidebar_open
+    assert active_of(state.clone(), wf.app.navrail.NavAction.Chats)
+
+    // SetView.
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.SetView { view: wf.app.navrail.SidebarView.States },
+    ) is .None
+    assert state.view == wf.app.navrail.SidebarView.States
+    assert active_of(state.clone(), wf.app.navrail.NavAction.States)
+    assert !active_of(state.clone(), wf.app.navrail.NavAction.Chats)
+
+    // SetUnread y SetStatesUnseen.
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.SetUnread { unread: 150u32 },
+    ) is .None
+    assert state.unread == 150u32
+    assert badge_of(state.clone(), wf.app.navrail.NavAction.Chats) == 150u32
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.SetStatesUnseen { unseen: true },
+    ) is .None
+    assert state.states_unseen
+    assert dot_of(state.clone(), wf.app.navrail.NavAction.States)
+
+    // Volver a Pairing deshabilita otra vez; Agentes y Ajustes siguen.
+    wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.SetLink { link: wf.app.navrail.LinkState.Pairing },
+    )
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Chats },
+    ) is .None
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Agents },
+    ) == .Some(wf.app.navrail.NavAction.Agents)
+    assert wf.app.navrail.update(
+        mut state,
+        wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Settings },
+    ) == .Some(wf.app.navrail.NavAction.Settings)
+
+    // Ajustes se mantiene activo con el panel colapsado via update.
+    wf.app.navrail.update(mut state, wf.app.navrail.NavRailMsg.SetLink { link: wf.app.navrail.LinkState.Linked })
+    wf.app.navrail.update(mut state, wf.app.navrail.NavRailMsg.SetView { view: wf.app.navrail.SidebarView.Settings })
+    wf.app.navrail.update(mut state, wf.app.navrail.NavRailMsg.SetSidebarOpen { open: false })
+    assert active_of(state.clone(), wf.app.navrail.NavAction.Settings)
+}
+
+test "navrail: draw smoke renders pairing, linked, badges, dot, scale and themes" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+
+    // Vinculando por defecto.
+    let pairing = wf.app.navrail.NavRail.new(1.0)
+    let v_pair = ui.View.new<wf.app.navrail.NavRailMsg>(2048u64, 120.0, 600.0)
+    wf.app.navrail.draw(mut v_pair, pairing.clone(), dark, cat.clone())
+    let base = v_pair.node_count()
+    assert base > 10u64
+
+    // Vinculado con 150 sin leer (badge 99+), punto de estados y vista Estados.
+    let state = linked(1.0)
+    state.set_unread(150u32)
+    state.set_states_unseen(true)
+    state.set_view(wf.app.navrail.SidebarView.States)
+    let v_linked = ui.View.new<wf.app.navrail.NavRailMsg>(2048u64, 120.0, 600.0)
+    wf.app.navrail.draw(mut v_linked, state.clone(), light, cat.clone())
+    assert v_linked.node_count() > base
+
+    // Escala 1.5 en tema oscuro con Ajustes y panel colapsado.
+    let settings = linked(1.5)
+    settings.set_view(wf.app.navrail.SidebarView.Settings)
+    settings.set_sidebar_open(false)
+    let v_settings = ui.View.new<wf.app.navrail.NavRailMsg>(2048u64, 140.0, 700.0)
+    wf.app.navrail.draw(mut v_settings, settings.clone(), dark, cat.clone())
+    assert v_settings.node_count() > 10u64
+
+    // Cada vista se dibuja sin errores.
+    let views: [wf.app.navrail.SidebarView; 6] = [
+        wf.app.navrail.SidebarView.Chats,
+        wf.app.navrail.SidebarView.States,
+        wf.app.navrail.SidebarView.Channels,
+        wf.app.navrail.SidebarView.Agents,
+        wf.app.navrail.SidebarView.Archived,
+        wf.app.navrail.SidebarView.Settings,
+    ]
+    for i in 0..views.len() {
+        let view_state = linked(1.0)
+        view_state.set_view(views[i])
+        view_state.set_unread(4u32)
+        let v = ui.View.new<wf.app.navrail.NavRailMsg>(2048u64, 120.0, 600.0)
+        wf.app.navrail.draw(mut v, view_state.clone(), dark, cat.clone())
+        assert v.node_count() > 10u64
+    }
+}

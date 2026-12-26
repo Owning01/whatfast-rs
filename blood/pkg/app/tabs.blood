@@ -1,0 +1,1190 @@
+﻿namespace wf.app.tabs
+
+// Port 1:1 a Blood de `crates/whatfast-ui/src/tabs.rs`: el riel de
+// pestaÃ±as de un panel, su estado, sus gestos de teclado y su dibujo sobre
+// `pkg/ui`.
+//
+// Adaptaciones de la interfaz (ui 0.0.23):
+// - No hay entidad GPUI ni `FocusHandle`: el estado vive en `TabStrip` y las
+//   acciones salen por `TabsMsg` / `update`.
+// - No hay `ScrollHandle`, ni scroll horizontal, ni `on_children_prepainted`:
+//   el ancho medido se guarda con `record_width` y el riel recorta el borde.
+// - No hay posicionamiento absoluto: la X de cierre y la linea activa se
+//   dibujan en el flujo (fila/columna) en vez de superpuestas.
+// - No hay clic del boton del medio ni arrastre nativo entre nodos: quedan los
+//   mensajes `DragOver` / `DropDrag` / `CancelDrag` y el estado de arrastre.
+// - El reloj de la animacion de cierre es `now_ms` en lugar de `Instant`.
+
+/// El tamano del titulo de una pestana, antes de la escala.
+pub const TITLE_SIZE: f32 = 12.5
+
+/// El ancho minimo de una pestana, antes de la escala.
+pub const TAB_MIN_WIDTH: f32 = 120.0
+
+/// El ancho maximo de una pestana, antes de la escala.
+pub const TAB_MAX_WIDTH: f32 = 200.0
+
+/// El tamano del avatar de una pestana, antes de la escala.
+pub const AVATAR_SIZE: f32 = 16.0
+
+/// El tamano del badge de mensajes sin leer, antes de la escala.
+pub const BADGE_SIZE: f32 = 16.0
+
+/// El tamano de la fuente del badge, antes de la escala.
+pub const BADGE_FONT_SIZE: f32 = 9.5
+
+/// El tamano del boton que cierra una pestana, antes de la escala.
+pub const CLOSE_SIZE: f32 = 18.0
+
+/// El tamano del glifo que cierra una pestana, antes de la escala.
+pub const CLOSE_ICON_SIZE: f32 = 13.0
+
+/// El tamano del boton que abre una pestana nueva, antes de la escala.
+pub const ADD_SIZE: f32 = 28.0
+
+/// El tamano del glifo que abre una pestana nueva, antes de la escala.
+pub const ADD_ICON_SIZE: f32 = 15.0
+
+/// La separacion entre pestanas, antes de la escala.
+pub const STRIP_GAP: f32 = 2.0
+
+/// El relleno superior del riel, antes de la escala.
+pub const STRIP_PADDING: f32 = 5.0
+
+/// El numero mas grande de mensajes sin leer que muestra el badge.
+pub const BADGE_MAX: u32 = 99u32
+
+/// Cuanto tarda una pestana cerrada en encogerse hasta desaparecer, en ms.
+pub const TAB_CLOSE_DURATION_MS: u64 = 180u64
+
+/// Una pestana abierta del riel.
+@derive(Eq)
+pub struct TabEntry {
+    /// El id del chat.
+    pub chat_id: str
+    /// El titulo del chat: el nombre, el telefono o "Chat".
+    pub title: str
+    /// La ruta de la foto del chat (vacia cuando no hay).
+    pub avatar_path: str
+    /// Si el chat es un grupo: el avatar muestra las personas del grupo.
+    pub group: bool
+    /// La cantidad de mensajes sin leer del chat.
+    pub unread_count: u32
+}
+
+/// La entrada de un chat del modelo.
+pub fn TabEntry.from_chat(chat: wf.protocol.Chat) -> TabEntry {
+    let group = match chat.kind {
+        .Group => true,
+        _ => false,
+    }
+    TabEntry {
+        chat_id: chat.id.clone()
+        title: chat_title(chat.clone())
+        avatar_path: chat.avatar_path.clone()
+        group: group
+        unread_count: chat.unread_count
+    }
+}
+
+/// El titulo de un chat: el titulo, el telefono como lo escribe WhatsApp o
+/// "Chat".
+pub fn chat_title(chat: wf.protocol.Chat) -> str {
+    if !chat.title.is_empty() {
+        chat.title.clone()
+    } else if !chat.phone_number.is_empty() {
+        wf.core.phone.format(chat.phone_number.clone())
+    } else {
+        "Chat"
+    }
+}
+
+/// Una pestana que se cerro.
+@derive(Eq)
+pub struct TabClose {
+    /// El chat que se cerro.
+    pub chat_id: str
+    /// El chat que toma el foco, cuando al panel le queda alguno.
+    pub next_chat_id: Option<str>
+}
+
+/// Una pestana que cambio de lugar.
+@derive(Eq)
+pub struct TabMove {
+    /// El chat que se movio.
+    pub chat_id: str
+    /// El lugar que tenia.
+    pub from_index: u64
+    /// El lugar que tiene.
+    pub to_index: u64
+}
+
+/// Un chat que se esta arrastrando dentro del riel.
+@derive(Eq)
+pub struct TabDrag {
+    /// El chat que se arrastra.
+    pub chat_id: str
+    /// El lugar en el que caeria.
+    pub target_index: u64
+}
+
+/// Lo que el riel le pide a la aplicacion.
+@derive(Eq)
+pub enum TabAction {
+    /// La tecla no es un gesto del riel: la aplicacion la deja pasar.
+    Unhandled
+    /// La aplicacion tiene que mostrar otro chat del panel.
+    Select { chat_id: str }
+    /// La aplicacion tiene que cerrar una pestana.
+    Close {
+        chat_id: str
+        title: str
+        next_chat_id: Option<str>
+        message: str
+    }
+    /// La aplicacion tiene que mover una pestana dentro del panel.
+    Reorder {
+        chat_id: str
+        title: str
+        index: u64
+        direction: wf.core.tab_keyboard.TabDirection
+        message: str
+    }
+    /// La aplicacion tiene que mover una pestana a otro panel.
+    MoveToPane {
+        chat_id: str
+        title: str
+        pane_id: str
+        index: u64
+        direction: wf.core.tab_keyboard.TabDirection
+        message: str
+    }
+    /// La aplicacion tiene que abrir la busqueda de chats.
+    Add
+    /// El gesto no tiene destino: el mensaje va a la region viva.
+    Boundary { message: str }
+}
+
+/// Una pestana que se esta cerrando.
+pub struct ClosingTab {
+    /// La pestana, con los datos que tenia al cerrarse.
+    pub entry: TabEntry
+    /// El lugar que ocupaba en el riel.
+    pub index: u64
+    /// Si era la pestana que se estaba mirando.
+    pub active: bool
+    /// El ancho que tenia, en pixeles ya escalados.
+    pub width: f32
+    /// Cuando empezo a encogerse, en ms.
+    pub started_at_ms: u64
+    /// Numero de la animacion de cierre.
+    pub serial: u64
+}
+
+/// El riel de pestanas de un panel.
+pub struct TabStrip {
+    /// El id del panel dueno del riel.
+    pub pane_id: str
+    /// Los chats abiertos, en orden.
+    pub tabs: Vec<TabEntry>
+    /// El chat que se esta mostrando.
+    pub active_chat_id: str
+    /// El espacio de trabajo donde vive el riel.
+    pub panes: Vec<wf.core.workspace.Pane>
+    /// El chat que se esta arrastrando.
+    pub dragging: Option<TabDrag>
+    /// El lugar donde caeria el chat arrastrado.
+    pub drop_index: Option<u64>
+    /// La escala de la interfaz.
+    pub scale: f32
+    /// Las pestanas que se estan cerrando.
+    pub closing: Vec<ClosingTab>
+    /// El ancho medido de cada pestana abierta, en pixeles ya escalados.
+    pub widths: Map<str, f32>
+    /// El numero de la proxima animacion de cierre.
+    pub closing_serial: u64
+}
+
+/// Normaliza la escala como el oracle: NaN es 1.0, se limita a 1.0..1.5 y se
+/// redondea a decimas.
+pub fn normalized_scale(scale: f32) -> f32 {
+    if std.f32.is_nan(scale) {
+        return 1.0
+    }
+    let clamped = std.f32.clamp(scale, 1.0, 1.5)
+    std.f32.round(clamped * 10.0) / 10.0
+}
+
+/// Un lugar del riel, en el orden en que se dibuja.
+@derive(Copy, Eq)
+pub enum TabSlot {
+    Open { tab_index: u64 }
+    Closing { closing_index: u64 }
+}
+
+@derive(Copy, Eq)
+priv struct SlotEntry {
+    at: u64
+    rank: u64
+    seq: u64
+    slot: TabSlot
+}
+
+priv fn slot_before(a: SlotEntry, b: SlotEntry) -> bool {
+    if a.at != b.at {
+        return a.at < b.at
+    }
+    if a.rank != b.rank {
+        return a.rank < b.rank
+    }
+    a.seq < b.seq
+}
+
+/// El riel de pestanas de un panel.
+pub fn TabStrip.new(pane_id: str, scale: f32) -> TabStrip {
+    TabStrip.state(pane_id, scale)
+}
+
+/// El estado puro del riel, sin ventana.
+pub fn TabStrip.state(pane_id: str, scale: f32) -> TabStrip {
+    TabStrip {
+        pane_id: pane_id.clone()
+        tabs: Vec.new<TabEntry>()
+        active_chat_id: ""
+        panes: Vec.new<wf.core.workspace.Pane>()
+        dragging: Option<TabDrag>.None
+        drop_index: Option<u64>.None
+        scale: normalized_scale(scale)
+        closing: Vec.new<ClosingTab>()
+        widths: Map.new()
+        closing_serial: 0u64
+    }
+}
+
+/// El lugar de un chat en el riel.
+pub fn TabStrip.index_of(s: TabStrip, chat_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.tabs.len() {
+        if s.tabs[i].chat_id == chat_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Reemplaza las pestanas del riel.
+pub fn TabStrip.set_tabs(
+    mut s: TabStrip,
+    tabs: Vec<TabEntry>,
+    active_chat_id: str,
+    now_ms: u64,
+) {
+    let gone: Vec<(u64, str)> = []
+    let i: u64 = 0u64
+    while i < s.tabs.len() {
+        let old = s.tabs[i].clone()
+        let found = false
+        let j: u64 = 0u64
+        while j < tabs.len() {
+            if tabs[j].chat_id == old.chat_id {
+                found = true
+                break
+            }
+            j += 1u64
+        }
+        if !found {
+            gone.push((i, old.chat_id.clone()))
+        }
+        i += 1u64
+    }
+    for k in 0..gone.len() {
+        let pair = gone[k].clone()
+        s.start_closing(pair.1.clone(), pair.0, now_ms)
+    }
+    // Una pestana que vuelve antes de terminar la animacion no deja
+    // fantasma: se dibuja la pestana nueva y nada mas.
+    let kept: Vec<ClosingTab> = []
+    let c: u64 = 0u64
+    while c < s.closing.len() {
+        let closing = s.closing[c].clone()
+        let returned = false
+        let t: u64 = 0u64
+        while t < tabs.len() {
+            if tabs[t].chat_id == closing.entry.chat_id {
+                returned = true
+                break
+            }
+            t += 1u64
+        }
+        if !returned {
+            kept.push(closing)
+        }
+        c += 1u64
+    }
+    s.closing = kept
+    s.tabs = tabs.clone()
+    s.active_chat_id = active_chat_id.clone()
+    // Una pestana que desaparece mientras se arrastra no tiene mouse-up
+    // esperando: se cancela la caida.
+    match s.dragging.clone() {
+        .Some(drag) => {
+            let present = false
+            let d: u64 = 0u64
+            while d < s.tabs.len() {
+                if s.tabs[d].chat_id == drag.chat_id {
+                    present = true
+                    break
+                }
+                d += 1u64
+            }
+            if !present {
+                s.dragging = Option<TabDrag>.None
+                s.drop_index = Option<u64>.None
+            }
+        },
+        .None => (),
+    }
+    s.prune_closing(now_ms)
+}
+
+/// Enfoca una pestana que ya esta abierta.
+pub fn TabStrip.select(mut s: TabStrip, chat_id: str) -> bool {
+    match s.index_of(chat_id.clone()) {
+        .Some(_) => {
+            s.active_chat_id = chat_id.clone()
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Cierra una pestana: el vecino de la derecha toma el foco, o el de la
+/// izquierda cuando no hay vecino a la derecha.
+pub fn TabStrip.close(mut s: TabStrip, chat_id: str, now_ms: u64) -> Option<TabClose> {
+    let index = match s.index_of(chat_id.clone()) {
+        .Some(index) => index,
+        .None => return .None,
+    }
+    s.start_closing(chat_id.clone(), index, now_ms)
+    let pane = wf.core.workspace.close_tab(s.to_pane(), chat_id.clone())
+    let next_chat_id = if pane.active_chat_id.is_empty() {
+        Option<str>.None
+    } else {
+        Option<str>.Some(pane.active_chat_id.clone())
+    }
+    s.apply_pane(pane)
+    .Some(TabClose {
+        chat_id: chat_id.clone()
+        next_chat_id: next_chat_id
+    })
+}
+
+/// Mueve una pestana a un lugar del riel.
+pub fn TabStrip.move_tab(mut s: TabStrip, chat_id: str, index: u64) -> Option<TabMove> {
+    let from_index = match s.index_of(chat_id.clone()) {
+        .Some(index) => index,
+        .None => return .None,
+    }
+    let moved = wf.core.workspace.move_tab_between_panes(
+        [s.to_pane()],
+        chat_id.clone(),
+        s.pane_id.clone(),
+        s.pane_id.clone(),
+        index.to_i64(),
+    )
+    if moved.is_empty() {
+        return .None
+    }
+    let pane = moved[0u64].clone()
+    s.apply_pane(pane)
+    let to_index = match s.index_of(chat_id.clone()) {
+        .Some(index) => index,
+        .None => return .None,
+    }
+    .Some(TabMove {
+        chat_id: chat_id.clone()
+        from_index: from_index
+        to_index: to_index
+    })
+}
+
+/// El chat que se esta arrastrando.
+pub fn TabStrip.dragging(s: TabStrip) -> Option<str> {
+    match s.dragging.clone() {
+        .Some(drag) => .Some(drag.chat_id),
+        .None => .None,
+    }
+}
+
+/// El puntero arrastra un chat sobre un lugar del riel.
+pub fn TabStrip.drag_over(mut s: TabStrip, chat_id: str, index: u64) -> bool {
+    let clamped = if index > s.tabs.len() { s.tabs.len() } else { index }
+    let same_index = s.drop_index == .Some(clamped)
+    let same_chat = match s.dragging.clone() {
+        .Some(drag) => drag.chat_id == chat_id,
+        .None => false,
+    }
+    let changed = !same_index || !same_chat
+    s.dragging = .Some(TabDrag {
+        chat_id: chat_id.clone()
+        target_index: clamped
+    })
+    s.drop_index = .Some(clamped)
+    changed
+}
+
+/// Termina el arrastre: el chat cae en el lugar que eligio el puntero.
+pub fn TabStrip.commit_drag(mut s: TabStrip) -> Option<TabMove> {
+    let drag = match s.dragging.clone() {
+        .Some(drag) => drag,
+        .None => return .None,
+    }
+    s.dragging = Option<TabDrag>.None
+    let boundary = match s.drop_index {
+        .Some(index) => index,
+        .None => s.tabs.len(),
+    }
+    s.drop_index = Option<u64>.None
+    let chat_ids: Vec<str> = []
+    let i: u64 = 0u64
+    while i < s.tabs.len() {
+        chat_ids.push(s.tabs[i].chat_id.clone())
+        i += 1u64
+    }
+    let index = wf.core.workspace.same_pane_drop_index(
+        chat_ids,
+        drag.chat_id.clone(),
+        boundary.to_i64(),
+    )
+    let target = if index < 0i64 { 0u64 } else { index.to_u64() }
+    s.move_tab(drag.chat_id, target)
+}
+
+/// Termina el arrastre sin mover: la pestana queda donde estaba.
+pub fn TabStrip.cancel_drag(mut s: TabStrip) {
+    s.dragging = Option<TabDrag>.None
+    s.drop_index = Option<u64>.None
+}
+
+/// El lugar donde cae un soltado sobre una pestana: la mitad derecha
+/// inserta despues, la izquierda antes.
+pub fn TabStrip.drop_index_for(target_index: u64, right_half: bool) -> u64 {
+    if right_half {
+        target_index + 1u64
+    } else {
+        target_index
+    }
+}
+
+/// Una tecla del riel: primero los comandos accesibles y despues las
+/// flechas simples que mueven la seleccion.
+pub fn TabStrip.handle_key(
+    mut s: TabStrip,
+    input: wf.core.tab_keyboard.TabKeyboardInput,
+    chat_id: str,
+    now_ms: u64,
+) -> TabAction {
+    let command = wf.core.tab_keyboard.tab_keyboard_command(
+        input.clone(),
+        s.panes.clone(),
+        s.pane_id.clone(),
+        chat_id.clone(),
+    )
+    if command is .Some(cmd) {
+        return s.apply_command(cmd, chat_id, now_ms)
+    }
+    s.move_selection(chat_id, input.key.clone())
+}
+
+/// El titulo de un chat del riel.
+pub fn TabStrip.title_of(s: TabStrip, chat_id: str) -> str {
+    let i: u64 = 0u64
+    while i < s.tabs.len() {
+        if s.tabs[i].chat_id == chat_id {
+            return s.tabs[i].title.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// El panel del riel, como lo ve el nucleo.
+pub fn TabStrip.to_pane(s: TabStrip) -> wf.core.workspace.Pane {
+    let ids: Vec<str> = []
+    let i: u64 = 0u64
+    while i < s.tabs.len() {
+        ids.push(s.tabs[i].chat_id.clone())
+        i += 1u64
+    }
+    wf.core.workspace.Pane {
+        id: s.pane_id.clone()
+        tab_chat_ids: ids
+        active_chat_id: s.active_chat_id.clone()
+    }
+}
+
+/// Reconstruye el riel desde un panel del nucleo.
+pub fn TabStrip.apply_pane(mut s: TabStrip, pane: wf.core.workspace.Pane) {
+    let remaining = s.tabs.clone()
+    let tabs: Vec<TabEntry> = []
+    let i: u64 = 0u64
+    while i < pane.tab_chat_ids.len() {
+        let chat_id = pane.tab_chat_ids[i].clone()
+        let found_at: Option<u64> = .None
+        let r: u64 = 0u64
+        while r < remaining.len() {
+            if remaining[r].chat_id == chat_id {
+                found_at = .Some(r)
+                break
+            }
+            r += 1u64
+        }
+        match found_at {
+            .Some(at) => {
+                tabs.push(remaining[at].clone())
+                let rest: Vec<TabEntry> = []
+                let k: u64 = 0u64
+                while k < remaining.len() {
+                    if k != at {
+                        rest.push(remaining[k].clone())
+                    }
+                    k += 1u64
+                }
+                remaining = rest
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    s.tabs = tabs.clone()
+    s.active_chat_id = pane.active_chat_id.clone()
+}
+
+/// El comando del teclado, aplicado al riel.
+pub fn TabStrip.apply_command(
+    mut s: TabStrip,
+    command: wf.core.tab_keyboard.TabKeyboardCommand,
+    chat_id: str,
+    now_ms: u64,
+) -> TabAction {
+    let title = s.title_of(chat_id.clone())
+    match command {
+        .Close => {
+            let next_chat_id = match s.close(chat_id.clone(), now_ms) {
+                .Some(close) => close.next_chat_id,
+                .None => Option<str>.None,
+            }
+            TabAction.Close {
+                chat_id: chat_id.clone()
+                title: title.clone()
+                next_chat_id: next_chat_id
+                message: "${title} closed"
+            }
+        },
+        .Reorder { index, direction } => {
+            let _ = s.move_tab(chat_id.clone(), index)
+            let position = index + 1u64
+            TabAction.Reorder {
+                chat_id: chat_id.clone()
+                title: title.clone()
+                index: index
+                direction: direction
+                message: "${title} moved ${direction_name(direction)} to position ${position}"
+            }
+        },
+        .MovePane { pane_id, index, direction } => {
+            let exists = false
+            let p: u64 = 0u64
+            while p < s.panes.len() {
+                if s.panes[p].id == pane_id {
+                    exists = true
+                    break
+                }
+                p += 1u64
+            }
+            if exists {
+                let _ = s.close(chat_id.clone(), now_ms)
+            }
+            let position = index + 1u64
+            TabAction.MoveToPane {
+                chat_id: chat_id.clone()
+                title: title.clone()
+                pane_id: pane_id.clone()
+                index: index
+                direction: direction
+                message: "${title} moved to the ${direction_name(direction)} pane, position ${position}"
+            }
+        },
+        .Boundary { message } => TabAction.Boundary { message: message.clone() },
+    }
+}
+
+/// Las flechas simples mueven la seleccion entre las pestanas, con vuelta.
+pub fn TabStrip.move_selection(mut s: TabStrip, chat_id: str, key: str) -> TabAction {
+    if s.tabs.is_empty() {
+        return TabAction.Unhandled
+    }
+    let current = match s.index_of(chat_id) {
+        .Some(index) => index,
+        .None => 0u64,
+    }
+    let next: u64 = match key {
+        "Home" => 0u64,
+        "End" => s.tabs.len() - 1u64,
+        "ArrowRight" => (current + 1u64) % s.tabs.len(),
+        "ArrowLeft" => (current + s.tabs.len() - 1u64) % s.tabs.len(),
+        _ => return TabAction.Unhandled,
+    }
+    let next_chat_id = s.tabs[next].chat_id.clone()
+    s.active_chat_id = next_chat_id.clone()
+    TabAction.Select { chat_id: next_chat_id }
+}
+
+/// Aparta una pestana del riel y la deja como fantasma mientras se cierra.
+pub fn TabStrip.start_closing(mut s: TabStrip, chat_id: str, index: u64, now_ms: u64) {
+    if index >= s.tabs.len() {
+        return
+    }
+    let entry = s.tabs[index].clone()
+    let width = match s.widths.lookup_str(chat_id) {
+        .Some(width) => width,
+        .None => TAB_MIN_WIDTH * s.scale,
+    }
+    s.closing_serial += 1u64
+    s.closing.push(ClosingTab {
+        entry: entry
+        index: index
+        active: s.active_chat_id == chat_id
+        width: width
+        started_at_ms: now_ms
+        serial: s.closing_serial
+    })
+}
+
+/// Saca los fantasmas cuya animacion ya termino.
+pub fn TabStrip.prune_closing(mut s: TabStrip, now_ms: u64) {
+    let kept: Vec<ClosingTab> = []
+    let i: u64 = 0u64
+    while i < s.closing.len() {
+        let closing = s.closing[i].clone()
+        if closing_visible(now_ms, closing) {
+            kept.push(closing)
+        }
+        i += 1u64
+    }
+    s.closing = kept
+}
+
+/// Guarda el ancho medido de una pestana abierta (en lugar de la medicion
+/// del arbol GPUI).
+pub fn TabStrip.record_width(mut s: TabStrip, chat_id: str, width: f32) {
+    let _ = s.widths.insert(chat_id.clone(), width)
+}
+
+/// El nombre de una direccion, como lo escribe el oracle.
+pub fn direction_name(direction: wf.core.tab_keyboard.TabDirection) -> str {
+    match direction {
+        .Left => "left"
+        .Right => "right"
+    }
+}
+
+/// Traduce la tecla del teclado nativo al nombre web del oracle.
+pub fn web_key(key: str) -> str {
+    match key {
+        "delete" => "Delete"
+        "left" => "ArrowLeft"
+        "right" => "ArrowRight"
+        "up" => "ArrowUp"
+        "down" => "ArrowDown"
+        "home" => "Home"
+        "end" => "End"
+        "escape" => "Escape"
+        "enter" => "Enter"
+        "backspace" => "Backspace"
+        "tab" => "Tab"
+        other => other.clone()
+    }
+}
+
+/// El texto del badge de no leidos: se corta en 99.
+pub fn badge_text(count: u32) -> str {
+    let capped = if count > BADGE_MAX { BADGE_MAX } else { count }
+    "${capped}"
+}
+
+/// Si un fantasma de cierre todavia se dibuja a tiempo `now_ms`.
+pub fn closing_visible(now_ms: u64, closing: ClosingTab) -> bool {
+    std.u64.saturating_sub(now_ms, closing.started_at_ms) < TAB_CLOSE_DURATION_MS
+}
+
+/// Lo que queda por encoger del fantasma (1 al empezar, 0 al terminar).
+///
+/// Aplica la misma salida rapida que el oracle:
+/// `1 - (1 - (1 - t)^2) = (1 - t)^2`.
+pub fn closing_remaining(now_ms: u64, closing: ClosingTab) -> f32 {
+    let elapsed = std.u64.saturating_sub(now_ms, closing.started_at_ms)
+    if elapsed >= TAB_CLOSE_DURATION_MS {
+        return 0.0
+    }
+    let t = elapsed.to_f32() / TAB_CLOSE_DURATION_MS.to_f32()
+    let left = 1.0 - t
+    left * left
+}
+
+/// El orden de los lugares del riel: las pestanas abiertas y los fantasmas de
+/// cierre ordenados por `(indice, rango)`, con el fantasma antes que la
+/// pestana que hoy ocupa ese lugar.
+pub fn ordered_slots(s: TabStrip) -> Vec<TabSlot> {
+    let entries: Vec<SlotEntry> = []
+    let i: u64 = 0u64
+    while i < s.tabs.len() {
+        entries.push(SlotEntry {
+            at: i
+            rank: 1u64
+            seq: i
+            slot: TabSlot.Open { tab_index: i }
+        })
+        i += 1u64
+    }
+    let c: u64 = 0u64
+    while c < s.closing.len() {
+        entries.push(SlotEntry {
+            at: s.closing[c].index
+            rank: 0u64
+            seq: s.tabs.len() + c
+            slot: TabSlot.Closing { closing_index: c }
+        })
+        c += 1u64
+    }
+    let sorted: Vec<TabSlot> = []
+    let used: Vec<bool> = []
+    let u: u64 = 0u64
+    while u < entries.len() {
+        used.push(false)
+        u += 1u64
+    }
+    while sorted.len() < entries.len() {
+        let best: u64 = 0u64
+        let found = false
+        let j: u64 = 0u64
+        while j < entries.len() {
+            if !used[j] {
+                if !found || slot_before(entries[j], entries[best]) {
+                    best = j
+                    found = true
+                }
+            }
+            j += 1u64
+        }
+        if found {
+            used[best] = true
+            sorted.push(entries[best].slot)
+        } else {
+            break
+        }
+    }
+    sorted
+}
+
+// ---------------------------------------------------------------------------
+// Mensajes y update
+// ---------------------------------------------------------------------------
+
+/// Los mensajes que produce el riel dibujado.
+pub enum TabsMsg {
+    Select { chat_id: str }
+    Close { chat_id: str }
+    Add
+    Key { input: wf.core.tab_keyboard.TabKeyboardInput }
+    DragOver { chat_id: str, index: u64 }
+    DropDrag
+    CancelDrag
+    SetTabs { tabs: Vec<TabEntry>, active_chat_id: str }
+    RecordWidth { chat_id: str, width: f32 }
+    Prune
+}
+
+/// Aplica un mensaje al estado del riel y devuelve lo que la aplicacion tiene
+/// que hacer.
+pub fn update(mut s: TabStrip, msg: TabsMsg, now_ms: u64) -> TabAction {
+    match msg {
+        .Select { chat_id } => {
+            if s.select(chat_id.clone()) {
+                TabAction.Select { chat_id: chat_id.clone() }
+            } else {
+                TabAction.Unhandled
+            }
+        },
+        .Close { chat_id } => {
+            let title = s.title_of(chat_id.clone())
+            match s.close(chat_id.clone(), now_ms) {
+                .Some(close) => TabAction.Close {
+                    chat_id: close.chat_id.clone()
+                    title: title.clone()
+                    next_chat_id: close.next_chat_id
+                    message: "${title} closed"
+                },
+                .None => TabAction.Unhandled,
+            }
+        },
+        .Add => TabAction.Add,
+        .Key { input } => {
+            let active = s.active_chat_id.clone()
+            s.handle_key(input, active, now_ms)
+        },
+        .DragOver { chat_id, index } => {
+            let _ = s.drag_over(chat_id, index)
+            TabAction.Unhandled
+        },
+        .DropDrag => match s.commit_drag() {
+            .Some(moved) => {
+                let title = s.title_of(moved.chat_id.clone())
+                let direction = if moved.to_index >= moved.from_index {
+                    wf.core.tab_keyboard.TabDirection.Right
+                } else {
+                    wf.core.tab_keyboard.TabDirection.Left
+                }
+                let position = moved.to_index + 1u64
+                TabAction.Reorder {
+                    chat_id: moved.chat_id.clone()
+                    title: title.clone()
+                    index: moved.to_index
+                    direction: direction
+                    message: "${title} moved ${direction_name(direction)} to position ${position}"
+                }
+            },
+            .None => TabAction.Unhandled,
+        },
+        .CancelDrag => {
+            s.cancel_drag()
+            TabAction.Unhandled
+        },
+        .SetTabs { tabs, active_chat_id } => {
+            s.set_tabs(tabs, active_chat_id, now_ms)
+            TabAction.Unhandled
+        },
+        .RecordWidth { chat_id, width } => {
+            s.record_width(chat_id, width)
+            TabAction.Unhandled
+        },
+        .Prune => {
+            s.prune_closing(now_ms)
+            TabAction.Unhandled
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo
+// ---------------------------------------------------------------------------
+
+priv fn key_msg(key: str, alt_key: bool, shift_key: bool, platform: bool) -> TabsMsg {
+    TabsMsg.Key {
+        input: wf.core.tab_keyboard.TabKeyboardInput {
+            key: key.clone()
+            alt_key: alt_key
+            shift_key: shift_key
+            platform_modifier: platform
+        }
+    }
+}
+
+priv fn register_keys(mut v: ui.View<TabsMsg>) {
+    v.key(ui.KeyIn.Delete, ui.Mods {}, key_msg("Delete", false, false, false))
+    v.key(ui.KeyIn.Delete, ui.Mods { shift: true }, key_msg("Delete", false, true, false))
+    v.key(ui.KeyIn.Left, ui.Mods {}, key_msg("ArrowLeft", false, false, false))
+    v.key(ui.KeyIn.Right, ui.Mods {}, key_msg("ArrowRight", false, false, false))
+    v.key(ui.KeyIn.Home, ui.Mods {}, key_msg("Home", false, false, false))
+    v.key(ui.KeyIn.End, ui.Mods {}, key_msg("End", false, false, false))
+    v.key(ui.KeyIn.Left, ui.Mods { opt: true, shift: true }, key_msg("ArrowLeft", true, true, false))
+    v.key(ui.KeyIn.Right, ui.Mods { opt: true, shift: true }, key_msg("ArrowRight", true, true, false))
+    v.key(ui.KeyIn.Left, ui.Mods { ctrl: true, shift: true }, key_msg("ArrowLeft", false, true, true))
+    v.key(ui.KeyIn.Right, ui.Mods { ctrl: true, shift: true }, key_msg("ArrowRight", false, true, true))
+    v.key(ui.KeyIn.Left, ui.Mods { cmd: true, shift: true }, key_msg("ArrowLeft", false, true, true))
+    v.key(ui.KeyIn.Right, ui.Mods { cmd: true, shift: true }, key_msg("ArrowRight", false, true, true))
+}
+
+/// Dibuja el riel de pestanas de un panel.
+pub fn draw(
+    mut v: ui.View<TabsMsg>,
+    state: TabStrip,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+    now_ms: u64,
+) {
+    let scale = state.scale
+    register_keys(mut v)
+    let slots = ordered_slots(state.clone())
+    let tabs = state.tabs.clone()
+    let closing = state.closing.clone()
+    let active_chat_id = state.active_chat_id.clone()
+    let dragging_id = TabStrip.dragging(state.clone())
+    let strip_st = v.style(ui.Style {
+        bg: .Some(pal.bg_panel)
+        pad: ui.Insets {
+            left: STRIP_GAP * scale
+            top: STRIP_PADDING * scale
+            right: STRIP_GAP * scale
+            bottom: 0.0
+        }
+        clip_children: true
+    })
+    v.row("tab-strip", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: STRIP_GAP * scale
+        align: .Center
+        style: strip_st
+    }, { mut v =>
+        for i in 0..slots.len() {
+            let slot = slots[i]
+            match slot {
+                .Open { tab_index } => {
+                    if tab_index < tabs.len() {
+                        let entry = tabs[tab_index].clone()
+                        let active = entry.chat_id == active_chat_id
+                        let dragging = match dragging_id.clone() {
+                            .Some(id) => id == entry.chat_id,
+                            .None => false,
+                        }
+                        draw_tab(mut v, entry, active, dragging, scale, pal, catalog.clone())
+                    }
+                },
+                .Closing { closing_index } => {
+                    if closing_index < closing.len() {
+                        let ghost = closing[closing_index].clone()
+                        if closing_visible(now_ms, ghost.clone()) {
+                            draw_closing(mut v, ghost, now_ms, scale, pal)
+                        }
+                    }
+                },
+            }
+        }
+        draw_add(mut v, scale, pal)
+    })
+}
+
+priv fn draw_tab_badge(mut v: ui.View<TabsMsg>, count: u32, scale: f32, pal: wf.app.theme.Palette) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.accent)
+        radius: 999.0
+    })
+    let txt_st = v.style(wf.app.theme.bold_style(BADGE_FONT_SIZE * scale, pal.accent_fg))
+    let label = badge_text(count)
+    v.row("badge", ui.Box {
+        w: .Hug
+        h: .Fixed { pt: BADGE_SIZE * scale }
+        min_w: BADGE_SIZE * scale
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.xy(4.0 * scale, 0.0)
+        style: st
+    }, { mut v =>
+        v.text("n", label.clone(), txt_st)
+    })
+}
+
+priv fn draw_tab(
+    mut v: ui.View<TabsMsg>,
+    entry: TabEntry,
+    active: bool,
+    dragging: bool,
+    scale: f32,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+) {
+    let chat_id = entry.chat_id.clone()
+    let title = entry.title.clone()
+    let group = entry.group
+    let unread = entry.unread_count
+    let slot_st = v.style(ui.Style {
+        radii: .Some(ui.CornerRadii.new(6.0 * scale, 6.0 * scale, 0.0, 0.0))
+        clip_children: true
+    })
+    let slot_key = "tab-slot-${chat_id}"
+    v.row(slot_key, ui.Box {
+        w: .Fill
+        h: .Fill
+        min_w: TAB_MIN_WIDTH * scale
+        max_w: TAB_MAX_WIDTH * scale
+        align: .Center
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0 * scale, bottom: 0.0 }
+        style: slot_st
+    }, { mut v =>
+        let tab_bg = if active { pal.bg_elevated } else { pal.bg_panel }
+        let hover_bg = if active { tab_bg } else { pal.bg_hover }
+        let border_color = if active { pal.border } else { ui.Color.clear() }
+        let opacity = if dragging { 0.5 } else { 1.0 }
+        let main_st = v.style(ui.Style {
+            bg: .Some(tab_bg)
+            hover_bg: .Some(hover_bg)
+            pressed_bg: .Some(hover_bg)
+            border: .Some(border_color)
+            border_w: 1.0
+            radii: .Some(ui.CornerRadii.new(6.0 * scale, 6.0 * scale, 0.0, 0.0))
+            opacity: opacity
+            clip_children: true
+        })
+        let select_msg = TabsMsg.Select { chat_id: chat_id.clone() }
+        let tab_key = "tab-${chat_id}"
+        v.col(tab_key, ui.Box {
+            w: .Fill
+            h: .Fill
+            style: main_st
+        }, { mut v =>
+            v.on_click(select_msg.clone())
+            v.row("tab-main", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                gap: 7.0 * scale
+                pad: ui.Insets {
+                    left: 9.0 * scale
+                    top: 0.0
+                    right: 4.0 * scale
+                    bottom: 0.0
+                }
+            }, { mut v =>
+                wf.app.helpers.avatar_element_of(
+                    mut v,
+                    "avatar",
+                    title.clone(),
+                    ui.ImageId.none(),
+                    AVATAR_SIZE * scale,
+                    group,
+                    pal,
+                )
+                let txt_st = v.style(wf.app.theme.text_style(TITLE_SIZE * scale, pal.fg))
+                v.text_box("title", title.clone(), .Fill, .Hug, txt_st)
+                if unread > 0u32 {
+                    draw_tab_badge(mut v, unread, scale, pal)
+                }
+            })
+            if active {
+                let line_st = v.style(ui.Style { bg: .Some(pal.accent) })
+                v.rect("tab-underline", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: 2.0 * scale }
+                    style: line_st
+                })
+            }
+        })
+        let close_st = v.style(ui.Style {
+            color: .Some(pal.fg)
+            hover_bg: .Some(pal.bg_hover)
+            pressed_bg: .Some(pal.bg_hover)
+            hover_color: .Some(pal.fg)
+            pressed_color: .Some(pal.fg)
+            radius: 6.0 * scale
+            opacity: 0.55
+        })
+        let close_msg = TabsMsg.Close { chat_id: chat_id.clone() }
+        let close_label = catalog.t_args("Close {name}", [("name", title.clone())])
+        let close_key = "tab-close-${chat_id}"
+        v.row(close_key, ui.Box {
+            w: .Fixed { pt: CLOSE_SIZE * scale }
+            h: .Fill
+            align: .Center
+            justify: .Center
+            style: close_st
+        }, { mut v =>
+            v.on_click(close_msg.clone())
+            v.describe(0u8, close_label.clone())
+            wf.app.uix.icon_view(mut v, "ic", CLOSE_ICON_SIZE * scale, .Close, pal.fg, 1.7)
+        })
+    })
+}
+
+priv fn draw_closing(
+    mut v: ui.View<TabsMsg>,
+    closing: ClosingTab,
+    now_ms: u64,
+    scale: f32,
+    pal: wf.app.theme.Palette,
+) {
+    let remaining = closing_remaining(now_ms, closing.clone())
+    if remaining <= 0.0 {
+        return
+    }
+    let entry = closing.entry.clone()
+    let width = if closing.width > 0.0 { closing.width } else { TAB_MIN_WIDTH * scale }
+    let ghost_width = width * remaining
+    let bg = if closing.active { pal.bg_elevated } else { pal.bg_panel }
+    let border_color = if closing.active { pal.border } else { ui.Color.clear() }
+    let outer_st = v.style(ui.Style {
+        opacity: remaining
+        clip_children: true
+        radii: .Some(ui.CornerRadii.new(6.0 * scale, 6.0 * scale, 0.0, 0.0))
+    })
+    let ghost_key = "tab-closing-${closing.serial}"
+    v.row(ghost_key, ui.Box {
+        w: .Fixed { pt: ghost_width }
+        h: .Fill
+        align: .Center
+        style: outer_st
+    }, { mut v =>
+        let inner_st = v.style(ui.Style {
+            bg: .Some(bg)
+            border: .Some(border_color)
+            border_w: 1.0
+            radii: .Some(ui.CornerRadii.new(6.0 * scale, 6.0 * scale, 0.0, 0.0))
+            clip_children: true
+        })
+        v.col("ghost-content", ui.Box {
+            w: .Fixed { pt: width }
+            h: .Fill
+            style: inner_st
+        }, { mut v =>
+            v.row("ghost-main", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                gap: 7.0 * scale
+                pad: ui.Insets {
+                    left: 9.0 * scale
+                    top: 0.0
+                    right: 30.0 * scale
+                    bottom: 0.0
+                }
+            }, { mut v =>
+                wf.app.helpers.avatar_element_of(
+                    mut v,
+                    "avatar",
+                    entry.title.clone(),
+                    ui.ImageId.none(),
+                    AVATAR_SIZE * scale,
+                    entry.group,
+                    pal,
+                )
+                let txt_st = v.style(wf.app.theme.text_style(TITLE_SIZE * scale, pal.fg))
+                v.text_box("title", entry.title.clone(), .Fill, .Hug, txt_st)
+                if entry.unread_count > 0u32 {
+                    draw_tab_badge(mut v, entry.unread_count, scale, pal)
+                }
+            })
+        })
+    })
+}
+
+priv fn draw_add(mut v: ui.View<TabsMsg>, scale: f32, pal: wf.app.theme.Palette) {
+    let add_st = v.style(ui.Style {
+        color: .Some(pal.fg_muted)
+        hover_bg: .Some(pal.bg_hover)
+        pressed_bg: .Some(pal.bg_hover)
+        hover_color: .Some(pal.fg)
+        pressed_color: .Some(pal.fg)
+        radius: 6.0 * scale
+    })
+    v.row("tab-add", ui.Box {
+        w: .Fixed { pt: ADD_SIZE * scale }
+        h: .Fixed { pt: ADD_SIZE * scale }
+        align: .Center
+        justify: .Center
+        style: add_st
+    }, { mut v =>
+        v.on_click(TabsMsg.Add)
+        wf.app.uix.icon_view(mut v, "ic", ADD_ICON_SIZE * scale, .Plus, pal.fg_muted, 1.7)
+    })
+}

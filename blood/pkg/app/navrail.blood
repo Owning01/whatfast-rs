@@ -1,0 +1,533 @@
+﻿namespace wf.app.navrail
+
+// Port 1:1 a Blood de `crates/whatfast-ui/src/navrail.rs`: la columna de
+// iconos a la izquierda de la ventana, su estado, sus botones y su dibujo
+// sobre `pkg/ui`.
+//
+// Adaptaciones de la interfaz (ui 0.0.23):
+// - No hay entidad GPUI ni handler de acciones: los clics salen por
+//   `NavRailMsg.Select` y `update` devuelve la `NavAction` habilitada.
+// - No hay borde de un solo lado: el riel dibuja una columna con un divisor
+//   vertical a la derecha dentro del ancho total.
+// - No hay posicionamiento absoluto: el badge verde y el punto se dibujan en
+//   el flujo del boton, junto al glifo, en vez de superpuestos arriba a la
+//   derecha.
+// - No hay tooltip flotante ni animaciones pop/pulse: la etiqueta accesible
+//   sale por `describe` y el badge/punto son estaticos.
+// - El conjunto de iconos de Blood no trae escudo: Privacy usa `.Lock`.
+
+/// El ancho de la columna, antes de la escala.
+pub const RAIL_WIDTH: f32 = 56.0
+
+/// El tamano de un boton de la columna, antes de la escala.
+pub const BUTTON_SIZE: f32 = 40.0
+
+/// La separacion entre botones, antes de la escala.
+pub const BUTTON_GAP: f32 = 7.0
+
+/// El relleno de arriba y abajo de la columna, antes de la escala.
+pub const RAIL_PADDING: f32 = 12.0
+
+/// El tamano del glifo de la lista de chats, antes de la escala.
+pub const CHATS_ICON_SIZE: f32 = 22.0
+
+/// El tamano de los demas glifos, antes de la escala.
+pub const ICON_SIZE: f32 = 20.0
+
+/// Las claves de i18n de las etiquetas de cada accion.
+pub const LABEL_CHATS: str = "Chats"
+pub const LABEL_SEARCH: str = "Quick search (Ctrl+K)"
+pub const LABEL_STATES: str = "States"
+pub const LABEL_CHANNELS: str = "Channels"
+pub const LABEL_AGENTS: str = "Agents"
+pub const LABEL_ARCHIVED: str = "Archived"
+pub const LABEL_PRIVACY: str = "Privacy architecture"
+pub const LABEL_SETTINGS: str = "Settings"
+
+/// El estado del enlace con el dispositivo.
+@derive(Copy, Eq)
+pub enum LinkState {
+    /// La aplicacion se esta vinculando: todavia no hay chats que mostrar.
+    Pairing
+    /// El dispositivo esta vinculado.
+    Linked
+}
+
+/// Lo que hace un boton de la columna.
+@derive(Copy, Eq)
+pub enum NavAction {
+    /// La lista de chats.
+    Chats
+    /// La busqueda rapida de chats.
+    Search
+    /// Los estados de los contactos.
+    States
+    /// Los canales de los boletines.
+    Channels
+    /// Los agentes de esta maquina y sus borradores.
+    Agents
+    /// Las conversaciones archivadas.
+    Archived
+    /// La seccion de privacidad de los ajustes.
+    Privacy
+    /// Los ajustes.
+    Settings
+}
+
+/// El glifo de la accion.
+pub fn NavAction.icon(action: NavAction) -> wf.app.icons.Icon {
+    match action {
+        .Chats => wf.app.icons.Icon.Chats
+        .Search => wf.app.icons.Icon.Search
+        .States => wf.app.icons.Icon.Statuses
+        .Channels => wf.app.icons.Icon.Channels
+        .Agents => wf.app.icons.Icon.Agents
+        .Archived => wf.app.icons.Icon.Archive
+        .Privacy => wf.app.icons.Icon.Lock
+        .Settings => wf.app.icons.Icon.Settings
+    }
+}
+
+/// El tamano del glifo de la accion, antes de la escala.
+pub fn NavAction.icon_size(action: NavAction) -> f32 {
+    match action {
+        .Chats => CHATS_ICON_SIZE
+        _ => ICON_SIZE
+    }
+}
+
+/// La clave de i18n de la etiqueta de la accion.
+pub fn NavAction.label_key(action: NavAction) -> str {
+    match action {
+        .Chats => LABEL_CHATS
+        .Search => LABEL_SEARCH
+        .States => LABEL_STATES
+        .Channels => LABEL_CHANNELS
+        .Agents => LABEL_AGENTS
+        .Archived => LABEL_ARCHIVED
+        .Privacy => LABEL_PRIVACY
+        .Settings => LABEL_SETTINGS
+    }
+}
+
+/// La etiqueta traducida de la accion: el tooltip y el nombre accesible.
+pub fn NavAction.label(action: NavAction, catalog: wf.i18n.Catalog) -> str {
+    catalog.t(action.label_key())
+}
+
+/// La vista que ocupa la columna junto al riel.
+@derive(Copy, Eq)
+pub enum SidebarView {
+    Chats
+    States
+    Channels
+    Agents
+    Archived
+    Settings
+}
+
+/// Un boton de la columna.
+@derive(Copy, Eq)
+pub struct NavButton {
+    /// Lo que hace el boton.
+    pub action: NavAction
+    /// Si el boton esta activo.
+    pub active: bool
+    /// Si el boton se puede pulsar.
+    pub enabled: bool
+    /// Los mensajes sin leer del destino, o cero.
+    pub badge: u32
+    /// El punto verde de la referencia: hay algo nuevo.
+    pub dot: bool
+}
+
+/// La columna de iconos a la izquierda de la ventana.
+pub struct NavRail {
+    /// El estado del enlace con el dispositivo.
+    pub link: LinkState
+    /// La lista de chats esta abierta.
+    pub sidebar_open: bool
+    /// La vista delante de la columna.
+    pub view: SidebarView
+    /// Los mensajes sin leer de la lista de chats.
+    pub unread: u32
+    /// Si hay estados sin ver.
+    pub states_unseen: bool
+    /// La escala de la interfaz.
+    pub scale: f32
+}
+
+/// Normaliza la escala como el oracle: NaN es 1.0, se limita a 1.0..1.5 y se
+/// redondea a decimas.
+pub fn normalized_scale(scale: f32) -> f32 {
+    if std.f32.is_nan(scale) {
+        return 1.0
+    }
+    let clamped = std.f32.clamp(scale, 1.0, 1.5)
+    std.f32.round(clamped * 10.0) / 10.0
+}
+
+/// El ancho de la columna de iconos para una escala.
+pub fn column_width(scale: f32) -> f32 {
+    RAIL_WIDTH * normalized_scale(scale)
+}
+
+/// El orden de las acciones de arriba.
+pub const TOP_ACTIONS: [NavAction; 5] = [
+    NavAction.Chats,
+    NavAction.Search,
+    NavAction.States,
+    NavAction.Channels,
+    NavAction.Agents,
+]
+
+/// El orden de las acciones de abajo.
+pub const BOTTOM_ACTIONS: [NavAction; 3] = [
+    NavAction.Archived,
+    NavAction.Privacy,
+    NavAction.Settings,
+]
+
+/// Las acciones de arriba, en orden.
+pub fn top_actions() -> [NavAction; 5] {
+    TOP_ACTIONS
+}
+
+/// Las acciones de abajo, en orden.
+pub fn bottom_actions() -> [NavAction; 3] {
+    BOTTOM_ACTIONS
+}
+
+/// El texto del badge de no leidos: "99+" cuando pasa de 99.
+pub fn badge_label(count: u32) -> str {
+    if count > 99u32 {
+        "99+"
+    } else {
+        "${count}"
+    }
+}
+
+/// El verde de WhatsApp del badge y del punto.
+pub fn green() -> ui.Color {
+    ui.Color.srgb(0x25u8, 0xd3u8, 0x66u8, 1.0)
+}
+
+/// La columna de iconos para una escala de interfaz.
+pub fn NavRail.new(scale: f32) -> NavRail {
+    NavRail {
+        link: LinkState.Pairing
+        sidebar_open: true
+        view: SidebarView.Chats
+        unread: 0u32
+        states_unseen: false
+        scale: normalized_scale(scale)
+    }
+}
+
+/// La aplicacion se esta vinculando, o el dispositivo esta vinculado.
+pub fn NavRail.set_link(mut s: NavRail, link: LinkState) {
+    s.link = link
+}
+
+/// La lista de chats esta abierta o colapsada.
+pub fn NavRail.set_sidebar_open(mut s: NavRail, open: bool) {
+    s.sidebar_open = open
+}
+
+/// Abre una vista; las demas quedan cerradas por construccion.
+pub fn NavRail.set_view(mut s: NavRail, view: SidebarView) {
+    s.view = view
+}
+
+/// Los mensajes sin leer de la lista de chats.
+pub fn NavRail.set_unread(mut s: NavRail, unread: u32) {
+    s.unread = unread
+}
+
+/// Si hay estados sin ver.
+pub fn NavRail.set_states_unseen(mut s: NavRail, unseen: bool) {
+    s.states_unseen = unseen
+}
+
+/// Los botones de la columna, arriba del espaciador.
+pub fn NavRail.top_buttons(s: NavRail) -> Vec<NavButton> {
+    let linked = s.link == LinkState.Linked
+    let buttons: Vec<NavButton> = []
+    buttons.push(NavButton {
+        action: NavAction.Chats
+        active: s.sidebar_open && s.view == SidebarView.Chats
+        enabled: linked
+        badge: s.unread
+        dot: false
+    })
+    buttons.push(NavButton {
+        action: NavAction.Search
+        active: false
+        enabled: linked
+        badge: 0u32
+        dot: false
+    })
+    buttons.push(NavButton {
+        action: NavAction.States
+        active: s.view == SidebarView.States && s.sidebar_open
+        enabled: linked
+        badge: 0u32
+        dot: s.states_unseen
+    })
+    buttons.push(NavButton {
+        action: NavAction.Channels
+        active: s.view == SidebarView.Channels && s.sidebar_open
+        enabled: linked
+        badge: 0u32
+        dot: false
+    })
+    buttons.push(NavButton {
+        action: NavAction.Agents
+        active: s.view == SidebarView.Agents && s.sidebar_open
+        enabled: true
+        badge: 0u32
+        dot: false
+    })
+    buttons
+}
+
+/// Los botones de la columna, abajo del espaciador.
+pub fn NavRail.bottom_buttons(s: NavRail) -> Vec<NavButton> {
+    let linked = s.link == LinkState.Linked
+    let buttons: Vec<NavButton> = []
+    buttons.push(NavButton {
+        action: NavAction.Archived
+        active: s.view == SidebarView.Archived && s.sidebar_open
+        enabled: linked
+        badge: 0u32
+        dot: false
+    })
+    buttons.push(NavButton {
+        action: NavAction.Privacy
+        active: false
+        enabled: linked
+        badge: 0u32
+        dot: false
+    })
+    buttons.push(NavButton {
+        action: NavAction.Settings
+        active: s.view == SidebarView.Settings
+        enabled: true
+        badge: 0u32
+        dot: false
+    })
+    buttons
+}
+
+/// Busca el boton de una accion en toda la columna.
+pub fn NavRail.button_of(s: NavRail, action: NavAction) -> Option<NavButton> {
+    let top = s.top_buttons()
+    let i: u64 = 0u64
+    while i < top.len() {
+        if top[i].action == action {
+            return .Some(top[i])
+        }
+        i += 1u64
+    }
+    let bottom = s.bottom_buttons()
+    let j: u64 = 0u64
+    while j < bottom.len() {
+        if bottom[j].action == action {
+            return .Some(bottom[j])
+        }
+        j += 1u64
+    }
+    Option<NavButton>.None
+}
+
+/// Si una accion se puede pulsar en el estado actual.
+pub fn NavRail.is_enabled(s: NavRail, action: NavAction) -> bool {
+    match s.button_of(action) {
+        .Some(button) => button.enabled,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mensajes y update
+// ---------------------------------------------------------------------------
+
+/// Los mensajes que produce la columna dibujada.
+pub enum NavRailMsg {
+    Select { action: NavAction }
+    SetLink { link: LinkState }
+    SetSidebarOpen { open: bool }
+    SetView { view: SidebarView }
+    SetUnread { unread: u32 }
+    SetStatesUnseen { unseen: bool }
+}
+
+/// Aplica un mensaje al estado y devuelve la accion que la aplicacion tiene
+/// que ejecutar, solo si el boton estaba habilitado.
+pub fn update(mut s: NavRail, msg: NavRailMsg) -> Option<NavAction> {
+    match msg {
+        .Select { action } => {
+            if s.is_enabled(action) {
+                .Some(action)
+            } else {
+                Option<NavAction>.None
+            }
+        },
+        .SetLink { link } => {
+            s.set_link(link)
+            Option<NavAction>.None
+        },
+        .SetSidebarOpen { open } => {
+            s.set_sidebar_open(open)
+            Option<NavAction>.None
+        },
+        .SetView { view } => {
+            s.set_view(view)
+            Option<NavAction>.None
+        },
+        .SetUnread { unread } => {
+            s.set_unread(unread)
+            Option<NavAction>.None
+        },
+        .SetStatesUnseen { unseen } => {
+            s.set_states_unseen(unseen)
+            Option<NavAction>.None
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo
+// ---------------------------------------------------------------------------
+
+/// Dibuja la columna de iconos a la izquierda de la ventana.
+pub fn draw(
+    mut v: ui.View<NavRailMsg>,
+    state: NavRail,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+) {
+    let scale = state.scale
+    let top = state.top_buttons()
+    let bottom = state.bottom_buttons()
+    let width = column_width(scale)
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_panel) })
+    v.row("nav-rail", ui.Box {
+        w: .Fixed { pt: width }
+        h: .Fill
+        gap: 0.0
+        style: root_st
+    }, { mut v =>
+        v.col("nav-rail-column", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            gap: BUTTON_GAP * scale
+            pad: ui.Insets {
+                left: 0.0
+                top: RAIL_PADDING * scale
+                right: 0.0
+                bottom: RAIL_PADDING * scale
+            }
+        }, { mut v =>
+            for i in 0..top.len() {
+                draw_button(mut v, top[i], scale, pal, catalog.clone())
+            }
+            v.spacer("nav-rail-spacer", .Fill, .Fill)
+            for i in 0..bottom.len() {
+                draw_button(mut v, bottom[i], scale, pal, catalog.clone())
+            }
+        })
+        wf.app.uix.divider_v(mut v, "nav-rail-border", pal.border)
+    })
+}
+
+priv fn draw_button(
+    mut v: ui.View<NavRailMsg>,
+    button: NavButton,
+    scale: f32,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+) {
+    let action = button.action
+    let label = action.label(catalog.clone())
+    let active = button.active
+    let enabled = button.enabled
+    let size = BUTTON_SIZE * scale
+    let fg = if active { pal.fg } else { pal.fg_muted }
+    let active_bg: Option<ui.Color> = if active { .Some(pal.bg_hover) } else { .None }
+    let hover_bg: Option<ui.Color> = if enabled && !active { .Some(pal.bg_hover) } else { .None }
+    let hover_fg: Option<ui.Color> = if enabled && !active { .Some(pal.fg) } else { .None }
+    let st = v.style(ui.Style {
+        bg: active_bg
+        hover_bg: hover_bg
+        pressed_bg: hover_bg
+        color: .Some(fg)
+        hover_color: hover_fg
+        pressed_color: hover_fg
+        radius: size * 0.5
+        opacity: if enabled { 1.0 } else { 0.4 }
+    })
+    let key = "nav-rail-button-${label}"
+    v.row(key, ui.Box {
+        w: .Fixed { pt: size }
+        h: .Fixed { pt: size }
+        align: .Center
+        justify: .Center
+        gap: 2.0 * scale
+        style: st
+    }, { mut v =>
+        if enabled {
+            v.on_click(NavRailMsg.Select { action: action })
+        }
+        let flags = if enabled { 0u8 } else { ui.DISABLED }
+        v.describe(flags, label.clone())
+        wf.app.uix.icon_view(
+            mut v,
+            "ic",
+            action.icon_size() * scale,
+            action.icon(),
+            fg,
+            1.7,
+        )
+        if button.badge > 0u32 {
+            draw_badge(mut v, button.badge, scale)
+        }
+        if button.dot {
+            draw_dot(mut v, scale)
+        }
+    })
+}
+
+priv fn draw_badge(mut v: ui.View<NavRailMsg>, count: u32, scale: f32) {
+    let badge_st = v.style(ui.Style {
+        bg: .Some(green())
+        radius: 999.0
+    })
+    let white = ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 1.0)
+    let txt_st = v.style(wf.app.theme.bold_style(10.0 * scale, white))
+    let label = badge_label(count)
+    v.row("badge", ui.Box {
+        w: .Hug
+        h: .Fixed { pt: 16.0 * scale }
+        min_w: 16.0 * scale
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.xy(3.0 * scale, 0.0)
+        style: badge_st
+    }, { mut v =>
+        v.text("n", label.clone(), txt_st)
+    })
+}
+
+priv fn draw_dot(mut v: ui.View<NavRailMsg>, scale: f32) {
+    let dot_st = v.style(ui.Style {
+        bg: .Some(green())
+        radius: 999.0
+    })
+    v.rect("dot", ui.Box {
+        w: .Fixed { pt: 9.0 * scale }
+        h: .Fixed { pt: 9.0 * scale }
+        style: dot_st
+    })
+}

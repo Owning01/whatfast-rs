@@ -1,0 +1,811 @@
+namespace wf.app.tabs_tests
+
+// Tests of wf.app.tabs: constants, titles, selection and cierre, arrastre,
+// teclado, mensajes/update, reloj de cierre y smoke de dibujo en ui.View.
+
+priv fn near(a: f32, b: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= 0.0001
+}
+
+priv fn entry(id: str, title: str, group: bool, unread: u32) -> wf.app.tabs.TabEntry {
+    wf.app.tabs.TabEntry {
+        chat_id: id.clone(),
+        title: title.clone(),
+        avatar_path: "",
+        group: group,
+        unread_count: unread,
+    }
+}
+
+priv fn key_input(
+    key: str,
+    alt_key: bool,
+    shift_key: bool,
+    platform: bool,
+) -> wf.core.tab_keyboard.TabKeyboardInput {
+    wf.core.tab_keyboard.TabKeyboardInput {
+        key: key.clone(),
+        alt_key: alt_key,
+        shift_key: shift_key,
+        platform_modifier: platform,
+    }
+}
+
+priv fn pane(id: str, tabs: [str], active: str) -> wf.core.workspace.Pane {
+    wf.core.workspace.Pane {
+        id: id.clone(),
+        tab_chat_ids: tabs.to_vec(),
+        active_chat_id: active.clone(),
+    }
+}
+
+priv fn str_vec_eq(items: [str], expected: [str]) -> bool {
+    if items.len() != expected.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] != expected[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tab_ids(s: wf.app.tabs.TabStrip) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.tabs.len() {
+        out.push(s.tabs[i].chat_id.clone())
+    }
+    out
+}
+
+test "tabs: constants, scale normalization, titles and keys match the oracle" {
+    assert near(wf.app.tabs.TITLE_SIZE, 12.5)
+    assert near(wf.app.tabs.TAB_MIN_WIDTH, 120.0)
+    assert near(wf.app.tabs.TAB_MAX_WIDTH, 200.0)
+    assert near(wf.app.tabs.AVATAR_SIZE, 16.0)
+    assert near(wf.app.tabs.BADGE_SIZE, 16.0)
+    assert near(wf.app.tabs.BADGE_FONT_SIZE, 9.5)
+    assert near(wf.app.tabs.CLOSE_SIZE, 18.0)
+    assert near(wf.app.tabs.CLOSE_ICON_SIZE, 13.0)
+    assert near(wf.app.tabs.ADD_SIZE, 28.0)
+    assert near(wf.app.tabs.ADD_ICON_SIZE, 15.0)
+    assert near(wf.app.tabs.STRIP_GAP, 2.0)
+    assert near(wf.app.tabs.STRIP_PADDING, 5.0)
+    assert wf.app.tabs.BADGE_MAX == 99u32
+    assert wf.app.tabs.TAB_CLOSE_DURATION_MS == 180u64
+
+    // Escala: NaN -> 1.0, clamp 1.0..1.5, redondeo a decimas.
+    assert near(wf.app.tabs.normalized_scale(1.24), 1.2)
+    assert near(wf.app.tabs.normalized_scale(1.25), 1.3)
+    assert near(wf.app.tabs.normalized_scale(1.26), 1.3)
+    assert near(wf.app.tabs.normalized_scale(0.5), 1.0)
+    assert near(wf.app.tabs.normalized_scale(9.0), 1.5)
+    assert near(wf.app.tabs.normalized_scale(1.0), 1.0)
+    assert near(wf.app.tabs.normalized_scale(1.5), 1.5)
+    assert near(wf.app.tabs.normalized_scale(std.f32.NAN), 1.0)
+
+    // Titulo: nombre, telefono formateado o "Chat".
+    let named = wf.protocol.Chat {
+        id: "c1",
+        title: "Ana",
+        phone_number: "5493816041868",
+    }
+    assert wf.app.tabs.chat_title(named.clone()) == "Ana"
+    let grouped_phone = wf.protocol.Chat {
+        id: "c2",
+        title: "",
+        phone_number: "+54 9 381 604-1868",
+    }
+    assert wf.app.tabs.chat_title(grouped_phone.clone()) == "+54 9 381 604-1868"
+    let raw_phone = wf.protocol.Chat {
+        id: "c3",
+        title: "",
+        phone_number: "5493816041868",
+    }
+    assert wf.app.tabs.chat_title(raw_phone.clone()) == "+54 9 381 604-1868"
+    let nameless = wf.protocol.Chat { id: "c4" }
+    assert wf.app.tabs.chat_title(nameless.clone()) == "Chat"
+
+    // Entrada desde el chat del modelo.
+    let group_chat = wf.protocol.Chat {
+        id: "g1",
+        kind: wf.protocol.ChatKind.Group,
+        title: "Equipo",
+        avatar_path: "grupo.png",
+        unread_count: 5u32,
+    }
+    let group_entry = wf.app.tabs.TabEntry.from_chat(group_chat.clone())
+    assert group_entry.chat_id == "g1"
+    assert group_entry.title == "Equipo"
+    assert group_entry.avatar_path == "grupo.png"
+    assert group_entry.group
+    assert group_entry.unread_count == 5u32
+    let direct_entry = wf.app.tabs.TabEntry.from_chat(nameless.clone())
+    assert direct_entry.chat_id == "c4"
+    assert direct_entry.title == "Chat"
+    assert direct_entry.avatar_path.is_empty()
+    assert !direct_entry.group
+    assert direct_entry.unread_count == 0u32
+
+    // Nombres web de teclas y direccion.
+    assert wf.app.tabs.web_key("delete") == "Delete"
+    assert wf.app.tabs.web_key("left") == "ArrowLeft"
+    assert wf.app.tabs.web_key("right") == "ArrowRight"
+    assert wf.app.tabs.web_key("up") == "ArrowUp"
+    assert wf.app.tabs.web_key("down") == "ArrowDown"
+    assert wf.app.tabs.web_key("home") == "Home"
+    assert wf.app.tabs.web_key("end") == "End"
+    assert wf.app.tabs.web_key("escape") == "Escape"
+    assert wf.app.tabs.web_key("enter") == "Enter"
+    assert wf.app.tabs.web_key("backspace") == "Backspace"
+    assert wf.app.tabs.web_key("tab") == "Tab"
+    assert wf.app.tabs.web_key("a") == "a"
+    assert wf.app.tabs.web_key("ArrowLeft") == "ArrowLeft"
+    assert wf.app.tabs.direction_name(wf.core.tab_keyboard.TabDirection.Left) == "left"
+    assert wf.app.tabs.direction_name(wf.core.tab_keyboard.TabDirection.Right) == "right"
+
+    // Badge de pestana: se corta en 99.
+    assert wf.app.tabs.badge_text(0u32) == "0"
+    assert wf.app.tabs.badge_text(1u32) == "1"
+    assert wf.app.tabs.badge_text(99u32) == "99"
+    assert wf.app.tabs.badge_text(100u32) == "99"
+    assert wf.app.tabs.badge_text(150u32) == "99"
+
+    // Estado inicial.
+    let state = wf.app.tabs.TabStrip.new("p1", 1.25)
+    assert state.pane_id == "p1"
+    assert state.tabs.is_empty()
+    assert state.active_chat_id.is_empty()
+    assert state.panes.is_empty()
+    assert state.dragging is .None
+    assert state.drop_index is .None
+    assert near(state.scale, 1.3)
+    assert state.closing.is_empty()
+    assert state.closing_serial == 0u64
+    let inherited = wf.app.tabs.TabStrip.state("p2", 1.0)
+    assert inherited.pane_id == "p2"
+    assert near(inherited.scale, 1.0)
+}
+
+test "tabs: select, close neighbour rules, move, width and closing lifecycle" {
+    let state = wf.app.tabs.TabStrip.new("p1", 1.0)
+    let tabs: Vec<wf.app.tabs.TabEntry> = []
+    tabs.push(entry("a", "Ana", false, 0u32))
+    tabs.push(entry("b", "Beto", false, 3u32))
+    tabs.push(entry("c", "Carla", true, 120u32))
+    state.set_tabs(tabs.clone(), "b", 1000u64)
+    assert str_vec_eq(tab_ids(state.clone()), ["a", "b", "c"])
+    assert state.active_chat_id == "b"
+    assert state.index_of("a") == .Some(0u64)
+    assert state.index_of("b") == .Some(1u64)
+    assert state.index_of("z") is .None
+
+    // Seleccionar una pestana existente; una inexistente no cambia nada.
+    assert state.select("a")
+    assert state.active_chat_id == "a"
+    assert !state.select("z")
+    assert state.active_chat_id == "a"
+
+    // Cerrar una inactiva conserva el foco; el fantasma recuerda si estaba activa.
+    let closed_b = state.close("b", 1000u64)
+    match closed_b {
+        .Some(close) => {
+            assert close.chat_id == "b"
+            assert close.next_chat_id == .Some("a")
+        },
+        .None => assert false,
+    }
+    assert str_vec_eq(tab_ids(state.clone()), ["a", "c"])
+    assert state.active_chat_id == "a"
+    assert state.closing.len() == 1u64
+    let ghost_b = state.closing[0u64].clone()
+    assert ghost_b.entry.chat_id == "b"
+    assert ghost_b.index == 1u64
+    assert !ghost_b.active
+    assert near(ghost_b.width, 120.0)
+    assert ghost_b.started_at_ms == 1000u64
+    assert ghost_b.serial == 1u64
+
+    // Cerrar la activa: el vecino de la derecha toma el foco.
+    let closed_a = state.close("a", 1100u64)
+    match closed_a {
+        .Some(close) => {
+            assert close.chat_id == "a"
+            assert close.next_chat_id == .Some("c")
+        },
+        .None => assert false,
+    }
+    assert str_vec_eq(tab_ids(state.clone()), ["c"])
+    assert state.active_chat_id == "c"
+    assert state.closing.len() == 2u64
+    let ghost_a = state.closing[1u64].clone()
+    assert ghost_a.entry.chat_id == "a"
+    assert ghost_a.active
+    assert near(ghost_a.width, 120.0)
+    assert ghost_a.started_at_ms == 1100u64
+    assert ghost_a.serial == 2u64
+
+    // Volver a abrir una pestana antes de terminar quita su fantasma.
+    let readd: Vec<wf.app.tabs.TabEntry> = []
+    readd.push(entry("c", "Carla", true, 120u32))
+    readd.push(entry("b", "Beto", false, 3u32))
+    state.set_tabs(readd.clone(), "b", 1200u64)
+    assert str_vec_eq(tab_ids(state.clone()), ["c", "b"])
+    assert state.active_chat_id == "b"
+    assert state.closing.len() == 1u64
+    assert state.closing[0u64].entry.chat_id == "a"
+    assert state.closing[0u64].active
+
+    // El fantasma de "a" sigue visible a los 80ms y se poda a los 180ms.
+    assert wf.app.tabs.closing_visible(1180u64, state.closing[0u64].clone())
+    assert !wf.app.tabs.closing_visible(1280u64, state.closing[0u64].clone())
+    state.prune_closing(1180u64)
+    assert state.closing.len() == 1u64
+    state.prune_closing(1280u64)
+    assert state.closing.is_empty()
+
+    // Regla del ultimo vecino: al cerrar la ultima pestana toma el foco la izquierda.
+    let last_state = wf.app.tabs.TabStrip.new("p1", 1.0)
+    let last_tabs: Vec<wf.app.tabs.TabEntry> = []
+    last_tabs.push(entry("a", "Ana", false, 0u32))
+    last_tabs.push(entry("b", "Beto", false, 0u32))
+    last_state.set_tabs(last_tabs.clone(), "b", 200u64)
+    let closed_last = last_state.close("b", 200u64)
+    match closed_last {
+        .Some(close) => {
+            assert close.chat_id == "b"
+            assert close.next_chat_id == .Some("a")
+        },
+        .None => assert false,
+    }
+    assert last_state.active_chat_id == "a"
+    assert str_vec_eq(tab_ids(last_state.clone()), ["a"])
+
+    // Cerrar la unica pestana deja el panel vacio y sin foco.
+    let only_state = wf.app.tabs.TabStrip.new("p1", 1.0)
+    let only_tabs: Vec<wf.app.tabs.TabEntry> = []
+    only_tabs.push(entry("x", "Xavi", false, 0u32))
+    only_state.set_tabs(only_tabs.clone(), "x", 300u64)
+    let closed_only = only_state.close("x", 300u64)
+    match closed_only {
+        .Some(close) => {
+            assert close.chat_id == "x"
+            assert close.next_chat_id is .None
+        },
+        .None => assert false,
+    }
+    assert only_state.tabs.is_empty()
+    assert only_state.active_chat_id.is_empty()
+    assert only_state.closing.len() == 1u64
+    assert only_state.closing[0u64].active
+    assert only_state.close("x", 310u64) is .None
+
+    // El ancho medido alimenta el fantasma y el riel se mueve con el nucleo.
+    let move_state = wf.app.tabs.TabStrip.new("p1", 1.0)
+    let move_tabs: Vec<wf.app.tabs.TabEntry> = []
+    move_tabs.push(entry("a", "Ana", false, 0u32))
+    move_tabs.push(entry("b", "Beto", false, 0u32))
+    move_tabs.push(entry("c", "Carla", false, 0u32))
+    move_state.set_tabs(move_tabs.clone(), "a", 500u64)
+    move_state.record_width("c", 177.0)
+    let moved = move_state.move_tab("c", 0u64)
+    match moved {
+        .Some(m) => {
+            assert m.chat_id == "c"
+            assert m.from_index == 2u64
+            assert m.to_index == 0u64
+        },
+        .None => assert false,
+    }
+    assert str_vec_eq(tab_ids(move_state.clone()), ["c", "a", "b"])
+    assert move_state.active_chat_id == "c"
+    let moved_clamped = move_state.move_tab("a", 99u64)
+    match moved_clamped {
+        .Some(m) => {
+            assert m.chat_id == "a"
+            assert m.from_index == 1u64
+            assert m.to_index == 2u64
+        },
+        .None => assert false,
+    }
+    assert str_vec_eq(tab_ids(move_state.clone()), ["c", "b", "a"])
+    assert move_state.move_tab("zzz", 0u64) is .None
+    move_state.close("c", 600u64)
+    let ghost_c = move_state.closing[0u64].clone()
+    assert near(ghost_c.width, 177.0)
+}
+
+test "tabs: drag state, drop indices, commit and cancel" {
+    assert wf.app.tabs.TabStrip.drop_index_for(0u64, false) == 0u64
+    assert wf.app.tabs.TabStrip.drop_index_for(0u64, true) == 1u64
+    assert wf.app.tabs.TabStrip.drop_index_for(2u64, false) == 2u64
+    assert wf.app.tabs.TabStrip.drop_index_for(2u64, true) == 3u64
+
+    let state = wf.app.tabs.TabStrip.new("p1", 1.0)
+    let tabs: Vec<wf.app.tabs.TabEntry> = []
+    tabs.push(entry("a", "Ana", false, 0u32))
+    tabs.push(entry("b", "Beto", false, 0u32))
+    tabs.push(entry("c", "Carla", false, 0u32))
+    state.set_tabs(tabs.clone(), "a", 100u64)
+    assert state.dragging() is .None
+    assert state.commit_drag() is .None
+
+    // drag_over recorta al largo y avisa solo cuando cambia.
+    assert state.drag_over("a", 99u64)
+    assert state.dragging() == .Some("a")
+    assert state.drop_index == .Some(3u64)
+    match state.dragging.clone() {
+        .Some(drag) => assert drag.target_index == 3u64,
+        .None => assert false,
+    }
+    assert !state.drag_over("a", 99u64)
+    assert state.drag_over("b", 1u64)
+    assert state.dragging() == .Some("b")
+    assert state.drop_index == .Some(1u64)
+
+    // cancel_drag limpia todo.
+    state.cancel_drag()
+    assert state.dragging is .None
+    assert state.drop_index is .None
+
+    // Soltar al final: same_pane_drop_index descuenta el lugar de origen.
+    assert state.drag_over("a", 3u64)
+    let dropped = state.commit_drag()
+    match dropped {
+        .Some(m) => {
+            assert m.chat_id == "a"
+            assert m.from_index == 0u64
+            assert m.to_index == 2u64
+        },
+        .None => assert false,
+    }
+    assert str_vec_eq(tab_ids(state.clone()), ["b", "c", "a"])
+    assert state.active_chat_id == "a"
+    assert state.dragging is .None
+    assert state.drop_index is .None
+
+    // Soltar al principio: la pestana arrastrada toma el foco.
+    assert state.drag_over("c", 0u64)
+    let dropped_front = state.commit_drag()
+    match dropped_front {
+        .Some(m) => {
+            assert m.chat_id == "c"
+            assert m.from_index == 1u64
+            assert m.to_index == 0u64
+        },
+        .None => assert false,
+    }
+    assert str_vec_eq(tab_ids(state.clone()), ["c", "b", "a"])
+    assert state.active_chat_id == "c"
+
+    // Si la pestana arrastrada desaparece del riel, se cancela el arrastre.
+    assert state.drag_over("b", 1u64)
+    let kept: Vec<wf.app.tabs.TabEntry> = []
+    kept.push(entry("c", "Carla", false, 0u32))
+    kept.push(entry("a", "Ana", false, 0u32))
+    state.set_tabs(kept.clone(), "c", 200u64)
+    assert state.dragging is .None
+    assert state.drop_index is .None
+    assert str_vec_eq(tab_ids(state.clone()), ["c", "a"])
+    // La pestana quitada dejo su fantasma.
+    assert state.closing.len() == 1u64
+    assert state.closing[0u64].entry.chat_id == "b"
+    assert state.closing[0u64].index == 1u64
+}
+
+test "tabs: ordered slots place closing ghosts before the tab of the same index" {
+    let state = wf.app.tabs.TabStrip.new("p1", 1.0)
+    let tabs: Vec<wf.app.tabs.TabEntry> = []
+    tabs.push(entry("a", "Ana", false, 0u32))
+    tabs.push(entry("b", "Beto", false, 0u32))
+    tabs.push(entry("c", "Carla", false, 0u32))
+    state.set_tabs(tabs.clone(), "b", 1000u64)
+    state.close("b", 1000u64)
+    assert str_vec_eq(tab_ids(state.clone()), ["a", "c"])
+    assert state.closing.len() == 1u64
+    let slots = wf.app.tabs.ordered_slots(state.clone())
+    assert slots.len() == 3u64
+    match slots[0u64] {
+        .Open { tab_index } => assert tab_index == 0u64,
+        _ => assert false,
+    }
+    match slots[1u64] {
+        .Closing { closing_index } => assert closing_index == 0u64,
+        _ => assert false,
+    }
+    match slots[2u64] {
+        .Open { tab_index } => assert tab_index == 1u64,
+        _ => assert false,
+    }
+
+    // El orden tambien vale cuando el fantasma quedo en un indice mayor que el
+    // largo actual del riel.
+    let long_slots = wf.app.tabs.ordered_slots(state.clone())
+    assert long_slots.len() == 3u64
+
+    let other = wf.app.tabs.TabStrip.new("p1", 1.0)
+    let two: Vec<wf.app.tabs.TabEntry> = []
+    two.push(entry("a", "Ana", false, 0u32))
+    two.push(entry("b", "Beto", false, 0u32))
+    other.set_tabs(two.clone(), "a", 10u64)
+    other.close("b", 10u64)
+    assert other.tabs.len() == 1u64
+    assert other.closing[0u64].index == 1u64
+    let slots_high = wf.app.tabs.ordered_slots(other.clone())
+    assert slots_high.len() == 2u64
+    match slots_high[0u64] {
+        .Open { tab_index } => assert tab_index == 0u64,
+        _ => assert false,
+    }
+    match slots_high[1u64] {
+        .Closing { closing_index } => assert closing_index == 0u64,
+        _ => assert false,
+    }
+
+    let empty = wf.app.tabs.TabStrip.new("p1", 1.0)
+    assert wf.app.tabs.ordered_slots(empty.clone()).is_empty()
+}
+
+test "tabs: keyboard close, reorder, move pane, boundary and selection wrap" {
+    let state = wf.app.tabs.TabStrip.new("p1", 1.0)
+    let tabs: Vec<wf.app.tabs.TabEntry> = []
+    tabs.push(entry("a", "Ana", false, 0u32))
+    tabs.push(entry("b", "Beto", false, 0u32))
+    tabs.push(entry("c", "Carla", false, 0u32))
+    state.set_tabs(tabs.clone(), "a", 1000u64)
+    state.panes.push(pane("p1", ["a", "b", "c"], "a"))
+    state.panes.push(pane("p2", ["x", "y"], "x"))
+
+    // Flechas simples: mueven la seleccion con vuelta.
+    let right = state.handle_key(key_input("ArrowRight", false, false, false), "a", 1000u64)
+    match right {
+        .Select { chat_id } => assert chat_id == "b",
+        _ => assert false,
+    }
+    assert state.active_chat_id == "b"
+    let left_wrap = state.handle_key(key_input("ArrowLeft", false, false, false), "a", 1000u64)
+    match left_wrap {
+        .Select { chat_id } => assert chat_id == "c",
+        _ => assert false,
+    }
+    assert state.active_chat_id == "c"
+    let right_wrap = state.handle_key(key_input("ArrowRight", false, false, false), "c", 1000u64)
+    match right_wrap {
+        .Select { chat_id } => assert chat_id == "a",
+        _ => assert false,
+    }
+    let end = state.handle_key(key_input("End", false, false, false), "a", 1000u64)
+    match end {
+        .Select { chat_id } => assert chat_id == "c",
+        _ => assert false,
+    }
+    let home = state.handle_key(key_input("Home", false, false, false), "c", 1000u64)
+    match home {
+        .Select { chat_id } => assert chat_id == "a",
+        _ => assert false,
+    }
+    assert state.handle_key(key_input("x", false, false, false), "a", 1000u64) == wf.app.tabs.TabAction.Unhandled
+    assert state.handle_key(key_input("Delete", true, false, false), "a", 1000u64) == wf.app.tabs.TabAction.Unhandled
+
+    // Alt+Shift+flecha: reordena dentro del panel y avisa el movimiento.
+    let reorder = state.handle_key(key_input("ArrowRight", true, true, false), "b", 1100u64)
+    match reorder {
+        .Reorder { chat_id, title, index, direction, message } => {
+            assert chat_id == "b"
+            assert title == "Beto"
+            assert index == 2u64
+            assert direction == wf.core.tab_keyboard.TabDirection.Right
+            assert message == "Beto moved right to position 3"
+        },
+        _ => assert false,
+    }
+    assert str_vec_eq(tab_ids(state.clone()), ["a", "c", "b"])
+    assert state.active_chat_id == "b"
+    // El espacio de trabajo acompana el orden del riel.
+    state.panes[0u64] = pane("p1", ["a", "c", "b"], "b")
+
+    // Reordenar hacia la izquierda.
+    let reorder_left = state.handle_key(key_input("ArrowLeft", true, true, false), "b", 1150u64)
+    match reorder_left {
+        .Reorder { chat_id, title, index, direction, message } => {
+            assert chat_id == "b"
+            assert title == "Beto"
+            assert index == 1u64
+            assert direction == wf.core.tab_keyboard.TabDirection.Left
+            assert message == "Beto moved left to position 2"
+        },
+        _ => assert false,
+    }
+    assert str_vec_eq(tab_ids(state.clone()), ["a", "b", "c"])
+    state.panes[0u64] = pane("p1", ["a", "b", "c"], "b")
+
+    // Limites del reordenamiento.
+    match state.handle_key(key_input("ArrowLeft", true, true, false), "a", 1200u64) {
+        .Boundary { message } => assert message == "Tab is already first in this pane",
+        _ => assert false,
+    }
+    match state.handle_key(key_input("ArrowRight", true, true, false), "c", 1200u64) {
+        .Boundary { message } => assert message == "Tab is already last in this pane",
+        _ => assert false,
+    }
+
+    // Ctrl/Cmd+Shift+flecha: mover a otro panel y limites laterales.
+    assert state.select("a")
+    let moved = state.handle_key(key_input("ArrowRight", false, true, true), "a", 1300u64)
+    match moved {
+        .MoveToPane { chat_id, title, pane_id, index, direction, message } => {
+            assert chat_id == "a"
+            assert title == "Ana"
+            assert pane_id == "p2"
+            assert index == 0u64
+            assert direction == wf.core.tab_keyboard.TabDirection.Right
+            assert message == "Ana moved to the right pane, position 1"
+        },
+        _ => assert false,
+    }
+    assert str_vec_eq(tab_ids(state.clone()), ["b", "c"])
+    assert state.closing.len() == 1u64
+    assert state.closing[0u64].entry.chat_id == "a"
+    assert state.closing[0u64].active
+    match state.handle_key(key_input("ArrowLeft", false, true, true), "b", 1400u64) {
+        .Boundary { message } => assert message == "There is no pane to the left",
+        _ => assert false,
+    }
+
+    // Delete: cierra la pestana activa con el mismo fantasma.
+    let close_state = wf.app.tabs.TabStrip.new("p1", 1.0)
+    let close_tabs: Vec<wf.app.tabs.TabEntry> = []
+    close_tabs.push(entry("a", "Ana", false, 0u32))
+    close_tabs.push(entry("b", "Beto", false, 0u32))
+    close_tabs.push(entry("c", "Carla", false, 0u32))
+    close_state.set_tabs(close_tabs.clone(), "a", 2000u64)
+    close_state.panes.push(pane("p1", ["a", "b", "c"], "a"))
+    let delete_action = close_state.handle_key(key_input("Delete", false, false, false), "a", 2000u64)
+    match delete_action {
+        .Close { chat_id, title, next_chat_id, message } => {
+            assert chat_id == "a"
+            assert title == "Ana"
+            assert next_chat_id == .Some("b")
+            assert message == "Ana closed"
+        },
+        _ => assert false,
+    }
+    assert str_vec_eq(tab_ids(close_state.clone()), ["b", "c"])
+    assert close_state.active_chat_id == "b"
+    assert close_state.closing.len() == 1u64
+    assert close_state.closing[0u64].active
+
+    // Riel vacio: las flechas no hacen nada.
+    let empty = wf.app.tabs.TabStrip.new("p1", 1.0)
+    assert empty.move_selection("a", "ArrowRight") == wf.app.tabs.TabAction.Unhandled
+}
+
+test "tabs: update transitions for select, add, key, drag, tabs, width and prune" {
+    let state = wf.app.tabs.TabStrip.new("p1", 1.0)
+    let tabs: Vec<wf.app.tabs.TabEntry> = []
+    tabs.push(entry("a", "Ana", false, 0u32))
+    tabs.push(entry("b", "Beto", false, 0u32))
+    tabs.push(entry("c", "Carla", false, 0u32))
+    state.set_tabs(tabs.clone(), "b", 1000u64)
+
+    // Select existente e inexistente.
+    let select = wf.app.tabs.update(mut state, wf.app.tabs.TabsMsg.Select { chat_id: "a" }, 1000u64)
+    match select {
+        .Select { chat_id } => assert chat_id == "a",
+        _ => assert false,
+    }
+    assert state.active_chat_id == "a"
+    let missing = wf.app.tabs.update(mut state, wf.app.tabs.TabsMsg.Select { chat_id: "zzz" }, 1000u64)
+    assert missing == wf.app.tabs.TabAction.Unhandled
+    assert state.active_chat_id == "a"
+
+    // Add.
+    let add = wf.app.tabs.update(mut state, wf.app.tabs.TabsMsg.Add, 1000u64)
+    assert add == wf.app.tabs.TabAction.Add
+
+    // Key sobre la pestana activa: ArrowRight selecciona b.
+    let keyed = wf.app.tabs.update(
+        mut state,
+        wf.app.tabs.TabsMsg.Key { input: key_input("ArrowRight", false, false, false) },
+        1000u64,
+    )
+    match keyed {
+        .Select { chat_id } => assert chat_id == "b",
+        _ => assert false,
+    }
+    assert state.active_chat_id == "b"
+
+    // RecordWidth guarda el ancho en el mapa.
+    let rec = wf.app.tabs.update(
+        mut state,
+        wf.app.tabs.TabsMsg.RecordWidth { chat_id: "b", width: 181.0 },
+        1000u64,
+    )
+    assert rec == wf.app.tabs.TabAction.Unhandled
+    match state.widths.lookup_str("b") {
+        .Some(width) => assert near(width, 181.0),
+        .None => assert false,
+    }
+
+    // DragOver y CancelDrag.
+    let over = wf.app.tabs.update(
+        mut state,
+        wf.app.tabs.TabsMsg.DragOver { chat_id: "c", index: 0u64 },
+        1000u64,
+    )
+    assert over == wf.app.tabs.TabAction.Unhandled
+    assert state.dragging() == .Some("c")
+    assert state.drop_index == .Some(0u64)
+    let cancel = wf.app.tabs.update(mut state, wf.app.tabs.TabsMsg.CancelDrag, 1000u64)
+    assert cancel == wf.app.tabs.TabAction.Unhandled
+    assert state.dragging is .None
+    assert state.drop_index is .None
+
+    // DragOver + DropDrag: Reorder con direccion y mensaje.
+    wf.app.tabs.update(
+        mut state,
+        wf.app.tabs.TabsMsg.DragOver { chat_id: "c", index: 0u64 },
+        1000u64,
+    )
+    let dropped = wf.app.tabs.update(mut state, wf.app.tabs.TabsMsg.DropDrag, 1000u64)
+    match dropped {
+        .Reorder { chat_id, title, index, direction, message } => {
+            assert chat_id == "c"
+            assert title == "Carla"
+            assert index == 0u64
+            assert direction == wf.core.tab_keyboard.TabDirection.Left
+            assert message == "Carla moved left to position 1"
+        },
+        _ => assert false,
+    }
+    assert str_vec_eq(tab_ids(state.clone()), ["c", "a", "b"])
+    assert state.active_chat_id == "c"
+    // DropDrag sin arrastre no hace nada.
+    assert wf.app.tabs.update(mut state, wf.app.tabs.TabsMsg.DropDrag, 1000u64) == wf.app.tabs.TabAction.Unhandled
+
+    // Close por mensaje: el fantasma arranca en now_ms y el mensaje sale.
+    let close = wf.app.tabs.update(
+        mut state,
+        wf.app.tabs.TabsMsg.Close { chat_id: "c" },
+        1200u64,
+    )
+    match close {
+        .Close { chat_id, title, next_chat_id, message } => {
+            assert chat_id == "c"
+            assert title == "Carla"
+            assert next_chat_id == .Some("a")
+            assert message == "Carla closed"
+        },
+        _ => assert false,
+    }
+    assert str_vec_eq(tab_ids(state.clone()), ["a", "b"])
+    assert state.active_chat_id == "a"
+    assert state.closing.len() == 1u64
+    let ghost = state.closing[0u64].clone()
+    assert ghost.entry.chat_id == "c"
+    assert ghost.active
+    assert near(ghost.width, 120.0)
+    assert ghost.started_at_ms == 1200u64
+    // Cerrar una pestana inexistente devuelve Unhandled.
+    assert wf.app.tabs.update(mut state, wf.app.tabs.TabsMsg.Close { chat_id: "zzz" }, 1200u64) == wf.app.tabs.TabAction.Unhandled
+
+    // Prune: visible a 1380ms, podada a 1380 (elapsed 180).
+    let prune_early = wf.app.tabs.update(mut state, wf.app.tabs.TabsMsg.Prune, 1379u64)
+    assert prune_early == wf.app.tabs.TabAction.Unhandled
+    assert state.closing.len() == 1u64
+    assert near(wf.app.tabs.closing_remaining(1200u64, ghost.clone()), 1.0)
+    assert near(wf.app.tabs.closing_remaining(1290u64, ghost.clone()), 0.25)
+    assert near(wf.app.tabs.closing_remaining(1380u64, ghost.clone()), 0.0)
+    assert wf.app.tabs.closing_visible(1379u64, ghost.clone())
+    assert !wf.app.tabs.closing_visible(1380u64, ghost.clone())
+    wf.app.tabs.update(mut state, wf.app.tabs.TabsMsg.Prune, 1380u64)
+    assert state.closing.is_empty()
+}
+
+test "tabs: update SetTabs starts ghosts, cancels drag and removes returned ghosts" {
+    let state = wf.app.tabs.TabStrip.new("p1", 1.0)
+    let tabs: Vec<wf.app.tabs.TabEntry> = []
+    tabs.push(entry("a", "Ana", false, 0u32))
+    tabs.push(entry("b", "Beto", false, 0u32))
+    tabs.push(entry("c", "Carla", false, 0u32))
+    state.set_tabs(tabs.clone(), "b", 2000u64)
+    state.drag_over("c", 2u64)
+    assert state.dragging() == .Some("c")
+
+    // Quitar b y c: b y c dejan fantasmas; c estaba arrastrada y cancela el arrastre.
+    let remaining: Vec<wf.app.tabs.TabEntry> = []
+    remaining.push(entry("a", "Ana", false, 0u32))
+    let act = wf.app.tabs.update(
+        mut state,
+        wf.app.tabs.TabsMsg.SetTabs { tabs: remaining.clone(), active_chat_id: "a" },
+        2000u64,
+    )
+    assert act == wf.app.tabs.TabAction.Unhandled
+    assert str_vec_eq(tab_ids(state.clone()), ["a"])
+    assert state.active_chat_id == "a"
+    assert state.closing.len() == 2u64
+    assert state.closing[0u64].entry.chat_id == "b"
+    assert state.closing[0u64].index == 1u64
+    assert state.closing[0u64].active
+    assert state.closing[1u64].entry.chat_id == "c"
+    assert state.closing[1u64].index == 2u64
+    assert !state.closing[1u64].active
+    assert state.dragging is .None
+    assert state.drop_index is .None
+
+    // Reabrir b antes de los 180ms le quita el fantasma; el de c sigue.
+    let back: Vec<wf.app.tabs.TabEntry> = []
+    back.push(entry("a", "Ana", false, 0u32))
+    back.push(entry("b", "Beto", false, 0u32))
+    wf.app.tabs.update(
+        mut state,
+        wf.app.tabs.TabsMsg.SetTabs { tabs: back.clone(), active_chat_id: "b" },
+        2100u64,
+    )
+    assert state.closing.len() == 1u64
+    assert state.closing[0u64].entry.chat_id == "c"
+    // El fantasma de c arranco a los 2000; a los 2190 ya vencio y se poda.
+    wf.app.tabs.update(mut state, wf.app.tabs.TabsMsg.Prune, 2190u64)
+    assert state.closing.is_empty()
+}
+
+test "tabs: draw smoke renders empty, populated, badges, ghosts, scale and themes" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+
+    // Vacio.
+    let empty = wf.app.tabs.TabStrip.new("p1", 1.0)
+    let v_empty = ui.View.new<wf.app.tabs.TabsMsg>(512u64, 800.0, 120.0)
+    wf.app.tabs.draw(mut v_empty, empty.clone(), dark, cat.clone(), 0u64)
+    assert v_empty.node_count() > 2u64
+
+    // Poblado: grupo con 150 sin leer (badge 99), pestana activa con badge normal,
+    // inactiva sin badge y un fantasma de cierre activo.
+    let state = wf.app.tabs.TabStrip.new("p1", 1.25)
+    let tabs: Vec<wf.app.tabs.TabEntry> = []
+    tabs.push(entry("g", "Equipo", true, 150u32))
+    tabs.push(entry("b", "Beto", false, 3u32))
+    tabs.push(entry("c", "Carla", false, 0u32))
+    state.set_tabs(tabs.clone(), "b", 1000u64)
+    state.record_width("b", 186.0)
+    state.close("b", 1000u64)
+    // Tras cerrar b, activa queda c: se agrega un nuevo b activo? No: queda c activo
+    // y el fantasma de b conserva el aspecto activo. Marcamos c con no leidos.
+    state.tabs[0u64].unread_count = 150u32
+    state.tabs[1u64].unread_count = 0u32
+    let v_dark = ui.View.new<wf.app.tabs.TabsMsg>(4096u64, 900.0, 120.0)
+    wf.app.tabs.draw(mut v_dark, state.clone(), dark, cat.clone(), 1090u64)
+    let with_ghost = v_dark.node_count()
+    assert with_ghost > 10u64
+
+    // El mismo estado cuando el fantasma ya vencio: se dibuja sin el.
+    let v_expired = ui.View.new<wf.app.tabs.TabsMsg>(4096u64, 900.0, 120.0)
+    wf.app.tabs.draw(mut v_expired, state.clone(), dark, cat.clone(), 1180u64)
+    assert v_expired.node_count() > 5u64
+    assert with_ghost > v_expired.node_count()
+
+    // Tema claro y escala 1.5 con pestana arrastrada (opacidad 0.5).
+    let dragging = wf.app.tabs.TabStrip.new("p2", 1.5)
+    dragging.set_tabs(tabs.clone(), "g", 500u64)
+    dragging.drag_over("c", 0u64)
+    let v_light = ui.View.new<wf.app.tabs.TabsMsg>(4096u64, 1000.0, 140.0)
+    wf.app.tabs.draw(mut v_light, dragging.clone(), light, cat.clone(), 500u64)
+    assert v_light.node_count() > 8u64
+
+    // Estado con todas las pestanas cerradas y fantasmas inactivos.
+    let closing = wf.app.tabs.TabStrip.new("p3", 1.0)
+    let many: Vec<wf.app.tabs.TabEntry> = []
+    many.push(entry("a", "Ana", false, 0u32))
+    many.push(entry("b", "Beto", false, 0u32))
+    closing.set_tabs(many.clone(), "a", 100u64)
+    closing.close("b", 100u64)
+    closing.close("a", 150u64)
+    assert closing.tabs.is_empty()
+    let v_closed = ui.View.new<wf.app.tabs.TabsMsg>(2048u64, 600.0, 120.0)
+    wf.app.tabs.draw(mut v_closed, closing.clone(), light, cat.clone(), 200u64)
+    assert v_closed.node_count() > 5u64
+}

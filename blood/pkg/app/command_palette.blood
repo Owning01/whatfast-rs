@@ -1,0 +1,710 @@
+namespace wf.app.command_palette
+
+// Global Command Palette (`Ctrl+K` / `Cmd+K`) for instant navigation and
+// quick actions (port 1:1 of `crates/whatfast-ui/src/command_palette.rs`).
+//
+// The oracle kept the palette in `CommandPaletteState` and rendered it from
+// `render_command_palette`. Here the commands, chat matching, selection and
+// message transitions are pure functions over data; `update` returns the
+// action the shell has to run and `draw` paints the overlay on `pkg/ui`.
+//
+// Adaptation notes:
+// - GPUI's `InputState` entity and subscription are replaced by
+//   `CommandPaletteState.query` and `CommandPaletteMsg.QueryChanged`.
+// - The 10 oracle `IconName` values map to the closest icons of
+//   `wf.app.icons.Icon` (`icon_name` keeps the oracle name); `Theme::ring`
+//   maps to `pal.accent`, `theme.background` to `pal.bg_app`.
+// - `run_quick_command` becomes `command_effect` (pure), because the shell
+//   state it mutated (sidebar view, dev stats, lock, export) lives outside
+//   this module.
+// - `absolute()` / `max_w_full()` do not exist in `ui` 0.0.23: the modal is
+//   mounted in a full `stack`, centered horizontally with `MODAL_TOP`
+//   padding, and the clear button of the input is not drawn (`ui.FieldSpec`
+//   has no cleanable prefix/suffix).
+// - Chat avatars use the initials avatar of `wf.app.uix` (no image decoding
+//   in this module), and the oracle's two `when` branches render a `No
+//   matches` row when both lists are empty.
+
+/// The width of the modal, before the scale of the screen.
+pub const MODAL_WIDTH: f32 = 540.0
+
+/// The top air of the modal (`pt(px(80. * scale))`).
+pub const MODAL_TOP: f32 = 80.0
+
+/// The tallest height of the results list (`max_h(px(380. * scale))`).
+pub const RESULTS_MAX_HEIGHT: f32 = 380.0
+
+/// The corner radius of the modal (`rounded_xl`).
+pub const MODAL_RADIUS: f32 = 12.0
+
+/// The corner radius of a result row (`rounded_md`).
+pub const ROW_RADIUS: f32 = 6.0
+
+/// The corner radius of the shortcut badge (`rounded_sm`).
+pub const BADGE_RADIUS: f32 = 4.0
+
+/// How many commands the palette offers at once (`take(5)`).
+pub const MAX_COMMANDS: u64 = 5u64
+
+/// How many chats the palette offers at once (`take(8)`).
+pub const MAX_CHATS: u64 = 8u64
+
+/// The placeholder of the search field.
+pub const TEXT_PLACEHOLDER: str = "Jump to chat or run a command…"
+
+/// The heading of the commands section.
+pub const TEXT_COMMANDS: str = "Commands"
+
+/// The heading of the chats section.
+pub const TEXT_CHATS: str = "Chats"
+
+/// The empty-state line when neither commands nor chats match.
+pub const TEXT_NO_MATCHES: str = "No matches"
+
+/// The toast that `FocusSearch` shows (`toast_info`).
+pub const TEXT_FOCUS_SEARCH_TOAST: str = "Press Ctrl+F to search inside messages"
+
+/// One quick action of the palette.
+@derive(Copy, Eq)
+pub enum QuickCommand {
+    OpenSettings
+    OpenDevStats
+    ToggleStates
+    ToggleChannels
+    ToggleAgents
+    ToggleArchived
+    FocusSearch
+    ToggleDoNotDisturb
+    LockApp
+    ExportActiveChat
+}
+
+/// Every command, in the order of the oracle.
+pub const ALL: [QuickCommand; 10] = [
+    QuickCommand.OpenSettings
+    QuickCommand.OpenDevStats
+    QuickCommand.ToggleStates
+    QuickCommand.ToggleChannels
+    QuickCommand.ToggleAgents
+    QuickCommand.ToggleArchived
+    QuickCommand.FocusSearch
+    QuickCommand.ToggleDoNotDisturb
+    QuickCommand.LockApp
+    QuickCommand.ExportActiveChat
+]
+
+/// The label of a command (the i18n key is the English text).
+pub fn label(command: QuickCommand) -> str {
+    match command {
+        .OpenSettings => "Open Settings"
+        .OpenDevStats => "Open DevStats Inspector"
+        .ToggleStates => "Open Statuses"
+        .ToggleChannels => "Open Channels"
+        .ToggleAgents => "Open Agents"
+        .ToggleArchived => "Open Archived Chats"
+        .FocusSearch => "Search Messages"
+        .ToggleDoNotDisturb => "Toggle Do Not Disturb"
+        .LockApp => "Lock App"
+        .ExportActiveChat => "Export Current Chat"
+    }
+}
+
+/// The oracle `IconName` of a command, kept for parity and tests.
+pub fn icon_name(command: QuickCommand) -> str {
+    match command {
+        .OpenSettings => "Settings"
+        .OpenDevStats => "Inspector"
+        .ToggleStates => "CircleCheck"
+        .ToggleChannels => "Inbox"
+        .ToggleAgents => "Bot"
+        .ToggleArchived => "FolderClosed"
+        .FocusSearch => "Search"
+        .ToggleDoNotDisturb => "Moon"
+        .LockApp => "EyeOff"
+        .ExportActiveChat => "File"
+    }
+}
+
+/// The icon of `wf.app.icons` that paints the command.
+pub fn icon(command: QuickCommand) -> wf.app.icons.Icon {
+    match command {
+        .OpenSettings => wf.app.icons.Icon.Settings
+        .OpenDevStats => wf.app.icons.Icon.Info
+        .ToggleStates => wf.app.icons.Icon.Check
+        .ToggleChannels => wf.app.icons.Icon.Channels
+        .ToggleAgents => wf.app.icons.Icon.Agents
+        .ToggleArchived => wf.app.icons.Icon.Archive
+        .FocusSearch => wf.app.icons.Icon.Search
+        .ToggleDoNotDisturb => wf.app.icons.Icon.Mute
+        .LockApp => wf.app.icons.Icon.Lock
+        .ExportActiveChat => wf.app.icons.Icon.Document
+    }
+}
+
+/// The shortcut badge of a command, when the oracle shows one.
+pub fn shortcut(command: QuickCommand) -> Option<str> {
+    match command {
+        .OpenDevStats => Option<str>.Some("Ctrl+Shift+D")
+        .LockApp => Option<str>.Some("Ctrl+L")
+        _ => Option<str>.None
+    }
+}
+
+/// What running a command does to the shell.
+pub enum CommandEffect {
+    ShowSettings
+    ToggleDevStats
+    ShowStates
+    ShowChannels
+    ShowAgents
+    ShowArchived
+    ToastInfo { text: str }
+    ToggleDoNotDisturb
+    LockApp
+    ExportActiveChat
+}
+
+/// Port of `run_quick_command`: the effect a command has (the palette closes
+/// on every command; the oracle focused the search box through an info toast).
+pub fn command_effect(command: QuickCommand, catalog: wf.i18n.Catalog) -> CommandEffect {
+    match command {
+        .OpenSettings => CommandEffect.ShowSettings
+        .OpenDevStats => CommandEffect.ToggleDevStats
+        .ToggleStates => CommandEffect.ShowStates
+        .ToggleChannels => CommandEffect.ShowChannels
+        .ToggleAgents => CommandEffect.ShowAgents
+        .ToggleArchived => CommandEffect.ShowArchived
+        .FocusSearch => CommandEffect.ToastInfo { text: catalog.t(TEXT_FOCUS_SEARCH_TOAST) }
+        .ToggleDoNotDisturb => CommandEffect.ToggleDoNotDisturb
+        .LockApp => CommandEffect.LockApp
+        .ExportActiveChat => CommandEffect.ExportActiveChat
+    }
+}
+
+/// One chat result of the palette: id, title, unread count and avatar path.
+@derive(Eq)
+pub struct ChatMatch {
+    pub id: str
+    pub title: str
+    pub unread: u32
+    pub avatar_path: str
+}
+
+/// The two groups of results of one query.
+pub struct PaletteMatches {
+    pub commands: Vec<QuickCommand>
+    pub chats: Vec<ChatMatch>
+}
+
+/// The commands whose translated label contains the query, at most five.
+pub fn command_matches(query: str, catalog: wf.i18n.Catalog) -> Vec<QuickCommand> {
+    let q = std.text.lower(query.trim())
+    let out: Vec<QuickCommand> = []
+    for i in 0..ALL.len() {
+        let cmd = ALL[i]
+        if q.is_empty() || std.text.lower(catalog.t(label(cmd))).contains(q.clone()) {
+            out.push(cmd)
+            if out.len() >= MAX_COMMANDS {
+                break
+            }
+        }
+    }
+    out
+}
+
+/// The chats whose title or id contains the query, at most eight.
+pub fn chat_matches(query: str, chats: [wf.protocol.Chat]) -> Vec<ChatMatch> {
+    let q = std.text.lower(query.trim())
+    let out: Vec<ChatMatch> = []
+    for i in 0..chats.len() {
+        let chat = chats[i].clone()
+        let hit = q.is_empty()
+            || std.text.lower(chat.title.clone()).contains(q.clone())
+            || std.text.lower(chat.id.clone()).contains(q.clone())
+        if hit {
+            out.push(ChatMatch {
+                id: chat.id.clone()
+                title: chat.title.clone()
+                unread: chat.unread_count
+                avatar_path: chat.avatar_path.clone()
+            })
+            if out.len() >= MAX_CHATS {
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Port of `palette_matches`: the commands and chats of one query.
+pub fn palette_matches(
+    query: str,
+    chats: [wf.protocol.Chat],
+    catalog: wf.i18n.Catalog,
+) -> PaletteMatches {
+    PaletteMatches {
+        commands: command_matches(query.clone(), catalog)
+        chats: chat_matches(query, chats)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State and selection
+// ---------------------------------------------------------------------------
+
+/// The state of the palette (the `InputState` and subscription are omitted).
+pub struct CommandPaletteState {
+    pub open: bool = false
+    pub query: str = ""
+    pub selected_index: u64 = 0u64
+}
+
+pub fn CommandPaletteState.new() -> CommandPaletteState {
+    CommandPaletteState {}
+}
+
+/// The active row of the list: `min(selected_index, total - 1)`, or `None`
+/// when there is nothing to select.
+pub fn active_index(selected_index: u64, total: u64) -> Option<u64> {
+    if total == 0u64 {
+        return Option<u64>.None
+    }
+    let last = total - 1u64
+    if selected_index > last {
+        Option<u64>.Some(last)
+    } else {
+        Option<u64>.Some(selected_index)
+    }
+}
+
+/// The next selected row, wrapping around both ends.
+pub fn next_index(current: u64, total: u64, forward: bool) -> u64 {
+    if total == 0u64 {
+        return 0u64
+    }
+    let clamped = if current > total - 1u64 { total - 1u64 } else { current }
+    if forward {
+        (clamped + 1u64) % total
+    } else {
+        (clamped + total - 1u64) % total
+    }
+}
+
+/// Port of `move_palette_selection`: moves up or down over the current
+/// results, wrapping around.
+pub fn move_palette_selection(
+    mut state: CommandPaletteState,
+    chats: [wf.protocol.Chat],
+    catalog: wf.i18n.Catalog,
+    forward: bool,
+) {
+    let matches = palette_matches(state.query.clone(), chats, catalog)
+    let total = matches.commands.len() + matches.chats.len()
+    state.selected_index = next_index(state.selected_index, total, forward)
+}
+
+/// One result chosen by the palette.
+@derive(Eq)
+pub enum PaletteTarget {
+    Command { command: QuickCommand }
+    Chat { chat_id: str }
+}
+
+/// Port of the selection branch of `execute_selected_palette_match`: the
+/// index clamps to the last row and commands come before chats.
+pub fn resolve_at(matches: PaletteMatches, index: u64) -> Option<PaletteTarget> {
+    let cmd_count = matches.commands.len()
+    let total = cmd_count + matches.chats.len()
+    if total == 0u64 {
+        return Option<PaletteTarget>.None
+    }
+    let last = total - 1u64
+    let idx = if index > last { last } else { index }
+    if idx < cmd_count {
+        Option.Some(PaletteTarget.Command { command: matches.commands[idx] })
+    } else {
+        let chat = matches.chats[idx - cmd_count].clone()
+        Option.Some(PaletteTarget.Chat { chat_id: chat.id.clone() })
+    }
+}
+
+/// The messages of the palette.
+pub enum CommandPaletteMsg {
+    Toggle
+    Close
+    BackdropClick
+    QueryChanged { text: str }
+    MoveUp
+    MoveDown
+    ExecuteSelected
+    ExecuteCommand { command: QuickCommand }
+    ExecuteChat { chat_id: str }
+}
+
+/// What the shell has to do after `update`.
+pub enum CommandPaletteAction {
+    None
+    Closed
+    Executed { command: QuickCommand }
+    SelectedChat { chat_id: str }
+}
+
+/// Applies one message to the palette and returns the action of the shell.
+pub fn update(
+    mut state: CommandPaletteState,
+    move msg: CommandPaletteMsg,
+    chats: [wf.protocol.Chat],
+    catalog: wf.i18n.Catalog,
+) -> CommandPaletteAction {
+    match move msg {
+        .Toggle => {
+            if state.open {
+                // Closing keeps the query and the selection, as the oracle did.
+                state.open = false
+                CommandPaletteAction.Closed
+            } else {
+                state.query = ""
+                state.selected_index = 0u64
+                state.open = true
+                CommandPaletteAction.None
+            }
+        }
+        .Close => {
+            state.open = false
+            CommandPaletteAction.Closed
+        }
+        .BackdropClick => {
+            state.open = false
+            CommandPaletteAction.Closed
+        }
+        .QueryChanged { text } => {
+            state.query = text
+            state.selected_index = 0u64
+            CommandPaletteAction.None
+        }
+        .MoveUp => {
+            move_palette_selection(mut state, chats, catalog, false)
+            CommandPaletteAction.None
+        }
+        .MoveDown => {
+            move_palette_selection(mut state, chats, catalog, true)
+            CommandPaletteAction.None
+        }
+        .ExecuteSelected => {
+            let matches = palette_matches(state.query.clone(), chats, catalog)
+            match resolve_at(matches, state.selected_index) {
+                .Some(.Command { command }) => {
+                    state.open = false
+                    CommandPaletteAction.Executed { command: command }
+                }
+                .Some(.Chat { chat_id }) => {
+                    state.open = false
+                    CommandPaletteAction.SelectedChat { chat_id: chat_id }
+                }
+                .None => CommandPaletteAction.None,
+            }
+        }
+        .ExecuteCommand { command } => {
+            state.open = false
+            CommandPaletteAction.Executed { command: command }
+        }
+        .ExecuteChat { chat_id } => {
+            state.open = false
+            CommandPaletteAction.SelectedChat { chat_id: chat_id }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+/// The scrim of the palette: `rgba(0x00000088)`.
+pub fn backdrop_color() -> ui.Color {
+    ui.Color.srgb(0u8, 0u8, 0u8, 0.53333336)
+}
+
+/// Draws the palette overlay over the view (`command-palette-backdrop`).
+pub fn draw(
+    state: CommandPaletteState,
+    chats: [wf.protocol.Chat],
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    mut v: ui.View<CommandPaletteMsg>,
+) {
+    let matches = palette_matches(state.query.clone(), chats, catalog.clone())
+    let commands = matches.commands.clone()
+    let chat_results = matches.chats.clone()
+    let cmd_count = commands.len()
+    let total = cmd_count + chat_results.len()
+    let active = active_index(state.selected_index, total)
+
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(backdrop_color())
+    })
+    let modal_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_app)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: MODAL_RADIUS * scale
+        shadow_blur: 24.0 * scale
+        shadow_dy: 8.0 * scale
+        shadow_alpha: 0.25
+        clip_children: true
+    })
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: ROW_RADIUS * scale
+        pad: ui.Insets.xy(10.0 * scale, 6.0 * scale)
+        color: .Some(pal.fg)
+        font: ui.Font.sized(13.5 * scale, ui.FACE_REGULAR)
+    })
+    let spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 32.0 * scale }
+        font: .Some(ui.Font.sized(13.5 * scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+    let section_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    let item_st = v.style(wf.app.theme.text_style(14.0 * scale, pal.fg))
+    let empty_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.fg_muted))
+
+    v.stack("command-palette-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: scrim_st
+    }, { mut v =>
+        v.rect("command-palette-hit", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(CommandPaletteMsg.BackdropClick)
+        v.decorative()
+        v.col("command-palette-center", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Start
+            pad: ui.Insets { left: 0.0, top: MODAL_TOP * scale, right: 0.0, bottom: 0.0 }
+        }, { mut v =>
+            v.col("command-palette-modal", ui.Box {
+                w: .Fixed { pt: MODAL_WIDTH * scale }
+                h: .Hug
+                style: modal_st
+            }, { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, CommandPaletteMsg.Close)
+                v.key(ui.KeyIn.Up, ui.Mods {}, CommandPaletteMsg.MoveUp)
+                v.key(ui.KeyIn.Down, ui.Mods {}, CommandPaletteMsg.MoveDown)
+                v.key(ui.KeyIn.Enter, ui.Mods {}, CommandPaletteMsg.ExecuteSelected)
+
+                // Search input with the magnifier prefix.
+                v.row("command-palette-header", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 8.0 * scale
+                    align: .Center
+                    pad: ui.Insets.all(12.0 * scale)
+                }, { mut v =>
+                    wf.app.uix.icon_view(mut v, "command-palette-search", 16.0 * scale, wf.app.icons.Icon.Search, pal.fg_muted, 1.6)
+                    v.field("command-palette-input", catalog.t(TEXT_PLACEHOLDER), state.query.clone(), spec) { move value =>
+                        CommandPaletteMsg.QueryChanged { text: move value }
+                    }
+                })
+                let div_st = v.style(ui.Style { bg: .Some(pal.border) })
+                v.rect("command-palette-divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+                // Results: commands first, then chats.
+                v.scroll("command-palette-results", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    max_h: RESULTS_MAX_HEIGHT * scale
+                    gap: 4.0 * scale
+                    pad: ui.Insets.all(8.0 * scale)
+                }, { mut v =>
+                    if !commands.is_empty() {
+                        v.col("command-palette-commands-heading", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            pad: ui.Insets.xy(8.0 * scale, 4.0 * scale)
+                        }, { mut v =>
+                            v.text("label", catalog.t(TEXT_COMMANDS), section_st)
+                        })
+                        for i in 0..commands.len() {
+                            let cmd = commands[i]
+                            let selected = match active {
+                                .Some(idx) => idx == i,
+                                .None => false,
+                            }
+                            draw_command_row(mut v, i, cmd, selected, catalog.clone(), pal, scale, item_st)
+                        }
+                    }
+                    if !chat_results.is_empty() {
+                        v.col("command-palette-chats-heading", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            pad: ui.Insets.xy(8.0 * scale, 4.0 * scale)
+                        }, { mut v =>
+                            v.text("label", catalog.t(TEXT_CHATS), section_st)
+                        })
+                        for i in 0..chat_results.len() {
+                            let chat = chat_results[i].clone()
+                            let selected = match active {
+                                .Some(idx) => idx == cmd_count + i,
+                                .None => false,
+                            }
+                            draw_chat_row(mut v, i, chat, selected, pal, scale, item_st)
+                        }
+                    }
+                    if total == 0u64 {
+                        v.col("command-palette-empty", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            align: .Center
+                            justify: .Center
+                            pad: ui.Insets.all(16.0 * scale)
+                        }, { mut v =>
+                            v.text("label", catalog.t(TEXT_NO_MATCHES), empty_st)
+                        })
+                    }
+                })
+            })
+        })
+    })
+}
+
+priv fn draw_command_row(
+    mut v: ui.View<CommandPaletteMsg>,
+    index: u64,
+    command: QuickCommand,
+    selected: bool,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    item_st: ui.StyleId,
+) {
+    let st = row_style(mut v, selected, pal, scale)
+    let label = catalog.t(label(command))
+    let key = "palette-cmd-${index}"
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 8.0 * scale
+        align: .Center
+        pad: ui.Insets.xy(12.0 * scale, 8.0 * scale)
+        style: st
+    }, { mut v =>
+        v.on_click(CommandPaletteMsg.ExecuteCommand { command: command })
+        wf.app.uix.icon_view(mut v, "ic", 16.0 * scale, icon(command), pal.fg_muted, 1.6)
+        v.col("label-wrap", ui.Box { w: .Fill, h: .Hug }, { mut v =>
+            v.text("label", label.clone(), item_st)
+        })
+        match shortcut(command) {
+            .Some(chord) => {
+                draw_kbd(mut v, "shortcut", catalog.t(chord), pal, scale)
+            }
+            .None => (),
+        }
+    })
+}
+
+priv fn draw_chat_row(
+    mut v: ui.View<CommandPaletteMsg>,
+    index: u64,
+    chat: ChatMatch,
+    selected: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    item_st: ui.StyleId,
+) {
+    let st = row_style(mut v, selected, pal, scale)
+    let key = "palette-chat-${index}"
+    let title = chat.title.clone()
+    let id = chat.id.clone()
+    let unread = chat.unread
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 8.0 * scale
+        align: .Center
+        pad: ui.Insets.xy(12.0 * scale, 8.0 * scale)
+        style: st
+    }, { mut v =>
+        v.on_click(CommandPaletteMsg.ExecuteChat { chat_id: id.clone() })
+        wf.app.uix.avatar_circle(mut v, "av", chat.id.clone(), title.clone(), 20.0 * scale, pal.is_dark, ui.ImageId.none())
+        v.col("title-wrap", ui.Box { w: .Fill, h: .Hug }, { mut v =>
+            v.text("title", title.clone(), item_st)
+        })
+        if unread > 0u32 {
+            draw_unread(mut v, unread, pal, scale)
+        }
+    })
+}
+
+priv fn row_style(
+    mut v: ui.View<CommandPaletteMsg>,
+    selected: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) -> ui.StyleId {
+    let bg: Option<ui.Color> = if selected { Option.Some(pal.accent.with_alpha(0.16)) } else { Option.None }
+    let border = if selected { pal.accent } else { ui.Color.clear() }
+    v.style(ui.Style {
+        bg: bg
+        hover_bg: .Some(pal.bg_hover)
+        border: .Some(border)
+        border_w: 1.0
+        radius: ROW_RADIUS * scale
+    })
+}
+
+priv fn draw_kbd(
+    mut v: ui.View<CommandPaletteMsg>,
+    key: str,
+    label: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.bg_app)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: BADGE_RADIUS * scale
+    })
+    let txt = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    v.row(key, ui.Box {
+        w: .Hug
+        h: .Hug
+        align: .Center
+        pad: ui.Insets.xy(8.0 * scale, 2.0 * scale)
+        style: st
+    }, { mut v =>
+        v.text("lbl", label.clone(), txt)
+    })
+}
+
+priv fn draw_unread(
+    mut v: ui.View<CommandPaletteMsg>,
+    unread: u32,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.accent)
+        radius: 999.0
+    })
+    let txt = v.style(wf.app.theme.text_style(12.0 * scale, pal.accent_fg))
+    let count_text = "${unread}"
+    v.row("unread", ui.Box {
+        w: .Hug
+        h: .Hug
+        align: .Center
+        pad: ui.Insets.xy(6.0 * scale, 1.0 * scale)
+        style: st
+    }, { mut v =>
+        v.text("n", count_text.clone(), txt)
+    })
+}

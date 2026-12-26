@@ -1,0 +1,434 @@
+namespace wf.app.command_palette_tests
+
+// Tests of wf.app.command_palette: command metadata, matching and limits,
+// selection transitions, update actions and the overlay smoke render.
+
+priv fn make_chat(id: str, title: str, unread: u32, avatar: str) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone()
+        title: title.clone()
+        unread_count: unread
+        avatar_path: avatar.clone()
+    }
+}
+
+priv fn sample_chats() -> Vec<wf.protocol.Chat> {
+    let chats: Vec<wf.protocol.Chat> = []
+    chats.push(make_chat("c1@s.whatsapp.net", "Ana Pérez", 3u32, "avatars/ana.png"))
+    chats.push(make_chat("c2", "Beto", 0u32, ""))
+    chats.push(make_chat("grupo-1", "Equipo", 12u32, ""))
+    chats
+}
+
+priv fn many_chats() -> Vec<wf.protocol.Chat> {
+    let chats: Vec<wf.protocol.Chat> = []
+    chats.push(make_chat("c1@s.whatsapp.net", "Ana Pérez", 3u32, "avatars/ana.png"))
+    chats.push(make_chat("c2", "Beto", 0u32, ""))
+    chats.push(make_chat("grupo-1", "Equipo", 12u32, ""))
+    chats.push(make_chat("c4", "Chat 4", 0u32, ""))
+    chats.push(make_chat("c5", "Chat 5", 0u32, ""))
+    chats.push(make_chat("c6", "Chat 6", 0u32, ""))
+    chats.push(make_chat("c7", "Chat 7", 0u32, ""))
+    chats.push(make_chat("c8", "Chat 8", 1u32, ""))
+    chats.push(make_chat("c9", "Chat 9", 0u32, ""))
+    chats.push(make_chat("c10", "Chat 10", 0u32, ""))
+    chats
+}
+
+priv fn opt_is(value: Option<str>, expected: str) -> bool {
+    match value {
+        .Some(v) => v == expected,
+        .None => false,
+    }
+}
+
+test "command_palette: constants, commands, icons, shortcuts and effects match the oracle" {
+    assert wf.app.command_palette.MODAL_WIDTH == 540.0
+    assert wf.app.command_palette.MODAL_TOP == 80.0
+    assert wf.app.command_palette.RESULTS_MAX_HEIGHT == 380.0
+    assert wf.app.command_palette.MAX_COMMANDS == 5u64
+    assert wf.app.command_palette.MAX_CHATS == 8u64
+    assert wf.app.command_palette.TEXT_PLACEHOLDER == "Jump to chat or run a command…"
+    assert wf.app.command_palette.TEXT_COMMANDS == "Commands"
+    assert wf.app.command_palette.TEXT_CHATS == "Chats"
+    assert wf.app.command_palette.TEXT_NO_MATCHES == "No matches"
+    assert wf.app.command_palette.TEXT_FOCUS_SEARCH_TOAST == "Press Ctrl+F to search inside messages"
+
+    let all = wf.app.command_palette.ALL
+    assert all.len() == 10u64
+    assert all[0u64] == wf.app.command_palette.QuickCommand.OpenSettings
+    assert all[1u64] == wf.app.command_palette.QuickCommand.OpenDevStats
+    assert all[2u64] == wf.app.command_palette.QuickCommand.ToggleStates
+    assert all[3u64] == wf.app.command_palette.QuickCommand.ToggleChannels
+    assert all[4u64] == wf.app.command_palette.QuickCommand.ToggleAgents
+    assert all[5u64] == wf.app.command_palette.QuickCommand.ToggleArchived
+    assert all[6u64] == wf.app.command_palette.QuickCommand.FocusSearch
+    assert all[7u64] == wf.app.command_palette.QuickCommand.ToggleDoNotDisturb
+    assert all[8u64] == wf.app.command_palette.QuickCommand.LockApp
+    assert all[9u64] == wf.app.command_palette.QuickCommand.ExportActiveChat
+
+    assert wf.app.command_palette.label(.OpenSettings) == "Open Settings"
+    assert wf.app.command_palette.label(.OpenDevStats) == "Open DevStats Inspector"
+    assert wf.app.command_palette.label(.ToggleStates) == "Open Statuses"
+    assert wf.app.command_palette.label(.ToggleChannels) == "Open Channels"
+    assert wf.app.command_palette.label(.ToggleAgents) == "Open Agents"
+    assert wf.app.command_palette.label(.ToggleArchived) == "Open Archived Chats"
+    assert wf.app.command_palette.label(.FocusSearch) == "Search Messages"
+    assert wf.app.command_palette.label(.ToggleDoNotDisturb) == "Toggle Do Not Disturb"
+    assert wf.app.command_palette.label(.LockApp) == "Lock App"
+    assert wf.app.command_palette.label(.ExportActiveChat) == "Export Current Chat"
+
+    assert wf.app.command_palette.icon_name(.OpenSettings) == "Settings"
+    assert wf.app.command_palette.icon_name(.OpenDevStats) == "Inspector"
+    assert wf.app.command_palette.icon_name(.ToggleStates) == "CircleCheck"
+    assert wf.app.command_palette.icon_name(.ToggleChannels) == "Inbox"
+    assert wf.app.command_palette.icon_name(.ToggleAgents) == "Bot"
+    assert wf.app.command_palette.icon_name(.ToggleArchived) == "FolderClosed"
+    assert wf.app.command_palette.icon_name(.FocusSearch) == "Search"
+    assert wf.app.command_palette.icon_name(.ToggleDoNotDisturb) == "Moon"
+    assert wf.app.command_palette.icon_name(.LockApp) == "EyeOff"
+    assert wf.app.command_palette.icon_name(.ExportActiveChat) == "File"
+
+    assert wf.app.command_palette.icon(.OpenSettings) == wf.app.icons.Icon.Settings
+    assert wf.app.command_palette.icon(.OpenDevStats) == wf.app.icons.Icon.Info
+    assert wf.app.command_palette.icon(.ToggleStates) == wf.app.icons.Icon.Check
+    assert wf.app.command_palette.icon(.ToggleChannels) == wf.app.icons.Icon.Channels
+    assert wf.app.command_palette.icon(.ToggleAgents) == wf.app.icons.Icon.Agents
+    assert wf.app.command_palette.icon(.ToggleArchived) == wf.app.icons.Icon.Archive
+    assert wf.app.command_palette.icon(.FocusSearch) == wf.app.icons.Icon.Search
+    assert wf.app.command_palette.icon(.ToggleDoNotDisturb) == wf.app.icons.Icon.Mute
+    assert wf.app.command_palette.icon(.LockApp) == wf.app.icons.Icon.Lock
+    assert wf.app.command_palette.icon(.ExportActiveChat) == wf.app.icons.Icon.Document
+
+    // Shortcuts: only DevStats and Lock show a badge.
+    match wf.app.command_palette.shortcut(.OpenDevStats) {
+        .Some(chord) => assert chord == "Ctrl+Shift+D",
+        .None => assert false,
+    }
+    match wf.app.command_palette.shortcut(.LockApp) {
+        .Some(chord) => assert chord == "Ctrl+L",
+        .None => assert false,
+    }
+    for i in 0..all.len() {
+        let cmd = all[i]
+        if cmd != wf.app.command_palette.QuickCommand.OpenDevStats && cmd != wf.app.command_palette.QuickCommand.LockApp {
+            assert wf.app.command_palette.shortcut(cmd).is_none()
+        }
+    }
+
+    let cat = wf.i18n.Catalog.fallback()
+    match wf.app.command_palette.command_effect(.OpenSettings, cat.clone()) {
+        .ShowSettings => (),
+        _ => assert false,
+    }
+    match wf.app.command_palette.command_effect(.OpenDevStats, cat.clone()) {
+        .ToggleDevStats => (),
+        _ => assert false,
+    }
+    match wf.app.command_palette.command_effect(.ToggleStates, cat.clone()) {
+        .ShowStates => (),
+        _ => assert false,
+    }
+    match wf.app.command_palette.command_effect(.ToggleChannels, cat.clone()) {
+        .ShowChannels => (),
+        _ => assert false,
+    }
+    match wf.app.command_palette.command_effect(.ToggleAgents, cat.clone()) {
+        .ShowAgents => (),
+        _ => assert false,
+    }
+    match wf.app.command_palette.command_effect(.ToggleArchived, cat.clone()) {
+        .ShowArchived => (),
+        _ => assert false,
+    }
+    match wf.app.command_palette.command_effect(.FocusSearch, cat.clone()) {
+        .ToastInfo { text } => assert text == "Press Ctrl+F to search inside messages",
+        _ => assert false,
+    }
+    match wf.app.command_palette.command_effect(.ToggleDoNotDisturb, cat.clone()) {
+        .ToggleDoNotDisturb => (),
+        _ => assert false,
+    }
+    match wf.app.command_palette.command_effect(.LockApp, cat.clone()) {
+        .LockApp => (),
+        _ => assert false,
+    }
+    match wf.app.command_palette.command_effect(.ExportActiveChat, cat.clone()) {
+        .ExportActiveChat => (),
+        _ => assert false,
+    }
+}
+
+test "command_palette: command and chat matching, limits and order" {
+    let cat = wf.i18n.Catalog.fallback()
+    let chats = many_chats()
+
+    let empty_cmds = wf.app.command_palette.command_matches("", cat.clone())
+    assert empty_cmds.len() == 5u64
+    assert empty_cmds[0u64] == wf.app.command_palette.QuickCommand.OpenSettings
+    assert empty_cmds[1u64] == wf.app.command_palette.QuickCommand.OpenDevStats
+    assert empty_cmds[2u64] == wf.app.command_palette.QuickCommand.ToggleStates
+    assert empty_cmds[3u64] == wf.app.command_palette.QuickCommand.ToggleChannels
+    assert empty_cmds[4u64] == wf.app.command_palette.QuickCommand.ToggleAgents
+
+    // Trim and case-insensitive matching on the translated label.
+    let settings = wf.app.command_palette.command_matches("  SETTINGS ", cat.clone())
+    assert settings.len() == 1u64
+    assert settings[0u64] == wf.app.command_palette.QuickCommand.OpenSettings
+
+    // "open" matches six commands; the palette takes only the first five.
+    let open = wf.app.command_palette.command_matches("open", cat.clone())
+    assert open.len() == 5u64
+    assert open[4u64] == wf.app.command_palette.QuickCommand.ToggleAgents
+
+    let chat_cmds = wf.app.command_palette.command_matches("chat", cat.clone())
+    assert chat_cmds.len() == 2u64
+    assert chat_cmds[0u64] == wf.app.command_palette.QuickCommand.ToggleArchived
+    assert chat_cmds[1u64] == wf.app.command_palette.QuickCommand.ExportActiveChat
+
+    let archived = wf.app.command_palette.command_matches("archived", cat.clone())
+    assert archived.len() == 1u64
+    assert archived[0u64] == wf.app.command_palette.QuickCommand.ToggleArchived
+    let toggle = wf.app.command_palette.command_matches("toggle", cat.clone())
+    assert toggle.len() == 1u64
+    assert toggle[0u64] == wf.app.command_palette.QuickCommand.ToggleDoNotDisturb
+    // Shortcuts are not part of the search text.
+    assert wf.app.command_palette.command_matches("ctrl", cat.clone()).is_empty()
+    assert wf.app.command_palette.command_matches("zzzz", cat.clone()).is_empty()
+
+    // Chats: empty query takes the first eight in store order.
+    let all_chats = wf.app.command_palette.chat_matches("", chats.clone())
+    assert all_chats.len() == 8u64
+    assert all_chats[0u64].id == "c1@s.whatsapp.net"
+    assert all_chats[0u64].title == "Ana Pérez"
+    assert all_chats[0u64].unread == 3u32
+    assert all_chats[0u64].avatar_path == "avatars/ana.png"
+    assert all_chats[7u64].id == "c8"
+    assert all_chats[7u64].unread == 1u32
+
+    let ana = wf.app.command_palette.chat_matches("ANA", chats.clone())
+    assert ana.len() == 1u64
+    assert ana[0u64].id == "c1@s.whatsapp.net"
+    let by_id = wf.app.command_palette.chat_matches("C2", chats.clone())
+    assert by_id.len() == 1u64
+    assert by_id[0u64].title == "Beto"
+    let equipo = wf.app.command_palette.chat_matches(" equipo ", chats.clone())
+    assert equipo.len() == 1u64
+    assert equipo[0u64].id == "grupo-1"
+    assert equipo[0u64].unread == 12u32
+    assert wf.app.command_palette.chat_matches("zzz", chats.clone()).is_empty()
+
+    // Combined matches: commands first, chats after.
+    let combined = wf.app.command_palette.palette_matches("", chats.clone(), cat.clone())
+    assert combined.commands.len() == 5u64
+    assert combined.chats.len() == 8u64
+    let only_chats = wf.app.command_palette.palette_matches("ana", chats.clone(), cat.clone())
+    assert only_chats.commands.is_empty()
+    assert only_chats.chats.len() == 1u64
+}
+
+test "command_palette: selection wrap, clamping and resolution" {
+    assert wf.app.command_palette.active_index(0u64, 0u64).is_none()
+    match wf.app.command_palette.active_index(9u64, 3u64) {
+        .Some(v) => assert v == 2u64,
+        .None => assert false,
+    }
+    match wf.app.command_palette.active_index(1u64, 3u64) {
+        .Some(v) => assert v == 1u64,
+        .None => assert false,
+    }
+    assert wf.app.command_palette.next_index(0u64, 0u64, true) == 0u64
+    assert wf.app.command_palette.next_index(6u64, 8u64, true) == 7u64
+    assert wf.app.command_palette.next_index(7u64, 8u64, true) == 0u64
+    assert wf.app.command_palette.next_index(0u64, 8u64, false) == 7u64
+    assert wf.app.command_palette.next_index(20u64, 8u64, true) == 0u64
+    assert wf.app.command_palette.next_index(20u64, 8u64, false) == 6u64
+
+    let cat = wf.i18n.Catalog.fallback()
+    let chats = sample_chats()
+    let state = wf.app.command_palette.CommandPaletteState.new()
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.Toggle, chats.clone(), cat.clone())
+    assert state.open
+    // Empty query: 5 commands + 3 chats = 8 rows.
+    wf.app.command_palette.move_palette_selection(mut state, chats.clone(), cat.clone(), false)
+    assert state.selected_index == 7u64
+    wf.app.command_palette.move_palette_selection(mut state, chats.clone(), cat.clone(), true)
+    assert state.selected_index == 0u64
+    state.selected_index = 99u64
+    wf.app.command_palette.move_palette_selection(mut state, chats.clone(), cat.clone(), true)
+    assert state.selected_index == 0u64
+
+    // Resolve clamps the index and prefers commands over chats.
+    let matches = wf.app.command_palette.palette_matches("", chats.clone(), cat.clone())
+    match wf.app.command_palette.resolve_at(matches.clone(), 0u64) {
+        .Some(.Command { command }) => assert command == wf.app.command_palette.QuickCommand.OpenSettings,
+        _ => assert false,
+    }
+    match wf.app.command_palette.resolve_at(matches.clone(), 5u64) {
+        .Some(.Chat { chat_id }) => assert chat_id == "c1@s.whatsapp.net",
+        _ => assert false,
+    }
+    match wf.app.command_palette.resolve_at(matches.clone(), 999u64) {
+        .Some(.Chat { chat_id }) => assert chat_id == "grupo-1",
+        _ => assert false,
+    }
+    let none = wf.app.command_palette.PaletteMatches {
+        commands: Vec.new<wf.app.command_palette.QuickCommand>()
+        chats: Vec.new<wf.app.command_palette.ChatMatch>()
+    }
+    assert wf.app.command_palette.resolve_at(none, 0u64).is_none()
+}
+
+test "command_palette: update toggle, query, keyboard selection, execute and close" {
+    let cat = wf.i18n.Catalog.fallback()
+    let chats = sample_chats()
+    let state = wf.app.command_palette.CommandPaletteState.new()
+    assert !state.open
+    assert state.query == ""
+    assert state.selected_index == 0u64
+
+    let opened = wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.Toggle, chats.clone(), cat.clone())
+    match opened {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.open
+
+    // Query changes reset the selection to the first row.
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.QueryChanged { text: "open" }, chats.clone(), cat.clone())
+    assert state.query == "open"
+    assert state.selected_index == 0u64
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.MoveDown, chats.clone(), cat.clone())
+    assert state.selected_index == 1u64
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.MoveDown, chats.clone(), cat.clone())
+    assert state.selected_index == 2u64
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.MoveUp, chats.clone(), cat.clone())
+    assert state.selected_index == 1u64
+    // "open" has five command matches and no chat match.
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.MoveUp, chats.clone(), cat.clone())
+    assert state.selected_index == 0u64
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.MoveUp, chats.clone(), cat.clone())
+    assert state.selected_index == 4u64
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.MoveDown, chats.clone(), cat.clone())
+    assert state.selected_index == 0u64
+
+    // Executing the selected command closes the palette and returns it.
+    let executed = wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.ExecuteSelected, chats.clone(), cat.clone())
+    match executed {
+        .Executed { command } => assert command == wf.app.command_palette.QuickCommand.OpenSettings,
+        _ => assert false,
+    }
+    assert !state.open
+    // Reopening clears the query and selection.
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.Toggle, chats.clone(), cat.clone())
+    assert state.open && state.query == "" && state.selected_index == 0u64
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.MoveDown, chats.clone(), cat.clone())
+    assert state.selected_index == 1u64
+    let second = wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.ExecuteSelected, chats.clone(), cat.clone())
+    match second {
+        .Executed { command } => assert command == wf.app.command_palette.QuickCommand.OpenDevStats,
+        _ => assert false,
+    }
+    assert !state.open
+
+    // Query matching only a chat selects it and closes the palette.
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.Toggle, chats.clone(), cat.clone())
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.QueryChanged { text: "ana" }, chats.clone(), cat.clone())
+    let picked = wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.ExecuteSelected, chats.clone(), cat.clone())
+    match picked {
+        .SelectedChat { chat_id } => assert chat_id == "c1@s.whatsapp.net",
+        _ => assert false,
+    }
+    assert !state.open
+    assert state.query == "ana"
+
+    // No results: ExecuteSelected does nothing and keeps the palette open.
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.Toggle, chats.clone(), cat.clone())
+    assert state.query == ""
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.QueryChanged { text: "zzz" }, chats.clone(), cat.clone())
+    let nothing = wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.ExecuteSelected, chats.clone(), cat.clone())
+    match nothing {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.open
+    assert state.selected_index == 0u64
+
+    // Direct clicks close and carry the target.
+    let direct_cmd = wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.ExecuteCommand { command: wf.app.command_palette.QuickCommand.LockApp }, chats.clone(), cat.clone())
+    match direct_cmd {
+        .Executed { command } => assert command == wf.app.command_palette.QuickCommand.LockApp,
+        _ => assert false,
+    }
+    assert !state.open
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.Toggle, chats.clone(), cat.clone())
+    let direct_chat = wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.ExecuteChat { chat_id: "c9" }, chats.clone(), cat.clone())
+    match direct_chat {
+        .SelectedChat { chat_id } => assert chat_id == "c9",
+        _ => assert false,
+    }
+    assert !state.open
+
+    // Closing from the button or backdrop keeps the query; toggling back clears it.
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.Toggle, chats.clone(), cat.clone())
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.QueryChanged { text: "chat" }, chats.clone(), cat.clone())
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.MoveDown, chats.clone(), cat.clone())
+    assert state.selected_index == 1u64
+    let closed = wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.Close, chats.clone(), cat.clone())
+    match closed {
+        .Closed => (),
+        _ => assert false,
+    }
+    assert !state.open && state.query == "chat" && state.selected_index == 1u64
+    wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.Toggle, chats.clone(), cat.clone())
+    assert state.open && state.query == "" && state.selected_index == 0u64
+    let backdrop = wf.app.command_palette.update(mut state, wf.app.command_palette.CommandPaletteMsg.BackdropClick, chats.clone(), cat.clone())
+    match backdrop {
+        .Closed => (),
+        _ => assert false,
+    }
+    assert !state.open
+}
+
+test "command_palette: draw builds overlay with results, selection, shortcut badge and empty state" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+    let chats = sample_chats()
+    let state = wf.app.command_palette.CommandPaletteState.new()
+    state.open = true
+    state.selected_index = 1u64
+
+    let v = ui.View.new<wf.app.command_palette.CommandPaletteMsg>(4096u64, 1000.0, 760.0)
+    wf.app.command_palette.draw(state.clone(), chats.clone(), cat.clone(), dark, 1.0, mut v)
+    let base_nodes = v.node_count()
+    assert base_nodes > 20u64
+
+    // Query that matches only a command with a shortcut badge (DevStats).
+    state.query = "devstats".clone()
+    state.selected_index = 0u64
+    let v2 = ui.View.new<wf.app.command_palette.CommandPaletteMsg>(2048u64, 800.0, 600.0)
+    wf.app.command_palette.draw(state.clone(), chats.clone(), cat.clone(), dark, 1.0, mut v2)
+    assert v2.node_count() > 8u64
+    assert v2.node_count() < base_nodes
+
+    // Selected index past the end is clamped in the draw.
+    state.query = "".clone()
+    state.selected_index = 99u64
+    let v3 = ui.View.new<wf.app.command_palette.CommandPaletteMsg>(4096u64, 900.0, 700.0)
+    wf.app.command_palette.draw(state.clone(), chats.clone(), cat.clone(), light, 1.25, mut v3)
+    assert v3.node_count() == base_nodes
+
+    // Empty state when the query matches nothing.
+    state.query = "zzz-no-match".clone()
+    let v4 = ui.View.new<wf.app.command_palette.CommandPaletteMsg>(256u64, 480.0, 400.0)
+    wf.app.command_palette.draw(state.clone(), chats.clone(), cat.clone(), dark, 1.0, mut v4)
+    assert v4.node_count() > 4u64
+    assert v4.node_count() < base_nodes
+
+    // Query matching only a chat with unread badge.
+    state.query = "ana".clone()
+    let v5 = ui.View.new<wf.app.command_palette.CommandPaletteMsg>(512u64, 480.0, 400.0)
+    wf.app.command_palette.draw(state.clone(), chats.clone(), cat.clone(), dark, 1.0, mut v5)
+    assert v5.node_count() > 6u64
+}

@@ -1,0 +1,114 @@
+namespace wf.app.shortcuts_help_tests
+
+// Tests of wf.app.shortcuts_help: the complete shortcut table and order,
+// translated labels, state transitions and the overlay smoke render.
+
+priv fn same_shortcut(row: wf.app.shortcuts_help.Shortcut, keys: str, desc: str) -> bool {
+    row.keys == keys && row.desc == desc
+}
+
+test "shortcuts_help: complete table, group order and labels match the oracle" {
+    let groups = wf.app.shortcuts_help.groups()
+    assert groups.len() == wf.app.shortcuts_help.GROUP_COUNT
+    assert groups.len() == 4u64
+    assert groups[0u64].heading == "Navigation & Panes"
+    assert groups[1u64].heading == "Message List (when focused)"
+    assert groups[2u64].heading == "Views & Tools"
+    assert groups[3u64].heading == "Accessibility & Zoom"
+    assert wf.app.shortcuts_help.ROWS_PER_GROUP[0u64] == 7u64
+    assert wf.app.shortcuts_help.ROWS_PER_GROUP[1u64] == 6u64
+    assert wf.app.shortcuts_help.ROWS_PER_GROUP[2u64] == 4u64
+    assert wf.app.shortcuts_help.ROWS_PER_GROUP[3u64] == 3u64
+    for i in 0..groups.len() {
+        assert groups[i].rows.len() == wf.app.shortcuts_help.ROWS_PER_GROUP[i]
+    }
+    let rows = wf.app.shortcuts_help.all_rows()
+    assert rows.len() == wf.app.shortcuts_help.SHORTCUT_COUNT
+    assert rows.len() == 20u64
+
+    assert same_shortcut(rows[0u64], "F6 / Shift+F6", "Cycle focus between panes")
+    assert same_shortcut(rows[1u64], "Tab / Shift+Tab", "Next / previous pane or control")
+    assert same_shortcut(rows[2u64], "Ctrl+K", "Open Command Palette")
+    assert same_shortcut(rows[3u64], "Ctrl+F · /", "Search messages")
+    assert same_shortcut(rows[4u64], "Alt+Up / Alt+Down", "Previous / Next chat")
+    assert same_shortcut(rows[5u64], "Ctrl+Tab", "Recent chats switcher")
+    assert same_shortcut(rows[6u64], "Ctrl+E", "Focus message composer")
+    assert same_shortcut(rows[7u64], "Up / Down (or K / J)", "Move between messages")
+    assert same_shortcut(rows[8u64], "Enter / Shift+F10", "Open message actions menu")
+    assert same_shortcut(rows[9u64], "R / E / S", "Reply / Edit / Star message")
+    assert same_shortcut(rows[10u64], "Ctrl+C / Delete", "Copy / Delete for me")
+    assert same_shortcut(rows[11u64], "PageUp / PageDown", "Scroll messages")
+    assert same_shortcut(rows[12u64], "Home / End", "Top / Bottom of chat")
+    assert same_shortcut(rows[13u64], "Ctrl+Shift+S / N / A / H", "States / Channels / Agents / Archived")
+    assert same_shortcut(rows[14u64], "Ctrl+Shift+Q", "Quick Ask AI")
+    assert same_shortcut(rows[15u64], "Ctrl+,", "Settings")
+    assert same_shortcut(rows[16u64], "Ctrl+L", "Lock app")
+    assert same_shortcut(rows[17u64], "Ctrl++ / Ctrl+- / Ctrl+0", "Zoom in / out / reset UI scale")
+    assert same_shortcut(rows[18u64], "Ctrl+/ / F1", "Show or hide this shortcuts guide")
+    assert same_shortcut(rows[19u64], "Esc", "Close active menu, modal, or viewer")
+
+    // Labels: only the arrow-keys row is translated, the rest stays literal.
+    let cat = wf.i18n.Catalog.fallback()
+    assert wf.app.shortcuts_help.key_label("Up / Down (or K / J)", cat.clone()) == wf.i18n.Catalog.t(cat.clone(), "Up / Down (or K / J)")
+    assert wf.app.shortcuts_help.key_label("Ctrl+K", cat.clone()) == "Ctrl+K"
+    assert wf.app.shortcuts_help.key_label("Ctrl+F · /", cat.clone()) == "Ctrl+F · /"
+    assert wf.app.shortcuts_help.desc_label(rows[0u64].clone(), cat.clone()) == wf.i18n.Catalog.t(cat.clone(), "Cycle focus between panes")
+    assert wf.app.shortcuts_help.heading_label("Views & Tools", cat.clone()) == wf.i18n.Catalog.t(cat.clone(), "Views & Tools")
+    let keys = ["F6 / Shift+F6", "Tab / Shift+Tab", "Ctrl+K", "Ctrl+F · /", "Alt+Up / Alt+Down", "Ctrl+Tab", "Ctrl+E"]
+    for i in 0..keys.len() {
+        assert rows[i].keys == keys[i]
+    }
+}
+
+test "shortcuts_help: state update opens, toggles and closes" {
+    let state = wf.app.shortcuts_help.ShortcutsHelpState.new()
+    assert !state.open
+    let a1 = wf.app.shortcuts_help.update(mut state, wf.app.shortcuts_help.ShortcutsHelpMsg.Toggle)
+    assert state.open
+    match a1 {
+        .Opened => (),
+        _ => assert false,
+    }
+    let a2 = wf.app.shortcuts_help.update(mut state, wf.app.shortcuts_help.ShortcutsHelpMsg.Close)
+    assert !state.open
+    match a2 {
+        .Closed => (),
+        _ => assert false,
+    }
+    let a3 = wf.app.shortcuts_help.update(mut state, wf.app.shortcuts_help.ShortcutsHelpMsg.Open)
+    assert state.open
+    match a3 {
+        .Opened => (),
+        _ => assert false,
+    }
+    let a4 = wf.app.shortcuts_help.update(mut state, wf.app.shortcuts_help.ShortcutsHelpMsg.BackdropClick)
+    assert !state.open
+    match a4 {
+        .Closed => (),
+        _ => assert false,
+    }
+    let a5 = wf.app.shortcuts_help.update(mut state, wf.app.shortcuts_help.ShortcutsHelpMsg.Open)
+    assert state.open
+    let a6 = wf.app.shortcuts_help.update(mut state, wf.app.shortcuts_help.ShortcutsHelpMsg.Toggle)
+    assert !state.open
+    match a6 {
+        .Closed => (),
+        _ => assert false,
+    }
+    assert wf.app.shortcuts_help.body_max_height(1.0) == 634.0
+    assert wf.app.shortcuts_help.body_max_height(1.5) == 951.0
+}
+
+test "shortcuts_help: draw builds the overlay modal in dark, light and scaled" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let v = ui.View.new<wf.app.shortcuts_help.ShortcutsHelpMsg>(4096u64, 1000.0, 760.0)
+    wf.app.shortcuts_help.draw(cat.clone(), dark, 1.0, mut v)
+    let nodes = v.node_count()
+    assert nodes > 60u64
+
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+    let v2 = ui.View.new<wf.app.shortcuts_help.ShortcutsHelpMsg>(4096u64, 800.0, 600.0)
+    wf.app.shortcuts_help.draw(cat.clone(), light, 1.25, mut v2)
+    assert v2.node_count() == nodes
+}

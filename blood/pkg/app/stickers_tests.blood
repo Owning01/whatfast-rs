@@ -1,0 +1,278 @@
+namespace wf.app.stickers_tests
+
+// Tests de wf.app.stickers: constantes y medidas, packs activos, etiquetas,
+// busqueda y ruta local, celdas de la grilla, carga y update, y smoke render
+// en un ui.View.
+
+priv fn st(id: str, local: str) -> wf.protocol.Sticker {
+    wf.protocol.Sticker { id: id.clone(), local_path: local.clone() }
+}
+
+priv fn pk(id: str, name: str, stickers: Vec<wf.protocol.Sticker>) -> wf.protocol.StickerPack {
+    wf.protocol.StickerPack { id: id.clone(), name: name.clone(), stickers: stickers.clone() }
+}
+
+priv fn full_pack() -> Vec<wf.protocol.StickerPack> {
+    let one: Vec<wf.protocol.Sticker> = []
+    one.push(st("s1", "a.webp"))
+    one.push(st("s2", ""))
+    let two: Vec<wf.protocol.Sticker> = []
+    two.push(st("s3", "c.webp"))
+    let packs: Vec<wf.protocol.StickerPack> = []
+    packs.push(pk("favorites", "Favorites", one))
+    packs.push(pk("custom", "My Pack", two))
+    packs
+}
+
+test "stickers: constants, labels and measures match the oracle" {
+    assert wf.app.stickers.TRAY_HEIGHT == 380.0
+    assert wf.app.stickers.TRAY_WIDTH == 474.0
+    assert wf.app.stickers.CELL_SIZE == 76.0
+    assert wf.app.stickers.TAB_SIZE == 34.0
+    assert wf.app.stickers.CELL_GAP == 6.0
+    assert wf.app.stickers.CELL_PADDING == 2.0
+    assert wf.app.stickers.COMPOSER_GAP == 8.0
+    assert wf.app.stickers.SEARCH_PLACEHOLDER == "Search in the WhatsApp sticker store"
+    assert wf.app.stickers.grid_columns() == 5u64
+    assert wf.app.stickers.columns_for_width(474.0, 1.0) == 5u64
+    assert wf.app.stickers.columns_for_width(474.0, 2.0) == 5u64
+    assert wf.app.stickers.columns_for_width(100.0, 1.0) == 1u64
+    assert wf.app.stickers.columns_for_width(0.0, 1.0) == 0u64
+    // Una sola celda de 76 mas el relleno de 20 entra holgada.
+    assert wf.app.stickers.columns_for_width(110.0, 1.0) == 1u64
+    // 4 celdas: 4 * 82 - 6 + 20 = 342; 5: 5 * 82 - 6 + 20 = 424 <= 474.
+    assert wf.app.stickers.columns_for_width(341.0, 1.0) == 3u64
+    assert wf.app.stickers.columns_for_width(342.0, 1.0) == 4u64
+}
+
+test "stickers: active pack, fallback and label rules" {
+    let packs = full_pack()
+    let chosen = wf.app.stickers.active_pack(packs.clone(), "custom")
+    match chosen {
+        .Some(p) => assert p.id == "custom",
+        .None => assert false,
+    }
+    let fallback = wf.app.stickers.active_pack(packs.clone(), "missing")
+    match fallback {
+        .Some(p) => assert p.id == "favorites",
+        .None => assert false,
+    }
+    let empty: Vec<wf.protocol.StickerPack> = []
+    assert wf.app.stickers.active_pack(empty.clone(), "x") is .None
+    assert wf.app.stickers.active_pack_index(empty.clone(), "x") is .None
+    assert wf.app.stickers.active_pack_index(packs.clone(), "custom") is .Some(1u64)
+    assert wf.app.stickers.active_pack_index(packs.clone(), "missing") is .Some(0u64)
+
+    assert wf.app.stickers.pack_label("From your chats") == "FR"
+    assert wf.app.stickers.pack_label("my pack") == "MY"
+    assert wf.app.stickers.pack_label("x") == "X"
+    assert wf.app.stickers.pack_label("") == ""
+    assert wf.app.stickers.pack_label("ábc") == "ÁB"
+
+    assert wf.app.stickers.pack_i18n_key("all") is .Some("From your chats")
+    assert wf.app.stickers.pack_i18n_key("FA") is .Some("Favorites")
+    assert wf.app.stickers.pack_i18n_key("Favoritos") is .Some("Favorites")
+    assert wf.app.stickers.pack_i18n_key("RE") is .Some("Recent")
+    assert wf.app.stickers.pack_i18n_key("Recently used") is .Some("Recent")
+    assert wf.app.stickers.pack_i18n_key("FR") is .Some("Frequent")
+    assert wf.app.stickers.pack_i18n_key("Frequently used") is .Some("Frequent")
+    assert wf.app.stickers.pack_i18n_key("My Pack") is .None
+
+    let cat = wf.i18n.Catalog.fallback()
+    let fav = pk("whatever", "Favorites", [])
+    assert wf.app.stickers.pack_tab_label(fav.clone(), cat.clone()) == "Favorites"
+    assert wf.app.stickers.pack_tab_tooltip(fav.clone(), cat.clone()) == "Favorites"
+    let by_id = pk("recent", "Custom", [])
+    assert wf.app.stickers.pack_tab_label(by_id.clone(), cat.clone()) == "Recent"
+    let custom = pk("custom", "My Pack", [])
+    assert wf.app.stickers.pack_label_key(custom.clone()) is .None
+    assert wf.app.stickers.pack_tab_label(custom.clone(), cat.clone()) == "MY"
+    assert wf.app.stickers.pack_tab_tooltip(custom.clone(), cat.clone()) == "My Pack"
+}
+
+test "stickers: search by id and local path lookup" {
+    let packs = full_pack()
+    let fav = match wf.app.stickers.active_pack(packs.clone(), "favorites") {
+        .Some(p) => p,
+        .None => pk("", "", []),
+    }
+    let s1 = st("Star_Wars", "a.webp")
+    let s2 = st("cat", "")
+    let s3 = st("space-cat", "c.webp")
+    assert wf.app.stickers.sticker_matches(s1.clone(), "")
+    assert wf.app.stickers.sticker_matches(s1.clone(), "   ")
+    assert wf.app.stickers.sticker_matches(s1.clone(), "star")
+    assert wf.app.stickers.sticker_matches(s1.clone(), "  WARS ")
+    assert !wf.app.stickers.sticker_matches(s1.clone(), "cat")
+    assert wf.app.stickers.sticker_matches(s3.clone(), "CAT")
+
+    let all: Vec<wf.protocol.Sticker> = []
+    all.push(s1.clone())
+    all.push(s2.clone())
+    all.push(s3.clone())
+    assert wf.app.stickers.filter_stickers(all.clone(), "").len() == 3u64
+    let stars = wf.app.stickers.filter_stickers(all.clone(), "star")
+    assert stars.len() == 1u64
+    assert stars[0u64].id == "Star_Wars"
+    let cats = wf.app.stickers.filter_stickers(all.clone(), "cat")
+    assert cats.len() == 2u64
+    assert cats[0u64].id == "cat"
+    assert cats[1u64].id == "space-cat"
+    assert wf.app.stickers.filter_stickers(all.clone(), "zzz").is_empty()
+
+    match wf.app.stickers.sticker_local_path(fav.clone(), "s1") {
+        .Some(path) => assert path == "a.webp",
+        .None => assert false,
+    }
+    assert wf.app.stickers.sticker_local_path(fav.clone(), "s2") is .None
+    assert wf.app.stickers.sticker_local_path(fav.clone(), "missing") is .None
+}
+
+test "stickers: grid slots start with create and wrap by columns" {
+    let one = wf.app.stickers.grid_slots(0u64, 5u64)
+    assert one.len() == 1u64
+    assert one[0u64].len() == 1u64
+    match one[0u64][0u64].clone() {
+        .Create => (),
+        _ => assert false,
+    }
+    let five = wf.app.stickers.grid_slots(4u64, 5u64)
+    assert five.len() == 1u64
+    assert five[0u64].len() == 5u64
+    match five[0u64][1u64].clone() {
+        .Sticker { index } => assert index == 0u64,
+        _ => assert false,
+    }
+    match five[0u64][4u64].clone() {
+        .Sticker { index } => assert index == 3u64,
+        _ => assert false,
+    }
+    let six = wf.app.stickers.grid_slots(5u64, 5u64)
+    assert six.len() == 2u64
+    assert six[1u64].len() == 1u64
+    match six[1u64][0u64].clone() {
+        .Sticker { index } => assert index == 4u64,
+        _ => assert false,
+    }
+    // Cero columnas se comporta como una sola columna.
+    let narrow = wf.app.stickers.grid_slots(2u64, 0u64)
+    assert narrow.len() == 3u64
+    assert narrow[0u64].len() == 1u64
+    assert narrow[2u64].len() == 1u64
+}
+
+test "stickers: ensure loaded and update transitions" {
+    let state = wf.app.stickers.StickerTrayState {}
+    assert !wf.app.stickers.needs_load(state.clone(), 1u64, false)
+    assert !wf.app.stickers.needs_load(state.clone(), 0u64, true)
+    assert wf.app.stickers.needs_load(state.clone(), 0u64, false)
+
+    let act = wf.app.stickers.ensure_loaded(mut state, 0u64, false)
+    match act {
+        .LoadLibrary => (),
+        _ => assert false,
+    }
+    assert state.requested
+    assert !wf.app.stickers.needs_load(state.clone(), 0u64, false)
+    let act2 = wf.app.stickers.ensure_loaded(mut state, 0u64, false)
+    match act2 {
+        .None => (),
+        _ => assert false,
+    }
+
+    let s = wf.app.stickers.StickerTrayState {}
+    let a1 = wf.app.stickers.update(mut s, wf.app.stickers.StickerMsg.SelectPack { pack_id: "custom" })
+    match a1 {
+        .None => (),
+        _ => assert false,
+    }
+    assert s.active_pack_id == "custom"
+    let a2 = wf.app.stickers.update(mut s, wf.app.stickers.StickerMsg.SearchChanged { text: "cat" })
+    match a2 {
+        .None => (),
+        _ => assert false,
+    }
+    assert s.query == "cat"
+
+    let pick = wf.app.stickers.update(mut s, wf.app.stickers.StickerMsg.PickSticker { pack_id: "custom", sticker_id: "s3" })
+    match pick {
+        .SendSticker { pack_id, sticker_id } => {
+            assert pack_id == "custom"
+            assert sticker_id == "s3"
+        },
+        _ => assert false,
+    }
+    assert s.sending == "s3"
+    let blocked = wf.app.stickers.update(mut s, wf.app.stickers.StickerMsg.PickSticker { pack_id: "custom", sticker_id: "s1" })
+    match blocked {
+        .None => (),
+        _ => assert false,
+    }
+    assert s.sending == "s3"
+    wf.app.stickers.finish_sending(mut s)
+    assert s.sending.is_empty()
+
+    wf.app.stickers.update(mut s, wf.app.stickers.StickerMsg.PickSticker { pack_id: "custom", sticker_id: "s1" })
+    assert s.sending == "s1"
+    let done = wf.app.stickers.update(mut s, wf.app.stickers.StickerMsg.SendFinished)
+    match done {
+        .None => (),
+        _ => assert false,
+    }
+    assert s.sending.is_empty()
+
+    s.requested = true
+    let retry = wf.app.stickers.update(mut s, wf.app.stickers.StickerMsg.Retry)
+    match retry {
+        .LoadLibrary => (),
+        _ => assert false,
+    }
+    assert !s.requested
+
+    let create = wf.app.stickers.update(mut s, wf.app.stickers.StickerMsg.Create)
+    match create {
+        .ChooseSticker => (),
+        _ => assert false,
+    }
+    let tab = wf.app.stickers.update(mut s, wf.app.stickers.StickerMsg.SelectTab { tab: wf.app.emoji_panel.ComposerTab.Gif })
+    match tab {
+        .TabSelected { tab } => assert tab == wf.app.emoji_panel.ComposerTab.Gif,
+        _ => assert false,
+    }
+}
+
+test "stickers: draw builds packs, grid, empty and filtered states" {
+    let cat = wf.i18n.Catalog.fallback()
+    let pal = wf.app.theme.palette_for_id("whatsapp-dark")
+    let images: Map<str, ui.ImageId> = Map.new()
+    let packs = full_pack()
+    let state = wf.app.stickers.StickerTrayState { active_pack_id: "favorites", query: "" }
+    let v = ui.View.new<wf.app.stickers.StickerMsg>(1024u64, wf.app.stickers.TRAY_WIDTH, wf.app.stickers.TRAY_HEIGHT)
+    wf.app.stickers.draw(mut v, state, packs.clone(), images.clone(), pal, 1.0, cat.clone())
+    assert v.node_count() > 25u64
+
+    // Con el buscador filtrando: queda la celda de crear y el aviso.
+    let filtered = wf.app.stickers.StickerTrayState { active_pack_id: "favorites", query: "zzzz-no-sticker" }
+    let v2 = ui.View.new<wf.app.stickers.StickerMsg>(512u64, wf.app.stickers.TRAY_WIDTH, wf.app.stickers.TRAY_HEIGHT)
+    wf.app.stickers.draw(mut v2, filtered, packs.clone(), images.clone(), pal, 1.0, cat.clone())
+    assert v2.node_count() > 15u64
+
+    // Sticker en envio: la celda se atenua y sigue dibujando.
+    let busy = wf.app.stickers.StickerTrayState { active_pack_id: "favorites", sending: "s1" }
+    let v3 = ui.View.new<wf.app.stickers.StickerMsg>(512u64, wf.app.stickers.TRAY_WIDTH, wf.app.stickers.TRAY_HEIGHT)
+    wf.app.stickers.draw(mut v3, busy, packs.clone(), images.clone(), wf.app.theme.palette_for_id("whatsapp-light"), 1.25, cat.clone())
+    assert v3.node_count() > 25u64
+
+    // Sin packs: estado vacio con titulo, descripcion y Reintentar.
+    let empty_packs: Vec<wf.protocol.StickerPack> = []
+    let v4 = ui.View.new<wf.app.stickers.StickerMsg>(256u64, wf.app.stickers.TRAY_WIDTH, wf.app.stickers.TRAY_HEIGHT)
+    wf.app.stickers.draw(mut v4, wf.app.stickers.StickerTrayState {}, empty_packs.clone(), images.clone(), pal, 1.0, cat.clone())
+    assert v4.node_count() > 10u64
+
+    // Pack sin stickers: mismo estado vacio.
+    let empty_pack: Vec<wf.protocol.StickerPack> = []
+    empty_pack.push(pk("favorites", "Favorites", []))
+    let v5 = ui.View.new<wf.app.stickers.StickerMsg>(256u64, wf.app.stickers.TRAY_WIDTH, wf.app.stickers.TRAY_HEIGHT)
+    wf.app.stickers.draw(mut v5, wf.app.stickers.StickerTrayState { active_pack_id: "favorites" }, empty_pack, images, pal, 1.0, cat.clone())
+    assert v5.node_count() > 10u64
+}

@@ -1,0 +1,417 @@
+namespace wf.app.gif_tray_tests
+
+// Tests de wf.app.gif_tray: URLs y codificacion, nombres y cache, poda,
+// grilla, parseo de Tenor, update (debounce, carga, error, respaldo) y smoke
+// render en un ui.View.
+
+priv fn item(id: str, title: str, media: str, local: Option<str>) -> wf.app.gif_tray.GifItem {
+    wf.app.gif_tray.GifItem {
+        id: id.clone()
+        title: title.clone()
+        media_url: media.clone()
+        local_path: local.clone()
+    }
+}
+
+priv fn sample_items() -> Vec<wf.app.gif_tray.GifItem> {
+    let out: Vec<wf.app.gif_tray.GifItem> = []
+    for i in 0..6u64 {
+        let local: Option<str> = if i % 2u64 == 0u64 { Option.Some("C:/cache/gifs/g${i}.gif".clone()) } else { Option<str>.None }
+        out.push(item("g${i}", if i == 0u64 { "" } else { "title ${i}" }, "https://media/${i}.mp4", local))
+    }
+    out
+}
+
+test "gif_tray: constants, url encoding and search urls match the oracle" {
+    assert wf.app.gif_tray.TRAY_HEIGHT == 380.0
+    assert wf.app.gif_tray.TRAY_WIDTH == 474.0
+    assert wf.app.gif_tray.SEARCH_DEBOUNCE_MS == 320u64
+    assert wf.app.gif_tray.RESULT_LIMIT == 18u64
+    assert wf.app.gif_tray.CACHE_MAX_FILES == 64u64
+    assert wf.app.gif_tray.CACHE_MAX_AGE_SECS == 604_800i64
+    assert wf.app.gif_tray.CELL_W == 104.0
+    assert wf.app.gif_tray.CELL_H == 88.0
+    assert wf.app.gif_tray.SEARCH_PLACEHOLDER == "Search GIFs"
+
+    assert wf.app.gif_tray.url_encode("a b") == "a%20b"
+    assert wf.app.gif_tray.url_encode("AZaz09-_.~") == "AZaz09-_.~"
+    assert wf.app.gif_tray.url_encode("a/b?c&d=e") == "a%2Fb%3Fc%26d%3De"
+    assert wf.app.gif_tray.url_encode("café") == "caf%C3%A9"
+    assert wf.app.gif_tray.url_encode("") == ""
+
+    assert wf.app.gif_tray.search_url("") == wf.app.gif_tray.TRENDING_URL
+    assert wf.app.gif_tray.search_url("   ") == wf.app.gif_tray.TRENDING_URL
+    let expected = "${wf.app.gif_tray.SEARCH_URL_PREFIX}cat%20dog${wf.app.gif_tray.SEARCH_URL_SUFFIX}"
+    assert wf.app.gif_tray.search_url("  cat dog ") == expected
+    assert wf.app.gif_tray.TRENDING_URL == "https://g.tenor.com/v1/trending?key=LIVDSRZULELA&limit=18&media_filter=minimal"
+}
+
+test "gif_tray: cache names, labels and attachment kind" {
+    assert wf.app.gif_tray.safe_gif_id("abc-123_x!@#") == "abc-123_x"
+    assert wf.app.gif_tray.cache_gif_name("id 1") == "id1.gif"
+    assert wf.app.gif_tray.is_mp4_media("https://x/a.mp4") == true
+    assert wf.app.gif_tray.is_mp4_media("https://x/a.gif") == false
+    assert wf.app.gif_tray.sendable_gif_file_name("id 1", "https://x/a.mp4") == "id1-full.mp4"
+    assert wf.app.gif_tray.sendable_gif_file_name("id 1", "https://x/a.gif") == "id1-full.gif"
+    match wf.app.gif_tray.sendable_kind("https://x/a.mp4") {
+        .Video => (),
+        _ => assert false,
+    }
+    match wf.app.gif_tray.sendable_kind("https://x/a.gif") {
+        .Document => (),
+        _ => assert false,
+    }
+
+    assert wf.app.gif_tray.cell_label(item("a", "", "", Option<str>.None)) == "GIF"
+    assert wf.app.gif_tray.cell_label(item("a", "Happy", "", Option<str>.None)) == "Happy"
+
+    assert wf.app.gif_tray.cached_gif_stem("C:/cache/gifs/abc.gif") == "abc"
+    assert wf.app.gif_tray.cached_gif_stem("abc") == "abc"
+    assert wf.app.gif_tray.cached_gif_stem("") == "gif"
+    let cat = wf.i18n.Catalog.fallback()
+    let cached = wf.app.gif_tray.cached_gif_item("C:/cache/gifs/abc.gif", cat.clone())
+    assert cached.id == "abc"
+    assert cached.title == cat.t("Cached GIF")
+    assert cached.media_url.is_empty()
+    match cached.local_path {
+        .Some(path) => assert path == "C:/cache/gifs/abc.gif",
+        .None => assert false,
+    }
+}
+
+test "gif_tray: cache pruning keeps 64 newest and drops files older than 7 days" {
+    let now: i64 = 1_000_000i64
+    // 66 archivos frescos: se podan los dos mas viejos (indices 0 y 1).
+    let many: Vec<wf.app.gif_tray.GifCacheEntry> = []
+    for i in 0..66u64 {
+        many.push(wf.app.gif_tray.GifCacheEntry { modified_secs: now - 10i64 - i.to_i64(), path: "f${i}" })
+    }
+    let dropped = wf.app.gif_tray.prune_files(now, many)
+    assert dropped.len() == 2u64
+    assert dropped[0u64] == "f64"
+    assert dropped[1u64] == "f65"
+
+    let entries: Vec<wf.app.gif_tray.GifCacheEntry> = []
+    entries.push(wf.app.gif_tray.GifCacheEntry { modified_secs: now - wf.app.gif_tray.CACHE_MAX_AGE_SECS, path: "edge" })
+    entries.push(wf.app.gif_tray.GifCacheEntry { modified_secs: now - wf.app.gif_tray.CACHE_MAX_AGE_SECS - 1i64, path: "old" })
+    entries.push(wf.app.gif_tray.GifCacheEntry { modified_secs: now + 5i64, path: "future" })
+    let few = wf.app.gif_tray.prune_files(now, entries)
+    assert few.len() == 1u64
+    assert few[0u64] == "old"
+    let none: Vec<wf.app.gif_tray.GifCacheEntry> = []
+    assert wf.app.gif_tray.prune_files(now, none).is_empty()
+}
+
+test "gif_tray: grid columns and row chunking" {
+    assert wf.app.gif_tray.grid_columns() == 4u64
+    assert wf.app.gif_tray.columns_for_width(474.0, 104.0, 8.0, 8.0) == 4u64
+    assert wf.app.gif_tray.columns_for_width(0.0, 104.0, 8.0, 8.0) == 0u64
+    assert wf.app.gif_tray.columns_for_width(200.0, 104.0, 8.0, 8.0) == 1u64
+    let rows = wf.app.gif_tray.grid_indices(18u64, 4u64)
+    assert rows.len() == 5u64
+    assert rows[0u64].len() == 4u64
+    assert rows[0u64][0u64] == 0u64
+    assert rows[4u64].len() == 2u64
+    assert rows[4u64][0u64] == 16u64
+    assert rows[4u64][1u64] == 17u64
+    let none = wf.app.gif_tray.grid_indices(0u64, 4u64)
+    assert none.is_empty()
+    let narrow = wf.app.gif_tray.grid_indices(3u64, 0u64)
+    assert narrow.len() == 3u64
+    assert narrow[0u64].len() == 1u64
+}
+
+test "gif_tray: update load, debounce, results, errors, stale seq and retry" {
+    let state = wf.app.gif_tray.GifTrayState {}
+    assert state.query.is_empty()
+    assert state.items.is_empty()
+    assert !state.loading
+    assert !state.initialized
+    assert state.error is .None
+
+    let load = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.LoadRequested)
+    match load {
+        .Fetch { seq, query } => {
+            assert seq == 1u64
+            assert query == ""
+        },
+        _ => assert false,
+    }
+    assert state.loading
+    assert state.search_seq == 1u64
+    let load_again = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.LoadRequested)
+    match load_again {
+        .None => (),
+        _ => assert false,
+    }
+
+    let changed = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.SearchChanged { text: "  cats " })
+    match changed {
+        .Debounce { seq, query } => {
+            assert seq == 2u64
+            assert query == "  cats "
+        },
+        _ => assert false,
+    }
+    assert state.query == "  cats "
+    assert state.search_seq == 2u64
+
+    // Un debounce viejo no dispara nada.
+    let stale_debounce = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.DebounceElapsed { seq: 1u64, query: "old" })
+    match stale_debounce {
+        .None => (),
+        _ => assert false,
+    }
+    let fire = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.DebounceElapsed { seq: 2u64, query: "  cats " })
+    match fire {
+        .Fetch { seq, query } => {
+            assert seq == 3u64
+            assert query == "  cats "
+        },
+        _ => assert false,
+    }
+    assert state.loading
+
+    let items = sample_items()
+    // Respuesta de una busqueda vieja: se ignora.
+    let stale_ok = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.SearchSucceeded { seq: 2u64, items: items.clone() })
+    match stale_ok {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.loading
+    assert state.items.is_empty()
+    let ok = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.SearchSucceeded { seq: 3u64, items: items.clone() })
+    match ok {
+        .None => (),
+        _ => assert false,
+    }
+    assert !state.loading
+    assert state.initialized
+    assert state.items.len() == 6u64
+
+    // Un error con items existentes conserva la grilla anterior y guarda el error.
+    let changed2 = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.SearchChanged { text: "dogs" })
+    match changed2 {
+        .Debounce { seq, query } => {
+            assert seq == 4u64
+            assert query == "dogs"
+        },
+        _ => assert false,
+    }
+    let fire2 = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.DebounceElapsed { seq: 4u64, query: "dogs" })
+    match fire2 {
+        .Fetch { seq, query } => {
+            assert seq == 5u64
+            assert query == "dogs"
+        },
+        _ => assert false,
+    }
+    let fallback: Vec<wf.app.gif_tray.GifItem> = []
+    fallback.push(item("fallback", "Cached", "", Option.Some("C:/cache/gifs/fallback.gif".clone())))
+    let failed = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.SearchFailed { seq: 5u64, error: "boom".clone(), fallback: fallback.clone() })
+    match failed {
+        .None => (),
+        _ => assert false,
+    }
+    assert !state.loading
+    assert state.items.len() == 6u64
+    match state.error.clone() {
+        .Some(msg) => assert msg == "boom",
+        .None => assert false,
+    }
+    // Un error de una secuencia vieja no pisa el estado.
+    let stale_fail = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.SearchFailed { seq: 3u64, error: "old".clone(), fallback: fallback.clone() })
+    match stale_fail {
+        .None => (),
+        _ => assert false,
+    }
+    match state.error.clone() {
+        .Some(msg) => assert msg == "boom",
+        .None => assert false,
+    }
+
+    // Un arranque nuevo limpia el error.
+    let refetch = wf.app.gif_tray.begin_fetch(mut state, "again")
+    match refetch {
+        .Fetch { seq, query } => {
+            assert seq == 6u64
+            assert query == "again"
+        },
+        _ => assert false,
+    }
+    assert state.error is .None
+    assert state.loading
+
+    // PickGif: el indice valido devuelve el item; fuera de rango no.
+    let pick = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.PickGif { index: 0u64 })
+    match pick {
+        .SendGif { id, media_url, local_path } => {
+            assert id == "g0"
+            assert media_url == "https://media/0.mp4"
+            match local_path {
+                .Some(path) => assert path == "C:/cache/gifs/g0.gif",
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let out_of_range = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.PickGif { index: 99u64 })
+    match out_of_range {
+        .None => (),
+        _ => assert false,
+    }
+    let tab = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.SelectTab { tab: wf.app.emoji_panel.ComposerTab.Sticker })
+    match tab {
+        .TabSelected { tab } => assert tab == wf.app.emoji_panel.ComposerTab.Sticker,
+        _ => assert false,
+    }
+}
+
+test "gif_tray: failed first load uses cache fallback and retry refetches" {
+    let state = wf.app.gif_tray.GifTrayState {}
+    let load = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.LoadRequested)
+    match load {
+        .Fetch { seq, query } => {
+            assert seq == 1u64
+            assert query == ""
+        },
+        _ => assert false,
+    }
+    let cached: Vec<wf.app.gif_tray.GifItem> = []
+    cached.push(item("c1", "Cached GIF", "", Option.Some("C:/cache/gifs/c1.gif".clone())))
+    let failed = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.SearchFailed { seq: 1u64, error: "offline".clone(), fallback: cached.clone() })
+    match failed {
+        .None => (),
+        _ => assert false,
+    }
+    assert !state.loading
+    assert !state.initialized
+    assert state.items.len() == 1u64
+    assert state.items[0u64].id == "c1"
+    match state.error.clone() {
+        .Some(msg) => assert msg == "offline",
+        .None => assert false,
+    }
+
+    // Reintentar: como no quedo inicializado ni cargando, pide otra vez.
+    let retry = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.Retry)
+    match retry {
+        .Fetch { seq, query } => {
+            assert seq == 2u64
+            assert query == ""
+        },
+        _ => assert false,
+    }
+    assert state.loading
+    let retry_loading = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.Retry)
+    match retry_loading {
+        .None => (),
+        _ => assert false,
+    }
+    let ok = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.SearchSucceeded { seq: 2u64, items: cached.clone() })
+    match ok {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.initialized
+    let retry_ready = wf.app.gif_tray.update(mut state, wf.app.gif_tray.GifMsg.Retry)
+    match retry_ready {
+        .None => (),
+        _ => assert false,
+    }
+    let ensure = wf.app.gif_tray.ensure_loaded_action(mut state)
+    match ensure {
+        .None => (),
+        _ => assert false,
+    }
+    let fresh = wf.app.gif_tray.GifTrayState {}
+    let ensured = wf.app.gif_tray.ensure_loaded_action(mut fresh)
+    match ensured {
+        .Fetch { seq, query } => {
+            assert seq == 1u64
+            assert query == ""
+        },
+        _ => assert false,
+    }
+}
+
+test "gif_tray: parse tenor response skips invalid entries and falls back media url" {
+    let raw = "{\"results\":[{\"id\":\"gif-1\",\"content_description\":\"Happy cat\",\"media\":[{\"tinygif\":{\"url\":\"https://media.tenor.com/1/tiny.gif\"},\"mp4\":{\"url\":\"https://media.tenor.com/1/full.mp4\"}}]},{\"id\":\"gif-2\",\"content_description\":\"Fallback\",\"media\":[{\"nanogif\":{\"url\":\"https://media.tenor.com/2/nano.gif\"}}]},{\"id\":\"gif-3\",\"content_description\":\"No preview\",\"media\":[{}]},{\"id\":\"\",\"content_description\":\"No id\",\"media\":[{\"tinygif\":{\"url\":\"https://x/y.gif\"}}]},{\"content_description\":\"Missing id\",\"media\":[{\"tinygif\":{\"url\":\"https://x/z.gif\"}}]}]}"
+    let parsed = wf.app.gif_tray.parse_tenor_response(raw.clone())
+    match parsed {
+        .Ok(items) => {
+            assert items.len() == 2u64
+            assert items[0u64].id == "gif-1"
+            assert items[0u64].title == "Happy cat"
+            assert items[0u64].media_url == "https://media.tenor.com/1/full.mp4"
+            assert items[0u64].local_path is .None
+            assert items[1u64].id == "gif-2"
+            assert items[1u64].title == "Fallback"
+            assert items[1u64].media_url == "https://media.tenor.com/2/nano.gif"
+        },
+        .Err(_) => assert false,
+    }
+    let no_results = wf.app.gif_tray.parse_tenor_response("{}".clone())
+    match no_results {
+        .Ok(items) => assert items.is_empty(),
+        .Err(_) => assert false,
+    }
+    let empty = wf.app.gif_tray.parse_tenor_response("{\"results\":[]}".clone())
+    match empty {
+        .Ok(items) => assert items.is_empty(),
+        .Err(_) => assert false,
+    }
+    let broken = wf.app.gif_tray.parse_tenor_response("{not json".clone())
+    match broken {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.starts_with(wf.app.gif_tray.INVALID_RESPONSE_PREFIX),
+    }
+    // Sin media o sin tinygif/nanogif se descarta aunque el titulo exista.
+    let no_media = wf.app.gif_tray.parse_tenor_response("{\"results\":[{\"id\":\"x\",\"content_description\":\"t\"}]}".clone())
+    match no_media {
+        .Ok(items) => assert items.is_empty(),
+        .Err(_) => assert false,
+    }
+}
+
+test "gif_tray: draw builds search, states and grid in a ui view" {
+    let cat = wf.i18n.Catalog.fallback()
+    let pal = wf.app.theme.palette_for_id("whatsapp-dark")
+    let images: Map<str, ui.ImageId> = Map.new()
+
+    // Cargando sin items: chip de "Loading GIFs…".
+    let loading = wf.app.gif_tray.GifTrayState { query: "cat", loading: true }
+    let v = ui.View.new<wf.app.gif_tray.GifMsg>(512u64, wf.app.gif_tray.TRAY_WIDTH, wf.app.gif_tray.TRAY_HEIGHT)
+    wf.app.gif_tray.draw(mut v, loading, images.clone(), pal, 1.0, cat.clone())
+    assert v.node_count() > 12u64
+
+    // Error con reintento.
+    let failed = wf.app.gif_tray.GifTrayState { loading: false, error: Option.Some("GIF search unavailable: offline".clone()) }
+    let v2 = ui.View.new<wf.app.gif_tray.GifMsg>(512u64, wf.app.gif_tray.TRAY_WIDTH, wf.app.gif_tray.TRAY_HEIGHT)
+    wf.app.gif_tray.draw(mut v2, failed, images.clone(), pal, 1.0, cat.clone())
+    assert v2.node_count() > 14u64
+
+    // Vacio sin error ni carga.
+    let empty = wf.app.gif_tray.GifTrayState {}
+    let v3 = ui.View.new<wf.app.gif_tray.GifMsg>(256u64, wf.app.gif_tray.TRAY_WIDTH, wf.app.gif_tray.TRAY_HEIGHT)
+    wf.app.gif_tray.draw(mut v3, empty, images.clone(), pal, 1.0, cat.clone())
+    assert v3.node_count() > 10u64
+
+    // Seis resultados en tema claro y escala 1.25.
+    let items = sample_items()
+    let full = wf.app.gif_tray.GifTrayState { items: items.clone(), initialized: true, query: "cats" }
+    let v4 = ui.View.new<wf.app.gif_tray.GifMsg>(1024u64, wf.app.gif_tray.TRAY_WIDTH, wf.app.gif_tray.TRAY_HEIGHT)
+    wf.app.gif_tray.draw(mut v4, full, images.clone(), wf.app.theme.palette_for_id("whatsapp-light"), 1.25, cat.clone())
+    assert v4.node_count() > 24u64
+
+    // 18 resultados: la grilla arma filas de 4.
+    let many: Vec<wf.app.gif_tray.GifItem> = []
+    for i in 0..18u64 {
+        many.push(item("m${i}", "", "https://media/${i}.gif", Option<str>.None))
+    }
+    let grid = wf.app.gif_tray.GifTrayState { items: many.clone(), initialized: true }
+    let v5 = ui.View.new<wf.app.gif_tray.GifMsg>(1024u64, wf.app.gif_tray.TRAY_WIDTH, wf.app.gif_tray.TRAY_HEIGHT)
+    wf.app.gif_tray.draw(mut v5, grid, images, pal, 1.0, cat.clone())
+    assert v5.node_count() > 30u64
+}

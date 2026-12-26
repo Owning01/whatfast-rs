@@ -1,0 +1,399 @@
+namespace wf.app.shortcuts_help
+
+// The keyboard shortcuts guide (port 1:1 of
+// `crates/whatfast-ui/src/shortcuts_help.rs`).
+//
+// The oracle rendered the modal from `Whatfast::render_shortcuts_help_modal`
+// with a fixed table of four groups. Here the table is data (`groups`), the
+// open/close state transitions live in `update`, and `draw` paints the same
+// overlay on `pkg/ui` using the palette and scale of the shell.
+//
+// Adaptation notes:
+// - The oracle has no search box and no history: the list is fixed, in the
+//   exact order below.
+// - GPUI `absolute()` / `max_w_full()` do not exist in `ui` 0.0.23; the modal
+//   fills the enclosing `stack` and centers itself with a fixed width that the
+//   caller can bound from the view, and clips at the oracle max height.
+// - `theme.primary` -> `pal.accent`, `theme.secondary.opacity(0.4)` ->
+//   `pal.bg_hover.with_alpha(0.4)`, `rgba(0x00000088)` -> `backdrop_color()`.
+
+/// The width of the modal before the scale of the screen.
+pub const MODAL_WIDTH: f32 = 640.0
+
+/// The tallest the modal can be before the scale of the screen.
+pub const MODAL_MAX_HEIGHT: f32 = 680.0
+
+/// The air between the modal and the window edges (`p_6`).
+pub const BACKDROP_PADDING: f32 = 24.0
+
+/// The corner radius of the modal (`rounded_xl`).
+pub const MODAL_RADIUS: f32 = 12.0
+
+/// The corner radius of the close button and of the shortcut rows (`rounded_md`).
+pub const ROW_RADIUS: f32 = 6.0
+
+/// The corner radius of the key chip (`rounded_sm`).
+pub const KEY_RADIUS: f32 = 4.0
+
+/// How many groups the guide shows.
+pub const GROUP_COUNT: u64 = 4u64
+
+/// How many rows each group shows, in order.
+pub const ROWS_PER_GROUP: [u64; 4] = [7u64, 6u64, 4u64, 3u64]
+
+/// The total number of shortcuts listed.
+pub const SHORTCUT_COUNT: u64 = 20u64
+
+/// The only keys label that the oracle translates.
+pub const TRANSLATED_KEYS: str = "Up / Down (or K / J)"
+
+/// One shortcut row: the keys of the chord and what it does.
+@derive(Eq)
+pub struct Shortcut {
+    pub keys: str
+    pub desc: str
+}
+
+/// One group of the modal: its heading and its rows, in order.
+pub struct ShortcutGroup {
+    pub heading: str
+    pub rows: Vec<Shortcut>
+}
+
+/// Navigation & Panes, in the oracle order.
+pub fn navigation_rows() -> [Shortcut; 7] {
+    [
+        Shortcut { keys: "F6 / Shift+F6", desc: "Cycle focus between panes" },
+        Shortcut { keys: "Tab / Shift+Tab", desc: "Next / previous pane or control" },
+        Shortcut { keys: "Ctrl+K", desc: "Open Command Palette" },
+        Shortcut { keys: "Ctrl+F · /", desc: "Search messages" },
+        Shortcut { keys: "Alt+Up / Alt+Down", desc: "Previous / Next chat" },
+        Shortcut { keys: "Ctrl+Tab", desc: "Recent chats switcher" },
+        Shortcut { keys: "Ctrl+E", desc: "Focus message composer" },
+    ]
+}
+
+/// Message List (when focused), in the oracle order.
+pub fn message_list_rows() -> [Shortcut; 6] {
+    [
+        Shortcut { keys: "Up / Down (or K / J)", desc: "Move between messages" },
+        Shortcut { keys: "Enter / Shift+F10", desc: "Open message actions menu" },
+        Shortcut { keys: "R / E / S", desc: "Reply / Edit / Star message" },
+        Shortcut { keys: "Ctrl+C / Delete", desc: "Copy / Delete for me" },
+        Shortcut { keys: "PageUp / PageDown", desc: "Scroll messages" },
+        Shortcut { keys: "Home / End", desc: "Top / Bottom of chat" },
+    ]
+}
+
+/// Views & Tools, in the oracle order.
+pub fn views_rows() -> [Shortcut; 4] {
+    [
+        Shortcut { keys: "Ctrl+Shift+S / N / A / H", desc: "States / Channels / Agents / Archived" },
+        Shortcut { keys: "Ctrl+Shift+Q", desc: "Quick Ask AI" },
+        Shortcut { keys: "Ctrl+,", desc: "Settings" },
+        Shortcut { keys: "Ctrl+L", desc: "Lock app" },
+    ]
+}
+
+/// Accessibility & Zoom, in the oracle order.
+pub fn accessibility_rows() -> [Shortcut; 3] {
+    [
+        Shortcut { keys: "Ctrl++ / Ctrl+- / Ctrl+0", desc: "Zoom in / out / reset UI scale" },
+        Shortcut { keys: "Ctrl+/ / F1", desc: "Show or hide this shortcuts guide" },
+        Shortcut { keys: "Esc", desc: "Close active menu, modal, or viewer" },
+    ]
+}
+
+/// The four groups of the modal, in the order of the oracle.
+pub fn groups() -> Vec<ShortcutGroup> {
+    let out: Vec<ShortcutGroup> = []
+    let nav = navigation_rows()
+    let nav_rows: Vec<Shortcut> = []
+    for i in 0..nav.len() {
+        nav_rows.push(nav[i].clone())
+    }
+    out.push(ShortcutGroup { heading: "Navigation & Panes", rows: nav_rows })
+
+    let msg = message_list_rows()
+    let msg_rows: Vec<Shortcut> = []
+    for i in 0..msg.len() {
+        msg_rows.push(msg[i].clone())
+    }
+    out.push(ShortcutGroup { heading: "Message List (when focused)", rows: msg_rows })
+
+    let views = views_rows()
+    let view_rows: Vec<Shortcut> = []
+    for i in 0..views.len() {
+        view_rows.push(views[i].clone())
+    }
+    out.push(ShortcutGroup { heading: "Views & Tools", rows: view_rows })
+
+    let a11y = accessibility_rows()
+    let a11y_rows: Vec<Shortcut> = []
+    for i in 0..a11y.len() {
+        a11y_rows.push(a11y[i].clone())
+    }
+    out.push(ShortcutGroup { heading: "Accessibility & Zoom", rows: a11y_rows })
+    out
+}
+
+/// Every shortcut row, group after group, in the order the modal shows them.
+pub fn all_rows() -> Vec<Shortcut> {
+    let out: Vec<Shortcut> = []
+    let gs = groups()
+    for i in 0..gs.len() {
+        let rows = gs[i].rows.clone()
+        for j in 0..rows.len() {
+            out.push(rows[j].clone())
+        }
+    }
+    out
+}
+
+/// The visible label of the keys of a row: the oracle translates only
+/// `Up / Down (or K / J)` and leaves every other chord literal.
+pub fn key_label(keys: str, catalog: wf.i18n.Catalog) -> str {
+    if keys == TRANSLATED_KEYS {
+        catalog.t(TRANSLATED_KEYS)
+    } else {
+        keys.clone()
+    }
+}
+
+/// The description of one row in the language of the catalog.
+pub fn desc_label(shortcut: Shortcut, catalog: wf.i18n.Catalog) -> str {
+    catalog.t(shortcut.desc)
+}
+
+/// The heading of one group in the language of the catalog.
+pub fn heading_label(heading: str, catalog: wf.i18n.Catalog) -> str {
+    catalog.t(heading)
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+/// Whether the shortcuts guide is on the screen (oracle: `show_shortcuts_help`).
+pub struct ShortcutsHelpState {
+    pub open: bool = false
+}
+
+pub fn ShortcutsHelpState.new() -> ShortcutsHelpState {
+    ShortcutsHelpState {}
+}
+
+/// The events the modal handles.
+pub enum ShortcutsHelpMsg {
+    Toggle
+    Open
+    Close
+    BackdropClick
+}
+
+/// What the shell has to know after `update`.
+@derive(Copy, Eq)
+pub enum ShortcutsHelpAction {
+    None
+    Opened
+    Closed
+}
+
+/// Applies one event to the state: `Ctrl+/` / `F1` toggle it, the backdrop and
+/// the close button close it.
+pub fn update(mut state: ShortcutsHelpState, move msg: ShortcutsHelpMsg) -> ShortcutsHelpAction {
+    match move msg {
+        .Toggle => {
+            state.open = !state.open
+            if state.open {
+                ShortcutsHelpAction.Opened
+            } else {
+                ShortcutsHelpAction.Closed
+            }
+        }
+        .Open => {
+            state.open = true
+            ShortcutsHelpAction.Opened
+        }
+        .Close => {
+            state.open = false
+            ShortcutsHelpAction.Closed
+        }
+        .BackdropClick => {
+            state.open = false
+            ShortcutsHelpAction.Closed
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+/// The scrim of the modal: `rgba(0x00000088)`.
+pub fn backdrop_color() -> ui.Color {
+    ui.Color.srgb(0u8, 0u8, 0u8, 0.53333336)
+}
+
+/// The height left for the scrolling body under the header.
+pub fn body_max_height(scale: f32) -> f32 {
+    (MODAL_MAX_HEIGHT - 46.0) * scale
+}
+
+/// Draws the shortcuts modal over the view. The caller mounts it when
+/// `state.open` is true (the oracle's `render_shortcuts_help_modal` also
+/// built the modal unconditionally).
+pub fn draw(
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    mut v: ui.View<ShortcutsHelpMsg>,
+) {
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(backdrop_color())
+    })
+    let modal_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_app)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: MODAL_RADIUS * scale
+        shadow_blur: 24.0 * scale
+        shadow_dy: 8.0 * scale
+        shadow_alpha: 0.25
+        clip_children: true
+    })
+    v.stack("shortcuts-help-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: scrim_st
+    }, { mut v =>
+        v.rect("shortcuts-help-hit", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(ShortcutsHelpMsg.BackdropClick)
+        v.decorative()
+        v.col("shortcuts-help-center", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+            pad: ui.Insets.all(BACKDROP_PADDING * scale)
+        }, { mut v =>
+            v.col("shortcuts-help-modal", ui.Box {
+                w: .Fixed { pt: MODAL_WIDTH * scale }
+                h: .Hug
+                max_h: MODAL_MAX_HEIGHT * scale
+                style: modal_st
+            }, { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, ShortcutsHelpMsg.Close)
+                draw_header(mut v, catalog.clone(), pal, scale)
+                let div_st = v.style(ui.Style { bg: .Some(pal.border) })
+                v.rect("shortcuts-help-divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                v.scroll("shortcuts-help-body", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    max_h: body_max_height(scale)
+                    gap: 12.0 * scale
+                    pad: ui.Insets.all(16.0 * scale)
+                }, { mut v =>
+                    let list = groups()
+                    for gi in 0..list.len() {
+                        draw_group(mut v, gi, list[gi].clone(), catalog.clone(), pal, scale)
+                    }
+                })
+            })
+        })
+    })
+}
+
+priv fn draw_header(
+    mut v: ui.View<ShortcutsHelpMsg>,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let title_st = v.style(wf.app.theme.semi_style(16.0 * scale, pal.fg))
+    let close_st = v.style(ui.Style {
+        hover_bg: .Some(pal.bg_hover)
+        radius: ROW_RADIUS * scale
+    })
+    v.row("shortcuts-help-header", ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Center
+        justify: .SpaceBetween
+        pad: ui.Insets.xy(20.0 * scale, 12.0 * scale)
+    }, { mut v =>
+        v.text("title", catalog.t("Keyboard shortcuts"), title_st)
+        v.row("shortcuts-help-close", ui.Box {
+            w: .Hug
+            h: .Hug
+            align: .Center
+            justify: .Center
+            style: close_st
+            pad: ui.Insets.all(4.0 * scale)
+        }, { mut v =>
+            v.on_click(ShortcutsHelpMsg.Close)
+            wf.app.uix.icon_view(mut v, "icon", 16.0 * scale, wf.app.icons.Icon.Close, pal.fg_muted, 1.6)
+        })
+    })
+}
+
+priv fn draw_group(
+    mut v: ui.View<ShortcutsHelpMsg>,
+    index: u64,
+    group: ShortcutGroup,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let heading_st = v.style(wf.app.theme.semi_style(12.0 * scale, pal.accent))
+    let desc_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg))
+    let key_text_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    let heading = heading_label(group.heading.clone(), catalog.clone())
+    let rows = group.rows.clone()
+    v.col("shortcuts-group-${index}", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 6.0 * scale
+    }, { mut v =>
+        v.text("heading", heading.clone(), heading_st)
+        for i in 0..rows.len() {
+            let row = rows[i].clone()
+            let desc = desc_label(row.clone(), catalog.clone())
+            let keys = key_label(row.keys.clone(), catalog.clone())
+            let row_st = v.style(ui.Style {
+                bg: .Some(pal.bg_hover.with_alpha(0.4))
+                radius: ROW_RADIUS * scale
+            })
+            let key_st = v.style(ui.Style {
+                bg: .Some(pal.bg_app)
+                border: .Some(pal.border)
+                border_w: 1.0
+                radius: KEY_RADIUS * scale
+            })
+            v.row("shortcut-${i}", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .SpaceBetween
+                gap: 8.0 * scale
+                pad: ui.Insets.xy(8.0 * scale, 4.0 * scale)
+                style: row_st
+            }, { mut v =>
+                v.text("desc", desc.clone(), desc_st)
+                v.row("key", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    align: .Center
+                    pad: ui.Insets.xy(8.0 * scale, 2.0 * scale)
+                    style: key_st
+                }, { mut v =>
+                    v.text("keys", keys.clone(), key_text_st)
+                })
+            })
+        }
+    })
+}

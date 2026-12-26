@@ -1,0 +1,720 @@
+namespace wf.app.gif_tray
+
+// La bandeja de busqueda y envio de GIFs sobre el compositor
+// (port 1:1 de `crates/whatfast-ui/src/gif_tray.rs`).
+//
+// La logica de estado, el armado de URLs, la codificacion, el parseo de la
+// respuesta de Tenor, los nombres de cache y el dibujo viven aca. El pedido
+// HTTP real y el reloj del debounce pertenecen al host de la aplicacion: la
+// bandeja devuelve acciones (`Fetch`, `Debounce`, `SendGif`) que el dueno
+// ejecuta y contesta con `SearchSucceeded` / `SearchFailed`.
+
+pub const TRAY_HEIGHT: f32 = 380.0
+pub const TRAY_WIDTH: f32 = 474.0
+pub const SEARCH_DEBOUNCE_MS: u64 = 320u64
+pub const SEARCH_TIMEOUT_SECS: u64 = 6u64
+pub const DOWNLOAD_TIMEOUT_SECS: u64 = 12u64
+pub const RESULT_LIMIT: u64 = 18u64
+pub const CACHE_MAX_FILES: u64 = 64u64
+pub const CACHE_MAX_AGE_SECS: i64 = 604_800i64
+pub const CELL_W: f32 = 104.0
+pub const CELL_H: f32 = 88.0
+pub const GRID_PADDING: f32 = 8.0
+pub const GRID_GAP: f32 = 8.0
+pub const SEARCH_PLACEHOLDER: str = "Search GIFs"
+pub const LOADING_LABEL: str = "Loading GIFs…"
+pub const NO_GIFS_LABEL: str = "No GIFs found"
+pub const RETRY_LABEL: str = "Retry"
+pub const CACHED_GIF_LABEL: str = "Cached GIF"
+pub const CHOOSE_CHAT_ERROR: str = "Choose a conversation before sending"
+pub const DOWNLOAD_ERROR: str = "Could not download GIF"
+pub const SEARCH_UNAVAILABLE_PREFIX: str = "GIF search unavailable: "
+pub const READ_RESPONSE_PREFIX: str = "Failed to read GIF response: "
+pub const INVALID_RESPONSE_PREFIX: str = "Invalid GIF response: "
+
+pub const TRENDING_URL: str = "https://g.tenor.com/v1/trending?key=LIVDSRZULELA&limit=18&media_filter=minimal"
+pub const SEARCH_URL_PREFIX: str = "https://g.tenor.com/v1/search?q="
+pub const SEARCH_URL_SUFFIX: str = "&key=LIVDSRZULELA&limit=18&media_filter=minimal"
+
+/// Un GIF de la grilla.
+pub struct GifItem {
+    pub id: str = ""
+    pub title: str = ""
+    pub media_url: str = ""
+    pub local_path: Option<str> = Option<str>.None
+}
+
+/// El estado de la bandeja de GIFs.
+pub struct GifTrayState {
+    pub query: str = ""
+    pub items: Vec<GifItem> = []
+    pub loading: bool = false
+    pub error: Option<str> = Option.None
+    pub initialized: bool = false
+    pub search_seq: u64 = 0u64
+}
+
+/// Un mensaje de la bandeja de GIFs.
+pub enum GifMsg {
+    SearchChanged { text: str }
+    DebounceElapsed { seq: u64, query: str }
+    LoadRequested
+    Retry
+    SearchSucceeded { seq: u64, items: Vec<GifItem> }
+    SearchFailed { seq: u64, error: str, fallback: Vec<GifItem> }
+    PickGif { index: u64 }
+    SelectTab { tab: wf.app.emoji_panel.ComposerTab }
+}
+
+/// Lo que la bandeja le pide al dueno del estado.
+pub enum GifAction {
+    None
+    Debounce { seq: u64, query: str }
+    Fetch { seq: u64, query: str }
+    SendGif { id: str, media_url: str, local_path: Option<str> }
+    TabSelected { tab: wf.app.emoji_panel.ComposerTab }
+}
+
+/// El directorio de la cache de vistas previas de GIFs.
+pub fn cache_dir() -> str needs { std.sys.Env } {
+    wf.model.join_path(wf.model.join_path(wf.model.data_dir(), "cache"), "gifs")
+}
+
+// ---------------------------------------------------------------------------
+// Helpers puros (testeables)
+// ---------------------------------------------------------------------------
+
+/// Codifica una consulta como lo hace el origen: deja las letras, digitos y
+/// `-_.~`, pone `%20` en el espacio y `%XX` en mayusculas para el resto.
+pub fn url_encode(input: str) -> str {
+    let out: str = ""
+    let hex = "0123456789ABCDEF"
+    let n = input.len()
+    for i in 0..n {
+        let b = input.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            std.text.push_byte(mut out, b)
+        } else if b == ' ' {
+            out.push("%20")
+        } else {
+            let hi = (b >> 4u8) & 0x0Fu8
+            let lo = b & 0x0Fu8
+            out.push("%")
+            out.push(hex[hi.to_u64()..hi.to_u64() + 1u64])
+            out.push(hex[lo.to_u64()..lo.to_u64() + 1u64])
+        }
+    }
+    out
+}
+
+/// La URL de Tenor para una consulta: sin texto pide los trending, con texto
+/// busca.
+pub fn search_url(query: str) -> str {
+    let q = query.trim()
+    if q.is_empty() {
+        return TRENDING_URL.clone()
+    }
+    "${SEARCH_URL_PREFIX}${url_encode(q.clone())}${SEARCH_URL_SUFFIX}"
+}
+
+/// Deja solo letras, digitos, `-` y `_` en el id de un GIF para nombrar el
+/// archivo de la cache.
+pub fn safe_gif_id(id: str) -> str {
+    let out: str = ""
+    let n = id.len()
+    for i in 0..n {
+        let b = id.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if ok {
+            std.text.push_byte(mut out, b)
+        }
+    }
+    out
+}
+
+/// El nombre del archivo de la vista previa de un GIF.
+pub fn cache_gif_name(id: str) -> str {
+    "${safe_gif_id(id.clone())}.gif"
+}
+
+/// Si la URL de medios de un GIF es un MP4.
+pub fn is_mp4_media(media_url: str) -> bool {
+    media_url.contains(".mp4")
+}
+
+/// El nombre del archivo descargable completo de un GIF.
+pub fn sendable_gif_file_name(id: str, media_url: str) -> str {
+    let ext = if is_mp4_media(media_url) { "mp4" } else { "gif" }
+    "${safe_gif_id(id.clone())}-full.${ext}"
+}
+
+/// El tipo de adjunto que se envia para un GIF.
+pub fn sendable_kind(media_url: str) -> wf.protocol.AttachmentKind {
+    if is_mp4_media(media_url) {
+        wf.protocol.AttachmentKind.Video
+    } else {
+        wf.protocol.AttachmentKind.Document
+    }
+}
+
+/// La etiqueta de una celda sin imagen: "GIF" cuando el titulo viene vacio.
+pub fn cell_label(item: GifItem) -> str {
+    if item.title.is_empty() { "GIF".clone() } else { item.title.clone() }
+}
+
+/// El nombre de archivo sin extension `.gif` de la cache (id de respaldo).
+pub fn cached_gif_stem(path: str) -> str {
+    let name = match wf.platform.path_file_name(path.clone()) {
+        Option.Some(value) => value
+        Option.None => path.clone()
+    }
+    if name.ends_with(".gif") && name.len() >= 4u64 {
+        return name[0u64..name.len() - 4u64].clone()
+    }
+    if name.is_empty() { "gif".clone() } else { name }
+}
+
+/// Arma el item de un GIF que salio de la cache local.
+pub fn cached_gif_item(path: str, catalog: wf.i18n.Catalog) -> GifItem {
+    GifItem {
+        id: cached_gif_stem(path.clone())
+        title: catalog.t(CACHED_GIF_LABEL)
+        media_url: ""
+        local_path: Option.Some(path.clone())
+    }
+}
+
+/// Una entrada de la cache de GIFs para decidir que se poda.
+pub struct GifCacheEntry {
+    pub modified_secs: i64
+    pub path: str
+}
+
+/// Decide que archivos de la cache se borran: los que pasan de una semana y
+/// todos menos los 64 mas nuevos (1:1 con `prune_gif_cache`).
+pub fn prune_files(now_secs: i64, entries: Vec<GifCacheEntry>) -> Vec<str> {
+    let sorted: Vec<GifCacheEntry> = []
+    for i in 0..entries.len() {
+        sorted.push(entries[i].clone())
+    }
+    let i: u64 = 1u64
+    while i < sorted.len() {
+        let j = i
+        while j > 0u64 {
+            if sorted[j].modified_secs <= sorted[j - 1u64].modified_secs {
+                break
+            }
+            sorted.swap(j, j - 1u64)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let out: Vec<str> = []
+    for idx in 0..sorted.len() {
+        let age = now_secs - sorted[idx].modified_secs
+        let too_old = age > CACHE_MAX_AGE_SECS
+        if idx >= CACHE_MAX_FILES || too_old {
+            out.push(sorted[idx].path.clone())
+        }
+    }
+    out
+}
+
+/// Cuantas columnas entran en el ancho de la bandeja con las medidas de la
+/// celda, el espacio y el relleno.
+pub fn columns_for_width(width: f32, cell_w: f32, gap: f32, padding: f32) -> u64 {
+    if width <= 0.0 || cell_w <= 0.0 {
+        return 0u64
+    }
+    let usable = width - padding * 2.0
+    if usable <= 0.0 {
+        return 0u64
+    }
+    let cols = ((usable + gap) / (cell_w + gap)).to_u64()
+    if cols == 0u64 { 1u64 } else { cols }
+}
+
+/// Las columnas de la grilla de GIFs con las medidas del diseno.
+pub fn grid_columns() -> u64 {
+    columns_for_width(TRAY_WIDTH, CELL_W, GRID_GAP, GRID_PADDING)
+}
+
+/// Parte los indices de los items en filas de hasta `columns` columnas.
+pub fn grid_indices(count: u64, columns: u64) -> Vec<Vec<u64>> {
+    let width = if columns == 0u64 { 1u64 } else { columns }
+    let rows: Vec<Vec<u64>> = []
+    let start: u64 = 0u64
+    while start < count {
+        let row: Vec<u64> = []
+        let col: u64 = 0u64
+        while col < width && start + col < count {
+            row.push(start + col)
+            col += 1u64
+        }
+        rows.push(row)
+        start += width
+    }
+    rows
+}
+
+/// Arranca un pedido de GIFs: reserva la secuencia, marca la carga y limpia
+/// el error (1:1 con `fetch_gifs`).
+pub fn begin_fetch(mut state: GifTrayState, query: str) -> GifAction {
+    state.search_seq = std.u64.wrapping_add(state.search_seq, 1u64)
+    state.loading = true
+    state.error = Option<str>.None
+    GifAction.Fetch { seq: state.search_seq, query: query.clone() }
+}
+
+/// Pide la primera carga (los trending) cuando hace falta.
+pub fn ensure_loaded_action(mut state: GifTrayState) -> GifAction {
+    if state.initialized || state.loading {
+        return GifAction.None
+    }
+    begin_fetch(mut state, "".clone())
+}
+
+/// Procesa un mensaje de la bandeja de GIFs y devuelve lo que el dueno debe
+/// hacer.
+pub fn update(mut state: GifTrayState, move msg: GifMsg) -> GifAction {
+    match move msg {
+        .SearchChanged { text } => {
+            state.query = text.clone()
+            state.search_seq = std.u64.wrapping_add(state.search_seq, 1u64)
+            GifAction.Debounce { seq: state.search_seq, query: text }
+        },
+        .DebounceElapsed { seq, query } => {
+            if state.search_seq != seq {
+                return GifAction.None
+            }
+            begin_fetch(mut state, query)
+        },
+        .LoadRequested => ensure_loaded_action(mut state),
+        .Retry => ensure_loaded_action(mut state),
+        .SearchSucceeded { seq, items } => {
+            if state.search_seq != seq {
+                return GifAction.None
+            }
+            state.loading = false
+            state.initialized = true
+            state.items = items
+            GifAction.None
+        },
+        .SearchFailed { seq, error, fallback } => {
+            if state.search_seq != seq {
+                return GifAction.None
+            }
+            state.loading = false
+            state.error = Option.Some(error)
+            if state.items.is_empty() {
+                state.items = fallback
+            }
+            GifAction.None
+        },
+        .PickGif { index } => {
+            if index >= state.items.len() {
+                return GifAction.None
+            }
+            let item = state.items[index].clone()
+            GifAction.SendGif { id: item.id, media_url: item.media_url, local_path: item.local_path }
+        },
+        .SelectTab { tab } => GifAction.TabSelected { tab: tab },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parseo de la respuesta de Tenor (parte pura de fetch_and_cache_gifs)
+// ---------------------------------------------------------------------------
+
+pub fn parse_tenor_response(raw: str) -> Result<Vec<GifItem>, str> {
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    try { parse_tenor_root(root)? } catch { std.json.Bad { .. } => Result.Err("${INVALID_RESPONSE_PREFIX}bad json") }
+}
+
+priv fn tenor_gif_url(media: std.json.Cursor, primary: str, secondary: str) -> Option<str> fails { std.json.Bad } {
+    let chosen: Option<std.json.Cursor> = match media.opt_field(primary)? {
+        Option.Some(gif) => Option.Some(gif)
+        Option.None => media.opt_field(secondary)?
+    }
+    match chosen {
+        Option.Some(gif) => gif.opt_str("url")?
+        Option.None => Option.None
+    }
+}
+
+priv fn parse_tenor_root(root: std.json.Cursor) -> Result<Vec<GifItem>, str> fails { std.json.Bad } {
+    let results = match root.opt_field("results")? {
+        Option.Some(value) => value
+        Option.None => return Result.Ok([])
+    }
+    let out: Vec<GifItem> = []
+    while true {
+        let elem = match results.next_elem()? {
+            Option.Some(value) => value
+            Option.None => break
+        }
+        let id = match elem.opt_str("id")? {
+            Option.Some(value) => value
+            Option.None => "".clone()
+        }
+        if id.is_empty() {
+            continue
+        }
+        let title = match elem.opt_str("content_description")? {
+            Option.Some(value) => value
+            Option.None => "".clone()
+        }
+        let media = match elem.opt_field("media")? {
+            Option.Some(value) => value
+            Option.None => continue
+        }
+        let media0 = match media.next_elem()? {
+            Option.Some(value) => value
+            Option.None => continue
+        }
+        let preview_url = match tenor_gif_url(media0, "tinygif", "nanogif")? {
+            Option.Some(value) => value
+            Option.None => "".clone()
+        }
+        let media_url = match tenor_gif_url(media0, "mp4", "gif")? {
+            Option.Some(value) => value
+            Option.None => preview_url.clone()
+        }
+        if preview_url.is_empty() {
+            continue
+        }
+        out.push(GifItem {
+            id: id.clone()
+            title: title.clone()
+            media_url: media_url.clone()
+            local_path: Option<str>.None
+        })
+    }
+    Result.Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo (ui.View)
+// ---------------------------------------------------------------------------
+
+/// Dibuja la bandeja de GIFs: buscador, estados de carga/error/vacio, grilla
+/// de resultados y las tres pestanas del pie.
+///
+/// `images` traduce el id de un GIF a la imagen ya resuelta por el renderer;
+/// sin imagen, la celda muestra la etiqueta del GIF.
+pub fn draw(
+    mut v: ui.View<GifMsg>,
+    state: GifTrayState,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let query = state.query.clone()
+    let items = state.items.clone()
+    let loading = state.loading
+    let error = state.error.clone()
+    let tray_st = v.style(ui.Style {
+        bg: .Some(pal.bg_panel)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 12.0 * scale
+        shadow_blur: 24.0 * scale
+        shadow_dy: 4.0 * scale
+        shadow_alpha: 0.18
+        clip_children: true
+    })
+    v.col("gif-tray", ui.Box {
+        w: .Fixed { pt: TRAY_WIDTH * scale }
+        h: .Fixed { pt: TRAY_HEIGHT * scale }
+        justify: .End
+        style: tray_st
+    }, { mut v =>
+        draw_search(mut v, query.clone(), pal, scale, catalog.clone())
+        draw_body(mut v, items.clone(), loading, error.clone(), images.clone(), pal, scale, catalog.clone())
+        draw_tray_tabs(mut v, wf.app.emoji_panel.ComposerTab.Gif, pal, scale, catalog.clone())
+    })
+}
+
+/// El encabezado con la lupa y el campo de busqueda.
+priv fn draw_search(
+    mut v: ui.View<GifMsg>,
+    query: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let placeholder = catalog.t(SEARCH_PLACEHOLDER)
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.xy(10.0 * scale, 6.0 * scale)
+        color: .Some(pal.fg)
+        font: ui.Font.sized(13.0 * scale, ui.FACE_REGULAR)
+    })
+    let spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 34.0 * scale }
+        font: .Some(ui.Font.sized(13.0 * scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+    let has_query = !query.is_empty()
+    v.row("gif-search-row", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 8.0 * scale
+        align: .Center
+        pad: ui.Insets.all(8.0 * scale)
+    }, { mut v =>
+        wf.app.uix.icon_view(mut v, "gif-search-icon", 16.0 * scale, .Search, pal.fg_muted, 1.6)
+        v.field("gif-search", placeholder.clone(), query.clone(), spec) { move value =>
+            GifMsg.SearchChanged { text: move value }
+        }
+        if has_query {
+            let clear_st = v.style(ui.Style {
+                hover_bg: .Some(pal.bg_hover)
+                radius: 999.0
+            })
+            v.row("gif-search-clear", ui.Box {
+                w: .Fixed { pt: 24.0 * scale }
+                h: .Fixed { pt: 24.0 * scale }
+                align: .Center
+                justify: .Center
+                style: clear_st
+            }, { mut v =>
+                v.on_click(GifMsg.SearchChanged { text: "".clone() })
+                wf.app.uix.icon_view(mut v, "ic", 12.0 * scale, .Close, pal.fg_muted, 1.6)
+            })
+        }
+    })
+    wf.app.uix.divider_h(mut v, "gif-search-div", pal.border)
+}
+
+/// El cuerpo con scroll: estados y grilla de resultados.
+priv fn draw_body(
+    mut v: ui.View<GifMsg>,
+    items: Vec<GifItem>,
+    loading: bool,
+    error: Option<str>,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let muted_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    let scroll_st = v.style(ui.Style { bg: .None })
+    let item_count = items.len()
+    let rows = grid_indices(item_count, grid_columns())
+    let empty = item_count == 0u64
+    v.scroll("gif-grid-scroll", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets.all(GRID_PADDING * scale)
+        gap: GRID_GAP * scale
+        style: scroll_st
+    }, { mut v =>
+        if loading && empty {
+            v.row("gif-loading", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .Center
+                pad: ui.Insets.xy(0.0, 32.0 * scale)
+            }, { mut v =>
+                v.text("lbl", catalog.t(LOADING_LABEL), muted_st)
+            })
+        }
+        match error {
+            Option.Some(err) => {
+                let chip_st = v.style(ui.Style {
+                    bg: .Some(pal.bg_hover)
+                    radius: 6.0 * scale
+                    pad: ui.Insets.xy(8.0 * scale, 4.0 * scale)
+                })
+                v.row("gif-error", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 8.0 * scale
+                    align: .Center
+                }, { mut v =>
+                    v.row("gif-error-chip", ui.Box {
+                        w: .Hug
+                        h: .Hug
+                        align: .Center
+                        style: chip_st
+                    }, { mut v =>
+                        v.text("msg", err.clone(), muted_st)
+                    })
+                    v.row("gif-retry", ui.Box {
+                        w: .Hug
+                        h: .Hug
+                        align: .Center
+                        pad: ui.Insets.xy(4.0 * scale, 4.0 * scale)
+                    }, { mut v =>
+                        v.on_click(GifMsg.Retry)
+                        v.text("lbl", catalog.t(RETRY_LABEL), muted_st)
+                    })
+                })
+            },
+            Option.None => (),
+        }
+        if !loading && empty {
+            v.row("gif-empty", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .Center
+                pad: ui.Insets.xy(0.0, 32.0 * scale)
+            }, { mut v =>
+                v.text("lbl", catalog.t(NO_GIFS_LABEL), muted_st)
+            })
+        }
+        for r in 0..rows.len() {
+            let row_indices = rows[r].clone()
+            let row_key = "gif-grid-row-${r}"
+            v.row(row_key, ui.Box {
+                w: .Fill
+                h: .Fixed { pt: CELL_H * scale }
+                gap: GRID_GAP * scale
+                align: .Start
+            }, { mut v =>
+                for c in 0..row_indices.len() {
+                    let idx = row_indices[c]
+                    if idx < items.len() {
+                        draw_gif_cell(mut v, items[idx].clone(), idx, images.clone(), pal, scale)
+                    }
+                }
+            })
+        }
+    })
+}
+
+/// Una celda de GIF: la imagen si el renderer la resolvio; si no, la
+/// etiqueta del GIF centrada.
+priv fn draw_gif_cell(
+    mut v: ui.View<GifMsg>,
+    item: GifItem,
+    index: u64,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let w = CELL_W * scale
+    let h = CELL_H * scale
+    let st = v.style(ui.Style {
+        bg: .Some(pal.bg_hover)
+        radius: 8.0 * scale
+        clip_children: true
+        hover_opacity: .Some(0.85)
+    })
+    let txt = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    let label = cell_label(item.clone())
+    let image_opt: Option<ui.ImageId> = match item.local_path {
+        Option.Some(_) => images.lookup(item.id.clone()),
+        Option.None => Option.None,
+    }
+    let key = "gif-cell-${index}"
+    v.row(key, ui.Box {
+        w: .Fixed { pt: w }
+        h: .Fixed { pt: h }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        v.on_click(GifMsg.PickGif { index: index })
+        match image_opt {
+            Option.Some(image_id) => {
+                if !image_id.is_none() {
+                    v.image("img", ui.Size { w: w, h: h }, image_id)
+                } else {
+                    v.text("lbl", label.clone(), txt)
+                }
+            },
+            Option.None => {
+                v.text("lbl", label.clone(), txt)
+            },
+        }
+    })
+}
+
+/// El pie de la bandeja: las tres pestanas (emojis, GIF y stickers), las
+/// mismas del panel de emojis.
+priv fn draw_tray_tabs(
+    mut v: ui.View<GifMsg>,
+    active: wf.app.emoji_panel.ComposerTab,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    wf.app.uix.divider_h(mut v, "gif-foot-div", pal.border)
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        radius: 999.0
+        pad: ui.Insets.all(3.0 * scale)
+    })
+    v.row("gif-foot-tabs", ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.xy(0.0, 8.0 * scale)
+    }, { mut v =>
+        v.row("gif-foot-pill", ui.Box {
+            w: .Hug
+            h: .Hug
+            gap: 2.0 * scale
+            align: .Center
+            style: pill_st
+        }, { mut v =>
+            draw_foot_tab(mut v, wf.app.emoji_panel.ComposerTab.Emoji, active, pal, scale, catalog.clone())
+            draw_foot_tab(mut v, wf.app.emoji_panel.ComposerTab.Gif, active, pal, scale, catalog.clone())
+            draw_foot_tab(mut v, wf.app.emoji_panel.ComposerTab.Sticker, active, pal, scale, catalog.clone())
+        })
+    })
+}
+
+priv fn draw_foot_tab(
+    mut v: ui.View<GifMsg>,
+    tab: wf.app.emoji_panel.ComposerTab,
+    active: wf.app.emoji_panel.ComposerTab,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let is_active = tab == active
+    let bg: Option<ui.Color> = if is_active { Option.Some(pal.accent.with_alpha(0.18)) } else { Option.None }
+    let st = v.style(ui.Style {
+        bg: bg
+        hover_bg: .Some(pal.bg_hover)
+        radius: 999.0
+    })
+    let fg = if is_active { pal.accent } else { pal.fg_muted }
+    let w = wf.app.emoji_panel.TAB_WIDTH * scale
+    let h = wf.app.emoji_panel.TAB_SIZE * scale
+    let key = match tab {
+        .Emoji => "gif-foot-tab-emoji",
+        .Gif => "gif-foot-tab-gif",
+        .Sticker => "gif-foot-tab-sticker",
+    }
+    v.row(key, ui.Box {
+        w: .Fixed { pt: w }
+        h: .Fixed { pt: h }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        v.on_click(GifMsg.SelectTab { tab: tab })
+        match tab {
+            .Emoji => wf.app.uix.icon_view(mut v, "ic", 18.0 * scale, .Emoji, fg, 1.7),
+            .Gif => {
+                let txt = v.style(wf.app.theme.semi_style(12.0 * scale, fg))
+                v.text("lbl", catalog.t("GIF"), txt)
+            },
+            .Sticker => wf.app.uix.icon_view(mut v, "ic", 18.0 * scale, .Sticker, fg, 1.7),
+        }
+    })
+}

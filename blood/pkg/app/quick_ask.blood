@@ -1,0 +1,605 @@
+namespace wf.app.quick_ask
+
+// The fast mode of the chat (port 1:1 of
+// `crates/whatfast-ui/src/quick_ask.rs`): one question about the
+// conversation, put to an agent that writes without a window.
+//
+// The answer never leaves the composer: the backend asks the harness and
+// brings the text back, and the user decides what to do with it. This module
+// keeps the state of the card, the pure context builder, the transitions and
+// the render on `pkg/ui`.
+//
+// Adaptation notes:
+// - GPUI's `Entity<InputState>` is replaced by `QuickAskState.question`; the
+//   field emits `QuestionChanged`.
+// - `QuickAsk::render` returned an absolutely positioned card with
+//   `max_w(relative(0.9))`. `ui` 0.0.23 has no absolute top/right offsets, so
+//   `draw` emits the card itself and the caller places it in its stack; the
+//   oracle top/right constants are kept as `CARD_TOP` / `CARD_RIGHT`.
+// - `ui.FieldSpec` has no placeholder, so the placeholder text is the field
+//   label (`Ask about this chat`) instead of inline hint text.
+// - Icons of buttons (`×`) stay as the oracle's text label.
+
+/// How many messages of the conversation go to the agent.
+pub const CONTEXT_MESSAGES: u64 = 60u64
+
+/// The longest context that goes to the agent, in characters.
+pub const CONTEXT_CHARS: u64 = 6_000u64
+
+/// The width of the card, before the scale of the screen.
+pub const CARD_WIDTH: f32 = 420.0
+
+/// The top offset of the card before the scale (oracle `top(px(120. * scale))`).
+pub const CARD_TOP: f32 = 120.0
+
+/// The right offset of the card before the scale (oracle `right(px(20. * scale))`).
+pub const CARD_RIGHT: f32 = 20.0
+
+/// The air inside the card (`p(px(12. * scale))`).
+pub const CARD_PADDING: f32 = 12.0
+
+/// The gap between the rows of the card (`gap_2`).
+pub const CARD_GAP: f32 = 8.0
+
+/// The corner radius of the card (`rounded_lg`).
+pub const CARD_RADIUS: f32 = 8.0
+
+/// The corner radius of the buttons (`small`).
+pub const BUTTON_RADIUS: f32 = 6.0
+
+// Labels and i18n keys of the oracle, verbatim.
+pub const TEXT_ASK_AGENT: str = "Ask an agent"
+pub const TEXT_CLOSE: str = "×"
+pub const TEXT_CONNECT_AGENT: str = "Connect an agent first."
+pub const TEXT_PLACEHOLDER: str = "Ask about this chat"
+pub const TEXT_SUMMARIZE_UNREAD: str = "Summarize unread"
+pub const TEXT_ASK: str = "Ask"
+pub const TEXT_THINKING: str = "Thinking…"
+pub const TEXT_CANCEL: str = "Cancel"
+pub const TEXT_SUMMARY_PROMPT: str = "Summarize the unread messages concisely and suggest a reply."
+pub const TEXT_YOU: str = "You"
+pub const TEXT_UNKNOWN_CONTACT: str = "Unknown contact"
+
+/// One agent of the profile that answers without a window.
+@derive(Eq)
+pub struct AskAgent {
+    /// The id of the harness: `claude-code`, `codex`.
+    pub id: str
+    /// The name the selector shows.
+    pub name: str
+}
+
+/// The path of the database of the agents (`<data>/agents.db`).
+pub fn agents_database_path() -> str needs { std.sys.Env } {
+    std.path.join(wf.model.data_dir(), "agents.db")
+}
+
+/// The pure filter of [[headless_agents]]: the connected agents of the
+/// profile that have a headless mode.
+pub fn agents_from_rows(rows: [wf.auto.AgentRow]) -> Vec<AskAgent> {
+    let out: Vec<AskAgent> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        if !wf.auto.AgentRow.live(row.clone()) {
+            continue
+        }
+        match wf.agents.by_id(row.id.clone()) {
+            .Some(spec) => {
+                if spec.run.is_some() {
+                    out.push(AskAgent {
+                        id: row.id.clone()
+                        name: spec.name.clone()
+                    })
+                }
+            }
+            .None => (),
+        }
+    }
+    out
+}
+
+/// The connected agents of the profile that have a headless mode.
+///
+/// The question goes to `agents.db`, so the caller runs this when a screen
+/// opens and not on every frame.
+pub fn headless_agents() -> Vec<AskAgent> needs { std.sys.Env, std.sys.Fs } {
+    let dir = wf.model.data_dir()
+    let path = std.path.join(dir.clone(), "agents.db")
+    let rows: Vec<wf.auto.AgentRow> = try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let db = wf.auto.open(path.clone())?
+        let listed: Result<Vec<wf.auto.AgentRow>, ()> = try {
+            Result.Ok(wf.auto.list_agents(mut db)?)
+        } catch {
+            _ => Result.Err(())
+        }
+        wf.auto.close(move db)
+        match listed {
+            .Ok(list) => list,
+            .Err(_) => Vec.new<wf.auto.AgentRow>(),
+        }
+    } catch {
+        _ => Vec.new<wf.auto.AgentRow>(),
+    }
+    agents_from_rows(rows)
+}
+
+/// The lines of context of one conversation, oldest first.
+///
+/// The agent reads the newest messages and not the whole history: sixty
+/// messages and six thousand characters are what the prompt of a question can
+/// carry without pushing the answer out of the window of the harness.
+pub fn question_context(messages: [wf.protocol.Message], catalog: wf.i18n.Catalog) -> Vec<str> {
+    let lines: Vec<str> = []
+    let used: u64 = 0u64
+    let idx = messages.len()
+    let seen: u64 = 0u64
+    while idx > 0u64 && seen < CONTEXT_MESSAGES {
+        idx -= 1u64
+        seen += 1u64
+        let message = messages[idx].clone()
+        // A message without content says nothing to the agent: the row is a
+        // placeholder that the model would read as text.
+        if message.content.is_none() {
+            continue
+        }
+        let raw = wf.model.message_text(message.clone())
+        let text = std.text.join(raw.split_whitespace(), " ")
+        if text.is_empty() {
+            continue
+        }
+        let sender_name = message.sender_name.clone()
+        let sender: str = if message.from_me {
+            catalog.t(TEXT_YOU)
+        } else if sender_name.trim().is_empty() {
+            catalog.t(TEXT_UNKNOWN_CONTACT)
+        } else {
+            sender_name.trim().clone()
+        }
+        let line = "${sender}: ${text}"
+        let size = std.text.char_count(line)
+        // The newest line that does not fit ends the context: a half line of
+        // a long message would read as a different message.
+        if used + size > CONTEXT_CHARS && !lines.is_empty() {
+            break
+        }
+        used += size
+        lines.push(line)
+    }
+    let out: Vec<str> = []
+    let j = lines.len()
+    while j > 0u64 {
+        j -= 1u64
+        out.push(lines[j].clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// State and transitions
+// ---------------------------------------------------------------------------
+
+/// The state of the card (oracle: `QuickAskState` inside the `RefCell`).
+pub struct QuickAskState {
+    /// The chat of the question, when the card is open.
+    pub chat_id: Option<str> = Option<str>.None
+    /// The agents that can answer.
+    pub agents: Vec<AskAgent> = []
+    /// The agent the user picked.
+    pub agent: Option<str> = Option<str>.None
+    /// The chat of the question in flight, when there is one.
+    pub pending: Option<str> = Option<str>.None
+    /// The line of the last error.
+    pub error: Option<str> = Option<str>.None
+    /// The question the user is typing (oracle: the `InputState` value).
+    pub question: str = ""
+}
+
+pub fn QuickAskState.new() -> QuickAskState {
+    QuickAskState {}
+}
+
+/// The question that is ready to go to the backend.
+@derive(Eq)
+pub struct QuickAskRequest {
+    pub agent: str
+    pub chat_id: str
+    pub question: str
+}
+
+/// Whether the card is on the screen.
+pub fn is_open(state: QuickAskState) -> bool {
+    state.chat_id.is_some()
+}
+
+/// Whether the card waits for the answer of an agent.
+pub fn is_waiting(state: QuickAskState) -> bool {
+    state.pending.is_some()
+}
+
+/// The text of the field, trimmed.
+pub fn question_text(state: QuickAskState) -> str {
+    state.question.trim().clone()
+}
+
+/// Opens the card over one conversation.
+pub fn open(mut state: QuickAskState, chat_id: str, agents: Vec<AskAgent>) {
+    let keep_agent = match state.agent.clone() {
+        .Some(current) => {
+            let found = false
+            for i in 0..agents.len() {
+                if agents[i].id == current {
+                    found = true
+                }
+            }
+            found
+        }
+        .None => false,
+    }
+    let first: Option<str> = match agents.get_cloned(0u64) {
+        .Some(agent) => Option<str>.Some(agent.id.clone()),
+        .None => Option<str>.None,
+    }
+    state.chat_id = Option<str>.Some(chat_id.clone())
+    state.error = Option<str>.None
+    state.pending = Option<str>.None
+    // The agent of the last question stays while it is still connected;
+    // otherwise the card lands on the first one.
+    if !keep_agent {
+        state.agent = first
+    }
+    state.agents = agents.clone()
+    state.question = ""
+}
+
+/// Closes the card and forgets what it held.
+pub fn close(mut state: QuickAskState) {
+    state.chat_id = Option<str>.None
+    state.pending = Option<str>.None
+    state.error = Option<str>.None
+}
+
+/// Puts one agent in front of the question.
+pub fn select(mut state: QuickAskState, id: str) {
+    let found = false
+    for i in 0..state.agents.len() {
+        if state.agents[i].id == id {
+            found = true
+        }
+    }
+    if found {
+        state.agent = Option<str>.Some(id.clone())
+        state.error = Option<str>.None
+    }
+}
+
+/// The question that is ready to go to the backend.
+///
+/// `None` when the card is closed, when no agent can answer, while another
+/// question is in flight or when the field is empty.
+pub fn take_question(mut state: QuickAskState) -> Option<QuickAskRequest> {
+    if state.pending.is_some() {
+        return Option<QuickAskRequest>.None
+    }
+    let chat_id = match state.chat_id.clone() {
+        .Some(value) => value,
+        .None => return Option<QuickAskRequest>.None,
+    }
+    let agent = match state.agent.clone() {
+        .Some(value) => value,
+        .None => return Option<QuickAskRequest>.None,
+    }
+    let question = state.question.trim().clone()
+    if question.is_empty() {
+        return Option<QuickAskRequest>.None
+    }
+    state.pending = Option<str>.Some(chat_id.clone())
+    Option.Some(QuickAskRequest {
+        agent: agent
+        chat_id: chat_id
+        question: question
+    })
+}
+
+/// Records that the question of one chat is on its way.
+pub fn mark_pending(mut state: QuickAskState, chat_id: str) {
+    state.pending = Option<str>.Some(chat_id.clone())
+    state.error = Option<str>.None
+}
+
+/// Takes the answer of the backend and closes the card.
+///
+/// `None` when the card is not waiting for anything: the answer of a
+/// question that the user cancelled belongs to nobody.
+pub fn take_answer(mut state: QuickAskState, text: str) -> Option<(str, str)> {
+    match state.pending.clone() {
+        .Some(chat_id) => {
+            state.pending = Option<str>.None
+            state.chat_id = Option<str>.None
+            state.error = Option<str>.None
+            Option.Some((chat_id, text.clone()))
+        }
+        .None => Option<(str, str)>.None,
+    }
+}
+
+/// Shows the reason of a question that got no answer.
+pub fn fail(mut state: QuickAskState, message: str) {
+    state.pending = Option<str>.None
+    state.error = Option<str>.Some(message.clone())
+}
+
+/// Discards the wait without closing the card.
+///
+/// The answer that comes later is thrown away: the user said it is not
+/// wanted any more.
+pub fn cancel(mut state: QuickAskState) {
+    state.pending = Option<str>.None
+    state.error = Option<str>.None
+}
+
+/// The messages of the card.
+pub enum QuickAskMsg {
+    Close
+    SelectAgent { id: str }
+    QuestionChanged { text: str }
+    SummarizeUnread
+    Ask
+    Cancel
+}
+
+/// What the shell has to do after `update`.
+pub enum QuickAskAction {
+    None
+    Closed
+    Submit { request: QuickAskRequest }
+    Cancelled
+}
+
+/// Applies one message to the state of the card.
+pub fn update(
+    mut state: QuickAskState,
+    move msg: QuickAskMsg,
+    catalog: wf.i18n.Catalog,
+) -> QuickAskAction {
+    match move msg {
+        .Close => {
+            close(mut state)
+            QuickAskAction.Closed
+        }
+        .SelectAgent { id } => {
+            select(mut state, id.clone())
+            QuickAskAction.None
+        }
+        .QuestionChanged { text } => {
+            state.question = text
+            QuickAskAction.None
+        }
+        .SummarizeUnread => {
+            state.question = catalog.t(TEXT_SUMMARY_PROMPT)
+            match take_question(mut state) {
+                .Some(request) => QuickAskAction.Submit { request: request },
+                .None => QuickAskAction.None,
+            }
+        }
+        .Ask => {
+            match take_question(mut state) {
+                .Some(request) => QuickAskAction.Submit { request: request },
+                .None => QuickAskAction.None,
+            }
+        }
+        .Cancel => {
+            cancel(mut state)
+            QuickAskAction.Cancelled
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+/// Draws the card of the fast mode: header, agent selector, field with the
+/// two actions, waiting row and error line.
+pub fn draw(
+    state: QuickAskState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    mut v: ui.View<QuickAskMsg>,
+) {
+    let title_st = v.style(wf.app.theme.semi_style(14.0 * scale, pal.fg))
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: CARD_RADIUS * scale
+    })
+    let agents = state.agents.clone()
+    let selected_agent = state.agent.clone()
+    let waiting = state.pending.is_some()
+    let error = state.error.clone()
+    let typed = question_text(state.clone())
+    let question = state.question.clone()
+
+    v.col("quick-ask", ui.Box {
+        w: .Fixed { pt: CARD_WIDTH * scale }
+        h: .Hug
+        gap: CARD_GAP * scale
+        pad: ui.Insets.all(CARD_PADDING * scale)
+        style: card_st
+    }, { mut v =>
+        // Header: title and close button.
+        v.row("quick-ask-header", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0 * scale
+            align: .Center
+        }, { mut v =>
+            v.col("quick-ask-title-wrap", ui.Box { w: .Fill, h: .Hug }, { mut v =>
+                v.text("quick-ask-title", catalog.t(TEXT_ASK_AGENT), title_st)
+            })
+            draw_button(mut v, "quick-ask-close", catalog.t(TEXT_CLOSE), false, false, pal, scale, QuickAskMsg.Close)
+        })
+
+        if agents.is_empty() {
+            let note_st = v.style(wf.app.theme.text_style(14.0 * scale, pal.fg_muted))
+            v.text("quick-ask-no-agents", catalog.t(TEXT_CONNECT_AGENT), note_st)
+            match error.clone() {
+                .Some(message) => {
+                    let err_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.danger))
+                    v.text("quick-ask-error", message.clone(), err_st)
+                }
+                .None => (),
+            }
+            return
+        }
+
+        // Agent selector, only when more than one can answer.
+        if agents.len() > 1u64 {
+            let choices = agents.clone()
+            v.row("quick-ask-agents", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 4.0 * scale
+                align: .Center
+            }, { mut v =>
+                for i in 0..choices.len() {
+                    let choice = choices[i].clone()
+                    let selected = match selected_agent.clone() {
+                        .Some(current) => current == choice.id,
+                        .None => false,
+                    }
+                    draw_button(
+                        mut v,
+                        "quick-ask-agent-${i}",
+                        choice.name.clone(),
+                        selected,
+                        false,
+                        pal,
+                        scale,
+                        QuickAskMsg.SelectAgent { id: choice.id.clone() },
+                    )
+                }
+            })
+        }
+
+        // Field, summarize action and ask action.
+        let input_st = v.style(ui.Style {
+            bg: .Some(pal.bg_input)
+            border: .Some(pal.border)
+            border_w: 1.0
+            radius: BUTTON_RADIUS * scale
+            pad: ui.Insets.xy(10.0 * scale, 6.0 * scale)
+            color: .Some(pal.fg)
+            font: ui.Font.sized(13.5 * scale, ui.FACE_REGULAR)
+        })
+        let spec = ui.FieldSpec {
+            w: .Fill
+            h: .Fixed { pt: 32.0 * scale }
+            font: .Some(ui.Font.sized(13.5 * scale, ui.FACE_REGULAR))
+            style: input_st
+        }
+        v.row("quick-ask-row", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0 * scale
+            align: .Center
+        }, { mut v =>
+            v.field("quick-ask-input", catalog.t(TEXT_PLACEHOLDER), question.clone(), spec) { move value =>
+                QuickAskMsg.QuestionChanged { text: move value }
+            }
+            draw_button(
+                mut v,
+                "quick-ask-summarize-unread",
+                catalog.t(TEXT_SUMMARIZE_UNREAD),
+                false,
+                waiting,
+                pal,
+                scale,
+                QuickAskMsg.SummarizeUnread,
+            )
+            draw_button(
+                mut v,
+                "quick-ask-send",
+                catalog.t(TEXT_ASK),
+                true,
+                waiting || typed.is_empty(),
+                pal,
+                scale,
+                QuickAskMsg.Ask,
+            )
+        })
+
+        // Waiting row with the cancel action.
+        if waiting {
+            let thinking_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.accent))
+            v.row("quick-ask-waiting", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 8.0 * scale
+                align: .Center
+            }, { mut v =>
+                v.col("quick-ask-thinking-wrap", ui.Box { w: .Fill, h: .Hug }, { mut v =>
+                    v.text("quick-ask-thinking", catalog.t(TEXT_THINKING), thinking_st)
+                })
+                draw_button(mut v, "quick-ask-cancel", catalog.t(TEXT_CANCEL), false, false, pal, scale, QuickAskMsg.Cancel)
+            })
+        }
+
+        // Last error line.
+        match error.clone() {
+            .Some(message) => {
+                let err_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.danger))
+                v.text("quick-ask-error", message.clone(), err_st)
+            }
+            .None => (),
+        }
+    })
+}
+
+priv fn draw_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    primary: bool,
+    disabled: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    move msg: Msg,
+) {
+    let bg = if primary {
+        if disabled { pal.bg_input } else { pal.accent }
+    } else {
+        pal.bg_input
+    }
+    let fg = if primary {
+        if disabled { pal.fg_subtle } else { pal.accent_fg }
+    } else if disabled {
+        pal.fg_subtle
+    } else {
+        pal.fg
+    }
+    let hover = if primary { pal.accent_hover } else { pal.bg_hover }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        border: if primary { .None } else { .Some(pal.border) }
+        border_w: if primary { 0.0 } else { 1.0 }
+        radius: BUTTON_RADIUS * scale
+    })
+    let txt = v.style(wf.app.theme.semi_style(12.5 * scale, fg))
+    v.row(key, ui.Box {
+        w: .Hug
+        h: .Hug
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.xy(10.0 * scale, 5.0 * scale)
+        style: st
+    }, { mut v =>
+        if !disabled {
+            v.on_click(move msg)
+        }
+        v.text("lbl", label.clone(), txt)
+    })
+}
