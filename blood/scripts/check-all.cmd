@@ -1,9 +1,15 @@
 @echo off
 setlocal
-call "G:\Dev\toolchains\msvc\Install\VC\Auxiliary\Build\vcvars64.bat" >nul
-set "PATH=G:\Dev\blood-win\src;G:\Dev\toolchains\llvm\bin;%PATH%"
-set "BLOOD_CC=G:\Dev\toolchains\llvm\bin\clang.exe"
-set "BLOOD_STD_STORE=G:\Dev\blood-win\src\std-store"
-cd /d "%~dp0.."
+set "SCRIPT_DIR=%~dp0"
+if exist "%USERPROFILE%\.local\bin\blood-env-fast.cmd" (
+    call "%USERPROFILE%\.local\bin\blood-env-fast.cmd"
+) else (
+    if not exist "%SCRIPT_DIR%env-fast.cmd" (
+        powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%gen-env-fast.ps1"
+        if errorlevel 1 exit /b 1
+    )
+    call "%SCRIPT_DIR%env-fast.cmd"
+)
+cd /d "%SCRIPT_DIR%.."
 call blood check %*
 exit /b %ERRORLEVEL%

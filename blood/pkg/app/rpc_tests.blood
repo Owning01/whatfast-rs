@@ -75,6 +75,46 @@ priv fn wait_response(
     found
 }
 
+/// The environment overrides of the real sidecar test: the backend
+/// executable and a fresh data folder, with no profile override.
+priv fn real_env_patch(executable: str, data_dir: str) -> std.Option<std.sys.EnvPatch> {
+    try {
+        let patch0 = std.sys.EnvPatch.new()
+        let patch1 = patch0.set("WHATFAST_BACKEND", executable)?
+        let patch2 = patch1.set("WHATFAST_DATA_DIR", data_dir)?
+        .Some(patch2.unset("WHATFAST_PROFILE"))
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Wait for one correlated response of the real sidecar, dropping events.
+priv fn wait_real_response(
+    mut client: wf.app.rpc.RpcClient,
+    timeout_ms: u64,
+) -> std.Option<(wf.app.rpc.PendingRequest, wf.protocol.RpcResponse)> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let found: std.Option<(wf.app.rpc.PendingRequest, wf.protocol.RpcResponse)> = .None
+    while found.is_none() && std.sys.Clock.now() < deadline {
+        match client.pump_incoming(10_000_000u64) {
+            .Some(incoming) => match incoming {
+                .Response { pending, response } => {
+                    found = .Some((pending, response))
+                },
+                .Event(_) => (),
+                .Ignore => (),
+                .Invalid => break,
+                .Exited(_) => break,
+            },
+            .None => (),
+        }
+    }
+    found
+}
+
 priv fn class_timeout(pending: wf.app.rpc.PendingRequest) -> u64 {
     pending.class().timeout_ms()
 }
@@ -106,7 +146,8 @@ priv fn response_envelope(request_id: u64, response: wf.protocol.RpcResponse) ->
 // ---------------------------------------------------------------------------
 
 test "constants keep the Rust sweep, repair and protocol values" {
-    assert wf.app.rpc.PROTOCOL_VERSION == 27u32
+    assert wf.app.rpc.PROTOCOL_VERSION == 22u32
+    assert wf.app.rpc.DESKTOP_VERSION == "0.2.32"
     assert wf.app.rpc.TIMEOUT_SWEEP_INTERVAL == std.time.seconds(1i64)
     assert wf.app.rpc.REACTION_REPAIR_RETRY == std.time.seconds(601i64)
 }
@@ -1821,3 +1862,439 @@ test "request chat settings and shutdown map previous flags and answers" {
         wf.app.rpc.RpcClient.close(move client)
     }
 }
+
+test "request helpers handshake auth chats messages send search mark read and pump" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let client = fake_client(false)
+
+        // Hello: the helper presents protocol 22 and desktop 0.2.32.
+        assert ok_id(client.request_hello()) == 1u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .Hello => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.Hello(hello)) => {
+                        assert hello.backend_version == "fake-0.1"
+                        assert hello.protocol_version == 22u32
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // Auth state and pairing: pairing publishes a QR event before its response.
+        assert ok_id(client.request_get_auth_state()) == 2u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .Auth => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.AuthState(auth)) => {
+                        assert auth.paired
+                        assert auth.logged_in
+                        match auth.connection_state {
+                            .Connected => (),
+                            _ => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_start_pairing()) == 3u64
+        match client.pump_incoming(0u64) {
+            .Some(incoming) => match incoming {
+                .Event(event) => match event.event {
+                    .Some(.PairingQr(qr)) => assert !qr.code.is_empty(),
+                    _ => assert false,
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        match client.pump_incoming(0u64) {
+            .Some(incoming) => match incoming {
+                .Response { pending, response } => {
+                    match pending {
+                        .Pairing => (),
+                        _ => assert false,
+                    }
+                    match response.result {
+                        .Some(.StartPairing(started)) => assert started.started,
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        // Chats page: cursor and limit travel to the backend.
+        assert ok_id(client.request_list_chats("", 2u32)) == 4u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .Chats { cursor } => assert cursor == "",
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.ListChats(page)) => {
+                        assert page.chats.len() == 2u64
+                        assert page.total_count > 0u64
+                        assert page.next_cursor == "2"
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // Messages page: cursor, limit, prepend and generation survive.
+        assert ok_id(client.request_list_messages("chat-0", 0i64, "", 3u32, false, 5u64)) == 5u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .Messages { chat_id, prepend, generation } => {
+                        assert chat_id == "chat-0"
+                        assert !prepend
+                        assert generation == 5u64
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.ListMessages(page)) => {
+                        assert page.messages.len() == 3u64
+                        assert page.has_more
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // Send text: a fresh UUID client id and the draft metadata.
+        assert ok_id(client.request_send_text("chat-0", "hola")) == 6u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SendText { chat_id, draft_text, reply_to_message_id, mentions, draft_id } => {
+                        assert chat_id == "chat-0"
+                        assert draft_text == "hola"
+                        assert reply_to_message_id is .None
+                        assert mentions.len() == 0u64
+                        assert draft_id is .None
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SendText(sent)) => match sent.message {
+                        .Some(message) => {
+                            assert message.id.len() == 36u64
+                            assert message.chat_id == "chat-0"
+                            match message.content {
+                                .Some(.Text(text)) => assert text.text == "hola",
+                                _ => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // Local search: query and generation.
+        assert ok_id(client.request_search_local("Bruno", 7u64)) == 7u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .Search { query, generation } => {
+                        assert query == "Bruno"
+                        assert generation == 7u64
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SearchLocal(found)) => {
+                        assert found.contacts.len() == 1u64
+                        assert found.contacts[0u64].display_name == "Bruno Salazar"
+                        assert found.groups.len() == 1u64
+                        assert found.messages.len() == 20u64
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // Mark read: anchor message and previous unread count.
+        assert ok_id(client.request_mark_read("chat-0", "message-1", 2u32)) == 8u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .MarkRead { chat_id, previous_unread } => {
+                        assert chat_id == "chat-0"
+                        assert previous_unread == 2u32
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.MarkRead(_)) => (),
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // Pump: one hello through pump_incoming correlates and drains.
+        assert ok_id(client.request_hello()) == 9u64
+        match client.pump_incoming(0u64) {
+            .Some(incoming) => match incoming {
+                .Response { pending, response } => {
+                    match pending {
+                        .Hello => (),
+                        _ => assert false,
+                    }
+                    match response.result {
+                        .Some(.Hello(hello)) => assert hello.protocol_version == 22u32,
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 0u64
+        assert client.pump_incoming(0u64) is .None
+        wf.app.rpc.RpcClient.close(move client)
+    }
+}
+
+test "real sidecar speaks protocol 22 through the rpc helpers" {
+    provide { std.sys.Host } {
+        let enabled = match std.sys.Env.var("WHATFAST_TEST_REAL_BACKEND") {
+            .Some(value) => value == "1",
+            .None => false,
+        }
+        if !enabled {
+            return
+        }
+        let executable = match std.sys.Env.var("WHATFAST_BACKEND") {
+            .Some(value) => value,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let stamp: u64 = std.time.wall_ns().to_u64()
+        let data_dir: str = std.path.join("E:/Temp/opencode", "wf-real-sidecar-${stamp}")
+        std.sys.Fs.make_dir_all(data_dir.clone())?
+        defer std.sys.Fs.remove_tree(data_dir.clone())?
+
+        let patch = match real_env_patch(executable.clone(), data_dir.clone()) {
+            .Some(value) => value,
+            .None => {
+                assert false
+                return
+            },
+        }
+
+        provide { std.sys.Env.Overlay(move patch) } {
+            match wf.app.rpc.RpcClient.start(false) {
+                .Ok(client) => {
+                    let hello_ok = false
+                    let hello_backend = ""
+                    let auth_ok = false
+                    let chats_ok = false
+                    let search_ok = false
+                    let messages_ok = false
+                    let send_ok = false
+                    let send_code = ""
+                    let mark_ok = false
+                    let mark_code = ""
+                    let shutdown_ok = false
+
+                    match client.request_hello() {
+                        .Ok(_) => match wait_real_response(mut client, 5_000u64) {
+                            .Some(pair) => match pair.0 {
+                                .Hello => match pair.1.result {
+                                    .Some(.Hello(hello)) => {
+                                        hello_ok = hello.protocol_version == wf.app.rpc.PROTOCOL_VERSION
+                                        hello_backend = hello.backend_version.clone()
+                                    },
+                                    _ => (),
+                                },
+                                _ => (),
+                            },
+                            .None => (),
+                        },
+                        .Err(_) => (),
+                    }
+
+                    match client.request_get_auth_state() {
+                        .Ok(_) => match wait_real_response(mut client, 5_000u64) {
+                            .Some(pair) => match pair.0 {
+                                .Auth => match pair.1.result {
+                                    .Some(.AuthState(state)) => {
+                                        let offline = match state.connection_state {
+                                            .Offline => true,
+                                            _ => false,
+                                        }
+                                        auth_ok = !state.paired && !state.logged_in && offline
+                                    },
+                                    _ => (),
+                                },
+                                _ => (),
+                            },
+                            .None => (),
+                        },
+                        .Err(_) => (),
+                    }
+
+                    match client.request_list_chats("", 40u32) {
+                        .Ok(_) => match wait_real_response(mut client, 5_000u64) {
+                            .Some(pair) => match pair.0 {
+                                .Chats { cursor } => match pair.1.result {
+                                    .Some(.ListChats(page)) => {
+                                        chats_ok = cursor.is_empty()
+                                            && page.chats.len() == 0u64
+                                            && page.total_count == 0u64
+                                    },
+                                    _ => (),
+                                },
+                                _ => (),
+                            },
+                            .None => (),
+                        },
+                        .Err(_) => (),
+                    }
+
+                    match client.request_search_local("hola", 1u64) {
+                        .Ok(_) => match wait_real_response(mut client, 5_000u64) {
+                            .Some(pair) => match pair.0 {
+                                .Search { query, generation } => match pair.1.result {
+                                    .Some(.SearchLocal(found)) => {
+                                        search_ok = query == "hola"
+                                            && generation == 1u64
+                                            && found.contacts.len() == 0u64
+                                            && found.groups.len() == 0u64
+                                            && found.messages.len() == 0u64
+                                    },
+                                    _ => (),
+                                },
+                                _ => (),
+                            },
+                            .None => (),
+                        },
+                        .Err(_) => (),
+                    }
+
+                    match client.request_list_messages("chat-0", 0i64, "", 50u32, false, 2u64) {
+                        .Ok(_) => match wait_real_response(mut client, 5_000u64) {
+                            .Some(pair) => match pair.0 {
+                                .Messages { chat_id, prepend, generation } => match pair.1.result {
+                                    .Some(.ListMessages(page)) => {
+                                        messages_ok = chat_id == "chat-0"
+                                            && !prepend
+                                            && generation == 2u64
+                                            && page.messages.len() == 0u64
+                                            && !page.has_more
+                                    },
+                                    _ => (),
+                                },
+                                _ => (),
+                            },
+                            .None => (),
+                        },
+                        .Err(_) => (),
+                    }
+
+                    match client.request_send_text("chat-0", "hola") {
+                        .Ok(_) => match wait_real_response(mut client, 5_000u64) {
+                            .Some(pair) => match pair.0 {
+                                .SendText { chat_id, draft_text, .. } => {
+                                    send_ok = chat_id == "chat-0" && draft_text == "hola"
+                                    match pair.1.result {
+                                        .Some(.Error(error)) => send_code = error.code.clone(),
+                                        _ => (),
+                                    }
+                                },
+                                _ => (),
+                            },
+                            .None => (),
+                        },
+                        .Err(_) => (),
+                    }
+
+                    match client.request_mark_read("chat-0", "", 2u32) {
+                        .Ok(_) => match wait_real_response(mut client, 5_000u64) {
+                            .Some(pair) => match pair.0 {
+                                .MarkRead { chat_id, previous_unread } => {
+                                    mark_ok = chat_id == "chat-0" && previous_unread == 2u32
+                                    match pair.1.result {
+                                        .Some(.Error(error)) => mark_code = error.code.clone(),
+                                        _ => (),
+                                    }
+                                },
+                                _ => (),
+                            },
+                            .None => (),
+                        },
+                        .Err(_) => (),
+                    }
+
+                    match client.request_shutdown() {
+                        .Ok(_) => match wait_real_response(mut client, 5_000u64) {
+                            .Some(pair) => match pair.0 {
+                                .Shutdown => match pair.1.result {
+                                    .Some(.Shutdown(_)) => shutdown_ok = true,
+                                    _ => (),
+                                },
+                                _ => (),
+                            },
+                            .None => (),
+                        },
+                        .Err(_) => (),
+                    }
+
+                    wf.app.rpc.RpcClient.close(move client)
+
+                    let log_path: str = std.path.join(data_dir.clone(), "backend.log")
+                    let log_exists: bool = try {
+                        std.sys.Fs.exists(log_path.clone())?
+                    } catch { _ => false }
+                    let log_text: str = if log_exists {
+                        try { std.sys.Fs.read_text(log_path.clone())? } catch { _ => "" }
+                    } else {
+                        ""
+                    }
+                    std.sys.Stdio.eprintln("REAL_BACKEND_LOG_BEGIN")
+                    std.sys.Stdio.eprintln(log_text.clone())
+                    std.sys.Stdio.eprintln("REAL_BACKEND_LOG_END")
+
+                    assert hello_ok
+                    assert hello_backend == "0.2.32"
+                    assert auth_ok
+                    assert chats_ok
+                    assert search_ok
+                    assert messages_ok
+                    assert send_ok && send_code == "not_connected"
+                    assert mark_ok && mark_code == "not_connected"
+                    assert shutdown_ok
+                    assert log_exists
+                },
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+

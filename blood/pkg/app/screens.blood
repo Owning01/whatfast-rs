@@ -1,0 +1,1366 @@
+namespace wf.app.screens
+
+// Capa de pantallas secundarias de Whatfast: agrupa el estado, el ruteo de
+// mensajes y el dibujo de cada modulo portado para que el shell pueda
+// mostrarlos sin conocer cada modulo.
+//
+// Pantallas (ScreenKind):
+// - Statuses: wf.app.statuses (StatusState, StatusMsg, StatusAction).
+// - Channels / Newsletters: alias de wf.app.newsletters (NewsletterPanelState,
+//   NewsletterMsg, NewsletterAction). "Channels" es el nombre del riel y
+//   "Newsletters" el del modulo; las dos variantes rutean y dibujan igual.
+// - Agents: wf.app.agents_panel (AgentsPanel, AgentsMsg, AgentsAction).
+// - Automations: wf.app.automations_panel (AutomationsState, AutomationsMsg,
+//   AutomationsAction).
+// - Autoreply: wf.app.autoreply_panel (AutoreplyState, AutoreplyMsg,
+//   AutoreplyAction).
+// - Settings: wf.app.settings_panel (SettingsState, SettingsMsg,
+//   SettingsChange).
+// - Privacy: el panel de ajustes abierto en la seccion About (la linea de
+//   privacidad vive ahi en el oraculo); comparte estado con Settings.
+// - Archive: lista de conversaciones archivadas de wf.model.Store usando el
+//   render del oraculo wf.app.sidebar.draw_archived; clic = OpenChat.
+// - CommandPalette: wf.app.command_palette (CommandPaletteState,
+//   CommandPaletteMsg, CommandPaletteAction).
+// - QuickAsk: wf.app.quick_ask (QuickAskState, QuickAskMsg, QuickAskAction).
+// - ShortcutsHelp: wf.app.shortcuts_help (ShortcutsHelpState,
+//   ShortcutsHelpMsg, ShortcutsHelpAction).
+// - ChatInfo: wf.app.chat_info (ChatInfoPanel, ChatInfoMsg, ChatInfoAction).
+// - Call: wf.app.calls (CallsState, CallMsg, CallAction + render_call_card /
+//   render_call_bar / render_call_video).
+// - Zaps: wf.app.zaps + wf.app.zaps_render (ZapState, ZapMsg, ZapUpdate;
+//   visor y compositor completos; si no hay ninguno abierto, estado vacio).
+// - Overlays: wf.app.overlays (OverlaysState, OverlaysMsg, OverlaysAction;
+//   pantalla de vinculacion mientras PairingStatus no sea Linked y capas de
+//   dialogos/confirmaciones/bloqueo cuando ya esta vinculado).
+// - Emoji: wf.app.emoji_panel (EmojiPanelState, EmojiMsg, EmojiAction).
+// - Members: wf.app.members (MemberPanelState, MemberMsg, MemberAction).
+// - DevStats: wf.app.dev_stats (DevStatsUi, Msg; dibuja la ultima
+//   instantanea o una vacia si todavia no se tomo).
+//
+// Adaptaciones documentadas:
+// - Los draws que reciben datos de la app (Store, chats, mensajes, mapas de
+//   avatares/imagenes, playback, chat abierto, participantes del grupo) los
+//   reciben por ScreenContext; update usa catalog/now_ms/store/chats/playback
+//   de ese mismo contexto.
+// - El wrapper comun (header con Back, titulo traducido y Escape -> Back) se
+//   aplica solo a las pantallas full-page. Las pantallas superpuestas
+//   (CommandPalette, QuickAsk, ShortcutsHelp, Overlays, Emoji, Zaps, DevStats)
+//   ya traen su propio scrim y modal y se dibujan directo.
+// - draw_screen_* trabaja sobre ui.View<ScreenMsg>. Para embeberlo en el App
+//   del shell:
+//     v.scope("screens", { move m => Msg.Screen { msg: move m } }, { mut child =>
+//         wf.app.screens.draw(mut child, app.screens.clone(), ctx)
+//     })
+//   y en update:
+//     Msg.Screen { msg } => {
+//         let action = wf.app.screens.update(mut app.screens, msg, ctx)
+//         ... match action ...
+//     }
+// - El host lee app.screens.active (Option<ScreenKind>) para decidir que
+//   pantalla dibujar; update mantiene active/history al abrir/volver/cerrar.
+// - El titulo de Zaps usa la clave existente "Zap" (no existe "Zaps" en el
+//   catalogo); Overlays usa "WhatsApp" para la pantalla de vinculacion.
+// - El estado de Newsletters (NewsletterPanelState.now_ms) lo sincroniza el
+//   host antes de update/draw si necesita sellar canales locales.
+
+/// Alto de la barra comun de pantalla, antes de la escala.
+pub const SCREEN_HEADER_HEIGHT: f32 = 48.0
+
+/// Aire horizontal de la barra de pantalla, antes de la escala.
+pub const SCREEN_HEADER_PAD_X: f32 = 14.0
+
+/// Caja del boton de volver, antes de la escala.
+pub const SCREEN_BACK_BOX: f32 = 32.0
+
+/// Icono del boton de volver, antes de la escala.
+pub const SCREEN_BACK_ICON: f32 = 18.0
+
+/// Tamano del titulo de la pantalla, antes de la escala.
+pub const SCREEN_TITLE_SIZE: f32 = 16.0
+
+/// Radio del boton de volver, antes de la escala.
+pub const SCREEN_BACK_RADIUS: f32 = 8.0
+
+/// Ancho de la tarjeta de llamada entrante, antes de la escala.
+pub const CALL_CARD_WIDTH: f32 = 340.0
+
+/// Todas las pantallas secundarias que el shell puede mostrar.
+@derive(Copy, Eq)
+pub enum ScreenKind {
+    Statuses
+    Channels
+    Newsletters
+    Agents
+    Automations
+    Autoreply
+    Settings
+    Privacy
+    Archive
+    CommandPalette
+    QuickAsk
+    ShortcutsHelp
+    ChatInfo
+    Call
+    Zaps
+    Overlays
+    Emoji
+    Members
+    DevStats
+}
+
+/// El titulo traducido de la pantalla (claves reales del catalogo).
+pub fn ScreenKind.title(kind: ScreenKind, catalog: wf.i18n.Catalog) -> str {
+    match kind {
+        .Statuses => catalog.t("States")
+        .Channels => catalog.t("Channels")
+        .Newsletters => catalog.t("Channels")
+        .Agents => catalog.t("Agents")
+        .Automations => catalog.t("Automations")
+        .Autoreply => catalog.t("Automatic replies")
+        .Settings => catalog.t("Settings")
+        .Privacy => catalog.t("Privacy architecture")
+        .Archive => catalog.t("Archived")
+        .CommandPalette => catalog.t("Command Palette")
+        .QuickAsk => catalog.t("Ask an agent")
+        .ShortcutsHelp => catalog.t("Keyboard shortcuts")
+        .ChatInfo => catalog.t("Contact info")
+        .Call => catalog.t("Call")
+        .Zaps => catalog.t("Zap")
+        .Overlays => catalog.t("WhatsApp")
+        .Emoji => catalog.t("Emoji")
+        .Members => catalog.t("Members")
+        .DevStats => catalog.t(wf.app.dev_stats.KEY_TITLE)
+    }
+}
+
+/// Si la pantalla ya trae su propio scrim/modal y no lleva wrapper.
+pub fn ScreenKind.is_overlay(kind: ScreenKind) -> bool {
+    match kind {
+        .CommandPalette => true
+        .QuickAsk => true
+        .ShortcutsHelp => true
+        .Overlays => true
+        .Emoji => true
+        .Zaps => true
+        .DevStats => true
+        _ => false
+    }
+}
+
+/// Si la pantalla usa el wrapper comun con barra de volver y titulo.
+pub fn ScreenKind.is_fullscreen(kind: ScreenKind) -> bool {
+    !kind.is_overlay()
+}
+
+/// Si la pantalla es el modulo de canales/newsletters.
+pub fn ScreenKind.is_newsletters(kind: ScreenKind) -> bool {
+    match kind {
+        .Channels => true
+        .Newsletters => true
+        _ => false
+    }
+}
+
+/// El estado de todas las pantallas secundarias y la pila de navegacion.
+pub struct ScreensState {
+    /// La pantalla visible, si hay alguna.
+    pub active: Option<ScreenKind> = Option<ScreenKind>.None
+    /// Las pantallas anteriores (el boton de volver las recorre).
+    pub history: Vec<ScreenKind> = []
+    pub statuses: wf.app.statuses.StatusState = wf.app.statuses.StatusState.new()
+    pub newsletters: wf.app.newsletters.NewsletterPanelState = wf.app.newsletters.NewsletterPanelState.new()
+    pub agents: wf.app.agents_panel.AgentsPanel = wf.app.agents_panel.AgentsPanel.new()
+    pub automations: wf.app.automations_panel.AutomationsState = wf.app.automations_panel.AutomationsState {}
+    pub autoreply: wf.app.autoreply_panel.AutoreplyState = wf.app.autoreply_panel.AutoreplyState.new()
+    pub settings: wf.app.settings_panel.SettingsState = wf.app.settings_panel.default_state()
+    pub palette: wf.app.command_palette.CommandPaletteState = wf.app.command_palette.CommandPaletteState.new()
+    pub quick_ask: wf.app.quick_ask.QuickAskState = wf.app.quick_ask.QuickAskState.new()
+    pub shortcuts: wf.app.shortcuts_help.ShortcutsHelpState = wf.app.shortcuts_help.ShortcutsHelpState.new()
+    pub overlays: wf.app.overlays.OverlaysState = wf.app.overlays.OverlaysState.new()
+    pub chat_info: wf.app.chat_info.ChatInfoPanel = wf.app.chat_info.ChatInfoPanel.new()
+    pub calls: wf.app.calls.CallsState = wf.app.calls.CallsState.new()
+    pub zaps: wf.app.zaps.ZapState = wf.app.zaps.ZapState {}
+    pub emoji: wf.app.emoji_panel.EmojiPanelState = wf.app.emoji_panel.EmojiPanelState.new()
+    pub members: wf.app.members.MemberPanelState = wf.app.members.MemberPanelState.new()
+    pub dev_stats: wf.app.dev_stats.DevStatsUi = wf.app.dev_stats.DevStatsUi.new()
+}
+
+/// Un estado nuevo con todas las pantallas en sus valores por defecto.
+pub fn ScreensState.new() -> ScreensState {
+    ScreensState {}
+}
+
+/// Si la pantalla indicada es la visible.
+pub fn ScreensState.is_open(state: ScreensState, screen: ScreenKind) -> bool {
+    match state.active {
+        .Some(current) => current == screen
+        .None => false
+    }
+}
+
+/// Abre una pantalla y apila la anterior en el historial.
+pub fn ScreensState.open(mut state: ScreensState, screen: ScreenKind) {
+    let same = match state.active {
+        .Some(current) => current == screen
+        .None => false
+    }
+    if same {
+        return
+    }
+    match state.active {
+        .Some(current) => state.history.push(current)
+        .None => ()
+    }
+    state.active = Option<ScreenKind>.Some(screen)
+    match screen {
+        .Privacy => {
+            state.settings.open_section = Option.Some(wf.app.settings_panel.Section.About)
+            state.settings.open_menu = Option.None
+        }
+        .CommandPalette => {
+            state.palette.open = true
+        }
+        .ShortcutsHelp => {
+            state.shortcuts.open = true
+        }
+        .Emoji => {
+            state.emoji.open = true
+        }
+        .DevStats => {
+            state.dev_stats.open = true
+        }
+        _ => ()
+    }
+}
+
+/// Vuelve a la pantalla anterior (o a ninguna) y devuelve la nueva visible.
+pub fn ScreensState.back(mut state: ScreensState) -> Option<ScreenKind> {
+    let prev: Option<ScreenKind> = if state.history.is_empty() {
+        Option<ScreenKind>.None
+    } else {
+        let last = state.history.len() - 1u64
+        let item = state.history[last]
+        let kept: Vec<ScreenKind> = []
+        for i in 0..last {
+            kept.push(state.history[i])
+        }
+        state.history = kept
+        Option<ScreenKind>.Some(item)
+    }
+    state.active = prev
+    prev
+}
+
+/// Cierra la pantalla visible y limpia el historial; devuelve la que estaba.
+pub fn ScreensState.close(mut state: ScreensState) -> Option<ScreenKind> {
+    let old = state.active.clone()
+    state.active = Option<ScreenKind>.None
+    state.history = []
+    old
+}
+
+/// Abre la tarjeta de Quick Ask sobre un chat con los agentes disponibles.
+pub fn ScreensState.open_quick_ask(
+    mut state: ScreensState,
+    chat_id: str,
+    agents: Vec<wf.app.quick_ask.AskAgent>,
+) {
+    wf.app.quick_ask.open(mut state.quick_ask, chat_id, agents)
+    state.open(ScreenKind.QuickAsk)
+}
+
+/// Guarda una instantanea recien leida del inspector de diagnostico.
+pub fn ScreensState.refresh_dev_stats(
+    mut state: ScreensState,
+    move snapshot: wf.app.dev_stats.DevStatsSnapshot,
+) {
+    state.dev_stats.refresh(move snapshot)
+}
+
+/// Los datos externos que el host inyecta en update y draw.
+pub struct ScreenContext {
+    pub catalog: wf.i18n.Catalog
+    pub pal: wf.app.theme.Palette
+    pub met: wf.app.theme.Metrics
+    pub store: wf.model.Store
+    pub now_ms: i64
+    pub tz_offset_min: i32
+    pub connected: bool
+    pub chats: Vec<wf.protocol.Chat>
+    pub messages: Vec<wf.protocol.Message>
+    pub avatars: Map<str, ui.ImageId>
+    pub images: Map<str, ui.ImageId>
+    /// Reproductor opcional que espera wf.app.statuses.draw.
+    pub playback: Option<wf.app.video.VideoPlayback>
+    /// Reproductor que espera wf.app.zaps.update y render_zap_viewer.
+    pub zap_playback: wf.app.video.VideoPlayback
+    /// El chat abierto (ChatInfo).
+    pub chat: Option<wf.protocol.Chat>
+    pub is_favorite: bool
+    pub chat_avatar: ui.ImageId
+    /// Participantes del grupo abierto (Members).
+    pub participants: Option<Vec<wf.protocol.ChatParticipant>>
+    pub participant_count: u32
+    pub group_chat_id: str
+    pub group_is_group: bool
+}
+
+/// Un contexto por defecto: catalogo fallback, tema oscuro, escala 1.0.
+pub fn ScreenContext.new() -> ScreenContext {
+    ScreenContext {
+        catalog: wf.i18n.Catalog.fallback()
+        pal: wf.app.theme.palette_for_id("whatsapp-dark")
+        met: wf.app.theme.metrics(1.0, wf.core.theme.ThemeVisualStyle.Modern)
+        store: wf.model.Store.new()
+        now_ms: 0i64
+        tz_offset_min: 0i32
+        connected: true
+        chats: []
+        messages: []
+        avatars: Map.new()
+        images: Map.new()
+        playback: Option<wf.app.video.VideoPlayback>.None
+        zap_playback: wf.app.video.VideoPlayback.default()
+        chat: Option<wf.protocol.Chat>.None
+        is_favorite: false
+        chat_avatar: ui.ImageId.none()
+        participants: Option<Vec<wf.protocol.ChatParticipant>>.None
+        participant_count: 0u32
+        group_chat_id: ""
+        group_is_group: false
+    }
+}
+
+/// Un contexto con el tema (claro/oscuro), la escala y el catalogo pedidos.
+pub fn ScreenContext.themed(
+    light: bool,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) -> ScreenContext {
+    let ctx = ScreenContext.new()
+    ctx.catalog = catalog.clone()
+    ctx.pal = wf.app.theme.palette_for_id(if light { "whatsapp-light" } else { "whatsapp-dark" })
+    ctx.met = wf.app.theme.metrics(scale, wf.core.theme.ThemeVisualStyle.Modern)
+    ctx
+}
+
+/// Los eventos de la capa de pantallas: apertura/cierre y los mensajes de
+/// cada modulo (cada uno se rutea a su update real).
+pub enum ScreenMsg {
+    Noop
+    Open { screen: ScreenKind }
+    Back
+    Close
+    OpenChat { chat_id: str }
+    Status { msg: wf.app.statuses.StatusMsg }
+    Newsletter { msg: wf.app.newsletters.NewsletterMsg }
+    Agents { msg: wf.app.agents_panel.AgentsMsg }
+    Automations { msg: wf.app.automations_panel.AutomationsMsg }
+    Autoreply { msg: wf.app.autoreply_panel.AutoreplyMsg }
+    Settings { msg: wf.app.settings_panel.SettingsMsg }
+    Palette { msg: wf.app.command_palette.CommandPaletteMsg }
+    QuickAsk { msg: wf.app.quick_ask.QuickAskMsg }
+    Shortcuts { msg: wf.app.shortcuts_help.ShortcutsHelpMsg }
+    Overlays { msg: wf.app.overlays.OverlaysMsg }
+    ChatInfo { msg: wf.app.chat_info.ChatInfoMsg }
+    Call { msg: wf.app.calls.CallMsg }
+    Zap { msg: wf.app.zaps.ZapMsg }
+    Emoji { msg: wf.app.emoji_panel.EmojiMsg }
+    Member { msg: wf.app.members.MemberMsg }
+    DevStats { msg: wf.app.dev_stats.Msg }
+}
+
+/// Lo que la capa le pide al host despues de update.
+pub enum ScreenAction {
+    None
+    /// El boton de volver (o Escape en el wrapper) cerro la pantalla.
+    Back
+    /// Un modulo pidio cerrar su pantalla (Close, Closed, CancelLogout...).
+    CloseScreen
+    /// El host debe abrir/seleccionar este chat.
+    OpenChat { chat_id: str }
+    /// Los ajustes cambiaron; persistir si change.save y aplicar sus banderas.
+    SaveSettings {
+        settings: wf.model.Settings
+        change: wf.app.settings_panel.SettingsChange
+    }
+    /// La paleta ejecuto un comando rapido (mapear con command_effect).
+    RunCommand { command: wf.app.command_palette.QuickCommand }
+    /// El panel de emojis eligio un emoji.
+    PickEmoji { emoji: str }
+    Status { action: wf.app.statuses.StatusAction }
+    Newsletter { action: wf.app.newsletters.NewsletterAction }
+    Agents { action: wf.app.agents_panel.AgentsAction }
+    Automations { action: wf.app.automations_panel.AutomationsAction }
+    Autoreply { action: wf.app.autoreply_panel.AutoreplyAction }
+    QuickAsk { action: wf.app.quick_ask.QuickAskAction }
+    ShortcutsHelp { action: wf.app.shortcuts_help.ShortcutsHelpAction }
+    ChatInfo { action: wf.app.chat_info.ChatInfoAction }
+    Calls { actions: Vec<wf.app.calls.CallAction> }
+    Zaps { update: wf.app.zaps.ZapUpdate }
+    Overlays { action: wf.app.overlays.OverlaysAction }
+    Emoji { action: wf.app.emoji_panel.EmojiAction }
+    Members { action: wf.app.members.MemberAction }
+    DevStats { msg: wf.app.dev_stats.Msg }
+}
+
+/// Aplica un evento de pantalla al estado y devuelve la accion del host.
+pub fn update(
+    mut state: ScreensState,
+    move msg: ScreenMsg,
+    ctx: ScreenContext,
+) -> ScreenAction needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    match move msg {
+        .Noop => ScreenAction.None
+        .Open { screen } => {
+            state.open(screen)
+            ScreenAction.None
+        }
+        .Back => {
+            let _ = state.back()
+            ScreenAction.Back
+        }
+        .Close => {
+            let _ = state.close()
+            ScreenAction.CloseScreen
+        }
+        .OpenChat { chat_id } => ScreenAction.OpenChat { chat_id: chat_id }
+        .Status { msg } => {
+            let action = wf.app.statuses.update(mut state.statuses, msg, ctx.now_ms)
+            match action {
+                .None => ScreenAction.None
+                other => ScreenAction.Status { action: other }
+            }
+        }
+        .Newsletter { msg } => {
+            let action = wf.app.newsletters.update(mut state.newsletters, msg)
+            match action {
+                .None => ScreenAction.None
+                other => ScreenAction.Newsletter { action: other }
+            }
+        }
+        .Agents { msg } => {
+            let action = wf.app.agents_panel.update(mut state.agents, msg, ctx.catalog.clone())
+            match action {
+                .None => ScreenAction.None
+                other => ScreenAction.Agents { action: other }
+            }
+        }
+        .Automations { msg } => {
+            let action = wf.app.automations_panel.update(mut state.automations, msg, ctx.catalog.clone())
+            match action {
+                .None => ScreenAction.None
+                other => ScreenAction.Automations { action: other }
+            }
+        }
+        .Autoreply { msg } => {
+            let action = wf.app.autoreply_panel.update(mut state.autoreply, msg, ctx.catalog.clone())
+            match action {
+                .None => ScreenAction.None
+                other => ScreenAction.Autoreply { action: other }
+            }
+        }
+        .Settings { msg } => {
+            let change = wf.app.settings_panel.update(mut state.settings, msg)
+            if change.close_requested {
+                let _ = state.close()
+                ScreenAction.CloseScreen
+            } else if change.changed || change.save {
+                ScreenAction.SaveSettings {
+                    settings: state.settings.settings.clone()
+                    change: change
+                }
+            } else {
+                ScreenAction.None
+            }
+        }
+        .Palette { msg } => {
+            let action = wf.app.command_palette.update(
+                mut state.palette,
+                msg,
+                ctx.chats.clone(),
+                ctx.catalog.clone(),
+            )
+            match action {
+                .None => ScreenAction.None
+                .Closed => {
+                    let _ = state.close()
+                    ScreenAction.CloseScreen
+                }
+                .Executed { command } => ScreenAction.RunCommand { command: command }
+                .SelectedChat { chat_id } => ScreenAction.OpenChat { chat_id: chat_id }
+            }
+        }
+        .QuickAsk { msg } => {
+            let action = wf.app.quick_ask.update(mut state.quick_ask, msg, ctx.catalog.clone())
+            match action {
+                .None => ScreenAction.None
+                .Closed => {
+                    let _ = state.close()
+                    ScreenAction.CloseScreen
+                }
+                other => ScreenAction.QuickAsk { action: other }
+            }
+        }
+        .Shortcuts { msg } => {
+            let action = wf.app.shortcuts_help.update(mut state.shortcuts, msg)
+            match action {
+                .None => ScreenAction.None
+                .Closed => {
+                    let _ = state.close()
+                    ScreenAction.CloseScreen
+                }
+                other => ScreenAction.ShortcutsHelp { action: other }
+            }
+        }
+        .Overlays { msg } => {
+            let action = wf.app.overlays.update(mut state.overlays, msg, ctx.catalog.clone())
+            match action {
+                .None => ScreenAction.None
+                other => ScreenAction.Overlays { action: other }
+            }
+        }
+        .ChatInfo { msg } => {
+            let action = wf.app.chat_info.update(mut state.chat_info, msg)
+            match action {
+                .None => ScreenAction.None
+                .Closed => {
+                    let _ = state.close()
+                    ScreenAction.CloseScreen
+                }
+                other => ScreenAction.ChatInfo { action: other }
+            }
+        }
+        .Call { msg } => {
+            let actions = wf.app.calls.update(mut state.calls, ctx.store.clone(), msg)
+            if actions.is_empty() {
+                ScreenAction.None
+            } else {
+                ScreenAction.Calls { actions: actions }
+            }
+        }
+        .Zap { msg } => {
+            let out = wf.app.zaps.update(
+                mut state.zaps,
+                msg,
+                ctx.now_ms,
+                ctx.zap_playback.clone(),
+                ctx.catalog.clone(),
+            )
+            if out.changed || !out.actions.is_empty() || out.keep_running {
+                ScreenAction.Zaps { update: out }
+            } else {
+                ScreenAction.None
+            }
+        }
+        .Emoji { msg } => {
+            let action = wf.app.emoji_panel.update(mut state.emoji, msg)
+            match action {
+                .None => ScreenAction.None
+                .Picked { emoji } => ScreenAction.PickEmoji { emoji: emoji }
+                .Closed => {
+                    let _ = state.close()
+                    ScreenAction.CloseScreen
+                }
+                other => ScreenAction.Emoji { action: other }
+            }
+        }
+        .Member { msg } => {
+            let action = wf.app.members.update(mut state.members, msg)
+            match action {
+                .None => ScreenAction.None
+                other => ScreenAction.Members { action: other }
+            }
+        }
+        .DevStats { msg } => {
+            match msg {
+                .Refresh => ScreenAction.DevStats { msg: wf.app.dev_stats.Msg.Refresh }
+                .Close => {
+                    state.dev_stats.open = false
+                    let _ = state.close()
+                    ScreenAction.CloseScreen
+                }
+                .Backdrop => {
+                    state.dev_stats.open = false
+                    let _ = state.close()
+                    ScreenAction.Back
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo
+// ---------------------------------------------------------------------------
+
+/// Dibuja la pantalla activa (si hay alguna) sobre el view.
+pub fn draw(
+    mut v: ui.View<ScreenMsg>,
+    state: ScreensState,
+    ctx: ScreenContext,
+) needs { wf.platform.WinPlatform } {
+    match state.active {
+        .Some(kind) => draw_screen(mut v, kind, state, ctx)
+        .None => ()
+    }
+}
+
+/// Dibuja una pantalla concreta, este o no marcada como activa en el estado.
+pub fn draw_screen(
+    mut v: ui.View<ScreenMsg>,
+    kind: ScreenKind,
+    state: ScreensState,
+    ctx: ScreenContext,
+) needs { wf.platform.WinPlatform } {
+    match kind {
+        .Statuses => draw_screen_statuses(mut v, state, ctx)
+        .Channels => draw_screen_channels(mut v, state, ctx)
+        .Newsletters => draw_screen_newsletters(mut v, state, ctx)
+        .Agents => draw_screen_agents(mut v, state, ctx)
+        .Automations => draw_screen_automations(mut v, state, ctx)
+        .Autoreply => draw_screen_autoreply(mut v, state, ctx)
+        .Settings => draw_screen_settings(mut v, state, ctx)
+        .Privacy => draw_screen_privacy(mut v, state, ctx)
+        .Archive => draw_screen_archive(mut v, state, ctx)
+        .CommandPalette => draw_screen_command_palette(mut v, state, ctx)
+        .QuickAsk => draw_screen_quick_ask(mut v, state, ctx)
+        .ShortcutsHelp => draw_screen_shortcuts_help(mut v, state, ctx)
+        .ChatInfo => draw_screen_chat_info(mut v, state, ctx)
+        .Call => draw_screen_call(mut v, state, ctx)
+        .Zaps => draw_screen_zaps(mut v, state, ctx)
+        .Overlays => draw_screen_overlays(mut v, state, ctx)
+        .Emoji => draw_screen_emoji(mut v, state, ctx)
+        .Members => draw_screen_members(mut v, state, ctx)
+        .DevStats => draw_screen_dev_stats(mut v, state, ctx)
+    }
+}
+
+/// Envuelve un SidebarMsg del render de archivados en ScreenMsg.
+priv fn wrap_sidebar_msg(move m: wf.app.sidebar.SidebarMsg) -> ScreenMsg {
+    match move m {
+        .RowClicked { chat_id } => ScreenMsg.OpenChat { chat_id: chat_id }
+        _ => ScreenMsg.Noop
+    }
+}
+
+/// La barra superior de una pantalla full-page: boton de volver y titulo.
+priv fn draw_screen_header(
+    mut v: ui.View<ScreenMsg>,
+    kind: ScreenKind,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let title = kind.title(catalog.clone())
+    let header_st = v.style(ui.Style { bg: .Some(pal.bg_panel) })
+    let title_st = v.style(wf.app.theme.semi_style(SCREEN_TITLE_SIZE * scale, pal.fg))
+    v.row("screen-header", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: SCREEN_HEADER_HEIGHT * scale }
+        align: .Center
+        gap: 8.0 * scale
+        pad: ui.Insets.xy(SCREEN_HEADER_PAD_X * scale, 0.0)
+        style: header_st
+    }, { mut v =>
+        wf.app.uix.icon_btn(
+            mut v,
+            "screen-back",
+            SCREEN_BACK_BOX * scale,
+            SCREEN_BACK_ICON * scale,
+            .Back,
+            pal.fg,
+            Option<ui.Color>.None,
+            pal.bg_hover,
+            SCREEN_BACK_RADIUS * scale,
+            ScreenMsg.Back,
+        )
+        v.text("screen-title", title, title_st)
+    })
+    wf.app.uix.divider_h(mut v, "screen-header-divider", pal.border)
+}
+
+/// Dibuja Statuses con el draw real de wf.app.statuses.
+pub fn draw_screen_statuses(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.col("screen-statuses", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        draw_screen_header(mut v, ScreenKind.Statuses, catalog.clone(), pal, scale)
+        v.col("screen-body-statuses", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+            let statuses = state.statuses.clone()
+            let avatars = ctx.avatars.clone()
+            let images = ctx.images.clone()
+            let playback = ctx.playback.clone()
+            let tz = ctx.tz_offset_min
+            let now = ctx.now_ms
+            v.scope(
+                "statuses-scope",
+                { move m => ScreenMsg.Status { msg: move m } },
+                { mut child =>
+                    wf.app.statuses.draw(
+                        mut child,
+                        statuses,
+                        pal,
+                        scale,
+                        tz,
+                        catalog.clone(),
+                        avatars,
+                        images,
+                        playback,
+                        now,
+                    )
+                },
+            )
+        })
+    })
+}
+
+/// Dibuja Channels (newsletters) con el draw real de wf.app.newsletters.
+pub fn draw_screen_channels(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    draw_newsletters_screen(mut v, "channels", ScreenKind.Channels, state, ctx)
+}
+
+/// Dibuja Newsletters (mismo modulo que Channels).
+pub fn draw_screen_newsletters(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    draw_newsletters_screen(mut v, "newsletters", ScreenKind.Newsletters, state, ctx)
+}
+
+priv fn draw_newsletters_screen(
+    mut v: ui.View<ScreenMsg>,
+    key: str,
+    kind: ScreenKind,
+    state: ScreensState,
+    ctx: ScreenContext,
+) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.col("screen-${key}", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        draw_screen_header(mut v, kind, catalog.clone(), pal, scale)
+        v.col("screen-body-${key}", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+            let newsletters = state.newsletters.clone()
+            let images = ctx.images.clone()
+            let tz = ctx.tz_offset_min
+            v.scope(
+                "${key}-scope",
+                { move m => ScreenMsg.Newsletter { msg: move m } },
+                { mut child =>
+                    wf.app.newsletters.draw(mut child, newsletters, images, pal, scale, tz, catalog.clone())
+                },
+            )
+        })
+    })
+}
+
+/// Dibuja Agents con el draw real de wf.app.agents_panel.
+pub fn draw_screen_agents(
+    mut v: ui.View<ScreenMsg>,
+    state: ScreensState,
+    ctx: ScreenContext,
+) needs { wf.platform.WinPlatform } {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.col("screen-agents", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        draw_screen_header(mut v, ScreenKind.Agents, catalog.clone(), pal, scale)
+        v.col("screen-body-agents", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+            let panel = state.agents.clone()
+            let store = ctx.store.clone()
+            let now = ctx.now_ms
+            v.scope(
+                "agents-scope",
+                { move m => ScreenMsg.Agents { msg: move m } },
+                { mut child =>
+                    wf.app.agents_panel.draw(mut child, panel, store, pal, scale, now, catalog.clone())
+                },
+            )
+        })
+    })
+}
+
+/// Dibuja Automations con el draw real de wf.app.automations_panel.
+pub fn draw_screen_automations(
+    mut v: ui.View<ScreenMsg>,
+    state: ScreensState,
+    ctx: ScreenContext,
+) needs { wf.platform.WinPlatform } {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.col("screen-automations", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        draw_screen_header(mut v, ScreenKind.Automations, catalog.clone(), pal, scale)
+        v.col("screen-body-automations", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+            let automations = state.automations.clone()
+            let now = ctx.now_ms
+            v.scope(
+                "automations-scope",
+                { move m => ScreenMsg.Automations { msg: move m } },
+                { mut child =>
+                    wf.app.automations_panel.draw(mut child, automations, pal, scale, catalog.clone(), now)
+                },
+            )
+        })
+    })
+}
+
+/// Dibuja Autoreply con el draw real de wf.app.autoreply_panel.
+pub fn draw_screen_autoreply(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.col("screen-autoreply", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        draw_screen_header(mut v, ScreenKind.Autoreply, catalog.clone(), pal, scale)
+        v.col("screen-body-autoreply", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+            let autoreply = state.autoreply.clone()
+            let now = ctx.now_ms
+            let tz = ctx.tz_offset_min
+            v.scope(
+                "autoreply-scope",
+                { move m => ScreenMsg.Autoreply { msg: move m } },
+                { mut child =>
+                    wf.app.autoreply_panel.draw(mut child, autoreply, pal, scale, catalog.clone(), now, tz)
+                },
+            )
+        })
+    })
+}
+
+/// Dibuja Settings con el draw real de wf.app.settings_panel.
+pub fn draw_screen_settings(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.col("screen-settings", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        draw_screen_header(mut v, ScreenKind.Settings, catalog.clone(), pal, scale)
+        v.col("screen-body-settings", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+            let settings = state.settings.clone()
+            v.scope(
+                "settings-scope",
+                { move m => ScreenMsg.Settings { msg: move m } },
+                { mut child =>
+                    wf.app.settings_panel.draw(settings, catalog.clone(), mut child)
+                },
+            )
+        })
+    })
+}
+
+/// Dibuja Privacy: el panel de ajustes con la seccion About (privacidad)
+/// abierta, sin importar la seccion que tuviera el estado.
+pub fn draw_screen_privacy(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.col("screen-privacy", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        draw_screen_header(mut v, ScreenKind.Privacy, catalog.clone(), pal, scale)
+        v.col("screen-body-privacy", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+            let settings = state.settings.clone()
+            settings.open_section = Option.Some(wf.app.settings_panel.Section.About)
+            settings.open_menu = Option.None
+            settings.sound_menu = Option.None
+            v.scope(
+                "privacy-scope",
+                { move m => ScreenMsg.Settings { msg: move m } },
+                { mut child =>
+                    wf.app.settings_panel.draw(settings, catalog.clone(), mut child)
+                },
+            )
+        })
+    })
+}
+
+/// Dibuja Archive con la vista de archivados del oraculo
+/// (wf.app.sidebar.draw_archived).
+pub fn draw_screen_archive(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let _ = state
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let store = ctx.store.clone()
+    let avatars = ctx.avatars.clone()
+    let now = ctx.now_ms
+    let tz = ctx.tz_offset_min
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.col("screen-archive", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        draw_screen_header(mut v, ScreenKind.Archive, catalog.clone(), pal, scale)
+        v.col("screen-body-archive", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+            let sb = wf.app.sidebar.SidebarState.new()
+            sb.scale = scale
+            sb.now_ms = now
+            sb.tz_offset_min = tz
+            sb.filter = wf.app.sidebar.SidebarFilter.Archived
+            sb.view = wf.app.navrail.SidebarView.Archived
+            v.scope(
+                "archive-scope",
+                wrap_sidebar_msg,
+                { mut child =>
+                    wf.app.sidebar.draw_archived(mut child, sb, store, avatars, pal, catalog.clone())
+                },
+            )
+        })
+    })
+}
+
+/// Dibuja Command Palette con el draw real de wf.app.command_palette.
+pub fn draw_screen_command_palette(
+    mut v: ui.View<ScreenMsg>,
+    state: ScreensState,
+    ctx: ScreenContext,
+) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let palette = state.palette.clone()
+    let chats = ctx.chats.clone()
+    v.scope(
+        "palette-scope",
+        { move m => ScreenMsg.Palette { msg: move m } },
+        { mut child =>
+            wf.app.command_palette.draw(palette, chats, catalog, pal, scale, mut child)
+        },
+    )
+}
+
+/// Dibuja Quick Ask posicionado arriba a la derecha, como el oraculo.
+pub fn draw_screen_quick_ask(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let ask = state.quick_ask.clone()
+    let top = wf.app.quick_ask.CARD_TOP * scale
+    let right = wf.app.quick_ask.CARD_RIGHT * scale
+    v.row("screen-quick-ask", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Start
+        justify: .End
+        pad: ui.Insets { left: 0.0, top: top, right: right, bottom: 0.0 }
+    }, { mut v =>
+        v.scope(
+            "quick-ask-scope",
+            { move m => ScreenMsg.QuickAsk { msg: move m } },
+            { mut child =>
+                wf.app.quick_ask.draw(ask, pal, scale, catalog, mut child)
+            },
+        )
+    })
+}
+
+/// Dibuja Shortcuts Help con el draw real de wf.app.shortcuts_help.
+pub fn draw_screen_shortcuts_help(
+    mut v: ui.View<ScreenMsg>,
+    state: ScreensState,
+    ctx: ScreenContext,
+) {
+    let _ = state
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    v.scope(
+        "shortcuts-scope",
+        { move m => ScreenMsg.Shortcuts { msg: move m } },
+        { mut child =>
+            wf.app.shortcuts_help.draw(catalog, pal, scale, mut child)
+        },
+    )
+}
+
+/// Dibuja Chat Info con el draw real de wf.app.chat_info.
+pub fn draw_screen_chat_info(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.col("screen-chat-info", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        draw_screen_header(mut v, ScreenKind.ChatInfo, catalog.clone(), pal, scale)
+        v.col("screen-body-chat-info", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+            let panel = state.chat_info.clone()
+            let chat = ctx.chat.clone()
+            let chats = ctx.chats.clone()
+            let messages = ctx.messages.clone()
+            let is_favorite = ctx.is_favorite
+            let chat_avatar = ctx.chat_avatar
+            let avatars = ctx.avatars.clone()
+            let tz = ctx.tz_offset_min
+            v.row("chat-info-row", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+                v.scope(
+                    "chat-info-scope",
+                    { move m => ScreenMsg.ChatInfo { msg: move m } },
+                    { mut child =>
+                        wf.app.chat_info.draw(
+                            mut child,
+                            panel,
+                            chat,
+                            chats,
+                            messages,
+                            is_favorite,
+                            chat_avatar,
+                            avatars,
+                            pal,
+                            scale,
+                            tz,
+                            catalog.clone(),
+                        )
+                    },
+                )
+            })
+        })
+    })
+}
+
+/// Dibuja la pantalla de llamada: tarjeta de entrante, barra y video.
+pub fn draw_screen_call(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let store = ctx.store.clone()
+    let avatar = ctx.chat_avatar
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.col("screen-call", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        draw_screen_header(mut v, ScreenKind.Call, catalog.clone(), pal, scale)
+        v.col("screen-body-call", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+            let calls = state.calls.clone()
+            match calls.call.clone() {
+                .Some(call) => {
+                    v.col("call-body", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        align: .Center
+                        justify: .Center
+                        gap: 12.0 * scale
+                        pad: ui.Insets.all(16.0 * scale)
+                    }, { mut v =>
+                        if call.incoming && wf.app.calls.is_incoming_ringing(call.clone()) {
+                            v.scope(
+                                "call-card-scope",
+                                { move m => ScreenMsg.Call { msg: move m } },
+                                { mut child =>
+                                    wf.app.calls.render_call_card(
+                                        mut child,
+                                        store.clone(),
+                                        call.clone(),
+                                        avatar,
+                                        CALL_CARD_WIDTH * scale,
+                                        scale,
+                                        catalog.clone(),
+                                    )
+                                },
+                            )
+                        } else {
+                            v.scope(
+                                "call-bar-scope",
+                                { move m => ScreenMsg.Call { msg: move m } },
+                                { mut child =>
+                                    wf.app.calls.render_call_bar(
+                                        mut child,
+                                        store.clone(),
+                                        call.clone(),
+                                        calls.call_video.clone(),
+                                        avatar,
+                                        scale,
+                                        catalog.clone(),
+                                    )
+                                },
+                            )
+                            let video = calls.call_video.clone()
+                            if video.camera_on
+                                || video.error.is_some()
+                                || video.remote.is_some()
+                                || video.local.is_some()
+                            {
+                                v.scope(
+                                    "call-video-scope",
+                                    { move m => ScreenMsg.Call { msg: move m } },
+                                    { mut child =>
+                                        wf.app.calls.render_call_video(
+                                            mut child,
+                                            "call-video",
+                                            video,
+                                            scale,
+                                            catalog.clone(),
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    })
+                }
+                .None => {
+                    let muted_st = v.style(wf.app.theme.text_style(14.0 * scale, pal.fg_muted))
+                    v.col("call-empty", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        align: .Center
+                        justify: .Center
+                    }, { mut v =>
+                        v.text("call-empty-label", catalog.t("Call"), muted_st)
+                    })
+                }
+            }
+        })
+    })
+}
+
+/// Dibuja los Zaps: visor a pantalla completa, compositor o estado vacio.
+pub fn draw_screen_zaps(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let zaps = state.zaps.clone()
+    if zaps.viewer.is_some() {
+        let viewer_state = state.zaps.clone()
+        let now = ctx.now_ms
+        let vw = v.width()
+        let vh = v.height()
+        let playback = ctx.zap_playback.clone()
+        let images = ctx.images.clone()
+        v.scope(
+            "zap-viewer-scope",
+            { move m => ScreenMsg.Zap { msg: move m } },
+            { mut child =>
+                wf.app.zaps_render.render_zap_viewer(
+                    mut child,
+                    viewer_state,
+                    now,
+                    vw,
+                    vh,
+                    playback,
+                    images,
+                    pal,
+                    scale,
+                    catalog.clone(),
+                )
+            },
+        )
+    } else if zaps.composer.is_some() {
+        let composer_state = state.zaps.clone()
+        let images = ctx.images.clone()
+        v.scope(
+            "zap-composer-scope",
+            { move m => ScreenMsg.Zap { msg: move m } },
+            { mut child =>
+                wf.app.zaps_render.render_zap_composer(
+                    mut child,
+                    composer_state,
+                    images,
+                    pal,
+                    scale,
+                    catalog.clone(),
+                )
+            },
+        )
+    } else {
+        let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+        v.col("screen-zaps", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+            v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+            draw_screen_header(mut v, ScreenKind.Zaps, catalog.clone(), pal, scale)
+            v.col("screen-body-zaps", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+                let muted_st = v.style(wf.app.theme.text_style(14.0 * scale, pal.fg_muted))
+                v.col("zap-empty", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .Center
+                    justify: .Center
+                    pad: ui.Insets.all(16.0 * scale)
+                }, { mut v =>
+                    v.text(
+                        "zap-empty-label",
+                        catalog.t("Choose a photo or video to send as a Zap"),
+                        muted_st,
+                    )
+                })
+            })
+        })
+    }
+}
+
+/// Dibuja Overlays: vinculacion (QR) mientras no este Linked y las capas de
+/// dialogos, confirmaciones y bloqueo cuando ya lo esta.
+pub fn draw_screen_overlays(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let overlays = state.overlays.clone()
+    let linked = match overlays.pairing.status {
+        .Linked => true
+        _ => false
+    }
+    if linked {
+        let messages = ctx.messages.clone()
+        let chats = ctx.chats.clone()
+        let connected = ctx.connected
+        v.scope(
+            "overlays-scope",
+            { move m => ScreenMsg.Overlays { msg: move m } },
+            { mut child =>
+                wf.app.overlays.draw_overlays(
+                    overlays,
+                    messages,
+                    chats,
+                    connected,
+                    scale,
+                    pal,
+                    catalog.clone(),
+                    mut child,
+                )
+            },
+        )
+    } else {
+        let pairing = overlays.pairing.clone()
+        v.scope(
+            "pairing-scope",
+            { move m => ScreenMsg.Overlays { msg: move m } },
+            { mut child =>
+                wf.app.overlays.draw_pairing(pairing, pal, catalog.clone(), mut child)
+            },
+        )
+    }
+}
+
+/// Dibuja el panel de emojis (abajo a la derecha, como sobre el compositor).
+pub fn draw_screen_emoji(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let emoji_state = state.emoji.clone()
+    let viewport_h = v.height()
+    let margin = wf.app.emoji_panel.EMOJI_PANEL_MARGIN * scale
+    v.row("screen-emoji", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .End
+        justify: .End
+        pad: ui.Insets.all(margin)
+    }, { mut v =>
+        v.scope(
+            "emoji-scope",
+            { move m => ScreenMsg.Emoji { msg: move m } },
+            { mut child =>
+                wf.app.emoji_panel.draw(
+                    mut child,
+                    emoji_state,
+                    pal,
+                    scale,
+                    viewport_h,
+                    catalog,
+                )
+            },
+        )
+    })
+}
+
+/// Dibuja Members con el draw real de wf.app.members.
+pub fn draw_screen_members(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.col("screen-members", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ScreenMsg.Back)
+        draw_screen_header(mut v, ScreenKind.Members, catalog.clone(), pal, scale)
+        v.col("screen-body-members", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+            let members = state.members.clone()
+            let chat_id = ctx.group_chat_id.clone()
+            let is_group = ctx.group_is_group
+            let participants = ctx.participants.clone()
+            let count = ctx.participant_count
+            let avatars = ctx.avatars.clone()
+            v.row("members-row", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+                v.scope(
+                    "members-scope",
+                    { move m => ScreenMsg.Member { msg: move m } },
+                    { mut child =>
+                        wf.app.members.draw(
+                            mut child,
+                            members,
+                            chat_id,
+                            is_group,
+                            participants,
+                            count,
+                            avatars,
+                            pal,
+                            scale,
+                            catalog.clone(),
+                        )
+                    },
+                )
+            })
+        })
+    })
+}
+
+/// Una instantanea vacia del inspector para dibujar cuando todavia no se
+/// tomo ninguna (todos los contadores en cero, sin log).
+pub fn empty_dev_stats_snapshot() -> wf.app.dev_stats.DevStatsSnapshot {
+    wf.app.dev_stats.DevStatsSnapshot {
+        startup: wf.app.dev_stats.StartupTimings {
+            emoji_font_ms: 0u64
+            window_open_ms: 0u64
+            total_startup_ms: 0u64
+        }
+        cache: wf.app.image_cache.ImageCacheStats {
+            entries: 0u64
+            max_entries: 0u64
+            bytes: 0u64
+            max_bytes: 0u64
+            in_flight: 0u64
+            hits: 0u64
+            misses: 0u64
+            evictions: 0u64
+            battery_saver: false
+        }
+        db_bytes: 0u64
+        wal_bytes: 0u64
+        media_files: 0u64
+        media_bytes: 0u64
+        last_rpc_rtt_ms: 0u64
+        platform: ""
+        ffmpeg_found: false
+        tray_active: false
+        video_running: false
+        audio_playing: false
+        log_tail: []
+    }
+}
+
+/// Dibuja DevStats con la ultima instantanea (o una vacia).
+pub fn draw_screen_dev_stats(mut v: ui.View<ScreenMsg>, state: ScreensState, ctx: ScreenContext) {
+    let pal = ctx.pal
+    let scale = ctx.met.scale
+    let catalog = ctx.catalog.clone()
+    let snapshot = match state.dev_stats.snapshot.clone() {
+        .Some(value) => value
+        .None => empty_dev_stats_snapshot()
+    }
+    v.scope(
+        "dev-stats-scope",
+        { move m => ScreenMsg.DevStats { msg: move m } },
+        { mut child =>
+            wf.app.dev_stats.draw(snapshot, catalog, pal, scale, mut child)
+        },
+    )
+}

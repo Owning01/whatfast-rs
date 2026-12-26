@@ -1,0 +1,690 @@
+namespace wf.app.screens_tests
+
+// Tests de wf.app.screens: defaults, navegacion, ruteo de mensajes por
+// pantalla, acciones emitidas y smoke render de cada pantalla en claro y
+// oscuro.
+
+priv fn sample_chat(id: str, title: str, archived: bool) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone()
+        title: title.clone()
+        archived: archived
+    }
+}
+
+priv fn sample_ctx(light: bool) -> wf.app.screens.ScreenContext {
+    let ctx = wf.app.screens.ScreenContext.themed(light, 1.0, wf.i18n.Catalog.fallback())
+    let chat = sample_chat("c1", "Ana", false)
+    let archived = sample_chat("c2", "Viejo", true)
+    ctx.store.upsert_chat(chat.clone())
+    ctx.store.upsert_chat(archived.clone())
+    ctx.chats.push(chat.clone())
+    ctx.chats.push(archived.clone())
+    ctx.chat = Option.Some(chat.clone())
+    let msg = wf.protocol.Message {
+        id: "m1"
+        chat_id: "c1"
+        sender_id: "c1"
+        sender_name: "Ana"
+        from_me: false
+        timestamp_ms: 1000i64
+    }
+    ctx.messages.push(msg)
+    let parts: Vec<wf.protocol.ChatParticipant> = []
+    parts.push(wf.protocol.ChatParticipant {
+        participant_id: "p1"
+        display_name: "P1"
+    })
+    ctx.participants = Option.Some(parts)
+    ctx.participant_count = 1u32
+    ctx.group_is_group = true
+    ctx.group_chat_id = "g1"
+    ctx.is_favorite = true
+    ctx.chat_avatar = ui.ImageId.none()
+    ctx.avatars.insert("c1".clone(), ui.ImageId.none())
+    ctx.images.insert("c1".clone(), ui.ImageId.none())
+    ctx.now_ms = 1700000000000i64
+    ctx.tz_offset_min = 0i32
+    ctx.connected = true
+    ctx
+}
+
+priv fn all_kinds() -> Vec<wf.app.screens.ScreenKind> {
+    let kinds: Vec<wf.app.screens.ScreenKind> = []
+    kinds.push(wf.app.screens.ScreenKind.Statuses)
+    kinds.push(wf.app.screens.ScreenKind.Channels)
+    kinds.push(wf.app.screens.ScreenKind.Newsletters)
+    kinds.push(wf.app.screens.ScreenKind.Agents)
+    kinds.push(wf.app.screens.ScreenKind.Automations)
+    kinds.push(wf.app.screens.ScreenKind.Autoreply)
+    kinds.push(wf.app.screens.ScreenKind.Settings)
+    kinds.push(wf.app.screens.ScreenKind.Privacy)
+    kinds.push(wf.app.screens.ScreenKind.Archive)
+    kinds.push(wf.app.screens.ScreenKind.CommandPalette)
+    kinds.push(wf.app.screens.ScreenKind.QuickAsk)
+    kinds.push(wf.app.screens.ScreenKind.ShortcutsHelp)
+    kinds.push(wf.app.screens.ScreenKind.ChatInfo)
+    kinds.push(wf.app.screens.ScreenKind.Call)
+    kinds.push(wf.app.screens.ScreenKind.Zaps)
+    kinds.push(wf.app.screens.ScreenKind.Overlays)
+    kinds.push(wf.app.screens.ScreenKind.Emoji)
+    kinds.push(wf.app.screens.ScreenKind.Members)
+    kinds.push(wf.app.screens.ScreenKind.DevStats)
+    kinds
+}
+
+test "screens: state defaults, navigation stack and helpers" {
+    let state = wf.app.screens.ScreensState.new()
+    assert state.active.is_none()
+    assert state.history.is_empty()
+    assert state.statuses.groups.is_empty()
+    assert state.newsletters.newsletters.is_empty()
+    assert state.agents.state.clients.is_empty()
+    assert state.automations.schedules.is_empty()
+    assert state.autoreply.trigger.is_empty()
+    assert wf.app.settings_panel.open_section_is(state.settings, wf.app.settings_panel.Section.Appearance)
+    assert !state.palette.open
+    assert !wf.app.quick_ask.is_open(state.quick_ask)
+    assert !state.shortcuts.open
+    assert !state.overlays.locked
+    assert state.chat_info.state.is_none()
+    assert state.calls.call.is_none()
+    assert state.zaps.viewer.is_none()
+    assert state.zaps.composer.is_none()
+    assert !state.emoji.open
+    assert !state.members.open
+    assert !state.dev_stats.open
+    assert state.dev_stats.snapshot.is_none()
+
+    state.open(wf.app.screens.ScreenKind.Settings)
+    assert state.is_open(wf.app.screens.ScreenKind.Settings)
+    assert state.history.is_empty()
+    state.open(wf.app.screens.ScreenKind.Privacy)
+    assert state.is_open(wf.app.screens.ScreenKind.Privacy)
+    assert state.history.len() == 1u64
+    assert wf.app.settings_panel.open_section_is(state.settings, wf.app.settings_panel.Section.About)
+    let prev = state.back()
+    match prev {
+        .Some(k) => assert k == wf.app.screens.ScreenKind.Settings
+        .None => assert false
+    }
+    assert state.is_open(wf.app.screens.ScreenKind.Settings)
+    assert state.history.is_empty()
+    let none = state.back()
+    assert none.is_none()
+    assert state.active.is_none()
+
+    state.open(wf.app.screens.ScreenKind.Settings)
+    state.open(wf.app.screens.ScreenKind.Archive)
+    let old = state.close()
+    assert old.is_some()
+    assert state.active.is_none()
+    assert state.history.is_empty()
+
+    state.open(wf.app.screens.ScreenKind.CommandPalette)
+    assert state.palette.open
+    state.open(wf.app.screens.ScreenKind.ShortcutsHelp)
+    assert state.shortcuts.open
+    state.open(wf.app.screens.ScreenKind.Emoji)
+    assert state.emoji.open
+    state.open(wf.app.screens.ScreenKind.DevStats)
+    assert state.dev_stats.open
+
+    let agents: Vec<wf.app.quick_ask.AskAgent> = []
+    agents.push(wf.app.quick_ask.AskAgent { id: "codex", name: "Codex" })
+    state.open_quick_ask("c1", agents)
+    assert state.is_open(wf.app.screens.ScreenKind.QuickAsk)
+    assert wf.app.quick_ask.is_open(state.quick_ask)
+
+    let snap = wf.app.screens.empty_dev_stats_snapshot()
+    assert snap.log_tail.is_empty()
+    state.refresh_dev_stats(snap)
+    assert state.dev_stats.snapshot.is_some()
+
+    assert wf.app.screens.ScreenKind.Statuses.is_fullscreen()
+    assert !wf.app.screens.ScreenKind.Statuses.is_overlay()
+    assert wf.app.screens.ScreenKind.CommandPalette.is_overlay()
+    assert wf.app.screens.ScreenKind.Zaps.is_overlay()
+    assert wf.app.screens.ScreenKind.DevStats.is_overlay()
+    assert wf.app.screens.ScreenKind.Channels.is_newsletters()
+    assert wf.app.screens.ScreenKind.Newsletters.is_newsletters()
+    assert !wf.app.screens.ScreenKind.Settings.is_newsletters()
+}
+
+test "screens: update routes statuses and newsletters" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let state = wf.app.screens.ScreensState.new()
+        let ctx = wf.app.screens.ScreenContext.new()
+
+        let a = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Status { msg: wf.app.statuses.StatusMsg.TextDraftChanged { text: "hola" } },
+            ctx.clone(),
+        )
+        match a {
+            .None => ()
+            _ => assert false
+        }
+        assert state.statuses.text_draft == "hola"
+
+        let b = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Status { msg: wf.app.statuses.StatusMsg.ChoosePhoto },
+            ctx.clone(),
+        )
+        match b {
+            .Status { action } => match action {
+                .ChoosePhoto => ()
+                _ => assert false
+            }
+            _ => assert false
+        }
+
+        let c = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Newsletter { msg: wf.app.newsletters.NewsletterMsg.EnsureLoaded },
+            ctx.clone(),
+        )
+        match c {
+            .Newsletter { action } => match action {
+                .LoadNewsletters => ()
+                _ => assert false
+            }
+            _ => assert false
+        }
+        assert state.newsletters.requested
+
+        let d = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Newsletter { msg: wf.app.newsletters.NewsletterMsg.Unsubscribe { jid: "n1" } },
+            ctx.clone(),
+        )
+        match d {
+            .Newsletter { action } => match action {
+                .Unsubscribe { jid } => assert jid == "n1"
+                _ => assert false
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "screens: update routes agents, automations and autoreply" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let state = wf.app.screens.ScreensState.new()
+        let ctx = wf.app.screens.ScreenContext.new()
+
+        let a = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Agents { msg: wf.app.agents_panel.AgentsMsg.Connect { id: "codex" } },
+            ctx.clone(),
+        )
+        match a {
+            .Agents { action } => match action {
+                .Connect { id } => assert id == "codex"
+                _ => assert false
+            }
+            _ => assert false
+        }
+        let a2 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Agents { msg: wf.app.agents_panel.AgentsMsg.PerHourChanged { text: "5" } },
+            ctx.clone(),
+        )
+        match a2 {
+            .None => ()
+            _ => assert false
+        }
+        assert state.agents.per_hour_field == "5"
+
+        let b = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Automations { msg: wf.app.automations_panel.AutomationsMsg.Load },
+            ctx.clone(),
+        )
+        match b {
+            .Automations { action } => match action {
+                .ListSchedules => ()
+                _ => assert false
+            }
+            _ => assert false
+        }
+        let b2 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Automations { msg: wf.app.automations_panel.AutomationsMsg.SetAgent { agent: "codex" } },
+            ctx.clone(),
+        )
+        match b2 {
+            .None => ()
+            _ => assert false
+        }
+        match state.automations.agent.clone() {
+            .Some(id) => assert id == "codex"
+            .None => assert false
+        }
+
+        let c = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Autoreply { msg: wf.app.autoreply_panel.AutoreplyMsg.SetEnabled { enabled: true } },
+            ctx.clone(),
+        )
+        match c {
+            .Autoreply { action } => match action {
+                .SaveConfig { config } => assert config.enabled
+                _ => assert false
+            }
+            _ => assert false
+        }
+        let c2 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Autoreply { msg: wf.app.autoreply_panel.AutoreplyMsg.SetTrigger { text: "hola" } },
+            ctx.clone(),
+        )
+        match c2 {
+            .None => ()
+            _ => assert false
+        }
+        assert state.autoreply.trigger == "hola"
+    }
+}
+
+test "screens: update routes settings, palette, quick ask and shortcuts" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let state = wf.app.screens.ScreensState.new()
+        let ctx = wf.app.screens.ScreenContext.new()
+        state.open(wf.app.screens.ScreenKind.Settings)
+
+        let a = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Settings {
+                msg: wf.app.settings_panel.SettingsMsg.ToggleSection { section: wf.app.settings_panel.Section.Language }
+            },
+            ctx.clone(),
+        )
+        match a {
+            .SaveSettings { settings, change } => {
+                assert change.changed
+                assert settings.ui_scale > 0.0
+            }
+            _ => assert false
+        }
+        assert wf.app.settings_panel.open_section_is(state.settings, wf.app.settings_panel.Section.Language)
+
+        let a2 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Settings {
+                msg: wf.app.settings_panel.SettingsMsg.SetAppearance { light: true }
+            },
+            ctx.clone(),
+        )
+        match a2 {
+            .SaveSettings { settings, change } => {
+                let _ = settings
+                assert change.changed
+                assert change.appearance_changed
+            }
+            _ => assert false
+        }
+        assert wf.app.settings_panel.is_light(state.settings.settings.clone())
+        let a3 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Settings { msg: wf.app.settings_panel.SettingsMsg.Close },
+            ctx.clone(),
+        )
+        match a3 {
+            .CloseScreen => ()
+            _ => assert false
+        }
+        assert state.active.is_none()
+
+        let b = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Palette {
+                msg: wf.app.command_palette.CommandPaletteMsg.ExecuteCommand { command: wf.app.command_palette.QuickCommand.OpenSettings }
+            },
+            ctx.clone(),
+        )
+        match b {
+            .RunCommand { command } => match command {
+                .OpenSettings => ()
+                _ => assert false
+            }
+            _ => assert false
+        }
+        let b2 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Palette {
+                msg: wf.app.command_palette.CommandPaletteMsg.ExecuteChat { chat_id: "c1" }
+            },
+            ctx.clone(),
+        )
+        match b2 {
+            .OpenChat { chat_id } => assert chat_id == "c1"
+            _ => assert false
+        }
+
+        let agents: Vec<wf.app.quick_ask.AskAgent> = []
+        agents.push(wf.app.quick_ask.AskAgent { id: "codex", name: "Codex" })
+        state.open_quick_ask("c1", agents)
+        let c = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.QuickAsk { msg: wf.app.quick_ask.QuickAskMsg.QuestionChanged { text: "hola" } },
+            ctx.clone(),
+        )
+        match c {
+            .None => ()
+            _ => assert false
+        }
+        assert state.quick_ask.question == "hola"
+        let c2 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.QuickAsk { msg: wf.app.quick_ask.QuickAskMsg.Ask },
+            ctx.clone(),
+        )
+        match c2 {
+            .QuickAsk { action } => match action {
+                .Submit { request } => {
+                    assert request.chat_id == "c1"
+                    assert request.question == "hola"
+                }
+                _ => assert false
+            }
+            _ => assert false
+        }
+        let c3 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.QuickAsk { msg: wf.app.quick_ask.QuickAskMsg.Close },
+            ctx.clone(),
+        )
+        match c3 {
+            .CloseScreen => ()
+            _ => assert false
+        }
+        assert !wf.app.quick_ask.is_open(state.quick_ask)
+        assert state.active.is_none()
+
+        state.open(wf.app.screens.ScreenKind.ShortcutsHelp)
+        let d = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Shortcuts { msg: wf.app.shortcuts_help.ShortcutsHelpMsg.Open },
+            ctx.clone(),
+        )
+        match d {
+            .ShortcutsHelp { action } => match action {
+                .Opened => ()
+                _ => assert false
+            }
+            _ => assert false
+        }
+        assert state.shortcuts.open
+        let d2 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Shortcuts { msg: wf.app.shortcuts_help.ShortcutsHelpMsg.Close },
+            ctx.clone(),
+        )
+        match d2 {
+            .CloseScreen => ()
+            _ => assert false
+        }
+        assert !state.shortcuts.open
+    }
+}
+
+test "screens: update routes chat info, call, zap, overlays, emoji, member, devstats and commands" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let state = wf.app.screens.ScreensState.new()
+        let ctx = sample_ctx(false)
+
+        let a = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.ChatInfo { msg: wf.app.chat_info.ChatInfoMsg.Open { chat_id: "c1" } },
+            ctx.clone(),
+        )
+        match a {
+            .ChatInfo { action } => match action {
+                .OpenRequests { chat_id, media_category, media_limit } => {
+                    assert chat_id == "c1"
+                    assert !media_category.is_empty()
+                    assert media_limit > 0u32
+                }
+                _ => assert false
+            }
+            _ => assert false
+        }
+        let a2 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.ChatInfo { msg: wf.app.chat_info.ChatInfoMsg.Close },
+            ctx.clone(),
+        )
+        match a2 {
+            .CloseScreen => ()
+            _ => assert false
+        }
+
+        let b = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Call { msg: wf.app.calls.CallMsg.CallPlace { chat_id: "c1", video: false } },
+            ctx.clone(),
+        )
+        match b {
+            .Calls { actions } => assert !actions.is_empty()
+            _ => assert false
+        }
+        assert state.calls.call.is_some()
+        let b2 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Call { msg: wf.app.calls.CallMsg.SetDoNotDisturb { enabled: true } },
+            ctx.clone(),
+        )
+        match b2 {
+            .None => ()
+            _ => assert false
+        }
+        assert state.calls.do_not_disturb
+
+        let c = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Zap { msg: wf.app.zaps.ZapMsg.Noop },
+            ctx.clone(),
+        )
+        match c {
+            .None => ()
+            _ => assert false
+        }
+        let c2 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Zap { msg: wf.app.zaps.ZapMsg.CaptionChanged { text: "hola" } },
+            ctx.clone(),
+        )
+        match c2 {
+            .Zaps { update } => assert update.changed
+            _ => assert false
+        }
+        assert state.zaps.caption == "hola"
+
+        let d = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Overlays { msg: wf.app.overlays.OverlaysMsg.PromptLogout },
+            ctx.clone(),
+        )
+        match d {
+            .None => ()
+            _ => assert false
+        }
+        assert state.overlays.confirm_logout_open
+        let d2 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Overlays { msg: wf.app.overlays.OverlaysMsg.ConfirmLogout },
+            ctx.clone(),
+        )
+        match d2 {
+            .Overlays { action } => match action {
+                .Logout => ()
+                _ => assert false
+            }
+            _ => assert false
+        }
+        let d3 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Overlays { msg: wf.app.overlays.OverlaysMsg.PairingRefresh },
+            ctx.clone(),
+        )
+        match d3 {
+            .Overlays { action } => match action {
+                .RefreshPairing => ()
+                _ => assert false
+            }
+            _ => assert false
+        }
+
+        let e = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Emoji { msg: wf.app.emoji_panel.EmojiMsg.SearchChanged { text: "rocket" } },
+            ctx.clone(),
+        )
+        match e {
+            .None => ()
+            _ => assert false
+        }
+        assert state.emoji.query == "rocket"
+        let e2 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Emoji { msg: wf.app.emoji_panel.EmojiMsg.PickEmoji { emoji: "fire" } },
+            ctx.clone(),
+        )
+        match e2 {
+            .PickEmoji { emoji } => assert emoji == "fire"
+            _ => assert false
+        }
+
+        let f = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Member { msg: wf.app.members.MemberMsg.Toggle },
+            ctx.clone(),
+        )
+        match f {
+            .None => ()
+            _ => assert false
+        }
+        assert state.members.open
+        let f2 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Member { msg: wf.app.members.MemberMsg.OpenParticipant { participant_id: "p1" } },
+            ctx.clone(),
+        )
+        match f2 {
+            .Members { action } => match action {
+                .OpenParticipant { participant_id } => assert participant_id == "p1"
+                _ => assert false
+            }
+            _ => assert false
+        }
+
+        state.open(wf.app.screens.ScreenKind.DevStats)
+        let g = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.DevStats { msg: wf.app.dev_stats.Msg.Refresh },
+            ctx.clone(),
+        )
+        match g {
+            .DevStats { msg } => match msg {
+                .Refresh => ()
+                _ => assert false
+            }
+            _ => assert false
+        }
+        let g2 = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.DevStats { msg: wf.app.dev_stats.Msg.Close },
+            ctx.clone(),
+        )
+        match g2 {
+            .CloseScreen => ()
+            _ => assert false
+        }
+        assert !state.dev_stats.open
+        assert state.active.is_none()
+
+        let h = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Open { screen: wf.app.screens.ScreenKind.Statuses },
+            ctx.clone(),
+        )
+        match h {
+            .None => ()
+            _ => assert false
+        }
+        assert state.is_open(wf.app.screens.ScreenKind.Statuses)
+        let h2 = wf.app.screens.update(mut state, wf.app.screens.ScreenMsg.Back, ctx.clone())
+        match h2 {
+            .Back => ()
+            _ => assert false
+        }
+        assert state.active.is_none()
+        let h3 = wf.app.screens.update(mut state, wf.app.screens.ScreenMsg.OpenChat { chat_id: "c9" }, ctx.clone())
+        match h3 {
+            .OpenChat { chat_id } => assert chat_id == "c9"
+            _ => assert false
+        }
+        state.open(wf.app.screens.ScreenKind.Settings)
+        let h4 = wf.app.screens.update(mut state, wf.app.screens.ScreenMsg.Close, ctx.clone())
+        match h4 {
+            .CloseScreen => ()
+            _ => assert false
+        }
+        assert state.active.is_none()
+        let h5 = wf.app.screens.update(mut state, wf.app.screens.ScreenMsg.Noop, ctx.clone())
+        match h5 {
+            .None => ()
+            _ => assert false
+        }
+    }
+}
+
+test "screens: every screen renders in light and dark" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let state = wf.app.screens.ScreensState.new()
+        let setup = sample_ctx(false)
+        let _ = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.ChatInfo { msg: wf.app.chat_info.ChatInfoMsg.Open { chat_id: "c1" } },
+            setup.clone(),
+        )
+        let _ = wf.app.screens.update(
+            mut state,
+            wf.app.screens.ScreenMsg.Member { msg: wf.app.members.MemberMsg.Toggle },
+            setup.clone(),
+        )
+        let kinds = all_kinds()
+        assert kinds.len() == 19u64
+        for i in 0..kinds.len() {
+            let kind = kinds[i]
+            let title = wf.app.screens.ScreenKind.title(kind, wf.i18n.Catalog.fallback())
+            assert !title.is_empty()
+
+            let light = sample_ctx(true)
+            let v1 = ui.View.new<wf.app.screens.ScreenMsg>(16384u64, 1000.0, 760.0)
+            wf.app.screens.draw_screen(mut v1, kind, state.clone(), light)
+            assert v1.node_count() > 4u64
+
+            let dark = sample_ctx(false)
+            let v2 = ui.View.new<wf.app.screens.ScreenMsg>(16384u64, 1000.0, 760.0)
+            wf.app.screens.draw_screen(mut v2, kind, state.clone(), dark)
+            assert v2.node_count() > 4u64
+        }
+    }
+}
+
+test "screens: draw renders only the active screen" {
+    provide { wf.platform.WinPlatform } {
+        let state = wf.app.screens.ScreensState.new()
+        let v0 = ui.View.new<wf.app.screens.ScreenMsg>(512u64, 1000.0, 760.0)
+        wf.app.screens.draw(mut v0, state.clone(), sample_ctx(false))
+        assert v0.node_count() == 0u64
+
+        state.open(wf.app.screens.ScreenKind.Statuses)
+        let v1 = ui.View.new<wf.app.screens.ScreenMsg>(4096u64, 1000.0, 760.0)
+        wf.app.screens.draw(mut v1, state.clone(), sample_ctx(true))
+        assert v1.node_count() > 4u64
+    }
+}

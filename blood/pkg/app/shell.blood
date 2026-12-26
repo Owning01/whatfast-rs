@@ -1,7 +1,18 @@
-// The first vertical slice of the Whatfast Blood desktop app: state, update
-// and draw for the main window over pkg/ui. It talks to the deterministic
-// fake backend (wf.protocol.FakeBackend) through the same envelopes the real
-// client uses, and keeps the loaded chats and threads in wf.model.Store.
+// The integrated Whatfast Blood desktop app core: state, update and draw for
+// the main window over pkg/ui. It talks to the deterministic fake backend
+// (wf.protocol.FakeBackend) through the same envelopes the real client uses,
+// keeps the loaded chats and threads in wf.model.Store, and composes the
+// ported modules with ui.View.scope:
+//   wf.app.navrail (left rail)
+//   wf.app.sidebar (chat list, filters, menus, archived list)
+//   wf.app.conversation (header, messages, composer, emoji, attachments)
+//   wf.app.chat_info / wf.app.members (context panels of the conversation)
+//   wf.app.settings_panel (full-screen settings, theme, scale, language)
+//   wf.app.screens (statuses, channels, agents, archive, privacy and the
+//                   overlay/screen stack: wf.app.screens.ScreensState +
+//                   ScreenMsg + draw_screen). App.screens is the extension
+//                   point: Msg.Screen routes every screen message and the
+//                   root draw dispatches Nav to wf.app.screens.draw_screen.
 namespace wf.app.shell
 
 pub const WINDOW_W: f32 = 1200.0
@@ -30,10 +41,13 @@ pub enum Nav {
     Channels,
     Archive,
     Settings,
+    Agents,
+    Privacy,
 }
 
 /// Every event the window can send back to the state.
 pub enum Msg {
+    // Legacy messages kept for the first-slice tests and simple hosts.
     SelectChat { id: str }
     SearchChanged { text: str }
     DraftChanged { text: str }
@@ -41,6 +55,16 @@ pub enum Msg {
     ToggleTheme
     NavClick { nav: Nav }
     Noop
+    // Integrated module messages (1:1 layout).
+    NavRail { msg: wf.app.navrail.NavRailMsg }
+    Sidebar { msg: wf.app.sidebar.SidebarMsg }
+    Conversation { msg: wf.app.conversation.ConversationMsg }
+    Settings { msg: wf.app.settings_panel.SettingsMsg }
+    ChatInfo { msg: wf.app.chat_info.ChatInfoMsg }
+    Members { msg: wf.app.members.MemberMsg }
+    Screen { msg: wf.app.screens.ScreenMsg }
+    Escape
+    Back
 }
 
 /// One row of the chat list, ready to paint.
@@ -95,6 +119,16 @@ pub struct App {
     /// The instant the view uses for the day labels ("Today", "Yesterday"),
     /// taken from the backend clock so tests and the window agree.
     pub now_ms: i64 = 0i64
+    /// Integrated module states of the 1:1 layout.
+    pub navrail: wf.app.navrail.NavRail = wf.app.navrail.NavRail.new(1.0)
+    pub sidebar: wf.app.sidebar.SidebarState = wf.app.sidebar.SidebarState.new()
+    pub conversation: wf.app.conversation.ConversationState = wf.app.conversation.ConversationState.new()
+    pub chat_info: wf.app.chat_info.ChatInfoPanel = wf.app.chat_info.ChatInfoPanel.new()
+    pub members: wf.app.members.MemberPanelState = wf.app.members.MemberPanelState.new()
+    /// Secondary screens, overlays and the shared settings state.
+    pub screens: wf.app.screens.ScreensState = wf.app.screens.ScreensState.new()
+    pub statuses_loaded: bool = false
+    pub channels_loaded: bool = false
 }
 
 pub fn App.new(
@@ -103,18 +137,28 @@ pub fn App.new(
     profile_dir: str,
     tz_offset_min: i32,
 ) -> App {
-    App {
+    let now_ms: i64 = backend.config.now_ms
+    let app = App {
         backend: backend.clone()
         store: wf.model.Store.new()
         catalog: catalog.clone()
         profile_dir: profile_dir.clone()
         tz_offset_min: tz_offset_min
-        now_ms: backend.config.now_ms
+        now_ms: now_ms
     }
+    let rail = app.navrail.clone()
+    rail.set_link(wf.app.navrail.LinkState.Linked)
+    app.navrail = rail
+    let screens = app.screens.clone()
+    screens.settings = wf.app.settings_panel.state_with(wf.model.Settings.default())
+    app.screens = screens
+    app.light = wf.app.settings_panel.is_light(app.screens.settings.settings.clone())
+    app.sync_derived()
+    app
 }
 
-/// Starts the app against the demonstration backend and loads the first page
-/// of chats (and the thread of the first one).
+/// Starts the app against the demonstration backend and loads the profile
+/// settings, the first page of chats and the first conversation.
 pub fn App.start() -> App needs {
     std.sys.Fs,
     std.sys.Env,
@@ -128,8 +172,66 @@ pub fn App.start() -> App needs {
     let backend: wf.protocol.FakeBackend = wf.protocol.FakeBackend.from_env(profile.clone())
     let catalog: wf.i18n.Catalog = wf.i18n.load_default(".")
     let app = App.new(backend, catalog, profile, tz)
+    app.apply_loaded_settings(wf.model.load_settings())
     let _ = app.bootstrap()
     app
+}
+
+/// Applies the profile settings loaded at startup (theme, scale, language,
+/// density, folders, sounds and status preferences) to every module state.
+pub fn App.apply_loaded_settings(mut app: App, settings: wf.model.Settings) {
+    app.screens.settings = wf.app.settings_panel.state_with(settings)
+    app.light = wf.app.settings_panel.is_light(app.screens.settings.settings.clone())
+    let locale = wf.app.settings_panel.locale_for_settings(app.screens.settings.settings.clone())
+    let catalog = app.catalog.clone()
+    wf.i18n.set_locale(mut catalog, locale)
+    app.catalog = catalog
+    app.sync_derived()
+}
+
+/// Pushes the profile settings, clock, scale and store counters into the
+/// ported module states (no effects).
+pub fn App.sync_derived(mut app: App) {
+    let settings = app.screens.settings.settings.clone()
+    let scale = wf.app.theme.normalize_scale(settings.ui_scale)
+    let sidebar = app.sidebar.clone()
+    sidebar.set_scale(scale)
+    sidebar.set_now(app.now_ms)
+    sidebar.set_tz(app.tz_offset_min)
+    sidebar.set_density(settings.density)
+    sidebar.set_folders(settings.chat_folders.clone())
+    let sounds: Map<str, str> = Map.new()
+    for i in 0..settings.chat_sounds.len() {
+        let entry = settings.chat_sounds[i].clone()
+        sounds.insert(entry.chat_id.clone(), entry.sound.clone())
+    }
+    sidebar.set_chat_sounds(sounds)
+    sidebar.total_chats = app.total_chats
+    sidebar.sidebar_hidden = app.conversation.sidebar_hidden
+    app.sidebar = sidebar
+    let rail = app.navrail.clone()
+    rail.scale = wf.app.navrail.normalized_scale(scale)
+    rail.set_unread(wf.app.sidebar.unread_message_count(app.store.clone()).to_u32())
+    let unseen = false
+    for i in 0..app.store.chats.len() {
+        if !unseen && wf.app.statuses.has_unseen_status(app.screens.statuses.clone(), app.store.chats[i].clone()) {
+            unseen = true
+        }
+    }
+    rail.set_states_unseen(unseen)
+    rail.set_sidebar_open(!app.sidebar.sidebar_hidden)
+    app.navrail = rail
+    app.conversation.now_ms = app.now_ms
+    app.conversation.tz_offset_min = app.tz_offset_min
+    app.conversation.settings = settings.clone()
+    app.conversation.battery_saver = settings.battery_saver
+    app.conversation.sidebar_hidden = app.sidebar.sidebar_hidden
+    app.screens.statuses.muted_senders = settings.muted_status_senders.clone()
+    app.screens.statuses.gallery = settings.statuses_gallery
+    app.screens.newsletters.now_ms = app.now_ms
+    let members = app.members.clone()
+    members.set_open(app.conversation.member_panel_open)
+    app.members = members
 }
 
 /// Handshake plus the first page of chats from the backend, then selects the
@@ -162,6 +264,8 @@ pub fn App.bootstrap(mut app: App) -> bool needs { std.sys.Fs } {
                 .Some(.ListChats(resp)) => {
                     app.store.set_chats(resp.chats.clone())
                     app.total_chats = resp.total_count
+                    app.sidebar.total_chats = resp.total_count
+                    app.sidebar.next_chat_cursor = resp.next_cursor.clone()
                     loaded = true
                 },
                 _ => (),
@@ -178,6 +282,7 @@ pub fn App.bootstrap(mut app: App) -> bool needs { std.sys.Fs } {
         },
         .None => (),
     }
+    app.sync_derived()
     true
 }
 
@@ -189,7 +294,27 @@ pub fn App.select_chat(mut app: App, id: str) -> bool needs { std.sys.Fs } {
     }
     app.store.select_chat(id.clone())
     let _ = app.store.mark_chat_read(id.clone())
+    let info_panel = app.chat_info.clone()
+    let _ = wf.app.chat_info.close_if_chat(mut info_panel, id.clone())
+    app.chat_info = info_panel
+    app.conversation.replying_to_message_id = Option<str>.None
+    app.conversation.private_reply = Option<wf.app.conversation.PrivateReply>.None
+    app.conversation.emoji_panel.open = false
+    app.conversation.message_selection = Option<wf.app.conversation.MessageSelection>.None
+    app.conversation.recording = Option<wf.app.conversation.RecordingState>.None
+    app.conversation.sticker_tray_open = false
+    app.conversation.gif_tray_open = false
+    app.conversation.chat_search_open = false
+    app.conversation.chat_search_query = ""
+    app.conversation.chat_search_matches = []
+    app.conversation.chat_search_current = 0u64
+    app.conversation.search_target_message_id = Option<str>.None
+    app.conversation.search_overlay_open = false
+    app.conversation.text = app.draft.clone()
+    app.conversation.cursor = app.draft.len()
+    app.conversation.mention_picker = Option<wf.app.conversation.MentionPicker>.None
     if app.loaded_chat == id && !app.store.messages_for(id.clone()).is_empty() {
+        app.sync_derived()
         return true
     }
     let req_id = app.next_request_id
@@ -208,7 +333,8 @@ pub fn App.select_chat(mut app: App, id: str) -> bool needs { std.sys.Fs } {
             .Some(.Event(event)) => app.store.apply_event(event),
             .Some(.Response(response)) => match response.result {
                 .Some(.ListMessages(resp)) => {
-                    app.store.set_messages(id, resp.messages)
+                    app.conversation.has_older_messages = resp.has_more
+                    app.store.set_messages(id.clone(), resp.messages)
                     loaded = true
                 },
                 _ => (),
@@ -219,6 +345,7 @@ pub fn App.select_chat(mut app: App, id: str) -> bool needs { std.sys.Fs } {
     if loaded {
         app.loaded_chat = id.clone()
     }
+    app.sync_derived()
     loaded
 }
 
@@ -227,6 +354,31 @@ pub fn App.select_chat(mut app: App, id: str) -> bool needs { std.sys.Fs } {
 pub fn App.send(mut app: App) -> bool needs { std.sys.Fs } {
     let text = app.draft.trim().clone()
     if text.is_empty() {
+        return false
+    }
+    let reply_to = match app.conversation.replying_to_message_id.clone() {
+        .Some(id) => id,
+        .None => "",
+    }
+    let reply_chat = match app.conversation.private_reply.clone() {
+        .Some(private) => private.group_chat_id.clone(),
+        .None => "",
+    }
+    app.send_text_message(text, [], reply_to, reply_chat)
+}
+
+/// Sends one encoded text message (with mentions and reply targets) through
+/// the backend, appends the resulting bubble and clears the composer on
+/// success.
+pub fn App.send_text_message(
+    mut app: App,
+    text: str,
+    mentioned_jids: Vec<str>,
+    reply_to_message_id: str,
+    reply_to_chat_id: str,
+) -> bool needs { std.sys.Fs } {
+    let trimmed = text.trim().clone()
+    if trimmed.is_empty() {
         return false
     }
     let chat_id = match app.store.selected_chat_id.clone() {
@@ -239,10 +391,10 @@ pub fn App.send(mut app: App) -> bool needs { std.sys.Fs } {
     let req = wf.protocol.RpcRequest_Request.SendText(wf.protocol.SendTextRequest {
         client_message_id: client_id
         chat_id: chat_id.clone()
-        text: text.clone()
-        reply_to_message_id: ""
-        mentioned_jids: []
-        reply_to_chat_id: ""
+        text: trimmed.clone()
+        reply_to_message_id: reply_to_message_id.clone()
+        mentioned_jids: mentioned_jids
+        reply_to_chat_id: reply_to_chat_id.clone()
     })
     let envs = app.backend.handle_envelope(request_envelope(req_id, req))
     let sent: std.Option<wf.protocol.Message> = .None
@@ -278,6 +430,14 @@ pub fn App.send(mut app: App) -> bool needs { std.sys.Fs } {
     }
     if sent.is_some() {
         app.draft = ""
+        app.conversation.text = ""
+        app.conversation.cursor = 0u64
+        app.conversation.mentions = []
+        app.conversation.replying_to_message_id = Option<str>.None
+        app.conversation.private_reply = Option<wf.app.conversation.PrivateReply>.None
+        app.conversation.mention_picker = Option<wf.app.conversation.MentionPicker>.None
+        app.conversation.composer_link = wf.app.conversation.ComposerLinkPreview {}
+        app.sync_derived()
         true
     } else {
         false
@@ -300,40 +460,945 @@ priv fn App.note_outgoing(mut app: App, message: wf.protocol.Message) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Navigation and screen integration
+// ---------------------------------------------------------------------------
+
+/// Switches the root view, opening the matching wf.app.screens screen for the
+/// secondary sections and refreshing the rail and sidebar chrome.
+pub fn App.show_nav(mut app: App, nav: Nav) needs { std.sys.Fs } {
+    match nav {
+        .Chats => {
+            let screens = app.screens.clone()
+            let _ = screens.close()
+            app.screens = screens
+        },
+        .Statuses => {
+            app.open_screen_root(wf.app.screens.ScreenKind.Statuses)
+            if !app.statuses_loaded {
+                app.load_statuses_rpc()
+            }
+        },
+        .Channels => {
+            app.open_screen_root(wf.app.screens.ScreenKind.Channels)
+            if !app.channels_loaded {
+                app.load_newsletters_rpc()
+            }
+        },
+        .Agents => app.open_screen_root(wf.app.screens.ScreenKind.Agents),
+        .Archive => app.open_screen_root(wf.app.screens.ScreenKind.Archive),
+        .Privacy => app.open_screen_root(wf.app.screens.ScreenKind.Privacy),
+        .Settings => app.open_screen_root(wf.app.screens.ScreenKind.Settings),
+    }
+    app.set_nav_chrome(nav)
+    app.sync_derived()
+}
+
+priv fn App.open_screen_root(mut app: App, kind: wf.app.screens.ScreenKind) {
+    let screens = app.screens.clone()
+    let _ = screens.close()
+    screens.open(kind)
+    app.screens = screens
+}
+
+/// Updates the active Nav and the highlight/view of the rail and sidebar.
+priv fn App.set_nav_chrome(mut app: App, nav: Nav) {
+    app.nav = nav
+    let rail = app.navrail.clone()
+    let sidebar = app.sidebar.clone()
+    match nav {
+        .Chats => {
+            rail.set_view(wf.app.navrail.SidebarView.Chats)
+            sidebar.set_view(wf.app.navrail.SidebarView.Chats)
+            if sidebar.filter == wf.app.sidebar.SidebarFilter.Archived {
+                sidebar.filter = wf.app.sidebar.SidebarFilter.All
+            }
+        },
+        .Statuses => {
+            rail.set_view(wf.app.navrail.SidebarView.States)
+            sidebar.set_view(wf.app.navrail.SidebarView.States)
+        },
+        .Channels => {
+            rail.set_view(wf.app.navrail.SidebarView.Channels)
+            sidebar.set_view(wf.app.navrail.SidebarView.Channels)
+        },
+        .Agents => {
+            rail.set_view(wf.app.navrail.SidebarView.Agents)
+            sidebar.set_view(wf.app.navrail.SidebarView.Agents)
+        },
+        .Archive => {
+            rail.set_view(wf.app.navrail.SidebarView.Archived)
+            sidebar.set_view(wf.app.navrail.SidebarView.Archived)
+            sidebar.filter = wf.app.sidebar.SidebarFilter.Archived
+        },
+        .Privacy => {
+            rail.set_view(wf.app.navrail.SidebarView.Settings)
+        },
+        .Settings => {
+            rail.set_view(wf.app.navrail.SidebarView.Settings)
+            sidebar.set_view(wf.app.navrail.SidebarView.Settings)
+        },
+    }
+    app.navrail = rail
+    app.sidebar = sidebar
+}
+
+priv fn screen_kind_for_nav(nav: Nav) -> wf.app.screens.ScreenKind {
+    match nav {
+        .Statuses => wf.app.screens.ScreenKind.Statuses,
+        .Channels => wf.app.screens.ScreenKind.Channels,
+        .Agents => wf.app.screens.ScreenKind.Agents,
+        .Archive => wf.app.screens.ScreenKind.Archive,
+        .Privacy => wf.app.screens.ScreenKind.Privacy,
+        .Settings => wf.app.screens.ScreenKind.Settings,
+        _ => wf.app.screens.ScreenKind.Settings,
+    }
+}
+
+priv fn nav_for_screen(kind: wf.app.screens.ScreenKind) -> Nav {
+    match kind {
+        .Statuses => .Statuses,
+        .Channels => .Channels,
+        .Newsletters => .Channels,
+        .Agents => .Agents,
+        .Archive => .Archive,
+        .Privacy => .Privacy,
+        .Settings => .Settings,
+        _ => .Chats,
+    }
+}
+
+/// Applies one action selected in the navigation rail.
+priv fn App.handle_nav_action(mut app: App, action: wf.app.navrail.NavAction) needs { std.sys.Fs } {
+    match action {
+        .Chats => app.show_nav(.Chats),
+        .Search => {
+            app.show_nav(.Chats)
+            app.sidebar.focus_search = true
+        },
+        .States => app.show_nav(.Statuses),
+        .Channels => app.show_nav(.Channels),
+        .Agents => app.show_nav(.Agents),
+        .Archived => app.show_nav(.Archive),
+        .Privacy => app.show_nav(.Privacy),
+        .Settings => app.show_nav(.Settings),
+    }
+}
+
+priv fn App.toggle_theme(mut app: App) needs { std.sys.Env, std.sys.Fs } {
+    let state = app.screens.settings.clone()
+    let change = wf.app.settings_panel.update(mut state, wf.app.settings_panel.SettingsMsg.ToggleTheme)
+    app.screens.settings = state
+    app.apply_settings_change(change)
+}
+
+/// Applies the settings panel side effects to the shell state: theme, scale,
+/// language, persistence and close-to-chats.
+priv fn App.apply_settings_change(mut app: App, change: wf.app.settings_panel.SettingsChange) needs { std.sys.Env, std.sys.Fs } {
+    if change.changed || change.appearance_changed {
+        app.light = wf.app.settings_panel.is_light(app.screens.settings.settings.clone())
+    }
+    if change.language_changed {
+        let locale = wf.app.settings_panel.locale_for_settings(app.screens.settings.settings.clone())
+        let catalog = app.catalog.clone()
+        wf.i18n.set_locale(mut catalog, locale)
+        app.catalog = catalog
+    }
+    if change.save {
+        let _saved = try {
+            let _ = wf.model.save_settings(app.screens.settings.settings.clone())?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+    app.sync_derived()
+    if change.close_requested {
+        app.show_nav(.Chats)
+    }
+}
+
+/// Escape closes the topmost conversation overlay or returns to Chats from a
+/// secondary screen.
+priv fn App.escape(mut app: App) needs { std.sys.Env, std.sys.Fs } {
+    if app.chat_info.is_open() {
+        let panel = app.chat_info.clone()
+        let action = wf.app.chat_info.update(mut panel, wf.app.chat_info.ChatInfoMsg.Close)
+        app.chat_info = panel
+        app.handle_chat_info_action(action)
+        app.sync_derived()
+        return
+    }
+    if app.conversation.emoji_panel.open {
+        let emoji = app.conversation.emoji_panel.clone()
+        let action = wf.app.emoji_panel.update(mut emoji, wf.app.emoji_panel.EmojiMsg.Close)
+        app.conversation.emoji_panel = emoji
+        match action {
+            .Closed => app.conversation.emoji_panel.open = false,
+            _ => (),
+        }
+        return
+    }
+    if app.conversation.search_overlay_open {
+        let conv = app.conversation.clone()
+        let _ = wf.app.conversation.update(
+            mut conv,
+            wf.app.conversation.ConversationMsg.CloseSearch,
+            app.store.clone(),
+            app.catalog.clone(),
+        )
+        app.conversation = conv
+        return
+    }
+    if app.conversation.chat_search_open {
+        let conv = app.conversation.clone()
+        let _ = wf.app.conversation.update(
+            mut conv,
+            wf.app.conversation.ConversationMsg.CloseChatSearch,
+            app.store.clone(),
+            app.catalog.clone(),
+        )
+        app.conversation = conv
+        return
+    }
+    if app.conversation.message_selection is .Some(_) {
+        let conv = app.conversation.clone()
+        let _ = wf.app.conversation.update(
+            mut conv,
+            wf.app.conversation.ConversationMsg.CancelSelection,
+            app.store.clone(),
+            app.catalog.clone(),
+        )
+        app.conversation = conv
+        return
+    }
+    if app.conversation.member_panel_open {
+        app.conversation.member_panel_open = false
+        app.sync_derived()
+        return
+    }
+    if app.nav != .Chats {
+        app.show_nav(.Chats)
+    }
+}
+
+/// Builds the context that wf.app.screens expects from the app state.
+priv fn App.screen_context(app: App) -> wf.app.screens.ScreenContext {
+    let pal = active_palette(app)
+    let scale = active_scale(app)
+    let ctx = wf.app.screens.ScreenContext.themed(app.light, scale, app.catalog.clone())
+    ctx.pal = pal
+    ctx.met = wf.app.theme.metrics(scale, wf.core.theme.ThemeVisualStyle.Modern)
+    ctx.store = app.store.clone()
+    ctx.now_ms = app.now_ms
+    ctx.tz_offset_min = app.tz_offset_min
+    ctx.connected = true
+    ctx.chats = app.store.chats.clone()
+    let selected_id = match app.store.selected_chat_id.clone() {
+        .Some(id) => id,
+        .None => "",
+    }
+    ctx.messages = match app.store.selected_chat_id.clone() {
+        .Some(id) => app.store.messages_for(id),
+        .None => [],
+    }
+    ctx.chat = app.store.selected_chat()
+    ctx.is_favorite = if selected_id.is_empty() {
+        false
+    } else {
+        app.sidebar.favorites.contains_str(selected_id.clone())
+    }
+    let is_group = match ctx.chat.clone() {
+        .Some(chat) => match chat.kind {
+            .Group => true,
+            _ => false,
+        },
+        .None => false,
+    }
+    let participants: Option<Vec<wf.protocol.ChatParticipant>> = .None
+    let count: u32 = 0u32
+    match app.store.group_info_by_chat.lookup_str(selected_id.clone()) {
+        .Some(info) => {
+            participants = .Some(info.participants.clone())
+            count = info.participant_count
+        },
+        .None => (),
+    }
+    ctx.participants = participants
+    ctx.participant_count = count
+    ctx.group_chat_id = selected_id
+    ctx.group_is_group = is_group
+    ctx
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
 /// Applies one message from the UI (all the state transitions live here).
-pub fn App.apply(mut app: App, move msg: Msg) needs { std.sys.Fs } {
+pub fn App.apply(mut app: App, move msg: Msg) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
     match move msg {
         .Noop => {},
         .SelectChat { id } => {
             let _ = app.select_chat(id)
         },
         .SearchChanged { text } => {
-            app.query = text
+            app.query = text.clone()
+            app.sidebar.query = text
         },
         .DraftChanged { text } => {
-            app.draft = text
+            let conv = app.conversation.clone()
+            let _ = wf.app.conversation.update(
+                mut conv,
+                wf.app.conversation.ConversationMsg.ComposerChanged { text: text.clone() },
+                app.store.clone(),
+                app.catalog.clone(),
+            )
+            app.conversation = conv
+            app.draft = app.conversation.text.clone()
         },
         .Send => {
-            let _ = app.send()
+            if app.conversation.text.trim().is_empty() && !app.draft.trim().is_empty() {
+                app.conversation.text = app.draft.clone()
+                app.conversation.cursor = app.draft.len()
+            }
+            let conv = app.conversation.clone()
+            let action = wf.app.conversation.update(
+                mut conv,
+                wf.app.conversation.ConversationMsg.Send,
+                app.store.clone(),
+                app.catalog.clone(),
+            )
+            app.conversation = conv
+            app.handle_conversation_action(action)
+            app.draft = app.conversation.text.clone()
+            app.sync_derived()
         },
         .ToggleTheme => {
-            app.light = !app.light
+            app.toggle_theme()
         },
         .NavClick { nav } => {
-            app.nav = nav
+            app.show_nav(nav)
+        },
+        .Back => {
+            app.show_nav(.Chats)
+        },
+        .Escape => {
+            app.escape()
+        },
+        .NavRail { msg } => {
+            let rail = app.navrail.clone()
+            let action = wf.app.navrail.update(mut rail, msg)
+            app.navrail = rail
+            match action {
+                .Some(picked) => app.handle_nav_action(picked),
+                .None => (),
+            }
+        },
+        .Sidebar { msg } => {
+            let sidebar = app.sidebar.clone()
+            let store = app.store.clone()
+            let action = wf.app.sidebar.update(
+                mut sidebar,
+                mut store,
+                msg,
+                app.catalog.clone(),
+            )
+            app.sidebar = sidebar
+            app.store = store
+            app.query = app.sidebar.query.clone()
+            app.handle_sidebar_action(action)
+            app.sync_derived()
+        },
+        .Conversation { msg } => {
+            let conv = app.conversation.clone()
+            let action = wf.app.conversation.update(
+                mut conv,
+                msg,
+                app.store.clone(),
+                app.catalog.clone(),
+            )
+            app.conversation = conv
+            app.handle_conversation_action(action)
+            app.sidebar.sidebar_hidden = app.conversation.sidebar_hidden
+            app.draft = app.conversation.text.clone()
+            app.sync_derived()
+        },
+        .Settings { msg } => {
+            let state = app.screens.settings.clone()
+            let change = wf.app.settings_panel.update(mut state, msg)
+            app.screens.settings = state
+            app.apply_settings_change(change)
+        },
+        .ChatInfo { msg } => {
+            let panel = app.chat_info.clone()
+            let action = wf.app.chat_info.update(mut panel, msg)
+            app.chat_info = panel
+            app.handle_chat_info_action(action)
+            app.sync_derived()
+        },
+        .Members { msg } => {
+            let members = app.members.clone()
+            let action = wf.app.members.update(mut members, msg)
+            app.members = members
+            app.conversation.member_panel_open = app.members.is_open()
+            app.handle_members_action(action)
+            app.sync_derived()
+        },
+        .Screen { msg } => {
+            let ctx = app.screen_context()
+            let screens = app.screens.clone()
+            let action = wf.app.screens.update(mut screens, msg, ctx)
+            app.screens = screens
+            app.handle_screen_action(action)
         },
     }
 }
 
 /// The update callback handed to ui.app.run.
-pub fn update(mut app: App, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+pub fn update(
+    mut app: App,
+    move msg: Msg,
+    mut _cmds: ui.Cmds<Msg>,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
     app.apply(msg)
 }
 
+priv fn App.handle_screen_action(mut app: App, action: wf.app.screens.ScreenAction) needs { std.sys.Env, std.sys.Fs } {
+    match action {
+        .OpenChat { chat_id } => {
+            let _ = app.select_chat(chat_id)
+            let screens = app.screens.clone()
+            let _ = screens.close()
+            app.screens = screens
+            app.set_nav_chrome(.Chats)
+        },
+        .SaveSettings { settings, change } => {
+            app.screens.settings.settings = settings
+            app.apply_settings_change(change)
+        },
+        .PickEmoji { emoji } => {
+            app.insert_composer_text(emoji)
+        },
+        .Status { action } => {
+            app.handle_status_action(action)
+            app.store.set_statuses(app.screens.statuses.groups.clone())
+            app.sync_derived()
+        },
+        .Newsletter { action } => {
+            app.handle_channel_action(action)
+            app.store.set_newsletters(app.screens.newsletters.newsletters.clone())
+            app.sync_derived()
+        },
+        _ => (),
+    }
+    let active = app.screens.active.clone()
+    match active {
+        .Some(kind) => {
+            if wf.app.screens.ScreenKind.is_overlay(kind) {
+                if app.nav != .Chats {
+                    app.set_nav_chrome(.Chats)
+                }
+            } else {
+                let nav = nav_for_screen(kind)
+                if app.nav != nav {
+                    app.set_nav_chrome(nav)
+                }
+            }
+        },
+        .None => {
+            if app.nav != .Chats {
+                app.set_nav_chrome(.Chats)
+            }
+        },
+    }
+}
+
+priv fn App.handle_sidebar_action(mut app: App, action: wf.app.sidebar.SidebarAction) needs { std.sys.Env, std.sys.Fs } {
+    match action {
+        .OpenChat { chat_id } => {
+            let _ = app.select_chat(chat_id)
+            if app.nav != .Chats && app.nav != .Archive {
+                app.show_nav(.Chats)
+            }
+        },
+        .OpenArchived => {
+            app.show_nav(.Archive)
+        },
+        .OpenInfo { chat_id } => {
+            let panel = app.chat_info.clone()
+            let info_action = wf.app.chat_info.update(
+                mut panel,
+                wf.app.chat_info.ChatInfoMsg.Open { chat_id: chat_id },
+            )
+            app.chat_info = panel
+            app.handle_chat_info_action(info_action)
+        },
+        .ToggleFavorite { chat_id, favorite } => {
+            let favorites = app.sidebar.favorites.clone()
+            if favorite {
+                favorites.insert(chat_id)
+            } else {
+                let _ = favorites.remove(chat_id)
+            }
+            app.sidebar.favorites = favorites
+        },
+        .ClearChat { chat_id } => {
+            app.store.clear_chat_messages(chat_id)
+        },
+        .DeleteChat { chat_id } => {
+            let _ = app.store.remove_chat(chat_id.clone())
+            if app.loaded_chat == chat_id {
+                app.loaded_chat = ""
+            }
+        },
+        .MarkAllRead => {
+            let ids: Vec<str> = []
+            for i in 0..app.store.chats.len() {
+                ids.push(app.store.chats[i].id.clone())
+            }
+            for i in 0..ids.len() {
+                let _ = app.store.mark_chat_read(ids[i].clone())
+            }
+        },
+        .LoadChats { cursor } => {
+            app.load_chats_page(cursor)
+        },
+        .SaveChatSound { chat_id, value } => {
+            let settings = app.screens.settings.settings.clone()
+            settings.set_chat_sound(chat_id, value)
+            app.screens.settings.settings = settings
+            let change = wf.app.settings_panel.SettingsChange { changed: true, save: true }
+            app.apply_settings_change(change)
+        },
+        .Toast { .. } => {},
+        .FocusSearch => {},
+        .None => {},
+        _ => (),
+    }
+}
+
+priv fn App.handle_conversation_action(mut app: App, action: wf.app.conversation.ConversationAction) needs { std.sys.Env, std.sys.Fs } {
+    match action {
+        .SendText { text, mentioned_jids, reply_to_message_id, reply_to_chat_id } => {
+            let ok = app.send_text_message(
+                text.clone(),
+                mentioned_jids,
+                reply_to_message_id,
+                reply_to_chat_id,
+            )
+            if !ok {
+                app.conversation.text = text.clone()
+                app.conversation.cursor = text.len()
+                app.draft = text
+            }
+        },
+        .OpenChatInfo => {
+            match app.store.selected_chat_id.clone() {
+                .Some(chat_id) => {
+                    let panel = app.chat_info.clone()
+                    let info_action = wf.app.chat_info.update(
+                        mut panel,
+                        wf.app.chat_info.ChatInfoMsg.Open { chat_id: chat_id },
+                    )
+                    app.chat_info = panel
+                    app.handle_chat_info_action(info_action)
+                },
+                .None => (),
+            }
+        },
+        .ToggleSidebar => {
+            app.sidebar.sidebar_hidden = app.conversation.sidebar_hidden
+        },
+        .ToggleMembers => {
+            let members = app.members.clone()
+            members.set_open(app.conversation.member_panel_open)
+            app.members = members
+        },
+        .PickEmoji { emoji } => {
+            app.insert_composer_text(emoji)
+        },
+        .EmojiPanel { msg } => {
+            let emoji = app.conversation.emoji_panel.clone()
+            let emoji_action = wf.app.emoji_panel.update(mut emoji, msg)
+            app.conversation.emoji_panel = emoji
+            match emoji_action {
+                .Picked { emoji } => {
+                    app.insert_composer_text(emoji)
+                },
+                .Closed => {
+                    app.conversation.emoji_panel.open = false
+                },
+                .TabSelected { tab } => {
+                    match tab {
+                        .Sticker => {
+                            app.conversation.emoji_panel.open = false
+                            app.conversation.sticker_tray_open = true
+                            app.conversation.gif_tray_open = false
+                        },
+                        .Gif => {
+                            app.conversation.emoji_panel.open = false
+                            app.conversation.gif_tray_open = true
+                            app.conversation.sticker_tray_open = false
+                        },
+                        .Emoji => (),
+                    }
+                },
+                .RemoveReaction => {},
+                .None => {},
+            }
+        },
+        .MarkRead => {
+            match app.store.selected_chat_id.clone() {
+                .Some(chat_id) => {
+                    let _ = app.store.mark_chat_read(chat_id)
+                    app.sync_derived()
+                },
+                .None => (),
+            }
+        },
+        .Back => {
+            app.show_nav(.Chats)
+        },
+        .None => {},
+        _ => (),
+    }
+}
+
+priv fn App.insert_composer_text(mut app: App, snippet: str) {
+    app.conversation.text = "${app.conversation.text}${snippet}"
+    app.conversation.cursor = app.conversation.text.len()
+    app.draft = app.conversation.text.clone()
+}
+
+priv fn App.handle_chat_info_action(mut app: App, action: wf.app.chat_info.ChatInfoAction) needs { std.sys.Fs } {
+    match action {
+        .OpenRequests { chat_id, media_category, media_limit } => {
+            app.rpc_chat_info(chat_id, media_category, media_limit)
+        },
+        .MediaRequested { chat_id, category, limit } => {
+            app.rpc_chat_media(chat_id, category, limit)
+        },
+        .ToggleFavorite { chat_id } => {
+            let favorites = app.sidebar.favorites.clone()
+            let _ = wf.model.toggle_favorite(mut favorites, chat_id)
+            app.sidebar.favorites = favorites
+        },
+        .ClearChat { chat_id } => {
+            app.store.clear_chat_messages(chat_id)
+        },
+        .DeleteChat { chat_id } => {
+            let _ = app.store.remove_chat(chat_id.clone())
+            if app.loaded_chat == chat_id {
+                app.loaded_chat = ""
+            }
+        },
+        .OpenContact { participant_id } => {
+            app.select_contact(participant_id)
+        },
+        .Closed => {},
+        .None => {},
+    }
+}
+
+priv fn App.handle_members_action(mut app: App, action: wf.app.members.MemberAction) {
+    match action {
+        .OpenParticipant { participant_id } => {
+            app.select_contact(participant_id)
+        },
+        .None => {},
+    }
+}
+
+priv fn App.select_contact(mut app: App, participant_id: str) {
+    let found = false
+    for i in 0..app.store.chats.len() {
+        let candidate = app.store.chats[i].clone()
+        if !found && (candidate.id == participant_id || candidate.transport_jid == participant_id || candidate.phone_number == participant_id) {
+            let _ = app.select_chat(candidate.id.clone())
+            found = true
+        }
+    }
+    let _ = found
+}
+
+priv fn App.handle_status_action(mut app: App, action: wf.app.statuses.StatusAction) needs { std.sys.Env, std.sys.Fs } {
+    match action {
+        .LoadStatuses => app.load_statuses_rpc(),
+        .SaveSeen => {
+            let state = app.screens.statuses.clone()
+            wf.app.statuses.flush_seen(mut state)
+            app.screens.statuses = state
+        },
+        .SendReply { chat_id, text, reply_to_message_id, reply_to_chat_id } => {
+            if app.select_chat(chat_id) {
+                let _ = app.send_text_message(text, [], reply_to_message_id, reply_to_chat_id)
+            }
+        },
+        .SendPlainText { text } => {
+            if !app.draft.trim().is_empty() {
+                return
+            }
+            app.draft = text
+            let _ = app.send()
+        },
+        .DeleteRemote { message_id } => {
+            let groups = app.screens.statuses.groups.clone()
+            let _ = wf.app.statuses.delete_status_from_groups(mut groups, message_id)
+            app.screens.statuses.groups = groups
+        },
+        _ => (),
+    }
+}
+
+priv fn App.handle_channel_action(mut app: App, action: wf.app.newsletters.NewsletterAction) needs { std.sys.Fs } {
+    match action {
+        .LoadNewsletters => app.load_newsletters_rpc(),
+        .LoadPosts { jid } => app.load_newsletter_posts_rpc(jid),
+        .Subscribe { key } => app.subscribe_newsletter_rpc(key),
+        .Unsubscribe { jid } => {
+            let kept: Vec<wf.protocol.Newsletter> = []
+            for i in 0..app.screens.newsletters.newsletters.len() {
+                let item = app.screens.newsletters.newsletters[i].clone()
+                if item.jid != jid {
+                    kept.push(item)
+                }
+            }
+            app.screens.newsletters.newsletters = kept.clone()
+            app.store.set_newsletters(kept)
+        },
+        .CreatedLocal { .. } => {},
+        .None => {},
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Model helpers (pure)
+// RPC helpers for the secondary screens and chat info
 // ---------------------------------------------------------------------------
 
+priv fn App.load_chats_page(mut app: App, cursor: str) needs { std.sys.Fs } {
+    if cursor.is_empty() {
+        return
+    }
+    let req_id = app.next_request_id
+    app.next_request_id = req_id + 1u64
+    let req = wf.protocol.RpcRequest_Request.ListChats(wf.protocol.ListChatsRequest {
+        cursor: cursor.clone()
+        limit: LOADED_CHATS
+    })
+    let envs = app.backend.handle_envelope(request_envelope(req_id, req))
+    for i in 0..envs.len() {
+        let env = envs[i].clone()
+        match env.body {
+            .Some(.Event(event)) => app.store.apply_event(event),
+            .Some(.Response(response)) => match response.result {
+                .Some(.ListChats(resp)) => {
+                    for j in 0..resp.chats.len() {
+                        app.store.upsert_chat(resp.chats[j].clone())
+                    }
+                    app.sidebar.next_chat_cursor = resp.next_cursor.clone()
+                    app.total_chats = resp.total_count
+                    app.sidebar.total_chats = resp.total_count
+                },
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+    app.sync_derived()
+}
+
+priv fn App.rpc_chat_media(mut app: App, chat_id: str, category: str, limit: u32) needs { std.sys.Fs } {
+    let req_id = app.next_request_id
+    app.next_request_id = req_id + 1u64
+    let req = wf.protocol.RpcRequest_Request.ListChatMedia(wf.protocol.ListChatMediaRequest {
+        chat_id: chat_id.clone()
+        category: category.clone()
+        limit: limit
+    })
+    let envs = app.backend.handle_envelope(request_envelope(req_id, req))
+    for i in 0..envs.len() {
+        let env = envs[i].clone()
+        match env.body {
+            .Some(.Response(response)) => match response.result.clone() {
+                .Some(.ListChatMedia(resp)) => {
+                    let counts = (resp.media_count, resp.doc_count, resp.link_count)
+                    let panel = app.chat_info.clone()
+                    let _ = wf.app.chat_info.update(
+                        mut panel,
+                        wf.app.chat_info.ChatInfoMsg.MediaLoaded {
+                            chat_id: chat_id.clone()
+                            category: category.clone()
+                            items: resp.messages
+                            media_counts: counts
+                        },
+                    )
+                    app.chat_info = panel
+                },
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn App.rpc_chat_info(mut app: App, chat_id: str, media_category: str, media_limit: u32) needs { std.sys.Fs } {
+    let req_id = app.next_request_id
+    app.next_request_id = req_id + 1u64
+    let req = wf.protocol.RpcRequest_Request.GetChatInfo(wf.protocol.GetChatInfoRequest {
+        chat_id: chat_id.clone()
+    })
+    let envs = app.backend.handle_envelope(request_envelope(req_id, req))
+    for i in 0..envs.len() {
+        let env = envs[i].clone()
+        match env.body {
+            .Some(.Event(event)) => app.store.apply_event(event),
+            .Some(.Response(response)) => match response.result.clone() {
+                .Some(.GetChatInfo(info)) => {
+                    app.store.set_group_info(chat_id.clone(), info.clone())
+                    let panel = app.chat_info.clone()
+                    let _ = wf.app.chat_info.update(
+                        mut panel,
+                        wf.app.chat_info.ChatInfoMsg.InfoLoaded {
+                            chat_id: chat_id.clone()
+                            info: info
+                        },
+                    )
+                    app.chat_info = panel
+                },
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+    app.rpc_chat_media(chat_id, media_category, media_limit)
+}
+
+priv fn App.load_statuses_rpc(mut app: App) needs { std.sys.Fs } {
+    app.screens.statuses.loading = true
+    let req_id = app.next_request_id
+    app.next_request_id = req_id + 1u64
+    let req = wf.protocol.RpcRequest_Request.ListStatuses(wf.protocol.ListStatusesRequest {})
+    let envs = app.backend.handle_envelope(request_envelope(req_id, req))
+    for i in 0..envs.len() {
+        let env = envs[i].clone()
+        match env.body {
+            .Some(.Event(event)) => app.store.apply_event(event),
+            .Some(.Response(response)) => match response.result.clone() {
+                .Some(.ListStatuses(resp)) => {
+                    app.screens.statuses.groups = resp.groups.clone()
+                    app.screens.statuses.statuses_chat = resp.chat_id.clone()
+                    app.screens.statuses.loading = false
+                    app.screens.statuses.error = Option<str>.None
+                    app.store.set_statuses(resp.groups.clone())
+                    app.statuses_loaded = true
+                },
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+    app.sync_derived()
+}
+
+priv fn App.load_newsletters_rpc(mut app: App) needs { std.sys.Fs } {
+    app.screens.newsletters.loading = true
+    let req_id = app.next_request_id
+    app.next_request_id = req_id + 1u64
+    let req = wf.protocol.RpcRequest_Request.ListNewsletters(wf.protocol.ListNewslettersRequest {})
+    let envs = app.backend.handle_envelope(request_envelope(req_id, req))
+    for i in 0..envs.len() {
+        let env = envs[i].clone()
+        match env.body {
+            .Some(.Event(event)) => app.store.apply_event(event),
+            .Some(.Response(response)) => match response.result.clone() {
+                .Some(.ListNewsletters(resp)) => {
+                    app.screens.newsletters.newsletters = resp.newsletters.clone()
+                    app.screens.newsletters.requested = true
+                    app.screens.newsletters.loading = false
+                    app.screens.newsletters.error = Option<str>.None
+                    app.store.set_newsletters(resp.newsletters.clone())
+                    app.channels_loaded = true
+                },
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+    app.sync_derived()
+}
+
+priv fn App.load_newsletter_posts_rpc(mut app: App, jid: str) needs { std.sys.Fs } {
+    let req_id = app.next_request_id
+    app.next_request_id = req_id + 1u64
+    let req = wf.protocol.RpcRequest_Request.ListNewsletterMessages(wf.protocol.ListNewsletterMessagesRequest {
+        jid: jid.clone()
+        limit: 50i32
+    })
+    let envs = app.backend.handle_envelope(request_envelope(req_id, req))
+    for i in 0..envs.len() {
+        let env = envs[i].clone()
+        match env.body {
+            .Some(.Event(event)) => app.store.apply_event(event),
+            .Some(.Response(response)) => match response.result.clone() {
+                .Some(.ListNewsletterMessages(resp)) => {
+                    let state = app.screens.newsletters.clone()
+                    let _ = wf.app.newsletters.update(
+                        mut state,
+                        wf.app.newsletters.NewsletterMsg.PostsLoaded {
+                            jid: jid.clone()
+                            posts: resp.messages
+                        },
+                    )
+                    app.screens.newsletters = state
+                },
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn App.subscribe_newsletter_rpc(mut app: App, key: str) needs { std.sys.Fs } {
+    let req_id = app.next_request_id
+    app.next_request_id = req_id + 1u64
+    let req = wf.protocol.RpcRequest_Request.SubscribeNewsletter(wf.protocol.SubscribeNewsletterRequest {
+        invite_key: key
+    })
+    let envs = app.backend.handle_envelope(request_envelope(req_id, req))
+    for i in 0..envs.len() {
+        let env = envs[i].clone()
+        match env.body {
+            .Some(.Event(event)) => app.store.apply_event(event),
+            .Some(.Response(response)) => match response.result.clone() {
+                .Some(.SubscribeNewsletter(resp)) => match resp.newsletter.clone() {
+                    .Some(newsletter) => {
+                        let state = app.screens.newsletters.clone()
+                        let _ = wf.app.newsletters.update(
+                            mut state,
+                            wf.app.newsletters.NewsletterMsg.SubscribeSucceeded { newsletter: newsletter },
+                        )
+                        app.screens.newsletters = state
+                        app.store.set_newsletters(app.screens.newsletters.newsletters.clone())
+                    },
+                    .None => (),
+                },
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+}
 pub fn request_envelope(request_id: u64, request: wf.protocol.RpcRequest_Request) -> wf.protocol.Envelope {
     wf.protocol.Envelope {
         protocol_version: wf.protocol.PROTOCOL_VERSION
@@ -745,311 +1810,221 @@ pub fn bubble_ctx(
 // Drawing
 // ---------------------------------------------------------------------------
 
-pub fn draw(app: App, mut v: ui.View<Msg>) {
-    let pal = wf.app.theme.palette_for_id(if app.light { "whatsapp-light" } else { "whatsapp-dark" })
-    let met = wf.app.theme.metrics(1.0, wf.core.theme.ThemeVisualStyle.Modern)
-    // Enter sends the composer draft from anywhere on the window.
-    v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Send)
-    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
-    v.row("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
-        draw_rail(mut v, app, pal, met)
-        draw_chat_list(mut v, app, pal, met)
-        draw_conversation(mut v, app, pal, met)
-    })
-}
-
-priv fn draw_rail(mut v: ui.View<Msg>, app: App, pal: wf.app.theme.Palette, met: wf.app.theme.Metrics) {
-    let rail_st = v.style(ui.Style { bg: .Some(pal.bg_rail) })
-    let box_size = 42.0 * met.scale
-    let icon_size = 22.0 * met.scale
-    v.col("rail", ui.Box {
-        w: .Fixed { pt: met.nav_rail_w }
-        h: .Fill
-        align: .Center
-        gap: 6.0
-        pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 12.0 }
-        style: rail_st
-    }, { mut v =>
-        nav_item(mut v, "nav-chats", app.nav == .Chats, .Chats, Msg.NavClick { nav: .Chats }, pal, box_size, icon_size)
-        nav_item(mut v, "nav-statuses", app.nav == .Statuses, .Statuses, Msg.NavClick { nav: .Statuses }, pal, box_size, icon_size)
-        nav_item(mut v, "nav-channels", app.nav == .Channels, .Channels, Msg.NavClick { nav: .Channels }, pal, box_size, icon_size)
-        nav_item(mut v, "nav-archive", app.nav == .Archive, .Archive, Msg.NavClick { nav: .Archive }, pal, box_size, icon_size)
-        v.spacer("rail-grow", ui.Sizing.Fill, ui.Sizing.Fill)
-        nav_item(mut v, "nav-settings", app.nav == .Settings, .Settings, Msg.NavClick { nav: .Settings }, pal, box_size, icon_size)
-    })
-}
-
-priv fn nav_item(
-    mut v: ui.View<Msg>,
-    key: str,
-    active: bool,
-    icon: wf.app.icons.Icon,
-    move msg: Msg,
-    pal: wf.app.theme.Palette,
-    box_size: f32,
-    icon_size: f32,
-) {
-    let fg = if active { pal.accent } else { pal.fg_muted }
-    let bg: Option<ui.Color> = if active { .Some(pal.accent_soft) } else { .None }
-    wf.app.uix.icon_btn(mut v, key, box_size, icon_size, icon, fg, bg, pal.bg_hover, 10.0, move msg)
-}
-
-priv fn draw_chat_list(mut v: ui.View<Msg>, app: App, pal: wf.app.theme.Palette, met: wf.app.theme.Metrics) {
-    let list_st = v.style(ui.Style { bg: .Some(pal.bg_panel) })
-    let title_st = v.style(wf.app.theme.bold_style(19.0, pal.fg))
-    let input_st = v.style(ui.Style {
-        bg: .Some(pal.bg_input)
-        radius: 10.0
-        pad: ui.Insets.xy(12.0, 8.0)
-        color: .Some(pal.fg)
-        font: ui.Font.sized(13.5 * met.scale, ui.FACE_REGULAR)
-    })
-    let div_st = v.style(ui.Style { bg: .Some(pal.border) })
-    let empty_st = v.style(wf.app.theme.text_style(13.0, pal.fg_muted))
-    let theme_label = if app.light { app.catalog.t("Dark") } else { app.catalog.t("Light") }
-    let search_spec = ui.FieldSpec {
-        w: .Fill
-        h: .Fixed { pt: 36.0 }
-        font: .Some(ui.Font.sized(13.5 * met.scale, ui.FACE_REGULAR))
-        style: input_st
+/// The palette of the active theme: the settings theme, unless a direct
+/// app.light override (first-slice tests) disagrees with it.
+pub fn active_palette(app: App) -> wf.app.theme.Palette {
+    let settings_light = wf.app.settings_panel.is_light(app.screens.settings.settings.clone())
+    if app.light && !settings_light {
+        return wf.app.theme.palette_for_id("whatsapp-light")
     }
-    v.col("chatlist", ui.Box {
-        w: .Fixed { pt: met.chat_list_w }
-        h: .Fill
-        style: list_st
-    }, { mut v =>
-        v.row("cl-head", ui.Box {
-            w: .Fill
-            h: .Fixed { pt: 54.0 }
-            align: .Center
-            justify: .SpaceBetween
-            gap: 8.0
-            pad: ui.Insets { left: 16.0, top: 0.0, right: 12.0, bottom: 0.0 }
-        }, { mut v =>
-            v.text("chats-title", app.catalog.t("Chats"), title_st)
-            wf.app.uix.filter_chip(mut v, "theme-chip", theme_label, false, pal, met.scale, Msg.ToggleTheme)
-        })
-        v.col("search-wrap", ui.Box {
-            w: .Fill
-            h: .Hug
-            pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 8.0 }
-        }, { mut v =>
-            v.field("search-field", app.catalog.t("Search chats"), app.query, search_spec) { move value =>
-                Msg.SearchChanged { text: move value }
-            }
-        })
-        v.rect("cl-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
-        v.scroll("chat-scroll", ui.Box {
-            w: .Fill
-            h: .Fill
-            gap: 2.0
-            pad: ui.Insets { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 }
-        }, { mut v =>
-            let rows = chat_rows(app)
-            if rows.is_empty() {
-                v.col("no-chats", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(24.0), align: .Center }, { mut v =>
-                    v.text("no-chats-text", app.catalog.t("Search chats"), empty_st)
-                })
-            }
-            for i in 0..rows.len() {
-                let row = rows[i].clone()
-                chat_row_view(mut v, i, row, pal, met.scale)
-            }
-        })
-    })
+    if !app.light && settings_light {
+        return wf.app.theme.palette_for_id("whatsapp-dark")
+    }
+    let id = wf.app.settings_panel.resolved_theme_id(app.screens.settings.settings.theme_id.clone())
+    wf.app.theme.palette_for_id(id)
 }
 
-priv fn chat_row_view(mut v: ui.View<Msg>, ix: u64, row: ChatRow, pal: wf.app.theme.Palette, scale: f32) {
-    let bg = if row.selected { pal.bg_active } else { pal.bg_panel }
-    let row_st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(pal.bg_hover), radius: 10.0 })
-    let name_st = v.style(wf.app.theme.semi_style(14.0 * scale, pal.fg))
-    let time_st = v.style(wf.app.theme.text_style(11.0 * scale, if row.unread > 0u32 { pal.accent } else { pal.fg_subtle }))
-    let prev_st = v.style(wf.app.theme.text_style(12.5 * scale, pal.fg_muted))
-    let title_text = wf.app.uix.ellipsize_chars(row.title.clone(), 24u64)
-    let prev_text = wf.app.uix.ellipsize_chars(row.preview.clone(), 32u64)
-    let click_id = row.id.clone()
-    v.row("chat-${ix}", ui.Box {
-        w: .Fill
-        h: .Hug
-        gap: 10.0
-        align: .Center
-        pad: ui.Insets.xy(8.0, 8.0)
-        style: row_st
-    }, { mut v =>
-        v.on_click(Msg.SelectChat { id: click_id.clone() })
-        wf.app.uix.avatar_circle(mut v, "av", row.id.clone(), row.title.clone(), 44.0 * scale, pal.is_dark, ui.ImageId.none())
-        v.col("mid", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, { mut v =>
-            v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 6.0 }, { mut v =>
-                v.text("name", title_text, name_st)
-                v.text("time", row.time.clone(), time_st)
-            })
-            v.row("bot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 6.0 }, { mut v =>
-                v.text("prev", prev_text, prev_st)
-                wf.app.uix.unread_badge(mut v, "badge", row.unread, pal, scale)
-            })
-        })
-    })
+/// The normalized UI scale of the profile.
+pub fn active_scale(app: App) -> f32 {
+    wf.app.theme.normalize_scale(app.screens.settings.settings.ui_scale)
 }
 
-priv fn draw_conversation(mut v: ui.View<Msg>, app: App, pal: wf.app.theme.Palette, met: wf.app.theme.Metrics) {
-    let chat_bg = v.style(ui.Style { bg: .Some(pal.bg_chat) })
-    let empty_st = v.style(wf.app.theme.text_style(15.0, pal.fg_muted))
-    v.col("conversation", ui.Box { w: .Fill, h: .Fill, style: chat_bg }, { mut v =>
-        match app.store.selected_chat() {
-            .Some(chat) => {
-                draw_header(mut v, app, chat.clone(), pal, met)
-                let scroll_key = "messages-${chat.id}"
-                let rows = conversation_rows(app, app.now_ms)
-                let row_chat = chat.clone()
-                v.scroll(scroll_key, ui.Box {
-                    w: .Fill
-                    h: .Fill
-                    gap: 3.0 * met.scale
-                    pad: ui.Insets.all(16.0 * met.scale)
-                }, { mut v =>
-                    if rows.is_empty() {
-                        v.text("messages-empty", app.catalog.t("No messages yet"), empty_st)
+pub fn draw(app: App, mut v: ui.View<Msg>) needs { std.sys.Fs, wf.platform.WinPlatform } {
+    let pal = active_palette(app)
+    let scale = active_scale(app)
+    // Enter sends the composer draft from anywhere on the window; Escape
+    // closes the topmost overlay.
+    v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Send)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Escape)
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        v.row("root-body", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+            v.scope(
+                "navrail-scope",
+                { move m => Msg.NavRail { msg: move m } },
+                { mut child =>
+                    wf.app.navrail.draw(
+                        mut child,
+                        app.navrail.clone(),
+                        pal,
+                        app.catalog.clone(),
+                    )
+                },
+            )
+            match app.nav {
+                .Chats => draw_chats(mut v, app, pal, scale),
+                _ => draw_screen_view(mut v, app),
+            }
+        })
+        // Overlay screens (command palette, quick ask, emoji, overlays,
+        // shortcuts, dev stats) float over the chats view.
+        if app.nav == .Chats {
+            match app.screens.active.clone() {
+                .Some(kind) => {
+                    if wf.app.screens.ScreenKind.is_overlay(kind) {
+                        draw_screen_kind(mut v, kind, app)
                     }
-                    for i in 0..rows.len() {
-                        message_row_view(mut v, i, row_chat.clone(), rows[i].clone(), app, pal, met)
-                    }
-                })
-                draw_composer(mut v, app, pal, met)
-            },
-            .None => {
-                v.col("conversation-empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, { mut v =>
-                    v.text("empty-text", app.catalog.t("Chats"), empty_st)
-                })
-            },
+                },
+                .None => (),
+            }
         }
     })
 }
 
-priv fn draw_header(mut v: ui.View<Msg>, app: App, chat: wf.protocol.Chat, pal: wf.app.theme.Palette, met: wf.app.theme.Metrics) {
-    let header_st = v.style(ui.Style { bg: .Some(pal.bg_panel) })
-    let div_st = v.style(ui.Style { bg: .Some(pal.border) })
-    let name_st = v.style(wf.app.theme.bold_style(15.0 * met.scale, pal.fg))
-    let status_st = v.style(wf.app.theme.text_style(12.0 * met.scale, pal.fg_muted))
-    let title_text = chat_title(chat.clone())
-    v.row("conv-header", ui.Box {
-        w: .Fill
-        h: .Fixed { pt: met.header_h }
-        align: .Center
-        gap: 12.0
-        pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 0.0 }
-        style: header_st
-    }, { mut v =>
-        wf.app.uix.avatar_circle(mut v, "hdr-av", chat.id.clone(), title_text.clone(), 38.0 * met.scale, pal.is_dark, ui.ImageId.none())
-        v.col("hdr-meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, { mut v =>
-            v.text("hdr-name", title_text.clone(), name_st)
-            v.text("hdr-status", chat_status(chat.clone(), app.catalog), status_st)
-        })
-        wf.app.uix.icon_view(mut v, "hdr-phone", 20.0 * met.scale, .Phone, pal.fg_muted, 1.6)
-        wf.app.uix.icon_view(mut v, "hdr-video", 20.0 * met.scale, .VideoCall, pal.fg_muted, 1.6)
-    })
-    v.rect("hdr-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
-}
-
-/// One message of the conversation: the day separator pill when the message
-/// opens a day, the cluster gap when it opens a block from the same sender,
-/// and the full bubble of wf.app.message_view with its context.
-priv fn message_row_view(
+priv fn draw_chats(
     mut v: ui.View<Msg>,
-    ix: u64,
-    chat: wf.protocol.Chat,
-    row: ConversationRow,
     app: App,
     pal: wf.app.theme.Palette,
-    met: wf.app.theme.Metrics,
-) {
-    let scale = met.scale
-    let show_day = row.starts_day && !row.day_label.is_empty()
-    let cluster_gap = if ix > 0u64 && row.starts_cluster && !show_day {
-        CLUSTER_SEPARATOR_GAP * scale
+    scale: f32,
+) needs { std.sys.Fs } {
+    let sidebar_shown = !app.sidebar.sidebar_hidden
+    if sidebar_shown {
+        v.scope(
+            "sidebar-scope",
+            { move m => Msg.Sidebar { msg: move m } },
+            { mut child =>
+                wf.app.sidebar.draw(
+                    mut child,
+                    app.sidebar.clone(),
+                    app.store.clone(),
+                    Map.new(),
+                    pal,
+                    app.catalog.clone(),
+                )
+            },
+        )
+    }
+    let chat_info_open = app.chat_info.is_open()
+    let chat_is_group = match app.store.selected_chat() {
+        .Some(chat) => match chat.kind {
+            .Group => true,
+            _ => false,
+        },
+        .None => false,
+    }
+    let members_open = !chat_info_open && app.members.is_open() && chat_is_group
+    let rail_w = wf.app.navrail.column_width(scale)
+    let side_w = if sidebar_shown {
+        wf.app.sidebar.column_width(app.sidebar.clone())
     } else {
         0.0
     }
-    let day_label = row.day_label.clone()
-    let message = row.message.clone()
-    let ctx = bubble_ctx(app, chat, row, pal, scale)
-    v.col("msg-row-${ix}", ui.Box {
-        w: .Fill
-        h: .Hug
-        pad: ui.Insets { left: 0.0, top: cluster_gap, right: 0.0, bottom: 0.0 }
-    }, { mut v =>
-        if show_day {
-            day_separator(mut v, "day-${ix}", day_label.clone(), pal, scale)
-        }
-        wf.app.message_view.bubble(mut v, "msg-${ix}", message.clone(), ctx)
-    })
-}
-
-/// The pill that separates two days of the conversation, centered over the
-/// list (port of the day separator of message.rs).
-priv fn day_separator(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    pal: wf.app.theme.Palette,
-    scale: f32,
-) {
-    let pill_st = v.style(ui.Style { bg: .Some(pal.bg_elevated), radius: 999.0 })
-    let label_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_muted))
-    v.row("${key}-row", ui.Box {
-        w: .Fill
-        h: .Hug
-        justify: .Center
-        pad: ui.Insets {
-            left: 0.0
-            top: DAY_SEPARATOR_GAP * scale
-            right: 0.0
-            bottom: DAY_SEPARATOR_GAP * scale
-        }
-    }, { mut v =>
-        v.row("${key}-pill", ui.Box {
-            w: .Hug
-            h: .Fixed { pt: DAY_SEPARATOR_HEIGHT * scale }
-            align: .Center
-            justify: .Center
-            pad: ui.Insets.xy(12.0 * scale, 0.0)
-            style: pill_st
-        }, { mut v =>
-            v.text_box("${key}-label", label.clone(), ui.Sizing.Hug, ui.Sizing.Hug, label_st)
-        })
-    })
-}
-
-priv fn draw_composer(mut v: ui.View<Msg>, app: App, pal: wf.app.theme.Palette, met: wf.app.theme.Metrics) {
-    let bar_st = v.style(ui.Style { bg: .Some(pal.bg_panel) })
-    let div_st = v.style(ui.Style { bg: .Some(pal.border) })
-    let input_st = v.style(ui.Style {
-        bg: .Some(pal.bg_input)
-        radius: 12.0
-        pad: ui.Insets.xy(14.0, 9.0)
-        color: .Some(pal.fg)
-        font: ui.Font.sized(met.font_ui, ui.FACE_REGULAR)
-    })
-    let spec = ui.FieldSpec {
-        w: .Fill
-        h: .Fixed { pt: 40.0 }
-        font: .Some(ui.Font.sized(met.font_ui, ui.FACE_REGULAR))
-        style: input_st
+    let chat_info_w = if chat_info_open {
+        wf.app.chat_info.PANEL_WIDTH * scale
+    } else {
+        0.0
     }
-    let empty = app.draft.trim().is_empty()
-    let send_bg: Option<ui.Color> = if empty { .Some(pal.bg_elevated) } else { .Some(pal.accent) }
-    let send_fg = if empty { pal.fg_muted } else { pal.accent_fg }
-    v.rect("comp-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
-    v.row("composer", ui.Box {
-        w: .Fill
-        h: .Fixed { pt: met.composer_h }
-        align: .Center
-        gap: 10.0
-        pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 }
-        style: bar_st
-    }, { mut v =>
-        v.field("composer-field", app.catalog.t("Type a message"), app.draft, spec) { move value =>
-            Msg.DraftChanged { text: move value }
-        }
-        wf.app.uix.icon_btn(mut v, "send-btn", 42.0, 19.0, .Send, send_fg, send_bg, pal.accent_hover, 21.0, Msg.Send)
-    })
+    let members_w = if members_open {
+        wf.app.members.PANEL_WIDTH * scale
+    } else {
+        0.0
+    }
+    let conv_w = std.f32.max(WINDOW_W - rail_w - side_w - chat_info_w - members_w, 240.0)
+    let conv_h = std.f32.max(WINDOW_H, 1.0)
+    v.scope(
+        "conversation-scope",
+        { move m => Msg.Conversation { msg: move m } },
+        { mut child =>
+            wf.app.conversation.draw(
+                mut child,
+                app.conversation.clone(),
+                app.store.clone(),
+                pal,
+                scale,
+                conv_w,
+                conv_h,
+                app.catalog.clone(),
+            )
+        },
+    )
+    let selected_id = match app.store.selected_chat_id.clone() {
+        .Some(id) => id,
+        .None => "",
+    }
+    if chat_info_open {
+        v.scope(
+            "chat-info-scope",
+            { move m => Msg.ChatInfo { msg: move m } },
+            { mut child =>
+                let chat_opt = app.store.selected_chat()
+                let messages: Vec<wf.protocol.Message> = if selected_id.is_empty() {
+                    []
+                } else {
+                    app.store.messages_for(selected_id.clone())
+                }
+                let favorite = if selected_id.is_empty() {
+                    false
+                } else {
+                    app.sidebar.favorites.contains_str(selected_id.clone())
+                }
+                wf.app.chat_info.draw(
+                    mut child,
+                    app.chat_info.clone(),
+                    chat_opt,
+                    app.store.chats.clone(),
+                    messages,
+                    favorite,
+                    ui.ImageId.none(),
+                    Map.new(),
+                    pal,
+                    scale,
+                    app.tz_offset_min,
+                    app.catalog.clone(),
+                )
+            },
+        )
+    } else if members_open {
+        v.scope(
+            "members-scope",
+            { move m => Msg.Members { msg: move m } },
+            { mut child =>
+                let participants: Option<Vec<wf.protocol.ChatParticipant>> = .None
+                let count: u32 = 0u32
+                match app.store.group_info_by_chat.lookup_str(selected_id.clone()) {
+                    .Some(info) => {
+                        participants = .Some(info.participants.clone())
+                        count = info.participant_count
+                    },
+                    .None => (),
+                }
+                wf.app.members.draw(
+                    mut child,
+                    app.members.clone(),
+                    selected_id.clone(),
+                    chat_is_group,
+                    participants,
+                    count,
+                    Map.new(),
+                    pal,
+                    scale,
+                    app.catalog.clone(),
+                )
+            },
+        )
+    }
+}
+
+priv fn draw_screen_view(mut v: ui.View<Msg>, app: App) needs { wf.platform.WinPlatform } {
+    let kind = screen_kind_for_nav(app.nav)
+    draw_screen_kind(mut v, kind, app)
+}
+
+priv fn draw_screen_kind(
+    mut v: ui.View<Msg>,
+    kind: wf.app.screens.ScreenKind,
+    app: App,
+) needs { wf.platform.WinPlatform } {
+    let ctx = app.screen_context()
+    v.scope(
+        "screens-scope",
+        { move m => Msg.Screen { msg: move m } },
+        { mut child =>
+            wf.app.screens.draw_screen(
+                mut child,
+                kind,
+                app.screens.clone(),
+                ctx,
+            )
+        },
+    )
 }

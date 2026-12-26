@@ -304,6 +304,31 @@ test "chat db stores stickers statuses newsletters and message pages" {
     }
 }
 
+test "chat db search index uses the trigram tokenizer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-wa-fts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.r#test.TempDir.path(tmp), "chats.db")
+        {
+            let db = wf.wa.ChatDb.open(path.clone())?
+            wf.wa.ChatDb.close(move db)
+        }
+        let raw = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move raw)
+        let rs = raw.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='messages_fts'")?
+        assert rs.len() == 1u64
+        let sql = match rs.cell(0u64, 0u64) {
+            .Some(value) => match value.as_str() {
+                .Some(text) => text.clone(),
+                .None => "",
+            },
+            .None => "",
+        }
+        assert std.text.contains(sql.clone(), "tokenize='trigram'")
+        assert !std.text.contains(sql, "unicode61")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Framed bridge
 // ---------------------------------------------------------------------------

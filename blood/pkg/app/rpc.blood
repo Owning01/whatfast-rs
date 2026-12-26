@@ -16,6 +16,9 @@ namespace wf.app.rpc
 
 pub const PROTOCOL_VERSION: u32 = wf.protocol.PROTOCOL_VERSION
 
+/// The desktop version a handshake presents (the Rust app's package version).
+pub const DESKTOP_VERSION: str = wf.assets.APP_VERSION
+
 /// How often the client sweeps the requests that outlived their deadline.
 pub const TIMEOUT_SWEEP_INTERVAL: std.time.Duration = std.time.seconds(1i64)
 
@@ -736,6 +739,17 @@ pub fn RpcClient.try_poll(mut client: RpcClient) -> std.Option<wf.protocol.Bridg
     client.backend.poll(0u64)
 }
 
+/// Poll the backend once and classify the message through the pending table.
+pub fn RpcClient.pump_incoming(
+    mut client: RpcClient,
+    timeout_ns: u64,
+) -> std.Option<RpcIncoming> needs { std.sys.Fs, std.sys.Clock } {
+    match client.poll(timeout_ns) {
+        .Some(message) => .Some(client.handle_incoming(message)),
+        .None => .None,
+    }
+}
+
 /// Send a request and remember what it is waiting for.
 pub fn RpcClient.send(
     mut client: RpcClient,
@@ -757,6 +771,145 @@ pub fn RpcClient.send(
             .Err(error)
         },
     }
+}
+
+/// The Hello handshake that names the protocol version this client speaks.
+pub fn RpcClient.request_hello(mut client: RpcClient) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.Hello(wf.protocol.HelloRequest {
+            desktop_version: DESKTOP_VERSION,
+            minimum_protocol_version: PROTOCOL_VERSION,
+            maximum_protocol_version: PROTOCOL_VERSION,
+        }),
+        PendingRequest.Hello,
+    )
+}
+
+/// The auth state of the profile: paired, logged in and the connection.
+pub fn RpcClient.request_get_auth_state(mut client: RpcClient) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.GetAuthState(wf.protocol.GetAuthStateRequest {}),
+        PendingRequest.Auth,
+    )
+}
+
+/// Asks the sidecar to start a pairing session (its QR codes come as events).
+pub fn RpcClient.request_start_pairing(mut client: RpcClient) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.StartPairing(wf.protocol.StartPairingRequest {}),
+        PendingRequest.Pairing,
+    )
+}
+
+/// One page of conversations, from the cursor the previous page returned.
+pub fn RpcClient.request_list_chats(
+    mut client: RpcClient,
+    cursor: str,
+    limit: u32,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.ListChats(wf.protocol.ListChatsRequest {
+            cursor: cursor.clone(),
+            limit: limit,
+        }),
+        PendingRequest.Chats { cursor: cursor.clone() },
+    )
+}
+
+/// One page of messages of a conversation; the before cursor is optional.
+pub fn RpcClient.request_list_messages(
+    mut client: RpcClient,
+    chat_id: str,
+    before_timestamp_ms: i64,
+    before_message_id: str,
+    limit: u32,
+    prepend: bool,
+    generation: u64,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.ListMessages(wf.protocol.ListMessagesRequest {
+            chat_id: chat_id.clone(),
+            before_timestamp_ms: before_timestamp_ms,
+            before_message_id: before_message_id.clone(),
+            limit: limit,
+        }),
+        PendingRequest.Messages {
+            chat_id: chat_id.clone(),
+            prepend: prepend,
+            generation: generation,
+        },
+    )
+}
+
+/// Sends a text to a conversation under a fresh client message id.
+pub fn RpcClient.request_send_text(
+    mut client: RpcClient,
+    chat_id: str,
+    text: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.SendText(wf.protocol.SendTextRequest {
+            client_message_id: uuid4(),
+            chat_id: chat_id.clone(),
+            text: text.clone(),
+            reply_to_message_id: "",
+            mentioned_jids: [],
+            reply_to_chat_id: "",
+        }),
+        PendingRequest.SendText {
+            chat_id: chat_id.clone(),
+            draft_text: text.clone(),
+            reply_to_message_id: .None,
+            mentions: [],
+            draft_id: .None,
+        },
+    )
+}
+
+/// Searches the local store of the sidecar (contacts, groups and messages).
+pub fn RpcClient.request_search_local(
+    mut client: RpcClient,
+    query: str,
+    generation: u64,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.SearchLocal(wf.protocol.SearchLocalRequest {
+            query: query.clone(),
+        }),
+        PendingRequest.Search { query: query.clone(), generation: generation },
+    )
+}
+
+/// Marks a conversation read up to a message (empty means every unread row).
+pub fn RpcClient.request_mark_read(
+    mut client: RpcClient,
+    chat_id: str,
+    through_message_id: str,
+    previous_unread: u32,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.MarkRead(wf.protocol.MarkReadRequest {
+            chat_id: chat_id.clone(),
+            through_message_id: through_message_id.clone(),
+        }),
+        PendingRequest.MarkRead {
+            chat_id: chat_id.clone(),
+            previous_unread: previous_unread,
+        },
+    )
 }
 
 /// The progress of the synchronization of the account.

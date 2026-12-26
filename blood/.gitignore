@@ -6,3 +6,4 @@ build/
 *.pdb
 *.lib
 *.ilk
+scripts/env-fast.cmd
