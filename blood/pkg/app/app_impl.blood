@@ -1,0 +1,2173 @@
+namespace wf.app.app_impl
+
+// El estado de la aplicacion y las acciones que lo cambian.
+//
+// Port 1:1 de `crates/whatfast-ui/src/app/mod.rs`: las constantes, los tipos
+// pequenos, el estado (`WhatfastState`), los ayudantes puros y las acciones
+// que la interfaz puede disparar. Lo que en el oraculo son entidades de GPUI
+// (InputState, ScrollHandle, Entity<...>) vive aca como estado simple; las
+// acciones devuelven efectos puros en vez de tocar la ventana.
+
+// ---------------------------------------------------------------------------
+// Constantes (mismas cifras y textos que el oraculo)
+// ---------------------------------------------------------------------------
+
+/// El color del acento del tema claro.
+pub const DARK_GREEN: u32 = 0x075e54u32
+/// El color del fondo del tema claro.
+pub const PANEL: u32 = 0xf7faf9u32
+/// Cuantos emojis muestra por fila el selector.
+pub const EMOJI_COLUMNS: u64 = 9u64
+
+/// Cada cuanto se vuelve a pedir un avatar que la cuenta no tiene.
+pub const AVATAR_REFRESH: std.time.Duration = std.time.seconds(900i64)
+/// Cuanto dura la pulsacion sobre una foto para ampliarla.
+pub const AVATAR_HOLD: std.time.Duration = std.time.millis(450i64)
+/// Cuanto espera una confirmacion de leido fallida antes de reintentar.
+pub const MARK_READ_RETRY: std.time.Duration = std.time.seconds(10i64)
+/// El texto mas grande que el cliente envia.
+pub const MAX_TEXT_BYTES: u64 = 65_536u64
+/// El epigrafe mas grande que acompana a una imagen.
+pub const MAX_CAPTION_BYTES: u64 = 4_096u64
+/// La imagen mas grande que el cliente envia.
+pub const MAX_IMAGE_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+/// La escala de la interfaz: una sola definicion en `wf.app.tokens`.
+pub const MIN_UI_SCALE: f32 = wf.app.tokens.MIN_UI_SCALE
+pub const MAX_UI_SCALE: f32 = wf.app.tokens.MAX_UI_SCALE
+pub const UI_SCALE_STEP: f32 = wf.app.tokens.UI_SCALE_STEP
+
+/// Cuantas conversaciones guarda el historial reciente.
+pub const MAX_RECENT_CHATS: u64 = 10u64
+/// El ancho de la columna de chats antes de la escala.
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 384.0
+/// El ancho minimo de la columna de chats.
+pub const MIN_SIDEBAR_WIDTH: f32 = 260.0
+/// El ancho maximo de la columna de chats.
+pub const MAX_SIDEBAR_WIDTH: f32 = 560.0
+/// Cuanto pueden separarse dos ruedas para ser el mismo gesto.
+pub const SMOOTH_SCROLL_INPUT_RESET: std.time.Duration = std.time.millis(180i64)
+/// Cuanto dura un cuadro del scroll inercial.
+pub const SMOOTH_SCROLL_FRAME: std.time.Duration = std.time.millis(16i64)
+/// La velocidad que suma cada rueda.
+pub const SMOOTH_SCROLL_IMPULSE: f32 = 900.0
+/// La velocidad maxima del scroll inercial.
+pub const SMOOTH_SCROLL_MAX_VELOCITY: f32 = 3_600.0
+/// Cuanto pierde de velocidad el scroll inercial.
+pub const SMOOTH_SCROLL_FRICTION: f32 = 10.0
+/// La velocidad por debajo de la cual el scroll se detiene.
+pub const SMOOTH_SCROLL_STOP_VELOCITY: f32 = 18.0
+/// Cuantos participantes muestra como maximo el selector de menciones.
+pub const MAX_MENTION_ROWS: u64 = 8u64
+/// Cuantos posts pide el cliente de un canal.
+pub const NEWSLETTER_PAGE_SIZE: i32 = 25i32
+/// Cada cuanto se vuelven a leer los estados del perfil.
+pub const STATUS_REFRESH: std.time.Duration = std.time.seconds(45i64)
+/// Cada cuanto se repite el pedido de abrir un enlace si no llego la respuesta.
+pub const LINK_OPEN_RETRY: std.time.Duration = std.time.seconds(10i64)
+/// Cada cuanto se mira el archivo de enlaces que deja otra instancia.
+pub const LINK_CHECK: std.time.Duration = std.time.seconds(1i64)
+/// El final del calendario de JavaScript para un silencio sin fin.
+pub const MUTE_UNTIL_INDEFINITE: i64 = 253_402_300_799_000i64
+/// Cuanto vive un indicador de "escribiendo" sin actualizarse.
+pub const TYPING_INDICATOR_TTL: std.time.Duration = std.time.seconds(10i64)
+/// Cada cuanto se reenvia "sigue escribiendo".
+pub const TYPING_RESIGNAL: std.time.Duration = std.time.seconds(8i64)
+/// Filas minimas del campo de mensaje.
+pub const COMPOSER_MIN_ROWS: u64 = 1u64
+/// Filas maximas del campo de mensaje.
+pub const COMPOSER_MAX_ROWS: u64 = 6u64
+/// Intentos de preguntar el estado de la cuenta antes del QR.
+pub const AUTH_PROBE_ATTEMPTS: u8 = 8u8
+/// Espera entre intentos de estado de la cuenta.
+pub const AUTH_PROBE_DELAY: std.time.Duration = std.time.millis(200i64)
+/// Cuantos audios de un chat se piden al abrirlo.
+pub const AUDIO_PREFETCH_PER_CHAT: u64 = 25u64
+/// Cuantos ms puede tener un mensaje y todavia anunciarse.
+pub const NOTIFICATION_MAX_AGE_MS: i64 = 60_000i64
+/// El maximo de caracteres del cuerpo de una notificacion.
+pub const NOTIFICATION_BODY_MAX_CHARS: u64 = 180u64
+/// Los colores de acento que ofrecen los temas personalizados.
+pub const ACCENT_SWATCHES: [u32; 10] = [
+    0x25d366u32,
+    0x00a884u32,
+    0x0a84ffu32,
+    0x7c4dffu32,
+    0xe91e63u32,
+    0xff5722u32,
+    0xf59e0bu32,
+    0x10b981u32,
+    0x06b6d4u32,
+    0x64748bu32,
+]
+
+// ---------------------------------------------------------------------------
+// Tipos pequenos
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum MediaEditorTarget {
+    Chat
+    Status
+}
+
+pub fn MediaEditorTarget.default() -> MediaEditorTarget {
+    MediaEditorTarget.Chat
+}
+
+/// El punto de la ventana donde se abre un menu contextual.
+@derive(Copy)
+pub struct Point {
+    pub x: f32
+    pub y: f32
+}
+
+pub fn Point.new(x: f32, y: f32) -> Point {
+    Point { x: x, y: y }
+}
+
+/// Los puntos de foco logicos que recorre F6 / Shift+F6.
+@derive(Copy, Eq)
+pub enum FocusZone {
+    NavRail
+    ChatList
+    MessageList
+    Composer
+}
+
+pub fn FocusZone.default() -> FocusZone {
+    FocusZone.Composer
+}
+
+/// El siguiente punto de foco, con vuelta al principio.
+pub fn FocusZone.next(zone: FocusZone, forward: bool) -> FocusZone {
+    let all: [FocusZone; 4] = [
+        FocusZone.NavRail,
+        FocusZone.ChatList,
+        FocusZone.MessageList,
+        FocusZone.Composer,
+    ]
+    let current: u64 = 0u64
+    for i in 0..4u64 {
+        if all[i] == zone {
+            current = i
+        }
+    }
+    if forward {
+        all[(current + 1u64) % 4u64]
+    } else {
+        all[(current + 3u64) % 4u64]
+    }
+}
+
+/// La superficie donde ocurrio un gesto de scroll.
+@derive(Copy, Eq)
+pub enum ScrollSurface {
+    ChatList
+    Search
+    Messages
+    ChatInfo
+    Settings
+}
+
+/// Cola inercial corta para la rueda del mouse.
+pub struct SmoothScrollState {
+    pub velocity_y: f32
+    pub last_input_ms: Option<u64>
+    pub running: bool
+    pub generation: u64
+}
+
+pub fn SmoothScrollState.new() -> SmoothScrollState {
+    SmoothScrollState {
+        velocity_y: 0.0
+        last_input_ms: Option<u64>.None
+        running: false
+        generation: 0u64
+    }
+}
+
+pub fn SmoothScrollState.default() -> SmoothScrollState {
+    SmoothScrollState.new()
+}
+
+/// Suma el impulso de una rueda y arranca la cola si no estaba corriendo.
+pub fn SmoothScrollState.push_wheel(mut state: SmoothScrollState, delta_y: f32, now_ms: u64) -> Option<u64> {
+    if delta_y == 0.0 {
+        return Option<u64>.None
+    }
+    let direction = std.f32.signum(delta_y)
+    let continues_gesture = std.f32.signum(state.velocity_y) == direction && match state.last_input_ms {
+        .Some(last) => now_ms.saturating_sub(last) <= 180u64,
+        .None => false,
+    }
+    if !continues_gesture {
+        state.velocity_y = 0.0
+    }
+    let next = state.velocity_y + direction * SMOOTH_SCROLL_IMPULSE
+    state.velocity_y = std.f32.clamp(next, -SMOOTH_SCROLL_MAX_VELOCITY, SMOOTH_SCROLL_MAX_VELOCITY)
+    state.last_input_ms = Option<u64>.Some(now_ms)
+    if state.running {
+        Option<u64>.None
+    } else {
+        state.running = true
+        state.generation = state.generation + 1u64
+        Option<u64>.Some(state.generation)
+    }
+}
+
+/// Avanza un cuadro de la cola inercial: devuelve la distancia o None si
+/// termino o si el cuadro es de otra generacion.
+pub fn SmoothScrollState.advance(mut state: SmoothScrollState, generation: u64, elapsed_seconds: f32) -> Option<f32> {
+    if !state.running || state.generation != generation {
+        return Option<f32>.None
+    }
+    if std.f32.abs(state.velocity_y) < SMOOTH_SCROLL_STOP_VELOCITY {
+        SmoothScrollState.finish(mut state)
+        return Option<f32>.None
+    }
+    let distance = state.velocity_y * elapsed_seconds
+    state.velocity_y = state.velocity_y * std.f32.exp(-SMOOTH_SCROLL_FRICTION * elapsed_seconds)
+    Option<f32>.Some(distance)
+}
+
+/// Detiene la cola y la invalida para los cuadros viejos.
+pub fn SmoothScrollState.finish(mut state: SmoothScrollState) {
+    state.velocity_y = 0.0
+    state.running = false
+    state.generation = state.generation + 1u64
+}
+
+/// Donde va un emoji cuando el usuario elige uno.
+pub enum EmojiTarget {
+    Composer
+    Reaction { chat_id: str, message_id: str }
+}
+
+/// Las reacciones de un emoji de un mensaje.
+pub struct ReactionDetails {
+    pub chat_id: str
+    pub message_id: str
+    pub emoji: str
+    pub reactions: Vec<wf.protocol.Reaction>
+}
+
+pub fn ReactionDetails.new(chat_id: str, message: wf.protocol.Message, emoji: str) -> Option<ReactionDetails> {
+    let reactions = wf.app.composer.reactions_for_emoji(message.clone(), emoji.clone())
+    if reactions.is_empty() {
+        return Option<ReactionDetails>.None
+    }
+    Option<ReactionDetails>.Some(ReactionDetails {
+        chat_id: chat_id.clone()
+        message_id: message.id.clone()
+        emoji: emoji.clone()
+        reactions: reactions
+    })
+}
+
+/// Una foto de la conversacion que el visor puede mostrar.
+pub struct ViewerItem {
+    pub message_id: str
+    pub path: str
+    pub caption: str
+    pub sticker: bool
+    pub width: u32
+    pub height: u32
+    pub from_me: bool
+    pub sender_name: str
+    pub sender_avatar: str
+    pub timestamp_ms: i64
+}
+
+/// La imagen que el usuario mira en grande.
+pub struct ImageViewer {
+    pub chat_id: str
+    pub message_id: str
+    pub path: str
+    pub caption: str
+    pub sticker: bool
+    pub width: u32
+    pub height: u32
+    pub gallery: Vec<ViewerItem>
+    pub index: u64
+    pub zoom: f32
+    pub album_ids: Vec<str>
+}
+
+pub fn ImageViewer.current(viewer: ImageViewer) -> Option<ViewerItem> {
+    if viewer.index >= viewer.gallery.len() {
+        return Option<ViewerItem>.None
+    }
+    Option<ViewerItem>.Some(viewer.gallery[viewer.index].clone())
+}
+
+pub fn ImageViewer.show(mut viewer: ImageViewer, index: u64) {
+    if index >= viewer.gallery.len() {
+        return
+    }
+    let item = viewer.gallery[index].clone()
+    viewer.index = index
+    viewer.message_id = item.message_id.clone()
+    viewer.path = item.path.clone()
+    viewer.caption = item.caption.clone()
+    viewer.sticker = item.sticker
+    viewer.width = item.width
+    viewer.height = item.height
+    viewer.zoom = 1.0
+}
+
+pub fn ImageViewer.has_previous(viewer: ImageViewer) -> bool {
+    viewer.index > 0u64
+}
+
+pub fn ImageViewer.has_next(viewer: ImageViewer) -> bool {
+    viewer.index + 1u64 < viewer.gallery.len()
+}
+
+/// La foto de perfil ampliada.
+pub struct AvatarViewer {
+    pub path: str
+    pub name: str
+}
+
+/// Una foto que se pidio guardar antes de que su archivo estuviera en disco.
+pub struct PendingImageSave {
+    pub directory: str
+    pub suggested_name: str
+    pub batch_id: str
+}
+
+/// El estado de una pulsacion de "guardar todo".
+pub struct ImageSaveBatch {
+    pub total: u64
+    pub done: u64
+    pub failed: u64
+    pub directory: str
+}
+
+/// La seleccion multiple de la lista de chats.
+pub struct ChatSelection {
+    pub ids: Set<str>
+}
+
+pub fn ChatSelection.new() -> ChatSelection {
+    ChatSelection { ids: Set.new<str>() }
+}
+
+pub fn ChatSelection.empty(selection: ChatSelection) -> bool {
+    selection.ids.len() == 0u64
+}
+
+/// La seleccion multiple de mensajes de la conversacion abierta.
+pub struct MessageSelection {
+    pub chat_id: str
+    pub ids: Set<str>
+}
+
+pub fn MessageSelection.new(chat_id: str) -> MessageSelection {
+    MessageSelection { chat_id: chat_id.clone(), ids: Set.new<str>() }
+}
+
+/// Marca o desmarca un mensaje.
+pub fn MessageSelection.toggle(mut selection: MessageSelection, message_id: str) {
+    if selection.ids.contains_str(message_id.clone()) {
+        let _ = selection.ids.remove(message_id)
+    } else {
+        let _ = selection.ids.insert(message_id.clone())
+    }
+}
+
+/// La confirmacion para vaciar o borrar una conversacion.
+@derive(Eq)
+pub struct ConfirmChatAction {
+    pub chat_id: str
+    pub title: str
+    pub delete: bool
+}
+
+/// La confirmacion para borrar uno o varios mensajes.
+@derive(Eq)
+pub struct ConfirmDeleteMessage {
+    pub message_ids: Vec<str>
+    pub delete_for_everyone: bool
+}
+
+/// El dialogo de un solo mensaje.
+pub fn ConfirmDeleteMessage.single(message_id: str, delete_for_everyone: bool) -> ConfirmDeleteMessage {
+    let ids: Vec<str> = []
+    ids.push(message_id.clone())
+    ConfirmDeleteMessage {
+        message_ids: ids
+        delete_for_everyone: delete_for_everyone
+    }
+}
+
+/// Que hace el dialogo del PIN.
+@derive(Copy, Eq)
+pub enum PinDialogMode {
+    Enable
+    Disable
+}
+
+/// El dialogo del bloqueo por PIN.
+pub struct PinDialog {
+    pub mode: PinDialogMode
+    pub pin: str
+    pub repeat: str
+    pub error: Option<str>
+}
+
+/// La creacion de un grupo.
+pub struct CreateGroupState {
+    pub name: str
+    pub filter: str
+    pub selected: Set<str>
+    pub pending: bool
+}
+
+pub fn CreateGroupState.new() -> CreateGroupState {
+    CreateGroupState {
+        name: ""
+        filter: ""
+        selected: Set.new<str>()
+        pending: false
+    }
+}
+
+/// La nota de voz que esta grabando el microfono.
+pub struct RecordingState {
+    pub started_ms: u64
+    pub finishing: bool
+    pub chat_id: str
+    pub discarded: bool
+    pub paused: bool
+    pub paused_at_ms: Option<u64>
+    pub paused_total_ms: u64
+    pub levels: Vec<f32>
+}
+
+pub fn RecordingState.new(chat_id: str, started_ms: u64) -> RecordingState {
+    RecordingState {
+        started_ms: started_ms
+        finishing: false
+        chat_id: chat_id.clone()
+        discarded: false
+        paused: false
+        paused_at_ms: Option<u64>.None
+        paused_total_ms: 0u64
+        levels: []
+    }
+}
+
+/// La duracion de la nota hasta ahora, en segundos.
+pub fn RecordingState.elapsed_seconds(state: RecordingState, now_ms: u64) -> f32 {
+    let elapsed = now_ms.saturating_sub(state.started_ms).saturating_sub(state.paused_total_ms)
+    match state.paused_at_ms {
+        .Some(p) => {
+            elapsed = elapsed.saturating_sub(now_ms.saturating_sub(p))
+        },
+        .None => (),
+    }
+    elapsed.to_f32() / 1000.0
+}
+
+/// La conversacion que recibe la nota, o None si se descarto.
+pub fn note_target(state: Option<RecordingState>) -> Option<str> {
+    match state {
+        .Some(rec) => {
+            if rec.discarded {
+                Option<str>.None
+            } else {
+                Option<str>.Some(rec.chat_id.clone())
+            }
+        },
+        .None => Option<str>.None,
+    }
+}
+
+/// Lo que el usuario escribio en una conversacion.
+pub struct ChatDraft {
+    pub text: str
+    pub reply_to_message_id: Option<str>
+    pub mentions: Vec<MentionEntry>
+    pub editing_message_id: Option<str>
+    pub pending_attachment_paths: Vec<str>
+}
+
+pub fn ChatDraft.default() -> ChatDraft {
+    ChatDraft {
+        text: ""
+        reply_to_message_id: Option<str>.None
+        mentions: []
+        editing_message_id: Option<str>.None
+        pending_attachment_paths: []
+    }
+}
+
+/// Si el borrador no tiene nada.
+pub fn ChatDraft.is_empty(draft: ChatDraft) -> bool {
+    draft.text.is_empty()
+        && draft.reply_to_message_id is .None
+        && draft.editing_message_id is .None
+        && draft.mentions.is_empty()
+}
+
+/// Un participante etiquetado con el selector de @.
+@derive(Eq)
+pub struct MentionEntry {
+    pub display_name: str
+    pub jid: str
+}
+
+/// Texto escrito mientras no habia conexion.
+pub struct QueuedText {
+    pub chat_id: str
+    pub text: str
+    pub reply_to_message_id: Option<str>
+    pub reply_chat_id: str
+    pub mentions: Vec<(str, str)>
+}
+
+/// El selector de menciones abierto sobre el compositor.
+@derive(Eq)
+pub struct MentionPicker {
+    pub chat_id: str
+    pub token_start: u64
+    pub query: str
+    pub highlighted: u64
+}
+
+/// El selector que recorre las conversaciones.
+@derive(Eq)
+pub struct ChatSwitcher {
+    pub chat_ids: Vec<str>
+    pub highlighted: u64
+}
+
+pub fn ChatSwitcher.new(chat_ids: Vec<str>, reverse: bool, selected_is_first: bool) -> Option<ChatSwitcher> {
+    let min_len: u64 = if selected_is_first { 2u64 } else { 1u64 }
+    if chat_ids.len() < min_len {
+        return Option<ChatSwitcher>.None
+    }
+    let highlighted: u64 = if reverse {
+        chat_ids.len() - 1u64
+    } else if selected_is_first {
+        1u64
+    } else {
+        0u64
+    }
+    Option<ChatSwitcher>.Some(ChatSwitcher { chat_ids: chat_ids.clone(), highlighted: highlighted })
+}
+
+pub fn ChatSwitcher.cycle(mut switcher: ChatSwitcher, reverse: bool) {
+    if switcher.chat_ids.is_empty() {
+        return
+    }
+    if reverse {
+        if switcher.highlighted == 0u64 {
+            switcher.highlighted = switcher.chat_ids.len() - 1u64
+        } else {
+            switcher.highlighted = switcher.highlighted - 1u64
+        }
+    } else {
+        switcher.highlighted = (switcher.highlighted + 1u64) % switcher.chat_ids.len()
+    }
+}
+
+pub fn ChatSwitcher.selected_chat_id(switcher: ChatSwitcher) -> Option<str> {
+    if switcher.highlighted >= switcher.chat_ids.len() {
+        return Option<str>.None
+    }
+    Option<str>.Some(switcher.chat_ids[switcher.highlighted].clone())
+}
+
+/// El panel con los detalles de una conversacion.
+pub struct ChatInfoState {
+    pub chat_id: str
+    pub loading: bool
+    pub error: Option<str>
+    pub info: Option<wf.protocol.GetChatInfoResponse>
+    pub media_tab: str
+    pub media_loading: bool
+    pub media_items: Vec<wf.protocol.Message>
+    pub media_counts: Option<(u32, u32, u32)>
+}
+
+/// El menu contextual de una fila de la lista de chats.
+pub struct ChatContextMenu {
+    pub chat_id: str
+    pub position: Point
+}
+
+/// El menu de un miembro de un grupo.
+pub struct ParticipantMenu {
+    pub chat_id: str
+    pub participant_id: str
+    pub name: str
+    pub phone_number: str
+    pub shows_number: bool
+    pub message_id: str
+    pub preview: str
+    pub position: Point
+}
+
+/// La respuesta privada a un mensaje de un grupo.
+pub struct PrivateReply {
+    pub group_chat_id: str
+    pub message_id: str
+    pub author: str
+    pub preview: str
+}
+
+/// El menu contextual sobre la foto del visor.
+pub struct ImageContextMenu {
+    pub position: Point
+}
+
+/// Las acciones del menu de una fila de la lista de chats.
+@derive(Copy, Eq)
+pub enum ChatContextAction {
+    Pin
+    Mute
+    Archive
+    Favorite
+    MarkRead
+    MarkUnread
+    Block
+    Clear
+    Delete
+}
+
+/// El menu de opciones de una conversacion.
+pub struct ChatMenu {
+    pub chat_id: str
+    pub position: Point
+}
+
+/// El selector del sonido de una conversacion.
+pub struct ChatSoundMenu {
+    pub chat_id: str
+    pub position: Point
+}
+
+/// Las acciones del menu de opciones de una conversacion.
+@derive(Copy, Eq)
+pub enum ChatMenuAction {
+    Info
+    Search
+    Mute
+    Sound
+    Favorite
+    Block
+    Clear
+    Delete
+}
+
+/// La pestana del panel del compositor.
+@derive(Copy, Eq)
+pub enum PanelTab {
+    Emoji
+    Gif
+    Sticker
+}
+
+/// El estado transitorio de un participante que escribe.
+pub struct TypingIndicator {
+    pub sender_name: str
+    pub recording: bool
+    pub expires_at_ms: u64
+}
+
+/// La tarjeta que muestra el compositor cuando el borrador lleva un enlace.
+pub struct ComposerLinkPreview {
+    pub url: str
+    pub title: str
+    pub description: str
+    pub loading: bool
+    pub dismissed_url: str
+    pub pending_url: str
+    pub pending_since_ms: Option<u64>
+}
+
+pub fn ComposerLinkPreview.default() -> ComposerLinkPreview {
+    ComposerLinkPreview {
+        url: ""
+        title: ""
+        description: ""
+        loading: false
+        dismissed_url: ""
+        pending_url: ""
+        pending_since_ms: Option<u64>.None
+    }
+}
+
+pub fn ComposerLinkPreview.visible(preview: ComposerLinkPreview) -> bool {
+    !preview.url.is_empty() && (!preview.title.is_empty() || !preview.description.is_empty())
+}
+
+/// Lo que encontro la busqueda local.
+pub struct SearchResults {
+    pub contacts: Vec<wf.protocol.ContactSearchResult>
+    pub groups: Vec<wf.protocol.Chat>
+    pub messages: Vec<wf.protocol.MessageSearchResult>
+}
+
+pub fn SearchResults.new() -> SearchResults {
+    SearchResults {
+        contacts: []
+        groups: []
+        messages: []
+    }
+}
+
+pub fn SearchResults.default() -> SearchResults {
+    SearchResults.new()
+}
+
+/// Una fila de la lista de resultados.
+pub enum SearchResultRow {
+    Header { title: str }
+    Contact { result_index: u64, source_index: u64 }
+    Group { result_index: u64, source_index: u64 }
+    Message { result_index: u64, source_index: u64 }
+}
+
+/// A que apunta un resultado de la busqueda local.
+pub enum SearchTarget {
+    Contact { contact_jid: str }
+    Group { chat: wf.protocol.Chat }
+    Message { chat: Option<wf.protocol.Chat>, chat_id: str, message_id: str }
+}
+
+pub fn SearchResults.len(results: SearchResults) -> u64 {
+    results.contacts.len() + results.groups.len() + results.messages.len()
+}
+
+pub fn SearchResults.target(results: SearchResults, index: u64) -> Option<SearchTarget> {
+    if index < results.contacts.len() {
+        return Option<SearchTarget>.Some(SearchTarget.Contact {
+            contact_jid: results.contacts[index].contact_jid.clone()
+        })
+    }
+    let i1 = index - results.contacts.len()
+    if i1 < results.groups.len() {
+        return Option<SearchTarget>.Some(SearchTarget.Group { chat: results.groups[i1].clone() })
+    }
+    let i2 = i1 - results.groups.len()
+    if i2 < results.messages.len() {
+        let message = results.messages[i2].clone()
+        return Option<SearchTarget>.Some(SearchTarget.Message {
+            chat: message.chat.clone()
+            chat_id: message.chat_id.clone()
+            message_id: message.message_id.clone()
+        })
+    }
+    Option<SearchTarget>.None
+}
+
+pub fn SearchResults.rows(results: SearchResults, catalog: wf.i18n.Catalog) -> Vec<SearchResultRow> {
+    let rows: Vec<SearchResultRow> = []
+    if !results.contacts.is_empty() {
+        rows.push(SearchResultRow.Header { title: catalog.t("Contacts") })
+        for i in 0..results.contacts.len() {
+            rows.push(SearchResultRow.Contact { result_index: i, source_index: i })
+        }
+    }
+    if !results.groups.is_empty() {
+        rows.push(SearchResultRow.Header { title: catalog.t("Chats") })
+        for i in 0..results.groups.len() {
+            rows.push(SearchResultRow.Group {
+                result_index: results.contacts.len() + i
+                source_index: i
+            })
+        }
+    }
+    if !results.messages.is_empty() {
+        rows.push(SearchResultRow.Header { title: catalog.t("Messages") })
+        let base = results.contacts.len() + results.groups.len()
+        for i in 0..results.messages.len() {
+            rows.push(SearchResultRow.Message {
+                result_index: base + i
+                source_index: i
+            })
+        }
+    }
+    rows
+}
+
+pub fn SearchResults.row_index_for_result(results: SearchResults, result_index: u64) -> Option<u64> {
+    let counts: [u64; 3] = [results.contacts.len(), results.groups.len(), results.messages.len()]
+    let row_start: u64 = 0u64
+    let result_start: u64 = 0u64
+    for i in 0..3u64 {
+        let count = counts[i]
+        if count == 0u64 {
+            continue
+        }
+        row_start += 1u64
+        if result_index < result_start + count {
+            return Option<u64>.Some(row_start + result_index - result_start)
+        }
+        row_start += count
+        result_start += count
+    }
+    Option<u64>.None
+}
+
+/// Donde esta la actualizacion automatica.
+@derive(Copy, Eq)
+pub enum UpdatePhase {
+    Idle
+    Checking
+    UpToDate
+    Available
+    Downloading
+    Ready
+    Installing
+    Unsupported
+    Failed
+}
+
+pub fn UpdatePhase.default() -> UpdatePhase {
+    UpdatePhase.Idle
+}
+
+/// Lo que el cliente observo del numero de secuencia de un evento.
+pub enum SequenceObservation {
+    Accept
+    Gap { last: u64, received: u64 }
+    Invalid
+    Stale
+}
+
+pub fn observe_event_sequence(last: u64, received: u64) -> SequenceObservation {
+    if received == 0u64 {
+        return SequenceObservation.Invalid
+    }
+    if received <= last {
+        return SequenceObservation.Stale
+    }
+    if last != 0u64 && received > last.saturating_add(1u64) {
+        return SequenceObservation.Gap { last: last, received: received }
+    }
+    SequenceObservation.Accept
+}
+
+/// El medio que un mensaje nuevo pide descargar.
+@derive(Copy, Eq)
+pub enum AutoDownload {
+    None
+    Image
+    Attachment
+}
+
+/// Decide si el medio de un mensaje nuevo se descarga solo.
+pub fn auto_download_target(message: wf.protocol.Message, max_bytes: u64) -> AutoDownload {
+    if message.from_me || message.revoked {
+        return AutoDownload.None
+    }
+    match message.content.clone() {
+        .Some(.Image(image)) => {
+            let fits = max_bytes == 0u64 || image.file_size <= max_bytes
+            if image.downloadable && fits {
+                return AutoDownload.Image
+            }
+        },
+        .Some(.Attachment(attachment)) => {
+            let fits = max_bytes == 0u64 || attachment.file_size <= max_bytes
+            if attachment.downloadable && attachment.file_size > 0u64 && fits {
+                return AutoDownload.Attachment
+            }
+        },
+        _ => (),
+    }
+    AutoDownload.None
+}
+
+/// Encola una descarga. Las de primer plano (`front`) pasan adelante.
+pub fn enqueue_download(queue: Vec<(str, str)>, key: (str, str), front: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if front {
+        out.push(key.clone())
+        for i in 0..queue.len() {
+            if !(queue[i].0 == key.0 && queue[i].1 == key.1) {
+                out.push(queue[i].clone())
+            }
+        }
+    } else {
+        let exists = false
+        for i in 0..queue.len() {
+            if queue[i].0 == key.0 && queue[i].1 == key.1 {
+                exists = true
+            }
+            out.push(queue[i].clone())
+        }
+        if !exists {
+            out.push(key.clone())
+        }
+    }
+    out
+}
+
+/// El estado fatal que deja un pedido que ni siquiera se pudo encolar.
+pub struct FatalState {
+    pub fatal: bool
+    pub error: Option<str>
+}
+
+pub fn FatalState.new() -> FatalState {
+    FatalState { fatal: false, error: Option<str>.None }
+}
+
+pub fn report_failed_request(state: FatalState, request_failed: bool, catalog: wf.i18n.Catalog) -> FatalState {
+    if !request_failed {
+        return state.clone()
+    }
+    FatalState {
+        fatal: true
+        error: Option<str>.Some(catalog.t("Whatfast lost the connection with its backend. Restart Whatfast."))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ayudantes de conversaciones, historial y borradores
+// ---------------------------------------------------------------------------
+
+/// Pone una conversacion al frente del historial reciente.
+pub fn record_recent_chat(history: Vec<str>, chat_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(chat_id.clone())
+    for i in 0..history.len() {
+        if history[i] != chat_id && out.len() < MAX_RECENT_CHATS {
+            out.push(history[i].clone())
+        }
+    }
+    out
+}
+
+/// Sigue una conversacion que se fusiono con otra.
+pub fn remap_recent_chat_ids(history: Vec<str>, old_id: str, new_id: str) -> Vec<str> {
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<str> = []
+    for i in 0..history.len() {
+        let mapped = if history[i] == old_id { new_id.clone() } else { history[i].clone() }
+        if out.len() < MAX_RECENT_CHATS && !seen.contains_str(mapped.clone()) {
+            seen.insert(mapped.clone())
+            out.push(mapped)
+        }
+    }
+    out
+}
+
+/// Los digitos del numero de una conversacion directa.
+pub fn phone_of_chat(chat_id: str) -> Option<str> {
+    let pair = try { std.text.split_once(chat_id, "@")? } catch { _ => return Option<str>.None }
+    let user = pair.before
+    let server = pair.after
+    if server != "s.whatsapp.net" && server != "c.us" {
+        return Option<str>.None
+    }
+    let colon: Option<std.text.Pair> = try {
+        Option<std.text.Pair>.Some(std.text.split_once(user, ":")?)
+    } catch {
+        _ => Option<std.text.Pair>.None,
+    }
+    let phone = match colon {
+        .Some(pair) => pair.before.clone(),
+        .None => user.clone(),
+    }
+    if phone.is_empty() {
+        return Option<str>.None
+    }
+    Option<str>.Some(phone.clone())
+}
+
+priv fn digitos(value: str) -> str {
+    let out = ""
+    for ch in value.chars() {
+        if ch >= 48u32 && ch <= 57u32 {
+            out.push_char(ch)
+        }
+    }
+    out
+}
+
+/// El jid que abre la conversacion directa de un miembro de un grupo.
+pub fn participant_contact_jid(participant_id: str, phone_number: str) -> str {
+    let member = digitos(participant_id.clone())
+    let phone = digitos(phone_number)
+    if participant_id.ends_with("@lid") && !phone.is_empty() && phone != member {
+        "${phone}@s.whatsapp.net"
+    } else {
+        participant_id.clone()
+    }
+}
+
+/// Sigue el borrador de una conversacion fusionada con otra.
+pub fn remap_chat_draft(
+    drafts: Map<str, ChatDraft>,
+    old_id: str,
+    new_id: str,
+    old_was_selected: bool,
+) -> Map<str, ChatDraft> {
+    let out: Map<str, ChatDraft> = Map.new()
+    let old_draft: Option<ChatDraft> = Option<ChatDraft>.None
+    let has_new = false
+    for pair in drafts.entries() {
+        if pair.0 == old_id {
+            old_draft = Option<ChatDraft>.Some(pair.1.clone())
+        } else {
+            if pair.0 == new_id {
+                has_new = true
+            }
+            out.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+    match old_draft {
+        .Some(draft) => {
+            if old_was_selected || !has_new {
+                out.insert(new_id.clone(), draft)
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Notificaciones, colores y archivos
+// ---------------------------------------------------------------------------
+
+/// El instante actual, en milisegundos de la epoca.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 {
+        return 0i64
+    }
+    ns / 1_000_000i64
+}
+
+/// El titulo del aviso: el chat, el remitente o el numero.
+pub fn notification_title(chat: wf.protocol.Chat, message: wf.protocol.Message, catalog: wf.i18n.Catalog) -> str {
+    if !chat.title.is_empty() {
+        return chat.title.clone()
+    }
+    if !message.sender_name.is_empty() {
+        return message.sender_name.clone()
+    }
+    if !chat.phone_number.is_empty() {
+        return wf.core.phone.format(chat.phone_number.clone())
+    }
+    catalog.t("New WhatsApp message")
+}
+
+/// El cuerpo del aviso: el texto o el tipo de contenido, cortado a 180.
+pub fn notification_body(message: wf.protocol.Message, show_preview: bool, catalog: wf.i18n.Catalog) -> str {
+    if !show_preview {
+        return catalog.t("New message")
+    }
+    let body = catalog.t("Message")
+    if message.revoked {
+        body = catalog.t("This message was deleted")
+    } else {
+        match message.content.clone() {
+            .Some(.Text(text)) => body = text.text.clone(),
+            .Some(.Image(image)) => {
+                if !image.caption.is_empty() {
+                    body = image.caption.clone()
+                } else if image.sticker {
+                    body = catalog.t("Sticker")
+                } else {
+                    body = catalog.t("Photo")
+                }
+            },
+            .Some(.Attachment(attachment)) => {
+                if !attachment.caption.is_empty() {
+                    return attachment.caption.clone()
+                }
+                if !attachment.file_name.is_empty() {
+                    return attachment.file_name.clone()
+                }
+                if !attachment.kind.is_empty() {
+                    return attachment.kind.clone()
+                }
+                body = catalog.t("Attachment")
+            },
+            .Some(.Contacts(contacts)) => {
+                if contacts.contacts.len() == 1u64 {
+                    let first = contacts.contacts[0u64].clone()
+                    if !first.display_name.is_empty() {
+                        body = first.display_name.clone()
+                    } else {
+                        body = catalog.t("Contact")
+                    }
+                } else {
+                    body = catalog.t_args("{count} contacts", [("count", std.text.show(contacts.contacts.len()))])
+                }
+            },
+            .Some(.Bot(bot)) => {
+                if bot.text.trim().is_empty() {
+                    body = catalog.t("Bot answer")
+                } else {
+                    body = bot.text.clone()
+                }
+            },
+            .Some(.Location(location)) => {
+                if !location.name.is_empty() {
+                    body = location.name.clone()
+                } else if !location.address.is_empty() {
+                    body = location.address.clone()
+                } else {
+                    body = catalog.t("Location")
+                }
+            },
+            .Some(.Unsupported(unsupported)) => {
+                if unsupported.type_name == "view_once" {
+                    body = catalog.t("One-time message")
+                } else if !unsupported.fallback_text.is_empty() {
+                    body = unsupported.fallback_text.clone()
+                } else if !unsupported.type_name.is_empty() {
+                    body = unsupported.type_name.clone()
+                } else {
+                    body = catalog.t("Message")
+                }
+            },
+            .Some(.Interactive(interactive)) => {
+                if !interactive.text.is_empty() {
+                    body = interactive.text.clone()
+                } else {
+                    body = catalog.t("Message")
+                }
+            },
+            .Some(.Poll(_)) => body = catalog.t("Message"),
+            .None => (),
+        }
+    }
+    let count = std.text.char_count(body.clone())
+    if count > NOTIFICATION_BODY_MAX_CHARS {
+        let cut = ""
+        let kept = 0u64
+        for ch in body.chars() {
+            if kept >= NOTIFICATION_BODY_MAX_CHARS - 1u64 {
+                break
+            }
+            cut.push_char(ch)
+            kept += 1u64
+        }
+        cut.push("…")
+        return cut
+    }
+    body
+}
+
+/// Oscurece un color por un factor: el hover del acento.
+pub fn shade_color(color: u32, factor: f32) -> str {
+    let red = std.f32.round(((color >> 16u32) & 0xffu32).to_f32() * factor).to_u32()
+    let green = std.f32.round(((color >> 8u32) & 0xffu32).to_f32() * factor).to_u32()
+    let blue = std.f32.round((color & 0xffu32).to_f32() * factor).to_u32()
+    let rhex = std.text.fmt_hex_u64(red.to_u64(), 2u64)
+    let ghex = std.text.fmt_hex_u64(green.to_u64(), 2u64)
+    let bhex = std.text.fmt_hex_u64(blue.to_u64(), 2u64)
+    "#${rhex}${ghex}${bhex}"
+}
+
+/// Un color con alfa: el relleno suave del acento.
+pub fn rgba_color(color: u32, alpha: f32) -> str {
+    let red = (color >> 16u32) & 0xffu32
+    let green = (color >> 8u32) & 0xffu32
+    let blue = color & 0xffu32
+    let alpha_text = ""
+    if alpha == 1.0 {
+        alpha_text.push("1")
+    } else if alpha == 0.0 {
+        alpha_text.push("0")
+    } else {
+        std.text.push_f32_shortest(mut alpha_text, alpha)
+    }
+    "rgba(${red}, ${green}, ${blue}, ${alpha_text})"
+}
+
+/// El color del texto que se apoya sobre el acento.
+pub fn accent_foreground(color: u32) -> str {
+    let red = ((color >> 16u32) & 0xffu32).to_f32() / 255.0
+    let green = ((color >> 8u32) & 0xffu32).to_f32() / 255.0
+    let blue = (color & 0xffu32).to_f32() / 255.0
+    let luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    if luminance > 0.55 {
+        "#000000"
+    } else {
+        "#ffffff"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Escala de interfaz y pedidos de adjuntos
+// ---------------------------------------------------------------------------
+
+/// La escala que guardo el perfil, o la de por defecto.
+pub fn load_ui_scale() -> f32 needs { std.sys.Env, std.sys.Fs } {
+    match wf.model.load_ui_scale() {
+        .Some(value) => {
+            if std.f32.is_finite(value) {
+                wf.app.tokens.normalized_ui_scale(value)
+            } else {
+                1.0
+            }
+        },
+        .None => 1.0,
+    }
+}
+
+/// Guarda la escala de la interfaz en el perfil.
+pub fn save_ui_scale(scale: f32) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    wf.model.save_ui_scale(scale)?
+}
+
+/// Aplica la escala de la interfaz a las fuentes de la ventana.
+pub fn apply_theme_scale(scale: f32) -> wf.app.tokens.ThemeFontScale {
+    wf.app.tokens.apply_theme_scale(scale)
+}
+
+/// Olvida la espera de un adjunto cuando su descarga fallo.
+pub fn forget_attachment_request(request: Option<(str, str)>, key: (str, str)) -> Option<(str, str)> {
+    match request {
+        .Some(pair) => {
+            let owned = pair.clone()
+            if owned.0 == key.0 && owned.1 == key.1 {
+                Option<(str, str)>.None
+            } else {
+                Option<(str, str)>.Some(owned)
+            }
+        },
+        .None => Option<(str, str)>.None,
+    }
+}
+
+/// Si un caracter no se puede usar en un nombre de archivo.
+priv fn forbidden_file_char(ch: u32) -> bool {
+    let forbidden = ch == 47u32 // '/'
+        || ch == 92u32 // '\\'
+        || ch == 58u32 // ':'
+        || ch == 42u32 // '*'
+        || ch == 63u32 // '?'
+        || ch == 34u32 // '"'
+        || ch == 60u32 // '<'
+        || ch == 62u32 // '>'
+        || ch == 124u32 // '|'
+        || ch == 0u32
+    forbidden || ch < 32u32 || (ch >= 127u32 && ch <= 159u32)
+}
+
+/// El nombre de un archivo que escribe una descarga.
+pub fn sanitize_file_name(name: str) -> str {
+    let cleaned = ""
+    for ch in name.trim().chars() {
+        if forbidden_file_char(ch) {
+            cleaned.push("_")
+        } else {
+            cleaned.push_char(ch)
+        }
+    }
+    // Windows no crea un archivo con punto o espacio al final.
+    let chars: Vec<std.text.Char> = []
+    for ch in cleaned.chars() {
+        chars.push(ch)
+    }
+    let end = chars.len()
+    while end > 0u64 {
+        let last = chars[end - 1u64]
+        if last == 32u32 || last == 46u32 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    let trimmed = ""
+    for i in 0..end {
+        trimmed.push_char(chars[i])
+    }
+    if trimmed.is_empty() {
+        return ""
+    }
+    // `CON`, `NUL` o `COM1` nombran un dispositivo en Windows.
+    let stem_chars: Vec<std.text.Char> = []
+    for ch in trimmed.chars() {
+        if ch == 46u32 {
+            break
+        }
+        stem_chars.push(ch)
+    }
+    let stem = ""
+    for i in 0..stem_chars.len() {
+        stem.push_char(stem_chars[i])
+    }
+    let stem_upper = std.text.ascii_upper_str(std.text.trim_end(stem))
+    let reserved = stem_upper == "CON"
+        || stem_upper == "PRN"
+        || stem_upper == "AUX"
+        || stem_upper == "NUL"
+    let mut_is_com_lpt = false
+    if stem_upper.len() == 4u64 && (stem_upper.starts_with("COM") || stem_upper.starts_with("LPT")) {
+        let sb: [u8] = stem_upper
+        if sb[3u64] >= 49u8 && sb[3u64] <= 57u8 {
+            mut_is_com_lpt = true
+        }
+    }
+    if reserved || mut_is_com_lpt {
+        return "_${trimmed}"
+    }
+    trimmed
+}
+
+priv fn last_path_component(path: str) -> str {
+    let component = ""
+    for ch in path.chars() {
+        if ch == '/' || ch == '\\' {
+            component = ""
+        } else {
+            component.push_char(ch)
+        }
+    }
+    component
+}
+
+priv fn path_extension(source: str) -> Option<str> {
+    let component = last_path_component(source)
+    let chars: Vec<std.text.Char> = []
+    for ch in component.chars() {
+        chars.push(ch)
+    }
+    let dot: Option<u64> = Option<u64>.None
+    for i in 0..chars.len() {
+        if chars[i] == 46u32 {
+            dot = Option<u64>.Some(i)
+        }
+    }
+    match dot {
+        .Some(d) => {
+            if d == 0u64 {
+                return Option<str>.None
+            }
+            let ext = ""
+            for i in d + 1u64..chars.len() {
+                ext.push_char(chars[i])
+            }
+            Option<str>.Some(ext)
+        },
+        .None => Option<str>.None,
+    }
+}
+
+priv fn file_stem_or(name: str, fallback: str) -> str {
+    let component = last_path_component(name)
+    let chars: Vec<std.text.Char> = []
+    for ch in component.chars() {
+        chars.push(ch)
+    }
+    let dot: Option<u64> = Option<u64>.None
+    for i in 0..chars.len() {
+        if chars[i] == 46u32 {
+            dot = Option<u64>.Some(i)
+        }
+    }
+    let end = match dot {
+        .Some(d) => {
+            if d == 0u64 {
+                chars.len()
+            } else {
+                d
+            }
+        },
+        .None => chars.len(),
+    }
+    let stem = ""
+    for i in 0..end {
+        stem.push_char(chars[i])
+    }
+    if stem.is_empty() {
+        fallback.clone()
+    } else {
+        stem
+    }
+}
+
+/// Cambia la extension provisoria por la del archivo que llego.
+pub fn with_source_extension(name: str, source: str) -> str {
+    match path_extension(source) {
+        .Some(ext) => {
+            if ext.is_empty() {
+                return name.clone()
+            }
+            let stem = file_stem_or(name, "photo")
+            "${stem}.${ext}"
+        },
+        .None => name.clone(),
+    }
+}
+
+/// Reserva un nombre libre en la carpeta: `foto.jpg`, `foto (2).jpg`, ...
+pub fn reserve_destination_name(stem: str, extension: str, counter: u64) -> str {
+    if counter <= 1u64 {
+        "${stem}${extension}"
+    } else {
+        "${stem} (${counter})${extension}"
+    }
+}
+
+/// Elige el primer nombre que no este en la lista de nombres tomados.
+pub fn reserve_destination(directory: str, stem: str, extension: str, taken: [str]) -> str {
+    let counter = 1u64
+    while counter < 1_000_000u64 {
+        let candidate = wf.model.join_path(directory.clone(), reserve_destination_name(stem.clone(), extension.clone(), counter))
+        let found = false
+        for i in 0..taken.len() {
+            if taken[i] == candidate {
+                found = true
+            }
+        }
+        if !found {
+            return candidate
+        }
+        counter += 1u64
+    }
+    wf.model.join_path(directory, reserve_destination_name(stem, extension, counter))
+}
+
+// ---------------------------------------------------------------------------
+// Acciones
+// ---------------------------------------------------------------------------
+
+/// Las acciones que la aplicacion responde.
+@derive(Copy, Eq)
+pub enum Action {
+    CycleRecentChat
+    CycleRecentChatReverse
+    ToggleStates
+    ToggleChannels
+    ToggleArchived
+    ToggleAgents
+    FocusSearch
+    OpenQuickAsk
+    EscapeAction
+    ScrollToBottomAction
+    ScrollToTopAction
+    PageUpMessages
+    PageDownMessages
+    SelectPreviousChat
+    SelectNextChat
+    OpenSettingsAction
+    OpenDevStats
+    OpenCommandPalette
+    LockAppAction
+    FocusComposerAction
+    CyclePaneFocus
+    CyclePaneFocusReverse
+    ZoomInAction
+    ZoomOutAction
+    ZoomResetAction
+    ToggleShortcutsHelp
+}
+
+/// Los efectos que una accion pide a la ventana.
+pub enum WhatfastEffect {
+    SelectChat { chat_id: str }
+    FocusSearch
+    FocusComposer
+    FocusZone { zone: FocusZone }
+    ScrollToTop
+    ScrollToBottom
+    PageUp
+    PageDown
+    OpenQuickAsk { chat_id: str }
+    ApplyThemeScale { scale: f32 }
+    Locked
+    DevStatsOpened
+    DevStatsClosed
+    CommandPaletteOpened
+    SidebarView { view: wf.app.navrail.SidebarView }
+    EscapeClosed
+}
+
+/// El estado de la aplicacion (portable, sin entidades de GPUI).
+pub struct WhatfastState {
+    pub rpc: wf.app.rpc.RpcClient
+    pub store: wf.model.Store
+    pub settings: wf.model.Settings
+    pub voice: wf.app.audio.VoiceState
+    pub voice_audio: wf.app.audio.VoiceAudio
+    pub video: wf.app.video.VideoPlayback
+    pub video_engine: wf.app.video.VideoEngine
+    pub image_stats: wf.app.image_cache.ImageCacheStats
+    pub sidebar_view: wf.app.navrail.SidebarView
+    pub command_palette: wf.app.command_palette.CommandPaletteState
+    pub quick_ask: wf.app.quick_ask.QuickAskState
+    pub active_focus_zone: FocusZone
+    pub focused_message_id: Option<str>
+    pub show_shortcuts_help: bool
+    pub dev_stats_open: bool
+    pub search_open: bool
+    pub search_query: str
+    pub search_results: SearchResults
+    pub search_generation: u64
+    pub search_highlighted: u64
+    pub search_error: Option<str>
+    pub chat_search_open: bool
+    pub chat_search_query: str
+    pub chat_search_matches: Vec<str>
+    pub chat_search_current: u64
+    pub emoji_query: str
+    pub emoji_target: Option<EmojiTarget>
+    pub reaction_details: Option<ReactionDetails>
+    pub image_viewer: Option<ImageViewer>
+    pub avatar_viewer: Option<AvatarViewer>
+    pub image_context_menu: Option<ImageContextMenu>
+    pub chat_context_menu: Option<ChatContextMenu>
+    pub participant_menu: Option<ParticipantMenu>
+    pub private_reply: Option<PrivateReply>
+    pub chat_menu: Option<ChatMenu>
+    pub chat_sound_menu: Option<ChatSoundMenu>
+    pub mention_picker: Option<MentionPicker>
+    pub sidebar_width: f32
+    pub sidebar_hidden: bool
+    pub sidebar_dragging: bool
+    pub chat_list_menu: bool
+    pub confirm_logout_open: bool
+    pub confirm_delete_message: Option<ConfirmDeleteMessage>
+    pub confirm_chat_action: Option<ConfirmChatAction>
+    pub view_once_info_open: bool
+    pub create_group: Option<CreateGroupState>
+    pub selection: Option<ChatSelection>
+    pub message_selection: Option<MessageSelection>
+    pub recent_chat_ids: Vec<str>
+    pub chat_switcher: Option<ChatSwitcher>
+    pub chat_info: Option<ChatInfoState>
+    pub chat_drafts: Map<str, ChatDraft>
+    pub drafts_dirty: bool
+    pub offline_outbox: Vec<QueuedText>
+    pub composer_link: ComposerLinkPreview
+    pub panel_tab: PanelTab
+    pub ui_scale: f32
+    pub theme_id: str
+    pub custom_themes: Vec<wf.core.theme.Theme>
+    pub editing_theme: Option<str>
+    pub editing_token: Option<wf.core.theme.ThemeToken>
+    pub theme_token_draft: str
+    pub high_contrast: bool
+    pub reduced_motion: bool
+    pub do_not_disturb: bool
+    pub enter_to_send: bool
+    pub split_view: bool
+    pub battery_saver: bool
+    pub check_updates: bool
+    pub update_phase: UpdatePhase
+    pub update_version: str
+    pub update_error: str
+    pub update_received: u64
+    pub update_total: u64
+    pub active_chat_folder: Option<str>
+    pub last_activity_ms: u64
+    pub last_event_sequence: u64
+    pub auth_probe: u8
+    pub account_ready: bool
+    pub messages_scrolled_up: bool
+    pub sticky_date_label: Option<str>
+    pub scroll_to_bottom_generation: Option<u64>
+    pub search_smooth_scroll: SmoothScrollState
+    pub chat_smooth_scroll: SmoothScrollState
+    pub message_smooth_scroll: SmoothScrollState
+    pub chat_info_smooth_scroll: SmoothScrollState
+    pub settings_smooth_scroll: SmoothScrollState
+    pub video_fullscreen: bool
+    pub video_volume: f32
+    pub video_muted: bool
+    pub video_tick: bool
+    pub locked: bool
+    pub pin_buffer: str
+    pub lock_error: Option<str>
+    pub pin_dialog: Option<PinDialog>
+    pub recording: Option<RecordingState>
+    pub recording_tick: bool
+    pub voice_tick: bool
+    pub tray: Option<wf.app.tray.Tray>
+    pub sticker_tray_open: bool
+    pub gif_tray_open: bool
+    pub media_editor_target: MediaEditorTarget
+    pub newsletters_loading: bool
+    pub selected_newsletter: Option<str>
+    pub storage_clearing: bool
+    pub integrity_checking: bool
+    pub settings_open: Option<str>
+    pub profile_error: Option<str>
+    pub backend_restarting: bool
+    pub pending_link: Option<str>
+    pub last_status_refresh_ms: u64
+    pub mark_read_retry_at_ms: Option<u64>
+}
+
+pub fn WhatfastState.new() -> WhatfastState needs { std.sys.Clock } {
+    let settings = wf.model.Settings.default()
+    let ui_scale = wf.app.tokens.normalized_ui_scale(settings.ui_scale)
+    let theme_id = settings.theme_id.clone()
+    WhatfastState {
+        rpc: wf.app.rpc.RpcClient.disconnected()
+        store: wf.model.Store.new()
+        settings: settings
+        voice: wf.app.audio.VoiceState.default()
+        voice_audio: wf.app.audio.VoiceAudio.new()
+        video: wf.app.video.VideoPlayback.default()
+        video_engine: wf.app.video.VideoEngine.new()
+        image_stats: wf.app.image_cache.ImageCacheStats {
+            entries: 0u64
+            max_entries: 0u64
+            bytes: 0u64
+            max_bytes: 0u64
+            in_flight: 0u64
+            hits: 0u64
+            misses: 0u64
+            evictions: 0u64
+            battery_saver: false
+        }
+        sidebar_view: wf.app.navrail.SidebarView.Chats
+        command_palette: wf.app.command_palette.CommandPaletteState.new()
+        quick_ask: wf.app.quick_ask.QuickAskState.new()
+        active_focus_zone: FocusZone.Composer
+        focused_message_id: Option<str>.None
+        show_shortcuts_help: false
+        dev_stats_open: false
+        search_open: false
+        search_query: ""
+        search_results: SearchResults.new()
+        search_generation: 0u64
+        search_highlighted: 0u64
+        search_error: Option<str>.None
+        chat_search_open: false
+        chat_search_query: ""
+        chat_search_matches: []
+        chat_search_current: 0u64
+        emoji_query: ""
+        emoji_target: Option<EmojiTarget>.None
+        reaction_details: Option<ReactionDetails>.None
+        image_viewer: Option<ImageViewer>.None
+        avatar_viewer: Option<AvatarViewer>.None
+        image_context_menu: Option<ImageContextMenu>.None
+        chat_context_menu: Option<ChatContextMenu>.None
+        participant_menu: Option<ParticipantMenu>.None
+        private_reply: Option<PrivateReply>.None
+        chat_menu: Option<ChatMenu>.None
+        chat_sound_menu: Option<ChatSoundMenu>.None
+        mention_picker: Option<MentionPicker>.None
+        sidebar_width: DEFAULT_SIDEBAR_WIDTH
+        sidebar_hidden: false
+        sidebar_dragging: false
+        chat_list_menu: false
+        confirm_logout_open: false
+        confirm_delete_message: Option<ConfirmDeleteMessage>.None
+        confirm_chat_action: Option<ConfirmChatAction>.None
+        view_once_info_open: false
+        create_group: Option<CreateGroupState>.None
+        selection: Option<ChatSelection>.None
+        message_selection: Option<MessageSelection>.None
+        recent_chat_ids: []
+        chat_switcher: Option<ChatSwitcher>.None
+        chat_info: Option<ChatInfoState>.None
+        chat_drafts: Map.new()
+        drafts_dirty: false
+        offline_outbox: []
+        composer_link: ComposerLinkPreview.default()
+        panel_tab: PanelTab.Emoji
+        ui_scale: ui_scale
+        theme_id: theme_id
+        custom_themes: []
+        editing_theme: Option<str>.None
+        editing_token: Option<wf.core.theme.ThemeToken>.None
+        theme_token_draft: ""
+        high_contrast: false
+        reduced_motion: false
+        do_not_disturb: false
+        enter_to_send: true
+        split_view: false
+        battery_saver: false
+        check_updates: true
+        update_phase: UpdatePhase.Idle
+        update_version: ""
+        update_error: ""
+        update_received: 0u64
+        update_total: 0u64
+        active_chat_folder: Option<str>.None
+        last_activity_ms: 0u64
+        last_event_sequence: 0u64
+        auth_probe: 0u8
+        account_ready: false
+        messages_scrolled_up: false
+        sticky_date_label: Option<str>.None
+        scroll_to_bottom_generation: Option<u64>.None
+        search_smooth_scroll: SmoothScrollState.new()
+        chat_smooth_scroll: SmoothScrollState.new()
+        message_smooth_scroll: SmoothScrollState.new()
+        chat_info_smooth_scroll: SmoothScrollState.new()
+        settings_smooth_scroll: SmoothScrollState.new()
+        video_fullscreen: false
+        video_volume: 1.0
+        video_muted: false
+        video_tick: false
+        locked: false
+        pin_buffer: ""
+        lock_error: Option<str>.None
+        pin_dialog: Option<PinDialog>.None
+        recording: Option<RecordingState>.None
+        recording_tick: false
+        voice_tick: false
+        tray: Option<wf.app.tray.Tray>.None
+        sticker_tray_open: false
+        gif_tray_open: false
+        media_editor_target: MediaEditorTarget.Chat
+        newsletters_loading: false
+        selected_newsletter: Option<str>.None
+        storage_clearing: false
+        integrity_checking: false
+        settings_open: Option<str>.None
+        profile_error: Option<str>.None
+        backend_restarting: false
+        pending_link: Option<str>.None
+        last_status_refresh_ms: 0u64
+        mark_read_retry_at_ms: Option<u64>.None
+    }
+}
+
+/// Consume el estado y cierra el cliente RPC (los valores lineales se consumen).
+pub fn WhatfastState.close(move state: WhatfastState) needs { std.sys.Process } {
+    wf.app.rpc.RpcClient.close(move state.rpc)
+}
+
+/// El siguiente chat de una lista, con vuelta.
+pub fn cycle_chat_id(chats: [wf.protocol.Chat], current: Option<str>, forward: bool) -> Option<str> {
+    if chats.is_empty() {
+        return Option<str>.None
+    }
+    let current_index: Option<u64> = Option<u64>.None
+    match current {
+        .Some(id) => {
+            for i in 0..chats.len() {
+                if chats[i].id == id {
+                    current_index = Option<u64>.Some(i)
+                }
+            }
+        },
+        .None => (),
+    }
+    let len = chats.len()
+    let index = match current_index {
+        .Some(i) => {
+            if forward {
+                (i + 1u64) % len
+            } else {
+                (i + len - 1u64) % len
+            }
+        },
+        .None => {
+            if forward {
+                0u64
+            } else {
+                len - 1u64
+            }
+        },
+    }
+    Option<str>.Some(chats[index].id.clone())
+}
+
+priv fn toggle_view(current: wf.app.navrail.SidebarView, target: wf.app.navrail.SidebarView) -> wf.app.navrail.SidebarView {
+    if current == target {
+        wf.app.navrail.SidebarView.Chats
+    } else {
+        target
+    }
+}
+
+/// Aplica una accion al estado y devuelve los efectos que pide.
+pub fn update(mut state: WhatfastState, action: Action, catalog: wf.i18n.Catalog) -> Vec<WhatfastEffect> {
+    let effects: Vec<WhatfastEffect> = []
+    match action {
+        .CycleRecentChat => {
+            let selected_is_first = match state.store.selected_chat_id.clone() {
+                .Some(id) => state.recent_chat_ids.len() > 0u64 && state.recent_chat_ids[0u64] == id,
+                .None => false,
+            }
+            match ChatSwitcher.new(state.recent_chat_ids.clone(), false, selected_is_first) {
+                .Some(switcher) => {
+                    let target = ChatSwitcher.selected_chat_id(switcher.clone())
+                    match target {
+                        .Some(id) => {
+                            state.store.selected_chat_id = Option<str>.Some(id.clone())
+                            state.chat_switcher = Option<ChatSwitcher>.Some(switcher)
+                            effects.push(WhatfastEffect.SelectChat { chat_id: id })
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        },
+        .CycleRecentChatReverse => {
+            let selected_is_first = match state.store.selected_chat_id.clone() {
+                .Some(id) => state.recent_chat_ids.len() > 0u64 && state.recent_chat_ids[0u64] == id,
+                .None => false,
+            }
+            match ChatSwitcher.new(state.recent_chat_ids.clone(), true, selected_is_first) {
+                .Some(switcher) => {
+                    let target = ChatSwitcher.selected_chat_id(switcher.clone())
+                    match target {
+                        .Some(id) => {
+                            state.store.selected_chat_id = Option<str>.Some(id.clone())
+                            state.chat_switcher = Option<ChatSwitcher>.Some(switcher)
+                            effects.push(WhatfastEffect.SelectChat { chat_id: id })
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        },
+        .ToggleStates => {
+            state.sidebar_view = toggle_view(state.sidebar_view, wf.app.navrail.SidebarView.States)
+            state.sidebar_hidden = false
+            effects.push(WhatfastEffect.SidebarView { view: state.sidebar_view })
+        },
+        .ToggleChannels => {
+            state.sidebar_view = toggle_view(state.sidebar_view, wf.app.navrail.SidebarView.Channels)
+            state.sidebar_hidden = false
+            effects.push(WhatfastEffect.SidebarView { view: state.sidebar_view })
+        },
+        .ToggleArchived => {
+            state.sidebar_view = toggle_view(state.sidebar_view, wf.app.navrail.SidebarView.Archived)
+            state.sidebar_hidden = false
+            effects.push(WhatfastEffect.SidebarView { view: state.sidebar_view })
+        },
+        .ToggleAgents => {
+            state.sidebar_view = toggle_view(state.sidebar_view, wf.app.navrail.SidebarView.Agents)
+            state.sidebar_hidden = false
+            effects.push(WhatfastEffect.SidebarView { view: state.sidebar_view })
+        },
+        .FocusSearch => {
+            state.search_open = true
+            effects.push(WhatfastEffect.FocusSearch)
+        },
+        .OpenQuickAsk => {
+            let chat_id = match state.store.selected_chat_id.clone() {
+                .Some(id) => id,
+                .None => "",
+            }
+            state.quick_ask.chat_id = Option<str>.Some(chat_id.clone())
+            effects.push(WhatfastEffect.OpenQuickAsk { chat_id: chat_id })
+        },
+        .EscapeAction => {
+            let closed = false
+            if state.image_context_menu is .Some(_) {
+                state.image_context_menu = Option<ImageContextMenu>.None
+                closed = true
+            } else if state.chat_context_menu is .Some(_) {
+                state.chat_context_menu = Option<ChatContextMenu>.None
+                closed = true
+            } else if state.participant_menu is .Some(_) {
+                state.participant_menu = Option<ParticipantMenu>.None
+                closed = true
+            } else if state.chat_menu is .Some(_) {
+                state.chat_menu = Option<ChatMenu>.None
+                closed = true
+            } else if state.chat_sound_menu is .Some(_) {
+                state.chat_sound_menu = Option<ChatSoundMenu>.None
+                closed = true
+            } else if state.mention_picker is .Some(_) {
+                state.mention_picker = Option<MentionPicker>.None
+                closed = true
+            } else if state.emoji_target is .Some(_) {
+                state.emoji_target = Option<EmojiTarget>.None
+                closed = true
+            } else if state.reaction_details is .Some(_) {
+                state.reaction_details = Option<ReactionDetails>.None
+                closed = true
+            } else if state.image_viewer is .Some(_) {
+                state.image_viewer = Option<ImageViewer>.None
+                closed = true
+            } else if state.avatar_viewer is .Some(_) {
+                state.avatar_viewer = Option<AvatarViewer>.None
+                closed = true
+            } else if state.create_group is .Some(_) {
+                state.create_group = Option<CreateGroupState>.None
+                closed = true
+            } else if state.pin_dialog is .Some(_) {
+                state.pin_dialog = Option<PinDialog>.None
+                closed = true
+            } else if state.confirm_chat_action is .Some(_) {
+                state.confirm_chat_action = Option<ConfirmChatAction>.None
+                closed = true
+            } else if state.confirm_delete_message is .Some(_) {
+                state.confirm_delete_message = Option<ConfirmDeleteMessage>.None
+                closed = true
+            } else if state.chat_switcher is .Some(_) {
+                state.chat_switcher = Option<ChatSwitcher>.None
+                closed = true
+            } else if state.quick_ask.chat_id is .Some(_) {
+                state.quick_ask.chat_id = Option<str>.None
+                closed = true
+            } else if state.command_palette.open {
+                state.command_palette.open = false
+                closed = true
+            } else if state.show_shortcuts_help {
+                state.show_shortcuts_help = false
+                closed = true
+            } else if state.dev_stats_open {
+                state.dev_stats_open = false
+                effects.push(WhatfastEffect.DevStatsClosed)
+                closed = true
+            } else if state.search_open {
+                state.search_open = false
+                closed = true
+            } else if state.confirm_logout_open {
+                state.confirm_logout_open = false
+                closed = true
+            } else if state.view_once_info_open {
+                state.view_once_info_open = false
+                closed = true
+            } else if state.chat_list_menu {
+                state.chat_list_menu = false
+                closed = true
+            } else if state.selection is .Some(_) {
+                state.selection = Option<ChatSelection>.None
+                closed = true
+            } else if state.message_selection is .Some(_) {
+                state.message_selection = Option<MessageSelection>.None
+                closed = true
+            }
+            if closed {
+                effects.push(WhatfastEffect.EscapeClosed)
+            }
+        },
+        .ScrollToBottomAction => {
+            state.messages_scrolled_up = false
+            effects.push(WhatfastEffect.ScrollToBottom)
+        },
+        .ScrollToTopAction => {
+            state.messages_scrolled_up = true
+            effects.push(WhatfastEffect.ScrollToTop)
+        },
+        .PageUpMessages => {
+            effects.push(WhatfastEffect.PageUp)
+        },
+        .PageDownMessages => {
+            effects.push(WhatfastEffect.PageDown)
+        },
+        .SelectPreviousChat => {
+            let target = cycle_chat_id(state.store.chats, state.store.selected_chat_id.clone(), false)
+            match target {
+                .Some(id) => {
+                    state.store.selected_chat_id = Option<str>.Some(id.clone())
+                    effects.push(WhatfastEffect.SelectChat { chat_id: id })
+                },
+                .None => (),
+            }
+        },
+        .SelectNextChat => {
+            let target = cycle_chat_id(state.store.chats, state.store.selected_chat_id.clone(), true)
+            match target {
+                .Some(id) => {
+                    state.store.selected_chat_id = Option<str>.Some(id.clone())
+                    effects.push(WhatfastEffect.SelectChat { chat_id: id })
+                },
+                .None => (),
+            }
+        },
+        .OpenSettingsAction => {
+            state.sidebar_view = wf.app.navrail.SidebarView.Settings
+            state.sidebar_hidden = false
+            effects.push(WhatfastEffect.SidebarView { view: state.sidebar_view })
+        },
+        .OpenDevStats => {
+            if state.dev_stats_open {
+                state.dev_stats_open = false
+                effects.push(WhatfastEffect.DevStatsClosed)
+            } else {
+                state.dev_stats_open = true
+                effects.push(WhatfastEffect.DevStatsOpened)
+            }
+        },
+        .OpenCommandPalette => {
+            state.command_palette.open = true
+            effects.push(WhatfastEffect.CommandPaletteOpened)
+        },
+        .LockAppAction => {
+            state.locked = true
+            state.pin_buffer = ""
+            state.lock_error = Option<str>.None
+            effects.push(WhatfastEffect.Locked)
+        },
+        .FocusComposerAction => {
+            state.active_focus_zone = FocusZone.Composer
+            effects.push(WhatfastEffect.FocusComposer)
+        },
+        .CyclePaneFocus => {
+            state.active_focus_zone = FocusZone.next(state.active_focus_zone, true)
+            effects.push(WhatfastEffect.FocusZone { zone: state.active_focus_zone })
+        },
+        .CyclePaneFocusReverse => {
+            state.active_focus_zone = FocusZone.next(state.active_focus_zone, false)
+            effects.push(WhatfastEffect.FocusZone { zone: state.active_focus_zone })
+        },
+        .ZoomInAction => {
+            state.ui_scale = wf.app.tokens.normalized_ui_scale(state.ui_scale + UI_SCALE_STEP)
+            effects.push(WhatfastEffect.ApplyThemeScale { scale: state.ui_scale })
+        },
+        .ZoomOutAction => {
+            state.ui_scale = wf.app.tokens.normalized_ui_scale(state.ui_scale - UI_SCALE_STEP)
+            effects.push(WhatfastEffect.ApplyThemeScale { scale: state.ui_scale })
+        },
+        .ZoomResetAction => {
+            state.ui_scale = 1.0
+            effects.push(WhatfastEffect.ApplyThemeScale { scale: state.ui_scale })
+        },
+        .ToggleShortcutsHelp => {
+            state.show_shortcuts_help = !state.show_shortcuts_help
+        },
+    }
+    let _ = catalog
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Render raiz (smoke)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Action { action: Action }
+}
+
+pub fn view_label(view: wf.app.navrail.SidebarView) -> str {
+    match view {
+        .Chats => "Chats".clone(),
+        .States => "Statuses".clone(),
+        .Channels => "Channels".clone(),
+        .Agents => "Agents".clone(),
+        .Archived => "Archived".clone(),
+        .Settings => "Settings".clone(),
+    }
+}
+
+/// Dibuja la ventana base: barra superior, columna de chats y panel central.
+pub fn draw(
+    state: WhatfastState,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    mut v: ui.View<Msg>,
+) {
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    let top_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        pad: ui.Insets.xy(12.0 * scale, 8.0 * scale)
+    })
+    let sidebar_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+    })
+    let main_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    let title_st = v.style(wf.app.theme.semi_style(14.0 * scale, pal.fg))
+    let muted_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    let row_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.fg))
+    let heading_st = v.style(wf.app.theme.semi_style(16.0 * scale, pal.fg))
+    let select_row_st = v.style(ui.Style {
+        bg: .Some(pal.bg_hover)
+        radius: 6.0 * scale
+        pad: ui.Insets.xy(8.0 * scale, 6.0 * scale)
+    })
+    let chat_rows = state.store.chats.len()
+    if chat_rows > 8u64 {
+        chat_rows = 8u64
+    }
+    v.col("whatfast-root", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: 0.0
+        style: root_st
+    }, { mut v =>
+        v.row("topbar", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            justify: .SpaceBetween
+            style: top_st
+        }, { mut v =>
+            v.text("app-title", "Whatfast", title_st)
+            v.text("view-title", view_label(state.sidebar_view), muted_st)
+        })
+        v.row("body", ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: 0.0
+        }, { mut v =>
+            if !state.sidebar_hidden {
+                v.col("sidebar", ui.Box {
+                    w: .Fixed { pt: state.sidebar_width * scale }
+                    h: .Fill
+                    gap: 6.0 * scale
+                    pad: ui.Insets.all(10.0 * scale)
+                    style: sidebar_st
+                }, { mut v =>
+                    if state.search_open {
+                        v.text("search-query", state.search_query.clone(), muted_st)
+                    }
+                    if chat_rows == 0u64 {
+                        v.text("empty-chats", catalog.t("Chats"), muted_st)
+                    }
+                    for i in 0..chat_rows {
+                        let chat = state.store.chats[i].clone()
+                        let selected = match state.store.selected_chat_id.clone() {
+                            .Some(id) => id == chat.id,
+                            .None => false,
+                        }
+                        let label = if chat.title.is_empty() { chat.id.clone() } else { chat.title.clone() }
+                        if selected {
+                            v.row("chat-${i}", ui.Box { w: .Fill, h: .Hug, style: select_row_st }, { mut v =>
+                                v.text("chat-title", label, row_st)
+                            })
+                        } else {
+                            v.text("chat-${i}", label, row_st)
+                        }
+                    }
+                })
+            }
+            v.col("main-pane", ui.Box {
+                w: .Fill
+                h: .Fill
+                gap: 8.0 * scale
+                pad: ui.Insets.all(16.0 * scale)
+                style: main_st
+            }, { mut v =>
+                match state.store.selected_chat_id.clone() {
+                    .Some(id) => v.text("selected-chat", id, heading_st),
+                    .None => v.text("no-chat", catalog.t("Chats"), muted_st),
+                }
+                if state.messages_scrolled_up {
+                    v.text("scrolled-up", "^", muted_st)
+                }
+                if state.dev_stats_open {
+                    v.text("dev-stats-open", catalog.t("DevStats Inspector"), heading_st)
+                }
+                if state.show_shortcuts_help {
+                    v.text("shortcuts-open", "F1", muted_st)
+                }
+                if state.command_palette.open {
+                    v.text("palette-open", ">", muted_st)
+                }
+                if state.locked {
+                    v.text("lock-screen", "PIN", heading_st)
+                }
+                if state.search_error is .Some(_) {
+                    v.text("search-error", catalog.t("Messages"), muted_st)
+                }
+            })
+        })
+    })
+}

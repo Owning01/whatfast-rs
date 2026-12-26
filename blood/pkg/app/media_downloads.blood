@@ -1,0 +1,2929 @@
+namespace wf.app.media_downloads
+
+// Puerto 1:1 de crates/whatfast-ui/src/app/media_downloads.rs: la descarga y
+// la apertura de fotos, adjuntos, audios y videos.
+//
+// El modulo es un reductor puro: MediaDownloadsState guarda las colas, los
+// presupuestos de descargas en vuelo, las fallas y los avisos; update recibe
+// MediaDownloadsMsg y devuelve Vec<MediaDownloadsAction>, que el host traduce
+// a pedidos RPC, temporizadores, copias de archivos y acciones de la ventana.
+// Lo que dependia de GPUI, del audio/camara reales, del portapapeles o del
+// selector nativo de archivos queda como accion (ver el reporte).
+
+/// Cuantas descargas de media pueden ir en vuelo a la vez (compartido).
+pub const MAX_MEDIA_DOWNLOADS: u64 = 4u64
+
+/// Cuantos audios pueden ir en vuelo a la vez (cupo propio dentro del tope).
+pub const MAX_AUDIO_DOWNLOADS: u64 = 2u64
+
+/// Cuanto tiene que durar la pulsacion sobre una foto de perfil para ampliarla.
+pub const AVATAR_HOLD_MS: i64 = 450i64
+
+/// Cada cuanto se vuelve a pedir un avatar que la cuenta no tiene.
+pub const AVATAR_REFRESH_MS: i64 = 15i64 * 60i64 * 1_000i64
+
+/// Cuantos audios de una conversacion se prefetchean al abrirla.
+pub const AUDIO_PREFETCH_PER_CHAT: u64 = 25u64
+
+/// Cuanto dura el aviso verde en pantalla.
+pub const TOAST_INFO_MS: i64 = 4_000i64
+
+/// Textos del oracle, como claves literales de traduccion.
+pub const TEXT_BACKEND_LOST: str = "Whatfast lost the connection with its backend. Restart Whatfast."
+pub const TEXT_SOMETHING_WRONG: str = "Something went wrong. Try again."
+pub const TEXT_BACKEND_TIMEOUT: str = "Backend request timed out. Try again."
+pub const TEXT_PHOTO_RETRY: str = "Couldn't load photo · Click to retry"
+pub const TEXT_PHOTO_UNAVAILABLE: str = "Photo is no longer available"
+pub const TEXT_STICKER_RETRY: str = "Couldn't load sticker · Click to retry"
+pub const TEXT_STICKER_UNAVAILABLE: str = "That sticker is no longer available"
+pub const TEXT_PHOTO_TIMEOUT: str = "Photo download timed out · Click to retry"
+pub const TEXT_STICKER_TIMEOUT: str = "Sticker download timed out · Click to retry"
+pub const TEXT_FILE_RETRY: str = "Couldn't download the file · Click to retry"
+pub const TEXT_FILE_UNAVAILABLE: str = "That file is no longer available"
+pub const TEXT_FILE_TIMEOUT: str = "Downloading the file timed out · Click to retry"
+pub const TEXT_SAVED_TO: str = "Saved to {path}"
+pub const TEXT_SAVE_FAILED: str = "The file could not be saved"
+pub const TEXT_PHOTO_COPIED: str = "Photo copied"
+pub const TEXT_PHOTO_COPY_FAILED: str = "The photo could not be copied"
+pub const TEXT_CHOOSE_DOWNLOAD_FOLDER: str = "Choose the folder for the downloads"
+pub const TEXT_DOWNLOADING_PHOTOS: str = "Downloading {done}/{total} photos…"
+pub const TEXT_SAVED_PHOTOS: str = "Saved {total} photos to {folder}"
+pub const TEXT_SOME_PHOTOS_FAILED: str = "Some photos could not be downloaded"
+pub const TEXT_VIDEO_PLAY_FAILED: str = "The video could not be played."
+pub const TEXT_YOU: str = "You"
+pub const TEXT_STATUS_DELETED: str = "Status deleted"
+
+/// Lo que decide bajar un mensaje que acaba de llegar.
+@derive(Copy, Eq)
+pub enum AutoDownload {
+    None,
+    Image,
+    Attachment,
+}
+
+/// Decide si el media de un mensaje nuevo es chico y descargable.
+pub fn auto_download_target(message: wf.protocol.Message, max_bytes: u64) -> AutoDownload {
+    if message.from_me || message.revoked {
+        return AutoDownload.None
+    }
+    match message.content.clone() {
+        .Some(.Image(image)) => {
+            if image.downloadable && (max_bytes == 0u64 || image.file_size <= max_bytes) {
+                return AutoDownload.Image
+            }
+        },
+        .Some(.Attachment(attachment)) => {
+            if attachment.downloadable && attachment.file_size > 0u64 && (max_bytes == 0u64 || attachment.file_size <= max_bytes) {
+                return AutoDownload.Attachment
+            }
+        },
+        _ => (),
+    }
+    AutoDownload.None
+}
+
+/// Una foto que espera su descarga para copiarse al album.
+pub struct PendingImageSave {
+    pub directory: str = ""
+    pub suggested_name: str = ""
+    pub batch_id: u64 = 0u64
+}
+
+/// Un grupo de fotos que se guarda con un solo aviso de progreso.
+pub struct ImageSaveBatch {
+    pub total: u64 = 0u64
+    pub done: u64 = 0u64
+    pub failed: u64 = 0u64
+    pub directory: str = ""
+}
+
+pub fn ImageSaveBatch.processed(batch: ImageSaveBatch) -> u64 {
+    batch.done + batch.failed
+}
+
+pub fn ImageSaveBatch.finished(batch: ImageSaveBatch) -> bool {
+    batch.processed() >= batch.total
+}
+
+/// Un seek que quedo esperando a que el archivo del video termine de bajar.
+pub struct VideoSeekPending {
+    pub chat_id: str = ""
+    pub message_id: str = ""
+    pub seconds: f32 = 0.0
+}
+
+/// El estado de las descargas y de la apertura de media de la aplicacion.
+pub struct MediaDownloadsState {
+    pub catalog: wf.i18n.Catalog = wf.i18n.Catalog.fallback()
+    pub now_ms: i64 = 0i64
+    pub sync_complete: bool = false
+    pub statuses_chat_id: str = ""
+    pub transport_available: bool = true
+    pub pending: Vec<wf.app.rpc.PendingRequest> = []
+
+    pub avatar_attempted: Set<str> = Set.new()
+    pub avatar_retries: Map<str, u8> = Map.new()
+    pub participant_avatar_attempted: Set<str> = Set.new()
+    pub participant_avatars: Map<str, str> = Map.new()
+
+    pub image_download_attempted: Set<str> = Set.new()
+    pub image_download_queue: Vec<(str, str)> = []
+    pub image_failures: Map<str, str> = Map.new()
+    pub audio_download_queue: Vec<(str, str)> = []
+    pub attachment_download_attempted: Set<str> = Set.new()
+    pub attachment_download_queue: Vec<(str, str)> = []
+    pub attachment_failures: Map<str, str> = Map.new()
+
+    pub attachment_open_requested: Option<str> = Option<str>.None
+    pub attachment_save_requested: Option<str> = Option<str>.None
+    pub attachment_play_requested: Option<str> = Option<str>.None
+
+    pub bot_pictures: Map<str, str> = Map.new()
+    pub bot_picture_requested: Set<str> = Set.new()
+    pub bot_picture_failures: Set<str> = Set.new()
+    pub bot_picture_queue: Vec<(str, str)> = []
+
+    pub pending_image_saves: Map<str, PendingImageSave> = Map.new()
+    pub image_save_batches: Map<u64, ImageSaveBatch> = Map.new()
+    pub next_batch_id: u64 = 0u64
+
+    pub image_viewer: Option<wf.app.viewers.ImageViewer> = Option<wf.app.viewers.ImageViewer>.None
+    pub avatar_viewer: Option<wf.app.viewers.AvatarViewer> = Option<wf.app.viewers.AvatarViewer>.None
+    pub avatar_press: Option<(str, i64)> = Option<(str, i64)>.None
+    pub image_context_menu: Option<wf.app.viewers.ImageContextMenu> = Option<wf.app.viewers.ImageContextMenu>.None
+    pub viewer_reactions_open: bool = false
+    pub viewer_info_open: bool = false
+    pub emoji_target: Option<str> = Option<str>.None
+    pub reaction_details: Option<str> = Option<str>.None
+
+    pub toast_error: Option<str> = Option<str>.None
+    pub toast_info: Option<str> = Option<str>.None
+    pub toast_info_expires_at_ms: Option<i64> = Option<i64>.None
+
+    pub video: wf.app.video.VideoPlayback = wf.app.video.VideoPlayback.default()
+    pub video_prefs: wf.app.video.VideoPreferences = wf.app.video.VideoPreferences.default()
+    pub video_engine: wf.app.video.VideoEngine = wf.app.video.VideoEngine.new()
+    pub video_fullscreen: bool = false
+    pub video_seek_pending: Option<VideoSeekPending> = Option<VideoSeekPending>.None
+    pub video_seek_dragging: Option<(str, str)> = Option<(str, str)>.None
+    pub video_tick: bool = false
+}
+
+pub fn MediaDownloadsState.new() -> MediaDownloadsState {
+    MediaDownloadsState {}
+}
+
+/// Lo que el reductor le pide al host.
+pub enum MediaDownloadsAction {
+    EnqueueRequest {
+        pending: wf.app.rpc.PendingRequest,
+        request: wf.protocol.RpcRequest_Request,
+    },
+    Fatal {
+        message: str,
+    },
+    ScheduleAvatarRefresh {
+        key: str,
+        chat_id: str,
+        participant: bool,
+        delay_ms: i64,
+    },
+    ScheduleAvatarRetry {
+        key: str,
+        chat_id: str,
+        participant: bool,
+        delay_ms: i64,
+    },
+    ScheduleToastExpiry {
+        delay_ms: i64,
+    },
+    SetParticipantAvatar {
+        participant_id: str,
+        avatar_path: str,
+    },
+    InvalidateHeight {
+        message_id: str,
+    },
+    OpenUrl {
+        url: str,
+    },
+    OpenWithSystem {
+        path: str,
+    },
+    CopyImage {
+        path: str,
+    },
+    CopyText {
+        text: str,
+    },
+    SaveViewedImageAs {
+        source: str,
+        directory: str,
+        suggested_name: str,
+    },
+    SaveFileToDownloads {
+        source: str,
+        directory: str,
+        suggested_name: Option<str>,
+    },
+    CopyImageForBatch {
+        source: str,
+        directory: str,
+        suggested_name: str,
+        batch_id: u64,
+    },
+    PickAlbumDirectory {
+        keys: Vec<(str, str)>,
+        batch_id: u64,
+        title: str,
+    },
+    ToggleVoiceNote {
+        chat_id: str,
+        message_id: str,
+        path: str,
+    },
+    GoToMessage {
+        message_id: str,
+    },
+    PlayVideo {
+        chat_id: str,
+        message_id: str,
+        path: str,
+    },
+    PauseVideo,
+    ResumeVideo,
+    StopVideo,
+    SeekVideo {
+        chat_id: str,
+        message_id: str,
+        seconds: f32,
+        generation: u64,
+    },
+    PresentVideoFrame {
+        chat_id: str,
+        message_id: str,
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+        position: f32,
+        generation: u64,
+    },
+    StartVideoTick {
+        interval_ms: u64,
+    },
+    StopVideoTick,
+    SetVideoVolume {
+        volume: f32,
+    },
+    DeleteStatusRemote {
+        message_id: str,
+    },
+    Redraw,
+}
+
+/// Los mensajes que llegan al reductor de media.
+pub enum MediaDownloadsMsg {
+    SetNow { now_ms: i64 },
+    SetSyncComplete { complete: bool },
+    SetStatusesChatId { chat_id: str },
+    ToastInfoExpired,
+    ClearToastInfo,
+
+    LoadAvatar { chat_id: str },
+    LoadParticipantAvatar { participant_id: str },
+    AvatarDownloaded { chat_id: str, avatar_path: str },
+    ParticipantAvatarDownloaded { participant_id: str, avatar_path: str },
+    AvatarRefreshTimer { key: str, chat_id: str, participant: bool },
+    AvatarRetryTimer { key: str, chat_id: str, participant: bool },
+
+    AutoDownloadMessageMedia { message: wf.protocol.Message },
+    QueueBotPictures { chat_id: str },
+    BotPictureDownloaded { url: str, local_path: str },
+
+    LoadMessageImage { chat_id: str, message_id: str },
+    EnqueueMessageImage { chat_id: str, message_id: str, front: bool },
+    ImageDownloaded { chat_id: str, message_id: str, image_path: str, thumbnail_path: str },
+    RetryMessageImage { chat_id: str, message_id: str },
+
+    LoadMessageAttachment { chat_id: str, message_id: str },
+    EnqueueMessageAttachment { chat_id: str, message_id: str, front: bool },
+    QueueChatAudios { chat_id: str, limit: u64 },
+    AttachmentDownloaded { chat_id: str, message_id: str, local_path: str },
+    AttachmentFailed { chat_id: str, message_id: str, retryable: bool },
+    AttachmentTimedOut { chat_id: str, message_id: str },
+    RetryMessageAttachment { chat_id: str, message_id: str },
+    DownloadStatusMedia,
+
+    OpenMessageAttachment { chat_id: str, message_id: str },
+    OpenFileExternally { path: str },
+    SaveMessageAttachment { chat_id: str, message_id: str },
+
+    SaveViewedImageAs,
+    SaveImageToDownloads { path: str, caption: str, sticker: bool },
+    SaveMessageImage { chat_id: str, message_id: str, always_prompt: bool },
+    SaveImageAlbum { keys: Vec<(str, str)>, always_prompt: bool },
+    AlbumFolderChosen { keys: Vec<(str, str)>, batch_id: u64, directory: Option<str> },
+    CopyImageForBatchResult { batch_id: u64, ok: bool },
+    FileSaveResult { ok: bool, destination: str, error: str },
+
+    CopyViewedImage,
+    CopyMessage { message_id: str, text: str },
+    CopyImageResult { ok: bool, error: str },
+
+    StartAvatarPress { key: str },
+    TakeAvatarHold { key: str },
+    OpenAvatarViewer { path: str, name: str },
+    OpenImageViewer { viewer: wf.app.viewers.ImageViewer },
+    OpenChatImage { chat_id: str, message_id: str },
+    StepImageViewer { forward: bool },
+    ZoomImageViewer { factor: f32 },
+    GoToViewedMessage,
+    SearchViewedImage,
+
+    ToggleVideoPlayback { chat_id: str, message_id: str },
+    OpenVideoFullscreen { chat_id: str, message_id: str },
+    CloseVideoFullscreen,
+    StopVideo,
+    SeekVideo { chat_id: str, message_id: str, seconds: f32, dispatch_engine: bool },
+    StepActiveVideo { delta_seconds: f32 },
+    ToggleVideoMute,
+    SetVideoVolume { volume: f32 },
+    TickVideo,
+    VideoFrameImage { chat_id: str, message_id: str, image: ui.ImageId },
+
+    DeleteStatus { message_id: str },
+
+    Error { pending: wf.app.rpc.PendingRequest, retryable: bool },
+    Timeout { pending: wf.app.rpc.PendingRequest },
+}
+
+// ---------------------------------------------------------------------------
+// Claves, colas y busquedas
+// ---------------------------------------------------------------------------
+
+pub fn pair_key(a: str, b: str) -> str {
+    wf.app.navigation.pair_key(a.clone(), b.clone())
+}
+
+pub fn pending_matches(a: wf.app.rpc.PendingRequest, b: wf.app.rpc.PendingRequest) -> bool {
+    match (a, b) {
+        (wf.app.rpc.PendingRequest.Avatar { chat_id: ca }, wf.app.rpc.PendingRequest.Avatar { chat_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.ParticipantAvatar { participant_id: ca }, wf.app.rpc.PendingRequest.ParticipantAvatar { participant_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.MessageImage { chat_id: ca, message_id: ma }, wf.app.rpc.PendingRequest.MessageImage { chat_id: cb, message_id: mb }) => ca == cb && ma == mb,
+        (wf.app.rpc.PendingRequest.BotPicture { message_id: ma, url: ua }, wf.app.rpc.PendingRequest.BotPicture { message_id: mb, url: ub }) => ma == mb && ua == ub,
+        (wf.app.rpc.PendingRequest.MessageAttachment { chat_id: ca, message_id: ma }, wf.app.rpc.PendingRequest.MessageAttachment { chat_id: cb, message_id: mb }) => ca == cb && ma == mb,
+        (wf.app.rpc.PendingRequest.MessageSound { chat_id: ca, message_id: ma }, wf.app.rpc.PendingRequest.MessageSound { chat_id: cb, message_id: mb }) => ca == cb && ma == mb,
+        (wf.app.rpc.PendingRequest.CallPlace, wf.app.rpc.PendingRequest.CallPlace) => true,
+        (wf.app.rpc.PendingRequest.CallAccept, wf.app.rpc.PendingRequest.CallAccept) => true,
+        (wf.app.rpc.PendingRequest.CallReject, wf.app.rpc.PendingRequest.CallReject) => true,
+        (wf.app.rpc.PendingRequest.CallHangup, wf.app.rpc.PendingRequest.CallHangup) => true,
+        (wf.app.rpc.PendingRequest.CallMute, wf.app.rpc.PendingRequest.CallMute) => true,
+        (wf.app.rpc.PendingRequest.CallAudio, wf.app.rpc.PendingRequest.CallAudio) => true,
+        (wf.app.rpc.PendingRequest.CallVideo, wf.app.rpc.PendingRequest.CallVideo) => true,
+        _ => false,
+    }
+}
+
+pub fn emit_request(mut state: MediaDownloadsState, pending: wf.app.rpc.PendingRequest, request: wf.protocol.RpcRequest_Request, mut actions: Vec<MediaDownloadsAction>) {
+    state.pending.push(pending.clone())
+    actions.push(MediaDownloadsAction.EnqueueRequest {
+        pending: pending.clone(),
+        request: request.clone(),
+    })
+}
+
+/// Encola un pedido o avisa que el backend se perdio (report_failed_request).
+pub fn submit_request(mut state: MediaDownloadsState, pending: wf.app.rpc.PendingRequest, request: wf.protocol.RpcRequest_Request, mut actions: Vec<MediaDownloadsAction>) -> bool {
+    if !state.transport_available {
+        let message = state.catalog.t(TEXT_BACKEND_LOST)
+        actions.push(MediaDownloadsAction.Fatal { message: message })
+        return false
+    }
+    emit_request(mut state, pending, request, mut actions)
+    true
+}
+
+pub fn remove_pending(mut state: MediaDownloadsState, pending: wf.app.rpc.PendingRequest) -> bool {
+    let kept: Vec<wf.app.rpc.PendingRequest> = []
+    let removed = false
+    for i in 0..state.pending.len() {
+        let item = state.pending[i].clone()
+        if !removed && pending_matches(item.clone(), pending.clone()) {
+            removed = true
+        } else {
+            kept.push(item)
+        }
+    }
+    state.pending = kept
+    removed
+}
+
+pub fn remove_pending_by_url(mut state: MediaDownloadsState, url: str) -> bool {
+    let kept: Vec<wf.app.rpc.PendingRequest> = []
+    let removed = false
+    for i in 0..state.pending.len() {
+        let item = state.pending[i].clone()
+        let same = match item.clone() {
+            .BotPicture { url: other, .. } => other == url,
+            _ => false,
+        }
+        if !removed && same {
+            removed = true
+        } else {
+            kept.push(item)
+        }
+    }
+    state.pending = kept
+    removed
+}
+
+pub fn pending_media_count(state: MediaDownloadsState) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..state.pending.len() {
+        if state.pending[i].clone().is_media() {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn enqueue_download(queue: Vec<(str, str)>, key: (str, str), front: bool) -> Vec<(str, str)> {
+    if front {
+        let out: Vec<(str, str)> = []
+        out.push(key.clone())
+        for i in 0..queue.len() {
+            let existing = queue[i].clone()
+            if !(existing.0 == key.0 && existing.1 == key.1) {
+                out.push(existing)
+            }
+        }
+        return out
+    }
+    let exists = false
+    for i in 0..queue.len() {
+        if queue[i].0 == key.0 && queue[i].1 == key.1 {
+            exists = true
+        }
+    }
+    if exists {
+        return queue.clone()
+    }
+    let out = queue.clone()
+    out.push(key.clone())
+    out
+}
+
+pub fn pop_front(mut queue: Vec<(str, str)>) -> Option<(str, str)> {
+    if queue.is_empty() {
+        return Option<(str, str)>.None
+    }
+    let first = queue[0].clone()
+    let kept: Vec<(str, str)> = []
+    for i in 1..queue.len() {
+        kept.push(queue[i].clone())
+    }
+    queue = kept
+    Option<(str, str)>.Some(first)
+}
+
+/// Busca un mensaje por id en todos los hilos cargados y en los estados.
+pub fn find_message(store: wf.model.Store, message_id: str) -> Option<wf.protocol.Message> {
+    match store.selected_chat_id.clone() {
+        .Some(chat_id) => {
+            match store.message_by_id(chat_id, message_id.clone()) {
+                .Some(message) => return Option<wf.protocol.Message>.Some(message),
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let keys = store.messages_by_chat.keys()
+    for i in 0..keys.len() {
+        let chat_id = keys[i].clone()
+        match store.message_by_id(chat_id, message_id.clone()) {
+            .Some(message) => return Option<wf.protocol.Message>.Some(message),
+            .None => (),
+        }
+    }
+    for g in 0..store.statuses.len() {
+        let group = store.statuses[g].clone()
+        for m in 0..group.messages.len() {
+            if group.messages[m].id == message_id {
+                return Option<wf.protocol.Message>.Some(group.messages[m].clone())
+            }
+        }
+    }
+    Option<wf.protocol.Message>.None
+}
+
+pub fn is_status_message(store: wf.model.Store, message_id: str) -> bool {
+    for g in 0..store.statuses.len() {
+        let group = store.statuses[g].clone()
+        for m in 0..group.messages.len() {
+            if group.messages[m].id == message_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn is_status_chat_id(state: MediaDownloadsState, chat_id: str) -> bool {
+    chat_id == "status@broadcast" || (!state.statuses_chat_id.is_empty() && chat_id == state.statuses_chat_id)
+}
+
+pub fn message_is_audio(store: wf.model.Store, message_id: str) -> bool {
+    match find_message(store, message_id) {
+        .Some(message) => match message.content.clone() {
+            .Some(.Attachment(attachment)) => attachment.kind == "audio",
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn pending_audio_downloads(state: MediaDownloadsState, store: wf.model.Store) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..state.pending.len() {
+        match state.pending[i].clone() {
+            .MessageAttachment { message_id, .. } => {
+                if message_is_audio(store.clone(), message_id) {
+                    count += 1u64
+                }
+            },
+            _ => (),
+        }
+    }
+    count
+}
+
+pub fn message_attachment(store: wf.model.Store, message_id: str) -> Option<wf.protocol.AttachmentContent> {
+    match find_message(store.clone(), message_id) {
+        .Some(message) => match message.content.clone() {
+            .Some(.Attachment(attachment)) => return Option<wf.protocol.AttachmentContent>.Some(attachment),
+            _ => (),
+        },
+        .None => (),
+    }
+    Option<wf.protocol.AttachmentContent>.None
+}
+
+pub fn video_attachment(store: wf.model.Store, message_id: str) -> Option<wf.protocol.AttachmentContent> {
+    match message_attachment(store, message_id) {
+        .Some(attachment) => {
+            if wf.app.attachments.is_video(attachment.clone()) {
+                return Option<wf.protocol.AttachmentContent>.Some(attachment)
+            }
+        },
+        .None => (),
+    }
+    Option<wf.protocol.AttachmentContent>.None
+}
+
+pub fn message_is_sticker(store: wf.model.Store, message_id: str) -> bool {
+    match find_message(store, message_id) {
+        .Some(message) => match message.content.clone() {
+            .Some(.Image(image)) => image.sticker,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Actualiza las rutas de una foto en el hilo o en los estados.
+pub fn set_message_image_paths(mut store: wf.model.Store, chat_id: str, message_id: str, image_path: str, thumbnail_path: str) -> bool {
+    match store.message_by_id(chat_id.clone(), message_id.clone()) {
+        .Some(message) => {
+            match message.content.clone() {
+                .Some(.Image(image)) => {
+                    let updated_image = image.clone()
+                    updated_image.local_path = image_path.clone()
+                    updated_image.thumbnail_path = thumbnail_path.clone()
+                    let updated = message.clone()
+                    updated.content = Option.Some(wf.protocol.Message_Content.Image(updated_image))
+                    store.upsert_message(updated)
+                    true
+                },
+                _ => false,
+            }
+        },
+        .None => {
+            for g in 0..store.statuses.len() {
+                let group = store.statuses[g].clone()
+                let changed = false
+                for m in 0..group.messages.len() {
+                    let message = group.messages[m].clone()
+                    if message.id == message_id {
+                        match message.content.clone() {
+                            .Some(.Image(image)) => {
+                                let updated_image = image.clone()
+                                updated_image.local_path = image_path.clone()
+                                updated_image.thumbnail_path = thumbnail_path.clone()
+                                let updated = message.clone()
+                                updated.content = Option.Some(wf.protocol.Message_Content.Image(updated_image))
+                                group.messages[m] = updated
+                                changed = true
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+                if changed {
+                    store.statuses[g] = group
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+/// Actualiza la ruta local de un adjunto en el hilo o en los estados.
+pub fn set_message_attachment_path(mut store: wf.model.Store, chat_id: str, message_id: str, local_path: str) -> bool {
+    match store.message_by_id(chat_id.clone(), message_id.clone()) {
+        .Some(message) => {
+            match message.content.clone() {
+                .Some(.Attachment(attachment)) => {
+                    let updated_attachment = attachment.clone()
+                    updated_attachment.local_path = local_path.clone()
+                    let updated = message.clone()
+                    updated.content = Option.Some(wf.protocol.Message_Content.Attachment(updated_attachment))
+                    store.upsert_message(updated)
+                    true
+                },
+                _ => false,
+            }
+        },
+        .None => {
+            for g in 0..store.statuses.len() {
+                let group = store.statuses[g].clone()
+                let changed = false
+                for m in 0..group.messages.len() {
+                    let message = group.messages[m].clone()
+                    if message.id == message_id {
+                        match message.content.clone() {
+                            .Some(.Attachment(attachment)) => {
+                                let updated_attachment = attachment.clone()
+                                updated_attachment.local_path = local_path.clone()
+                                let updated = message.clone()
+                                updated.content = Option.Some(wf.protocol.Message_Content.Attachment(updated_attachment))
+                                group.messages[m] = updated
+                                changed = true
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+                if changed {
+                    store.statuses[g] = group
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Archivos: nombres, rutas y copias
+// ---------------------------------------------------------------------------
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    try {
+        let metadata = std.sys.Fs.stat(path.clone())?
+        metadata.kind is .File
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    try {
+        let metadata = std.sys.Fs.stat(path.clone())?
+        metadata.kind is .Dir
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn media_exists(store: wf.model.Store, path: str) -> bool needs { std.sys.Fs } {
+    wf.app.attachments.media_exists(store, path)
+}
+
+pub fn path_extension(path: str) -> str {
+    match std.path.extension_view_in(std.path.host_flavor(), path.clone()) {
+        .Some(ext) => ext.to_owned(),
+        .None => "",
+    }
+}
+
+pub fn path_file_name(path: str) -> str {
+    match std.path.file_name_view_in(std.path.host_flavor(), path.clone()) {
+        .Some(name) => name.to_owned(),
+        .None => "",
+    }
+}
+
+pub fn path_stem(name: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for ch in name.chars() {
+        chars.push(ch)
+    }
+    let dot: Option<u64> = Option<u64>.None
+    for i in 0..chars.len() {
+        if chars[i] == 46u32 {
+            dot = Option<u64>.Some(i)
+        }
+    }
+    let end = match dot {
+        .Some(d) => {
+            if d == 0u64 {
+                chars.len()
+            } else {
+                d
+            }
+        },
+        .None => chars.len(),
+    }
+    let stem = ""
+    for i in 0..end {
+        stem.push_char(chars[i])
+    }
+    stem
+}
+
+pub fn sanitize_file_name(name: str) -> str {
+    let cleaned = ""
+    for ch in name.trim().chars() {
+        if ch == 47u32 || ch == 92u32 || ch == 58u32 || ch == 42u32 || ch == 63u32 || ch == 34u32 || ch == 60u32 || ch == 62u32 || ch == 124u32 || ch == 0u32 || ch < 32u32 || (ch >= 127u32 && ch <= 159u32) {
+            cleaned.push("_")
+        } else {
+            cleaned.push_char(ch)
+        }
+    }
+    // Windows no crea un archivo con punto o espacio al final.
+    let chars: Vec<std.text.Char> = []
+    for ch in cleaned.chars() {
+        chars.push(ch)
+    }
+    let end = chars.len()
+    while end > 0u64 {
+        let last = chars[end - 1u64]
+        if last == 32u32 || last == 46u32 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    let trimmed = ""
+    for i in 0..end {
+        trimmed.push_char(chars[i])
+    }
+    if trimmed.is_empty() {
+        return ""
+    }
+    let stem_chars: Vec<std.text.Char> = []
+    for ch in trimmed.chars() {
+        if ch == 46u32 {
+            break
+        }
+        stem_chars.push(ch)
+    }
+    let stem = ""
+    for i in 0..stem_chars.len() {
+        stem.push_char(stem_chars[i])
+    }
+    let stem_upper = std.text.ascii_upper_str(std.text.trim_end(stem))
+    let reserved = stem_upper == "CON" || stem_upper == "PRN" || stem_upper == "AUX" || stem_upper == "NUL"
+    let mut_com_lpt = false
+    if stem_upper.len() == 4u64 && (stem_upper.starts_with("COM") || stem_upper.starts_with("LPT")) {
+        let sb: [u8] = stem_upper
+        if sb[3u64] >= 49u8 && sb[3u64] <= 57u8 {
+            mut_com_lpt = true
+        }
+    }
+    if reserved || mut_com_lpt {
+        return "_${trimmed}"
+    }
+    trimmed
+}
+
+pub fn take_chars(text: str, max_chars: u64) -> str {
+    let out = ""
+    let count: u64 = 0u64
+    for ch in text.chars() {
+        if count < max_chars {
+            out.push_char(ch)
+            count += 1u64
+        }
+    }
+    out
+}
+
+pub fn with_source_extension(name: str, source: str) -> str {
+    let extension = path_extension(source)
+    if extension.is_empty() {
+        return name.clone()
+    }
+    let stem = path_stem(name)
+    let clean_stem = if stem.is_empty() { "photo" } else { stem }
+    "${clean_stem}.${extension}"
+}
+
+/// Reserva un nombre libre con create_new, que es atomico.
+pub fn reserve_destination(directory: str, stem: str, extension: str) -> Result<str, str> needs { std.sys.Fs } {
+    let counter: u64 = 1u64
+    loop {
+        let name = if counter == 1u64 {
+            "${stem}${extension}"
+        } else {
+            "${stem} (${counter})${extension}"
+        }
+        let candidate = std.path.join(directory.clone(), name)
+        let created = try {
+            let fd = std.sys.Fs.open(candidate.clone(), .CreateNew)?
+            std.sys.Fs.close_quiet(move fd)
+            true
+        } catch {
+            _ => false,
+        }
+        if created {
+            return .Ok(candidate)
+        }
+        if file_exists(candidate.clone()) {
+            counter += 1u64
+        } else {
+            return .Err("could not reserve ${candidate}")
+        }
+    }
+}
+
+priv fn unique_partial(directory: str, source_name: str) -> str needs { std.sys.Fs } {
+    let base = sanitize_file_name(source_name)
+    let stem = if base.is_empty() { "copy" } else { path_stem(base) }
+    let counter: u64 = 0u64
+    loop {
+        let candidate = std.path.join(directory.clone(), ".whatfast-${stem}-${counter}.part")
+        if !file_exists(candidate.clone()) {
+            return candidate
+        }
+        counter += 1u64
+    }
+}
+
+pub fn copy_file_reserved(source: str, directory: str, name: str) -> Result<str, str> needs { std.sys.Fs } {
+    let extension = path_extension(name)
+    let stem = if path_stem(name).is_empty() { "archivo" } else { path_stem(name) }
+    let extension_dot = if extension.is_empty() { "" } else { ".${extension}" }
+    match reserve_destination(directory.clone(), stem, extension_dot) {
+        .Err(err) => return .Err(err),
+        .Ok(destination) => {
+            let partial = unique_partial(directory.clone(), source.clone())
+            let copied = try {
+                std.sys.Fs.copy_file(source.clone(), partial.clone())?
+                true
+            } catch {
+                _ => false,
+            }
+            if !copied {
+                let _ = try { std.sys.Fs.remove(partial.clone())? } catch { _ => () }
+                let _ = try { std.sys.Fs.remove(destination.clone())? } catch { _ => () }
+                return .Err("copy failed")
+            }
+            let renamed = try {
+                std.sys.Fs.rename(partial.clone(), destination.clone())?
+                true
+            } catch {
+                _ => false,
+            }
+            if !renamed {
+                let _ = try { std.sys.Fs.remove(partial.clone())? } catch { _ => () }
+                let _ = try { std.sys.Fs.remove(destination.clone())? } catch { _ => () }
+                return .Err("rename failed")
+            }
+            .Ok(destination)
+        },
+    }
+}
+
+/// Copia un adjunto resolviendo el nombre (el sugerido o el del archivo).
+pub fn copy_attachment_to_file(source: str, directory: str, suggested_name: Option<str>) -> Result<str, str> needs { std.sys.Fs } {
+    let name_opt: Option<str> = match suggested_name {
+        .Some(raw) => {
+            let clean = sanitize_file_name(raw)
+            if clean.is_empty() { Option<str>.None } else { Option<str>.Some(clean) }
+        },
+        .None => Option<str>.None,
+    }
+    let name: str = match name_opt {
+        .Some(value) => value,
+        .None => path_file_name(source.clone()),
+    }
+    if name.is_empty() {
+        return .Err("The file could not be saved")
+    }
+    let final_name = if path_extension(name.clone()).is_empty() {
+        let extension = path_extension(source)
+        if extension.is_empty() { name.clone() } else { "${name}.${extension}" }
+    } else {
+        name
+    }
+    copy_file_reserved(source, directory, final_name)
+}
+
+/// Copia una foto del album resolviendo el nombre y la extension.
+pub fn copy_image_for_batch_file(source: str, directory: str, suggested_name: str) -> Result<str, str> needs { std.sys.Fs } {
+    let name = sanitize_file_name(suggested_name)
+    let base = if name.is_empty() {
+        let fallback = path_file_name(source.clone())
+        if fallback.is_empty() { "photo.jpg" } else { fallback }
+    } else {
+        name
+    }
+    let final_name = if path_extension(base.clone()).is_empty() {
+        let extension = path_extension(source)
+        if extension.is_empty() { base.clone() } else { "${base}.${extension}" }
+    } else {
+        base
+    }
+    copy_file_reserved(source, directory, final_name)
+}
+
+/// La carpeta donde arranca el dialogo de guardar: la configurada o la del sistema.
+pub fn download_directory(settings: wf.model.Settings) -> str needs { std.sys.Env, std.sys.Fs } {
+    let configured = settings.download_dir.trim()
+    if !configured.is_empty() && is_dir(configured) {
+        return configured
+    }
+    match std.sys.Env.var("USERPROFILE") {
+        .Some(home) => {
+            let downloads = std.path.join(home.clone(), "Downloads")
+            if is_dir(downloads.clone()) {
+                return downloads
+            }
+            if is_dir(home.clone()) {
+                return home
+            }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("TMP") {
+        .Some(tmp) => {
+            if !tmp.is_empty() {
+                return tmp
+            }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("TEMP") {
+        .Some(tmp) => {
+            if !tmp.is_empty() {
+                return tmp
+            }
+        },
+        .None => (),
+    }
+    "."
+}
+
+priv fn attachment_name_from_timestamp(timestamp_ms: i64, attachment: wf.protocol.AttachmentContent, offset_minutes: i32) -> str {
+    let extension = path_extension(attachment.local_path)
+    let kind = if attachment.voice_note {
+        "nota-de-voz"
+    } else {
+        match attachment.kind.trim() {
+            "audio" => "audio",
+            "video" => "video",
+            _ => "documento",
+        }
+    }
+    let stamp = wf.app.helpers.file_stamp_at_offset(timestamp_ms, offset_minutes)
+    if extension.is_empty() {
+        "${kind}-${stamp}"
+    } else {
+        "${kind}-${stamp}.${extension}"
+    }
+}
+
+/// El nombre con el que se guarda un adjunto, con un offset de zona explicito.
+pub fn attachment_download_name_at_offset(store: wf.model.Store, message_id: str, attachment: wf.protocol.AttachmentContent, offset_minutes: i32) -> Option<str> {
+    if !attachment.file_name.trim().is_empty() {
+        return Option<str>.Some(attachment.file_name.clone())
+    }
+    match find_message(store, message_id) {
+        .Some(message) => {
+            if message.timestamp_ms <= 0i64 {
+                return Option<str>.None
+            }
+            Option<str>.Some(attachment_name_from_timestamp(message.timestamp_ms, attachment, offset_minutes))
+        },
+        .None => Option<str>.None,
+    }
+}
+
+pub fn attachment_download_name(store: wf.model.Store, message_id: str, attachment: wf.protocol.AttachmentContent) -> Option<str> needs { wf.platform.WinPlatform } {
+    if !attachment.file_name.trim().is_empty() {
+        return Option<str>.Some(attachment.file_name.clone())
+    }
+    match find_message(store, message_id) {
+        .Some(message) => {
+            if message.timestamp_ms <= 0i64 {
+                return Option<str>.None
+            }
+            let offset = wf.platform.local_time.local_offset_minutes(message.timestamp_ms)
+            Option<str>.Some(attachment_name_from_timestamp(message.timestamp_ms, attachment, offset))
+        },
+        .None => Option<str>.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Avisos
+// ---------------------------------------------------------------------------
+
+pub fn set_toast_error(mut state: MediaDownloadsState, text: str) {
+    state.toast_error = Option<str>.Some(text.clone())
+}
+
+pub fn set_toast_info(mut state: MediaDownloadsState, text: str, mut actions: Vec<MediaDownloadsAction>) {
+    state.toast_info = Option<str>.Some(text.clone())
+    state.toast_info_expires_at_ms = Option<i64>.Some(state.now_ms + TOAST_INFO_MS)
+    actions.push(MediaDownloadsAction.ScheduleToastExpiry { delay_ms: TOAST_INFO_MS })
+}
+
+pub fn clear_toast_info_if_expired(mut state: MediaDownloadsState) {
+    state.toast_info = Option<str>.None
+    state.toast_info_expires_at_ms = Option<i64>.None
+}
+
+// ---------------------------------------------------------------------------
+// Avatares
+// ---------------------------------------------------------------------------
+
+pub fn load_avatar(mut state: MediaDownloadsState, chat_id: str, mut actions: Vec<MediaDownloadsAction>) {
+    if state.avatar_attempted.contains(chat_id.clone()) || pending_media_count(state.clone()) >= MAX_MEDIA_DOWNLOADS {
+        return
+    }
+    let _ = state.avatar_attempted.insert(chat_id.clone())
+    let packet = wf.protocol.RpcRequest_Request.GetChatAvatar(wf.protocol.GetChatAvatarRequest {
+        chat_id: chat_id.clone()
+    })
+    let pending = wf.app.rpc.PendingRequest.Avatar { chat_id: chat_id.clone() }
+    let _ = submit_request(mut state, pending, packet, mut actions)
+}
+
+pub fn load_participant_avatar(mut state: MediaDownloadsState, participant_id: str, mut actions: Vec<MediaDownloadsAction>) {
+    if participant_id.is_empty() || state.participant_avatar_attempted.contains(participant_id.clone()) || pending_media_count(state.clone()) >= MAX_MEDIA_DOWNLOADS {
+        return
+    }
+    let _ = state.participant_avatar_attempted.insert(participant_id.clone())
+    let packet = wf.protocol.RpcRequest_Request.GetParticipantAvatar(wf.protocol.GetParticipantAvatarRequest {
+        participant_id: participant_id.clone()
+    })
+    let pending = wf.app.rpc.PendingRequest.ParticipantAvatar { participant_id: participant_id.clone() }
+    let _ = submit_request(mut state, pending, packet, mut actions)
+}
+
+pub fn avatar_downloaded(mut state: MediaDownloadsState, mut store: wf.model.Store, chat_id: str, avatar_path: str, mut actions: Vec<MediaDownloadsAction>) {
+    let _ = remove_pending(mut state, wf.app.rpc.PendingRequest.Avatar { chat_id: chat_id.clone() })
+    let missing = avatar_path.is_empty()
+    store.set_chat_avatar(chat_id.clone(), avatar_path)
+    let _ = state.avatar_retries.remove(chat_id.clone())
+    if missing {
+        actions.push(MediaDownloadsAction.ScheduleAvatarRefresh {
+            key: chat_id.clone(),
+            chat_id: chat_id.clone(),
+            participant: false,
+            delay_ms: AVATAR_REFRESH_MS,
+        })
+    } else {
+        let _ = state.avatar_attempted.remove(chat_id)
+    }
+}
+
+pub fn participant_avatar_downloaded(mut state: MediaDownloadsState, participant_id: str, avatar_path: str, mut actions: Vec<MediaDownloadsAction>) {
+    let _ = remove_pending(mut state, wf.app.rpc.PendingRequest.ParticipantAvatar { participant_id: participant_id.clone() })
+    let _ = state.participant_avatars.insert(participant_id.clone(), avatar_path.clone())
+    actions.push(MediaDownloadsAction.SetParticipantAvatar {
+        participant_id: participant_id.clone(),
+        avatar_path: avatar_path.clone(),
+    })
+    let key = "participant:${participant_id}"
+    let _ = state.avatar_retries.remove(key.clone())
+    actions.push(MediaDownloadsAction.ScheduleAvatarRefresh {
+        key: key,
+        chat_id: participant_id.clone(),
+        participant: true,
+        delay_ms: AVATAR_REFRESH_MS,
+    })
+}
+
+pub fn avatar_refresh_timer(mut state: MediaDownloadsState, key: str, chat_id: str, participant: bool) {
+    if participant {
+        let _ = state.participant_avatar_attempted.remove(chat_id)
+    } else {
+        let _ = state.avatar_attempted.remove(chat_id)
+    }
+}
+
+pub fn avatar_retry_timer(mut state: MediaDownloadsState, key: str, chat_id: str, participant: bool) {
+    if participant {
+        let _ = state.participant_avatar_attempted.remove(chat_id)
+    } else {
+        let _ = state.avatar_attempted.remove(chat_id)
+    }
+}
+
+pub fn avatar_failed(mut state: MediaDownloadsState, pending: wf.app.rpc.PendingRequest, retryable: bool, mut actions: Vec<MediaDownloadsAction>) {
+    let _ = remove_pending(mut state, pending.clone())
+    match pending {
+        .Avatar { chat_id } => {
+            let cid = chat_id.clone()
+            let retries = match state.avatar_retries.lookup(cid.clone()) {
+                .Some(value) => value,
+                .None => 0u8,
+            }
+            match wf.app.rpc.avatar_retry(retryable, retries) {
+                .Some(retry) => {
+                    let _ = state.avatar_retries.insert(cid.clone(), retry.attempt)
+                    actions.push(MediaDownloadsAction.ScheduleAvatarRetry {
+                        key: cid.clone(),
+                        chat_id: cid.clone(),
+                        participant: false,
+                        delay_ms: retry.delay.ns / 1_000_000i64,
+                    })
+                },
+                .None => (),
+            }
+        },
+        .ParticipantAvatar { participant_id } => {
+            let pid = participant_id.clone()
+            let key = "participant:${pid}"
+            let retries = match state.avatar_retries.lookup(key.clone()) {
+                .Some(value) => value,
+                .None => 0u8,
+            }
+            match wf.app.rpc.avatar_retry(retryable, retries) {
+                .Some(retry) => {
+                    let _ = state.avatar_retries.insert(key.clone(), retry.attempt)
+                    actions.push(MediaDownloadsAction.ScheduleAvatarRetry {
+                        key: key,
+                        chat_id: pid.clone(),
+                        participant: true,
+                        delay_ms: retry.delay.ns / 1_000_000i64,
+                    })
+                },
+                .None => (),
+            }
+        },
+        _ => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auto-descarga y fotos de bots
+// ---------------------------------------------------------------------------
+
+pub fn auto_download_message_media(
+    mut state: MediaDownloadsState,
+    mut store: wf.model.Store,
+    settings: wf.model.Settings,
+    message: wf.protocol.Message,
+    mut actions: Vec<MediaDownloadsAction>,
+) needs { std.sys.Fs } {
+    if !state.sync_complete || is_status_message(store.clone(), message.id.clone()) || is_status_chat_id(state.clone(), message.chat_id.clone()) {
+        return
+    }
+    let is_bot = match message.content.clone() {
+        .Some(.Bot(_)) => true,
+        _ => false,
+    }
+    if is_bot {
+        queue_bot_pictures(mut state, store.clone(), message.chat_id.clone())
+        pump_image_download_queue(mut state, store, mut actions)
+        return
+    }
+    let max_bytes = settings.auto_download_max_mb.to_u64() * 1_048_576u64
+    match auto_download_target(message.clone(), max_bytes) {
+        .Image => {
+            match message.content.clone() {
+                .Some(.Image(image)) => {
+                    if wf.app.helpers.image_needs_download(image) {
+                        enqueue_message_image(mut state, message.chat_id.clone(), message.id.clone(), false, mut actions)
+                    }
+                },
+                _ => (),
+            }
+        },
+        .Attachment => {
+            match message.content.clone() {
+                .Some(.Attachment(attachment)) => {
+                    if attachment.local_path.is_empty() || !media_exists(store.clone(), attachment.local_path.clone()) {
+                        enqueue_message_attachment(mut state, store.clone(), message.chat_id.clone(), message.id.clone(), false, mut actions)
+                    }
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn queue_bot_pictures(mut state: MediaDownloadsState, store: wf.model.Store, chat_id: str) {
+    let messages = store.messages_for(chat_id.clone())
+    let missing: Vec<(str, str)> = []
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if message.chat_id != chat_id || message.revoked {
+            continue
+        }
+        match message.content.clone() {
+            .Some(.Bot(bot)) => {
+                for p in 0..bot.pictures.len() {
+                    let url = bot.pictures[p].url.clone()
+                    if !state.bot_pictures.contains(url.clone()) && !state.bot_picture_requested.contains(url.clone()) && !state.bot_picture_failures.contains(url.clone()) {
+                        missing.push((message.id.clone(), url))
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    for entry in missing {
+        state.bot_picture_queue.push(entry.clone())
+    }
+}
+
+pub fn bot_picture_downloaded(mut state: MediaDownloadsState, store: wf.model.Store, url: str, local_path: str, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Fs } {
+    let _ = remove_pending_by_url(mut state, url.clone())
+    if !local_path.is_empty() {
+        let _ = state.bot_pictures.insert(url.clone(), local_path.clone())
+    }
+    pump_image_download_queue(mut state, store, mut actions)
+}
+
+pub fn bot_picture_failed(mut state: MediaDownloadsState, pending: wf.app.rpc.PendingRequest, retryable: bool) {
+    let _ = remove_pending(mut state, pending.clone())
+    match pending {
+        .BotPicture { url, .. } => {
+            let owned_url = url.clone()
+            let _ = state.bot_picture_requested.remove(owned_url.clone())
+            if !retryable {
+                let _ = state.bot_picture_failures.insert(owned_url)
+            }
+        },
+        _ => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Colas de imagenes, audios y adjuntos
+// ---------------------------------------------------------------------------
+
+priv fn request_image(mut state: MediaDownloadsState, chat_id: str, message_id: str, mut actions: Vec<MediaDownloadsAction>) -> bool {
+    let packet = wf.protocol.RpcRequest_Request.GetMessageImage(wf.protocol.GetMessageImageRequest {
+        chat_id: chat_id.clone(),
+        message_id: message_id.clone(),
+    })
+    let pending = wf.app.rpc.PendingRequest.MessageImage {
+        chat_id: chat_id.clone(),
+        message_id: message_id.clone(),
+    }
+    submit_request(mut state, pending, packet, mut actions)
+}
+
+priv fn request_attachment(mut state: MediaDownloadsState, chat_id: str, message_id: str, mut actions: Vec<MediaDownloadsAction>) -> bool {
+    let packet = wf.protocol.RpcRequest_Request.GetMessageAttachment(wf.protocol.GetMessageAttachmentRequest {
+        chat_id: chat_id.clone(),
+        message_id: message_id.clone(),
+    })
+    let pending = wf.app.rpc.PendingRequest.MessageAttachment {
+        chat_id: chat_id.clone(),
+        message_id: message_id.clone(),
+    }
+    submit_request(mut state, pending, packet, mut actions)
+}
+
+pub fn pump_image_download_queue(mut state: MediaDownloadsState, store: wf.model.Store, mut actions: Vec<MediaDownloadsAction>) {
+    // Los audios salen antes que las fotos y con dos lugares propios.
+    let pumping = true
+    while pumping && pending_media_count(state.clone()) < MAX_MEDIA_DOWNLOADS && pending_audio_downloads(state.clone(), store.clone()) < MAX_AUDIO_DOWNLOADS {
+        let queue = state.audio_download_queue.clone()
+        let popped = pop_front(mut queue)
+        state.audio_download_queue = queue
+        match popped {
+            .None => {
+                pumping = false
+            },
+            .Some(pair) => {
+                let chat_id = pair.0.clone()
+                let message_id = pair.1.clone()
+                let key = pair_key(chat_id.clone(), message_id.clone())
+                if !state.attachment_download_attempted.contains(key.clone()) {
+                    let ok = request_attachment(mut state, chat_id, message_id, mut actions)
+                    if ok {
+                        let _ = state.attachment_download_attempted.insert(key)
+                    } else {
+                        state.audio_download_queue = enqueue_download(state.audio_download_queue.clone(), pair, false)
+                        pumping = false
+                    }
+                }
+            },
+        }
+    }
+    let pumping_images = true
+    while pumping_images && pending_media_count(state.clone()) < MAX_MEDIA_DOWNLOADS {
+        let queue = state.image_download_queue.clone()
+        let popped = pop_front(mut queue)
+        state.image_download_queue = queue
+        match popped {
+            .None => {
+                pumping_images = false
+            },
+            .Some(pair) => {
+                let key = pair_key(pair.0.clone(), pair.1.clone())
+                if !state.image_download_attempted.contains(key.clone()) {
+                    let queued = request_image(mut state, pair.0.clone(), pair.1.clone(), mut actions)
+                    if queued {
+                        let _ = state.image_download_attempted.insert(key)
+                    } else {
+                        state.image_download_queue = enqueue_download(state.image_download_queue.clone(), pair, false)
+                        pumping_images = false
+                    }
+                }
+            },
+        }
+    }
+    let pumping_bots = true
+    while pumping_bots && pending_media_count(state.clone()) < MAX_MEDIA_DOWNLOADS {
+        let queue = state.bot_picture_queue.clone()
+        let popped = pop_front(mut queue)
+        state.bot_picture_queue = queue
+        match popped {
+            .None => {
+                pumping_bots = false
+            },
+            .Some(pair) => {
+                let message_id = pair.0.clone()
+                let url = pair.1.clone()
+                if !state.bot_pictures.contains(url.clone()) && !state.bot_picture_requested.contains(url.clone()) && !state.bot_picture_failures.contains(url.clone()) {
+                    let packet = wf.protocol.RpcRequest_Request.GetBotPicture(wf.protocol.GetBotPictureRequest {
+                        message_id: message_id.clone(),
+                        url: url.clone(),
+                    })
+                    let pending = wf.app.rpc.PendingRequest.BotPicture {
+                        message_id: message_id,
+                        url: url.clone(),
+                    }
+                    let queued = submit_request(mut state, pending, packet, mut actions)
+                    if queued {
+                        let _ = state.bot_picture_requested.insert(url.clone())
+                    } else {
+                        state.bot_picture_queue = enqueue_download(state.bot_picture_queue.clone(), pair, true)
+                        pumping_bots = false
+                    }
+                }
+            },
+        }
+    }
+    let pumping_attachments = true
+    while pumping_attachments && pending_media_count(state.clone()) < MAX_MEDIA_DOWNLOADS {
+        let queue = state.attachment_download_queue.clone()
+        let popped = pop_front(mut queue)
+        state.attachment_download_queue = queue
+        match popped {
+            .None => {
+                pumping_attachments = false
+            },
+            .Some(pair) => {
+                let key = pair_key(pair.0.clone(), pair.1.clone())
+                if !state.attachment_download_attempted.contains(key.clone()) {
+                    let ok = request_attachment(mut state, pair.0.clone(), pair.1.clone(), mut actions)
+                    if ok {
+                        let _ = state.attachment_download_attempted.insert(key)
+                    } else {
+                        state.attachment_download_queue = enqueue_download(state.attachment_download_queue.clone(), pair, false)
+                        pumping_attachments = false
+                    }
+                }
+            },
+        }
+    }
+}
+
+pub fn enqueue_message_image(mut state: MediaDownloadsState, chat_id: str, message_id: str, front: bool, mut actions: Vec<MediaDownloadsAction>) {
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    if state.image_download_attempted.contains(key.clone()) {
+        return
+    }
+    if pending_media_count(state.clone()) >= MAX_MEDIA_DOWNLOADS {
+        state.image_download_queue = enqueue_download(state.image_download_queue.clone(), (chat_id.clone(), message_id.clone()), front)
+        return
+    }
+    let queued = request_image(mut state, chat_id, message_id, mut actions)
+    if queued {
+        let _ = state.image_download_attempted.insert(key)
+    }
+}
+
+pub fn load_message_image(mut state: MediaDownloadsState, chat_id: str, message_id: str, mut actions: Vec<MediaDownloadsAction>) {
+    enqueue_message_image(mut state, chat_id, message_id, true, mut actions)
+}
+
+pub fn retry_message_image(mut state: MediaDownloadsState, mut store: wf.model.Store, chat_id: str, message_id: str, mut actions: Vec<MediaDownloadsAction>) {
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    let _ = state.image_failures.remove(key.clone())
+    let _ = state.image_download_attempted.remove(key.clone())
+    let _ = set_message_image_paths(mut store, chat_id.clone(), message_id.clone(), "".clone(), "".clone())
+    state.image_viewer = Option<wf.app.viewers.ImageViewer>.None
+    load_message_image(mut state, chat_id, message_id, mut actions)
+}
+
+pub fn image_downloaded(mut state: MediaDownloadsState, mut store: wf.model.Store, chat_id: str, message_id: str, image_path: str, thumbnail_path: str, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Fs } {
+    let _ = remove_pending(mut state, wf.app.rpc.PendingRequest.MessageImage {
+        chat_id: chat_id.clone(),
+        message_id: message_id.clone(),
+    })
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    if image_path.is_empty() {
+        let sticker = message_is_sticker(store.clone(), message_id.clone())
+        let label = if sticker { state.catalog.t(TEXT_STICKER_UNAVAILABLE) } else { state.catalog.t(TEXT_PHOTO_UNAVAILABLE) }
+        let _ = state.image_failures.insert(key.clone(), label)
+        match state.pending_image_saves.lookup(key.clone()) {
+            .Some(pending) => {
+                let _ = state.pending_image_saves.remove(key.clone())
+                finish_image_save(mut state, pending.batch_id, false, mut actions)
+            },
+            .None => (),
+        }
+    } else {
+        let _ = state.image_failures.remove(key.clone())
+        let _ = set_message_image_paths(mut store, chat_id.clone(), message_id.clone(), image_path.clone(), thumbnail_path.clone())
+        pump_image_download_queue(mut state, store.clone(), mut actions)
+        match state.pending_image_saves.lookup(key.clone()) {
+            .Some(pending) => {
+                let _ = state.pending_image_saves.remove(key.clone())
+                let source: str = ""
+                if !image_path.is_empty() {
+                    source = image_path.clone()
+                } else {
+                    source = thumbnail_path.clone()
+                }
+                if !source.is_empty() && is_file(source.clone()) {
+                    let suggested_name = with_source_extension(pending.suggested_name.clone(), source.clone())
+                    actions.push(MediaDownloadsAction.CopyImageForBatch {
+                        source: source,
+                        directory: pending.directory.clone(),
+                        suggested_name: suggested_name,
+                        batch_id: pending.batch_id,
+                    })
+                } else {
+                    finish_image_save(mut state, pending.batch_id, false, mut actions)
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+pub fn queue_chat_audios(mut state: MediaDownloadsState, store: wf.model.Store, chat_id: str, limit: u64, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Fs } {
+    let messages = store.messages_for(chat_id.clone())
+    let pending: Vec<(str, str)> = []
+    for offset in 0..messages.len() {
+        if pending.len() >= limit {
+            break
+        }
+        let message = messages[messages.len() - 1u64 - offset].clone()
+        if message.chat_id != chat_id {
+            continue
+        }
+        match message.content.clone() {
+            .Some(.Attachment(attachment)) => {
+                if wf.app.attachments.audio_needs_download(store.clone(), attachment) {
+                    pending.push((message.chat_id.clone(), message.id.clone()))
+                }
+            },
+            _ => (),
+        }
+    }
+    for pair in pending {
+        enqueue_message_attachment(mut state, store.clone(), pair.0.clone(), pair.1.clone(), false, mut actions)
+    }
+}
+
+pub fn enqueue_message_attachment(mut state: MediaDownloadsState, store: wf.model.Store, chat_id: str, message_id: str, front: bool, mut actions: Vec<MediaDownloadsAction>) {
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    if state.attachment_download_attempted.contains(key.clone()) {
+        return
+    }
+    if message_is_audio(store.clone(), message_id.clone()) {
+        state.audio_download_queue = enqueue_download(state.audio_download_queue.clone(), (chat_id.clone(), message_id.clone()), true)
+        pump_image_download_queue(mut state, store, mut actions)
+        return
+    }
+    if pending_media_count(state.clone()) >= MAX_MEDIA_DOWNLOADS {
+        state.attachment_download_queue = enqueue_download(state.attachment_download_queue.clone(), (chat_id.clone(), message_id.clone()), front)
+        return
+    }
+    let ok = request_attachment(mut state, chat_id, message_id, mut actions)
+    if ok {
+        let _ = state.attachment_download_attempted.insert(key)
+    } else {
+        state.attachment_download_queue = enqueue_download(state.attachment_download_queue.clone(), (chat_id.clone(), message_id.clone()), front)
+    }
+}
+
+pub fn load_message_attachment(mut state: MediaDownloadsState, store: wf.model.Store, chat_id: str, message_id: str, mut actions: Vec<MediaDownloadsAction>) {
+    enqueue_message_attachment(mut state, store, chat_id, message_id, true, mut actions)
+}
+
+pub fn retry_message_attachment(mut state: MediaDownloadsState, mut store: wf.model.Store, chat_id: str, message_id: str, mut actions: Vec<MediaDownloadsAction>) {
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    let _ = state.attachment_failures.remove(key.clone())
+    actions.push(MediaDownloadsAction.InvalidateHeight { message_id: message_id.clone() })
+    let _ = state.attachment_download_attempted.remove(key.clone())
+    let _ = set_message_attachment_path(mut store, chat_id.clone(), message_id.clone(), "".clone())
+    load_message_attachment(mut state, store, chat_id, message_id, mut actions)
+}
+
+pub fn attachment_downloaded(mut state: MediaDownloadsState, mut store: wf.model.Store, settings: wf.model.Settings, chat_id: str, message_id: str, local_path: str, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Env, std.sys.Fs, wf.platform.WinPlatform } {
+    let _ = remove_pending(mut state, wf.app.rpc.PendingRequest.MessageAttachment {
+        chat_id: chat_id.clone(),
+        message_id: message_id.clone(),
+    })
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    if local_path.is_empty() {
+        state.attachment_open_requested = Option<str>.None
+        state.attachment_save_requested = Option<str>.None
+        let unavailable = state.catalog.t(TEXT_FILE_UNAVAILABLE)
+        if state.attachment_play_requested == Option<str>.Some(key.clone()) {
+            state.attachment_play_requested = Option<str>.None
+            state.video.waiting = false
+            state.video.error = Option<str>.Some(unavailable.clone())
+        }
+        let _ = state.attachment_failures.insert(key.clone(), unavailable)
+        actions.push(MediaDownloadsAction.InvalidateHeight { message_id: message_id.clone() })
+    } else {
+        let _ = state.attachment_failures.remove(key.clone())
+        let _ = set_message_attachment_path(mut store, chat_id.clone(), message_id.clone(), local_path.clone())
+        if state.attachment_play_requested == Option<str>.Some(key.clone()) {
+            state.attachment_play_requested = Option<str>.None
+            state.video.waiting = false
+            state.video.error = Option<str>.None
+            state.video.path = local_path.clone()
+            state.video.active = true
+            state.video.playing = true
+            state.video_engine.play((chat_id.clone(), message_id.clone()), local_path.clone())
+            actions.push(MediaDownloadsAction.PlayVideo {
+                chat_id: chat_id.clone(),
+                message_id: message_id.clone(),
+                path: local_path.clone(),
+            })
+            match state.video_seek_pending.clone() {
+                .Some(pending) => {
+                    if pair_key(pending.chat_id.clone(), pending.message_id.clone()) == key && pending.seconds > 0.0 {
+                        state.video_seek_pending = Option<VideoSeekPending>.None
+                        state.video.seek_generation += 1u64
+                        state.video.position = pending.seconds
+                        state.video_engine.seek(pending.seconds, state.video.seek_generation)
+                        actions.push(MediaDownloadsAction.SeekVideo {
+                            chat_id: chat_id.clone(),
+                            message_id: message_id.clone(),
+                            seconds: pending.seconds,
+                            generation: state.video.seek_generation,
+                        })
+                    }
+                },
+                .None => (),
+            }
+            if !state.video_tick {
+                state.video_tick = true
+                actions.push(MediaDownloadsAction.StartVideoTick { interval_ms: wf.app.video.tick_interval(state.video.playing) })
+            }
+        }
+        if state.attachment_open_requested == Option<str>.Some(key.clone()) {
+            state.attachment_open_requested = Option<str>.None
+            let voice = match message_attachment(store.clone(), message_id.clone()) {
+                .Some(attachment) => attachment.voice_note,
+                .None => false,
+            }
+            if voice {
+                actions.push(MediaDownloadsAction.ToggleVoiceNote {
+                    chat_id: chat_id.clone(),
+                    message_id: message_id.clone(),
+                    path: local_path.clone(),
+                })
+            } else {
+                let url = file_url(local_path.clone())
+                actions.push(MediaDownloadsAction.OpenUrl { url: url })
+            }
+        }
+        if state.attachment_save_requested == Option<str>.Some(key.clone()) {
+            state.attachment_save_requested = Option<str>.None
+            let name = match message_attachment(store.clone(), message_id.clone()) {
+                .Some(attachment) => attachment_download_name(store.clone(), message_id.clone(), attachment),
+                .None => Option<str>.None,
+            }
+            let directory = download_directory(settings.clone())
+            actions.push(MediaDownloadsAction.SaveFileToDownloads {
+                source: local_path.clone(),
+                directory: directory,
+                suggested_name: name,
+            })
+        }
+        pump_image_download_queue(mut state, store, mut actions)
+    }
+}
+
+pub fn attachment_failed(mut state: MediaDownloadsState, store: wf.model.Store, pending: wf.app.rpc.PendingRequest, retryable: bool, mut actions: Vec<MediaDownloadsAction>) {
+    let _ = remove_pending(mut state, pending.clone())
+    let chat_id: str = match pending.clone() {
+        .MessageAttachment { chat_id, .. } => chat_id,
+        _ => return,
+    }
+    let message_id: str = match pending.clone() {
+        .MessageAttachment { message_id, .. } => message_id,
+        _ => return,
+    }
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    state.attachment_open_requested = Option<str>.None
+    if state.attachment_save_requested == Option<str>.Some(key.clone()) {
+        state.attachment_save_requested = Option<str>.None
+    }
+    let label = if retryable { state.catalog.t(TEXT_FILE_RETRY) } else { state.catalog.t(TEXT_FILE_UNAVAILABLE) }
+    let _ = state.attachment_failures.insert(key.clone(), label.clone())
+    actions.push(MediaDownloadsAction.InvalidateHeight { message_id: message_id.clone() })
+    fail_waiting_video(mut state, (chat_id.clone(), message_id.clone()), label)
+    pump_image_download_queue(mut state, store, mut actions)
+}
+
+pub fn attachment_timed_out(mut state: MediaDownloadsState, store: wf.model.Store, chat_id: str, message_id: str, mut actions: Vec<MediaDownloadsAction>) {
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    state.attachment_open_requested = Option<str>.None
+    if state.attachment_save_requested == Option<str>.Some(key.clone()) {
+        state.attachment_save_requested = Option<str>.None
+    }
+    let label = state.catalog.t(TEXT_FILE_TIMEOUT)
+    let _ = state.attachment_failures.insert(key.clone(), label.clone())
+    actions.push(MediaDownloadsAction.InvalidateHeight { message_id: message_id.clone() })
+    fail_waiting_video(mut state, (chat_id.clone(), message_id.clone()), label)
+    pump_image_download_queue(mut state, store, mut actions)
+}
+
+pub fn image_failed(mut state: MediaDownloadsState, store: wf.model.Store, pending: wf.app.rpc.PendingRequest, retryable: bool, mut actions: Vec<MediaDownloadsAction>) {
+    let _ = remove_pending(mut state, pending.clone())
+    let chat_id: str = match pending.clone() {
+        .MessageImage { chat_id, .. } => chat_id,
+        _ => return,
+    }
+    let message_id: str = match pending.clone() {
+        .MessageImage { message_id, .. } => message_id,
+        _ => return,
+    }
+    let sticker = message_is_sticker(store.clone(), message_id.clone())
+    let label = if sticker && retryable {
+        state.catalog.t(TEXT_STICKER_RETRY)
+    } else if sticker {
+        state.catalog.t(TEXT_STICKER_UNAVAILABLE)
+    } else if retryable {
+        state.catalog.t(TEXT_PHOTO_RETRY)
+    } else {
+        state.catalog.t(TEXT_PHOTO_UNAVAILABLE)
+    }
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    let _ = state.image_failures.insert(key.clone(), label)
+    match state.pending_image_saves.lookup(key.clone()) {
+        .Some(pending_save) => {
+            let _ = state.pending_image_saves.remove(key.clone())
+            finish_image_save(mut state, pending_save.batch_id, false, mut actions)
+        },
+        .None => (),
+    }
+    pump_image_download_queue(mut state, store, mut actions)
+}
+
+pub fn image_timed_out(mut state: MediaDownloadsState, store: wf.model.Store, chat_id: str, message_id: str, mut actions: Vec<MediaDownloadsAction>) {
+    let sticker = message_is_sticker(store.clone(), message_id.clone())
+    let label = if sticker { state.catalog.t(TEXT_STICKER_TIMEOUT) } else { state.catalog.t(TEXT_PHOTO_TIMEOUT) }
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    let _ = state.image_failures.insert(key.clone(), label)
+    match state.pending_image_saves.lookup(key.clone()) {
+        .Some(pending_save) => {
+            let _ = state.pending_image_saves.remove(key.clone())
+            finish_image_save(mut state, pending_save.batch_id, false, mut actions)
+        },
+        .None => (),
+    }
+    pump_image_download_queue(mut state, store, mut actions)
+}
+// ---------------------------------------------------------------------------
+// Abrir, guardar y copiar adjuntos
+// ---------------------------------------------------------------------------
+
+pub fn file_url(path: str) -> str {
+    let normalized = std.text.replace(path.clone(), "\\", "/")
+    "file:///${normalized}"
+}
+
+pub fn open_message_attachment(mut state: MediaDownloadsState, mut store: wf.model.Store, chat_id: str, message_id: str, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Fs } {
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    match state.attachment_failures.remove(key.clone()) {
+        .Some(_) => {
+            let _ = state.attachment_download_attempted.remove(key.clone())
+            actions.push(MediaDownloadsAction.InvalidateHeight { message_id: message_id.clone() })
+        },
+        .None => (),
+    }
+    let attachment = match message_attachment(store.clone(), message_id.clone()) {
+        .Some(value) => value,
+        .None => return,
+    }
+    let path = attachment.local_path.clone()
+    if !path.is_empty() && is_file(path.clone()) {
+        let url = file_url(path)
+        actions.push(MediaDownloadsAction.OpenUrl { url: url })
+        return
+    }
+    let _ = set_message_attachment_path(mut store, chat_id.clone(), message_id.clone(), "".clone())
+    state.attachment_open_requested = Option<str>.Some(key)
+    load_message_attachment(mut state, store, chat_id, message_id, mut actions)
+}
+
+pub fn open_file_externally(mut state: MediaDownloadsState, path: str, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Fs } {
+    if path.is_empty() || !is_file(path.clone()) {
+        let label = state.catalog.t(TEXT_FILE_UNAVAILABLE)
+        set_toast_error(mut state, label)
+        state.image_context_menu = Option<wf.app.viewers.ImageContextMenu>.None
+        return
+    }
+    actions.push(MediaDownloadsAction.OpenWithSystem { path: path.clone() })
+    state.image_context_menu = Option<wf.app.viewers.ImageContextMenu>.None
+}
+
+pub fn save_message_attachment(mut state: MediaDownloadsState, mut store: wf.model.Store, settings: wf.model.Settings, chat_id: str, message_id: str, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Env, std.sys.Fs, wf.platform.WinPlatform } {
+    let attachment = match message_attachment(store.clone(), message_id.clone()) {
+        .Some(value) => value,
+        .None => {
+            let label = state.catalog.t(TEXT_FILE_UNAVAILABLE)
+            set_toast_error(mut state, label)
+            actions.push(MediaDownloadsAction.Redraw)
+            return
+        },
+    }
+    if !attachment.local_path.is_empty() && is_file(attachment.local_path.clone()) {
+        let name = attachment_download_name(store, message_id.clone(), attachment.clone())
+        let directory = download_directory(settings.clone())
+        actions.push(MediaDownloadsAction.SaveFileToDownloads {
+            source: attachment.local_path.clone(),
+            directory: directory,
+            suggested_name: name,
+        })
+        return
+    }
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    let _ = set_message_attachment_path(mut store, chat_id.clone(), message_id.clone(), "".clone())
+    let _ = state.attachment_failures.remove(key.clone())
+    let _ = state.attachment_download_attempted.remove(key.clone())
+    actions.push(MediaDownloadsAction.InvalidateHeight { message_id: message_id.clone() })
+    state.attachment_save_requested = Option<str>.Some(key)
+    load_message_attachment(mut state, store, chat_id, message_id, mut actions)
+    actions.push(MediaDownloadsAction.Redraw)
+}
+
+pub fn save_viewed_image_as(mut state: MediaDownloadsState, settings: wf.model.Settings, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Env, std.sys.Fs } {
+    let viewer = match state.image_viewer.clone() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let source = viewer.path.clone()
+    if !is_file(source.clone()) {
+        let label = state.catalog.t(TEXT_FILE_UNAVAILABLE)
+        set_toast_error(mut state, label)
+        state.image_context_menu = Option<wf.app.viewers.ImageContextMenu>.None
+        actions.push(MediaDownloadsAction.Redraw)
+        return
+    }
+    let caption_raw = take_chars(viewer.caption.trim(), 60u64)
+    let cleaned = sanitize_file_name(caption_raw)
+    let stem = if cleaned.is_empty() { "photo".clone() } else { cleaned }
+    let extension = path_extension(source.clone())
+    if extension.is_empty() {
+        extension = "jpg".clone()
+    }
+    let suggested = "${stem}.${extension}"
+    let directory = download_directory(settings.clone())
+    actions.push(MediaDownloadsAction.SaveViewedImageAs {
+        source: source,
+        directory: directory,
+        suggested_name: suggested,
+    })
+    state.image_context_menu = Option<wf.app.viewers.ImageContextMenu>.None
+}
+
+pub fn save_image_to_downloads(mut state: MediaDownloadsState, settings: wf.model.Settings, path: str, caption: str, sticker: bool, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Env, std.sys.Fs } {
+    if path.is_empty() || !is_file(path.clone()) {
+        let label = state.catalog.t(TEXT_FILE_UNAVAILABLE)
+        set_toast_error(mut state, label)
+        actions.push(MediaDownloadsAction.Redraw)
+        return
+    }
+    let trimmed = caption.trim()
+    let stem = if trimmed.is_empty() {
+        if sticker { "sticker".clone() } else { "photo".clone() }
+    } else {
+        take_chars(trimmed, 60u64)
+    }
+    let directory = download_directory(settings.clone())
+    actions.push(MediaDownloadsAction.SaveFileToDownloads {
+        source: path.clone(),
+        directory: directory,
+        suggested_name: Option<str>.Some(stem),
+    })
+}
+
+pub fn copy_viewed_image(mut state: MediaDownloadsState, mut actions: Vec<MediaDownloadsAction>) {
+    let viewer = match state.image_viewer.clone() {
+        .Some(value) => value,
+        .None => return,
+    }
+    actions.push(MediaDownloadsAction.CopyImage { path: viewer.path.clone() })
+    state.image_context_menu = Option<wf.app.viewers.ImageContextMenu>.None
+}
+
+pub fn copy_image_result(mut state: MediaDownloadsState, ok: bool, error: str, mut actions: Vec<MediaDownloadsAction>) {
+    if ok {
+        let label = state.catalog.t(TEXT_PHOTO_COPIED)
+        set_toast_info(mut state, label, mut actions)
+    } else {
+        let base = state.catalog.t(TEXT_PHOTO_COPY_FAILED)
+        set_toast_error(mut state, "${base}: ${error}")
+    }
+}
+
+pub fn copy_message(mut state: MediaDownloadsState, store: wf.model.Store, message_id: str, text: str, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Fs } {
+    match find_message(store, message_id.clone()) {
+        .Some(message) => {
+            if !message.revoked {
+                match message.content.clone() {
+                    .Some(.Image(image)) => {
+                        let viewer_path = wf.app.album.image_viewer_path(image.clone())
+                        let row_path = wf.app.album.image_row_path(image.clone())
+                        let path: str = ""
+                        if !viewer_path.is_empty() && media_exists(wf.model.Store.new(), viewer_path.clone()) {
+                            path = viewer_path.clone()
+                        } else if !row_path.is_empty() && media_exists(wf.model.Store.new(), row_path.clone()) {
+                            path = row_path.clone()
+                        } else if !viewer_path.is_empty() {
+                            path = viewer_path.clone()
+                        } else {
+                            path = row_path.clone()
+                        }
+                        if !path.is_empty() {
+                            actions.push(MediaDownloadsAction.CopyImage { path: path })
+                        } else {
+                            actions.push(MediaDownloadsAction.CopyText { text: text.clone() })
+                        }
+                        return
+                    },
+                    _ => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    actions.push(MediaDownloadsAction.CopyText { text: text.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// Visor de fotos y avatar
+// ---------------------------------------------------------------------------
+
+pub fn open_image_viewer(mut state: MediaDownloadsState, viewer: wf.app.viewers.ImageViewer) {
+    state.image_viewer = Option<wf.app.viewers.ImageViewer>.Some(viewer.clone())
+    state.image_context_menu = Option<wf.app.viewers.ImageContextMenu>.None
+    state.viewer_reactions_open = false
+    state.viewer_info_open = false
+    state.emoji_target = Option<str>.None
+    state.reaction_details = Option<str>.None
+}
+
+pub fn start_avatar_press(mut state: MediaDownloadsState, key: str) {
+    state.avatar_press = Option<(str, i64)>.Some((key.clone(), state.now_ms))
+}
+
+pub fn take_avatar_hold(mut state: MediaDownloadsState, key: str) -> bool {
+    let pressed = state.avatar_press.clone()
+    state.avatar_press = Option<(str, i64)>.None
+    match pressed {
+        .Some((pressed_key, at)) => pressed_key == key && state.now_ms - at >= AVATAR_HOLD_MS,
+        .None => false,
+    }
+}
+
+pub fn open_avatar_viewer(mut state: MediaDownloadsState, path: str, name: str) {
+    if path.is_empty() {
+        return
+    }
+    state.avatar_viewer = Option<wf.app.viewers.AvatarViewer>.Some(wf.app.viewers.AvatarViewer {
+        path: path.clone(),
+        name: name.clone(),
+    })
+}
+
+pub fn viewer_item(store: wf.model.Store, message: wf.protocol.Message) -> Option<wf.app.viewers.ViewerItem> needs { std.sys.Fs } {
+    if message.is_zap {
+        return Option<wf.app.viewers.ViewerItem>.None
+    }
+    let image = match message.content.clone() {
+        .Some(.Image(value)) => value.clone(),
+        _ => return Option<wf.app.viewers.ViewerItem>.None,
+    }
+    let row_path = wf.app.album.image_row_path(image.clone())
+    let viewer_path = wf.app.album.image_viewer_path(image.clone())
+    let path: str = ""
+    if media_exists(store.clone(), viewer_path.clone()) {
+        path = viewer_path.clone()
+    } else {
+        let candidates = wf.app.helpers.image_source_candidates(image.clone(), row_path.clone(), viewer_path.clone())
+        let found = false
+        for i in 0..candidates.len() {
+            let candidate = candidates[i].clone()
+            if !found && !candidate.is_empty() && media_exists(store.clone(), candidate.clone()) {
+                path = candidate.clone()
+                found = true
+            }
+        }
+        if !found {
+            return Option<wf.app.viewers.ViewerItem>.None
+        }
+    }
+    Option<wf.app.viewers.ViewerItem>.Some(wf.app.viewers.ViewerItem {
+        message_id: message.id.clone(),
+        path: path,
+        caption: image.caption.clone(),
+        sticker: image.sticker,
+        width: image.width,
+        height: image.height,
+        from_me: message.from_me,
+        sender_name: message.sender_name.trim().clone(),
+        sender_avatar: message.sender_avatar_path.clone(),
+        timestamp_ms: message.timestamp_ms,
+    })
+}
+
+pub fn open_chat_image(mut state: MediaDownloadsState, store: wf.model.Store, chat_id: str, message_id: str) needs { std.sys.Fs, wf.platform.WinPlatform } {
+    let messages = store.messages_for(chat_id.clone())
+    let gallery: Vec<wf.app.viewers.ViewerItem> = []
+    for i in 0..messages.len() {
+        match viewer_item(store.clone(), messages[i].clone()) {
+            .Some(item) => gallery.push(item),
+            .None => (),
+        }
+    }
+    let index: u64 = 0u64
+    let found = false
+    for i in 0..gallery.len() {
+        if !found && gallery[i].message_id == message_id {
+            index = i
+            found = true
+        }
+    }
+    if !found {
+        return
+    }
+    let title: str = ""
+    let avatar: str = ""
+    match store.chat_by_id(chat_id.clone()) {
+        .Some(chat) => {
+            title = chat.title.clone()
+            avatar = chat.avatar_path.clone()
+        },
+        .None => (),
+    }
+    for i in 0..gallery.len() {
+        let item = gallery[i].clone()
+        let updated = item.clone()
+        if item.from_me {
+            updated.sender_name = state.catalog.t(TEXT_YOU)
+        } else if item.sender_name.is_empty() {
+            updated.sender_name = title.clone()
+        }
+        if item.sender_avatar.is_empty() {
+            updated.sender_avatar = avatar.clone()
+        }
+        gallery[i] = updated
+    }
+    let offset = wf.platform.local_time.local_offset_minutes(state.now_ms)
+    let album_ids = wf.app.album.album_ids_for_message(messages.clone(), message_id.clone(), state.now_ms, offset)
+    let viewer = wf.app.viewers.ImageViewer {
+        chat_id: chat_id.clone(),
+        message_id: message_id.clone(),
+        gallery: gallery,
+        album_ids: album_ids,
+    }
+    viewer.show(index)
+    open_image_viewer(mut state, viewer)
+}
+
+pub fn step_image_viewer(mut state: MediaDownloadsState, store: wf.model.Store, forward: bool) needs { std.sys.Fs, wf.platform.WinPlatform } {
+    let viewer = match state.image_viewer.clone() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let updated = viewer.clone()
+    let target = if forward {
+        if viewer.has_next() { viewer.index + 1u64 } else { viewer.index }
+    } else {
+        if viewer.has_previous() { viewer.index - 1u64 } else { 0u64 }
+    }
+    updated.show(target)
+    let messages = store.messages_for(viewer.chat_id.clone())
+    let offset = wf.platform.local_time.local_offset_minutes(state.now_ms)
+    updated.album_ids = wf.app.album.album_ids_for_message(messages, updated.message_id.clone(), state.now_ms, offset)
+    state.image_viewer = Option<wf.app.viewers.ImageViewer>.Some(updated)
+}
+
+pub fn zoom_image_viewer(mut state: MediaDownloadsState, factor: f32) {
+    match state.image_viewer.clone() {
+        .Some(viewer) => {
+            let updated = viewer.clone()
+            updated.zoom = std.f32.clamp(viewer.zoom * factor, 0.5, 4.0)
+            state.image_viewer = Option<wf.app.viewers.ImageViewer>.Some(updated)
+        },
+        .None => (),
+    }
+}
+
+pub fn go_to_viewed_message(mut state: MediaDownloadsState, mut actions: Vec<MediaDownloadsAction>) {
+    let viewer = match state.image_viewer.clone() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let message_id = viewer.message_id.clone()
+    state.image_viewer = Option<wf.app.viewers.ImageViewer>.None
+    state.image_context_menu = Option<wf.app.viewers.ImageContextMenu>.None
+    actions.push(MediaDownloadsAction.GoToMessage { message_id: message_id })
+}
+
+pub fn search_viewed_image(mut state: MediaDownloadsState, mut actions: Vec<MediaDownloadsAction>) {
+    let viewer = match state.image_viewer.clone() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let caption = viewer.caption.trim()
+    let url = if caption.is_empty() {
+        "https://www.google.com/imghp".clone()
+    } else {
+        "https://www.google.com/search?q=${wf.app.helpers.percent_encode(caption)}"
+    }
+    actions.push(MediaDownloadsAction.OpenUrl { url: url })
+    state.image_context_menu = Option<wf.app.viewers.ImageContextMenu>.None
+}
+
+// ---------------------------------------------------------------------------
+// Guardado de fotos y albumes
+// ---------------------------------------------------------------------------
+
+pub fn report_image_save_progress(mut state: MediaDownloadsState, done: u64, total: u64, mut actions: Vec<MediaDownloadsAction>) {
+    state.toast_error = Option<str>.None
+    let label = state.catalog.t_args(TEXT_DOWNLOADING_PHOTOS, [("done", "${done}"), ("total", "${total}")])
+    state.toast_info = Option<str>.Some(label)
+    let _ = actions
+}
+
+pub fn finish_image_save(mut state: MediaDownloadsState, batch_id: u64, success: bool, mut actions: Vec<MediaDownloadsAction>) {
+    let batch = match state.image_save_batches.lookup(batch_id) {
+        .Some(value) => value.clone(),
+        .None => return,
+    }
+    let updated = batch.clone()
+    if success {
+        updated.done += 1u64
+    } else {
+        updated.failed += 1u64
+    }
+    let done = updated.done + updated.failed
+    let total = updated.total
+    let failed = updated.failed
+    let directory = updated.directory.clone()
+    let finished = done >= total
+    let _ = state.image_save_batches.insert(batch_id, updated)
+    if !finished {
+        report_image_save_progress(mut state, done, total, mut actions)
+        return
+    }
+    let _ = state.image_save_batches.remove(batch_id)
+    if failed == 0u64 {
+        state.toast_error = Option<str>.None
+        let label = state.catalog.t_args(TEXT_SAVED_PHOTOS, [("total", "${total}"), ("folder", directory.clone())])
+        state.toast_info = Option<str>.Some(label)
+        state.toast_info_expires_at_ms = Option<i64>.Some(state.now_ms + TOAST_INFO_MS)
+        actions.push(MediaDownloadsAction.ScheduleToastExpiry { delay_ms: TOAST_INFO_MS })
+    } else {
+        state.toast_info = Option<str>.None
+        state.toast_info_expires_at_ms = Option<i64>.None
+        let label = state.catalog.t(TEXT_SOME_PHOTOS_FAILED)
+        state.toast_error = Option<str>.Some(label)
+        actions.push(MediaDownloadsAction.ScheduleToastExpiry { delay_ms: TOAST_INFO_MS })
+    }
+    actions.push(MediaDownloadsAction.Redraw)
+}
+
+pub fn save_image_album(
+    mut state: MediaDownloadsState,
+    store: wf.model.Store,
+    settings: wf.model.Settings,
+    keys: Vec<(str, str)>,
+    always_prompt: bool,
+    mut actions: Vec<MediaDownloadsAction>,
+) needs { std.sys.Env, std.sys.Fs, wf.platform.WinPlatform } {
+    if keys.is_empty() {
+        return
+    }
+    let batch_id = state.next_batch_id
+    state.next_batch_id += 1u64
+    state.image_save_batches.insert(batch_id, ImageSaveBatch {
+        total: keys.len(),
+        done: 0u64,
+        failed: 0u64,
+        directory: "",
+    })
+    report_image_save_progress(mut state, 0u64, keys.len(), mut actions)
+    let configured = settings.download_dir.trim()
+    if !configured.is_empty() && !always_prompt {
+        begin_image_album_save(mut state, store, settings, keys, configured, batch_id, mut actions)
+        return
+    }
+    let title = state.catalog.t(TEXT_CHOOSE_DOWNLOAD_FOLDER)
+    actions.push(MediaDownloadsAction.PickAlbumDirectory {
+        keys: keys.clone(),
+        batch_id: batch_id,
+        title: title,
+    })
+}
+
+pub fn save_message_image(
+    mut state: MediaDownloadsState,
+    store: wf.model.Store,
+    settings: wf.model.Settings,
+    chat_id: str,
+    message_id: str,
+    always_prompt: bool,
+    mut actions: Vec<MediaDownloadsAction>,
+) needs { std.sys.Env, std.sys.Fs, wf.platform.WinPlatform } {
+    let keys: Vec<(str, str)> = []
+    keys.push((chat_id.clone(), message_id.clone()))
+    save_image_album(mut state, store, settings, keys, always_prompt, mut actions)
+}
+
+pub fn album_folder_chosen(
+    mut state: MediaDownloadsState,
+    store: wf.model.Store,
+    settings: wf.model.Settings,
+    keys: Vec<(str, str)>,
+    batch_id: u64,
+    directory: Option<str>,
+    mut actions: Vec<MediaDownloadsAction>,
+) needs { std.sys.Env, std.sys.Fs, wf.platform.WinPlatform } {
+    match directory {
+        .Some(value) => begin_image_album_save(mut state, store, settings, keys, value, batch_id, mut actions),
+        .None => {
+            let _ = state.image_save_batches.remove(batch_id)
+            state.toast_info = Option<str>.None
+            state.toast_info_expires_at_ms = Option<i64>.None
+            actions.push(MediaDownloadsAction.Redraw)
+        },
+    }
+}
+
+pub fn begin_image_album_save(
+    mut state: MediaDownloadsState,
+    store: wf.model.Store,
+    settings: wf.model.Settings,
+    keys: Vec<(str, str)>,
+    directory: str,
+    batch_id: u64,
+    mut actions: Vec<MediaDownloadsAction>,
+) needs { std.sys.Env, std.sys.Fs, wf.platform.WinPlatform } {
+    let _ = settings
+    match state.image_save_batches.lookup(batch_id) {
+        .Some(batch) => {
+            let updated = batch.clone()
+            updated.directory = directory.clone()
+            let _ = state.image_save_batches.insert(batch_id, updated)
+        },
+        .None => (),
+    }
+    for i in 0..keys.len() {
+        let chat_id = keys[i].0.clone()
+        let message_id = keys[i].1.clone()
+        let key = pair_key(chat_id.clone(), message_id.clone())
+        let message = match find_message(store.clone(), message_id.clone()) {
+            .Some(value) => value.clone(),
+            .None => {
+                finish_image_save(mut state, batch_id, false, mut actions)
+                continue
+            },
+        }
+        let image = match message.content.clone() {
+            .Some(.Image(value)) => value.clone(),
+            _ => {
+                finish_image_save(mut state, batch_id, false, mut actions)
+                continue
+            },
+        }
+        let viewer_path = wf.app.album.image_viewer_path(image.clone())
+        let row_path = wf.app.album.image_row_path(image.clone())
+        let source: str = ""
+        if !viewer_path.is_empty() && media_exists(store.clone(), viewer_path.clone()) {
+            source = viewer_path.clone()
+        } else if !row_path.is_empty() && media_exists(store.clone(), row_path.clone()) {
+            source = row_path.clone()
+        }
+        let caption = wf.model.message_text(message.clone()).trim()
+        let stem = "photo".clone()
+        if !caption.is_empty() {
+            let cleaned = sanitize_file_name(take_chars(caption, 60u64))
+            if !cleaned.is_empty() {
+                stem = cleaned
+            }
+        }
+        let raw_path = if viewer_path.is_empty() { row_path.clone() } else { viewer_path.clone() }
+        let extension = path_extension(raw_path.clone())
+        let suggested_name = if extension.is_empty() { stem.clone() } else { "${stem}.${extension}" }
+        if !source.is_empty() && is_file(source.clone()) {
+            actions.push(MediaDownloadsAction.CopyImageForBatch {
+                source: source,
+                directory: directory.clone(),
+                suggested_name: suggested_name,
+                batch_id: batch_id,
+            })
+        } else {
+            state.pending_image_saves.insert(key.clone(), PendingImageSave {
+                directory: directory.clone(),
+                suggested_name: suggested_name,
+                batch_id: batch_id,
+            })
+            let _ = state.image_failures.remove(key.clone())
+            let _ = state.image_download_attempted.remove(key.clone())
+            load_message_image(mut state, chat_id, message_id, mut actions)
+        }
+    }
+}
+
+pub fn download_status_media(mut state: MediaDownloadsState, store: wf.model.Store, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Fs } {
+    let pending: Vec<(str, str, bool)> = []
+    for g in 0..store.statuses.len() {
+        let group = store.statuses[g].clone()
+        for m in 0..group.messages.len() {
+            let message = group.messages[m].clone()
+            match message.content.clone() {
+                .Some(.Image(image)) => {
+                    if image.local_path.is_empty() || !media_exists(store.clone(), image.local_path.clone()) {
+                        pending.push((message.chat_id.clone(), message.id.clone(), false))
+                    }
+                },
+                .Some(.Attachment(attachment)) => {
+                    if wf.app.attachments.is_video(attachment.clone()) && (attachment.local_path.is_empty() || !media_exists(store.clone(), attachment.local_path.clone())) {
+                        pending.push((message.chat_id.clone(), message.id.clone(), true))
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    for i in 0..pending.len() {
+        let entry = pending[i].clone()
+        if entry.2 {
+            load_message_attachment(mut state, store.clone(), entry.0.clone(), entry.1.clone(), mut actions)
+        } else {
+            load_message_image(mut state, entry.0.clone(), entry.1.clone(), mut actions)
+        }
+    }
+}
+
+/// Borra un estado del store local y pide al backend que lo borre: port de
+/// delete_status (el visor de estados vive en wf.app.statuses).
+pub fn delete_status(mut state: MediaDownloadsState, mut store: wf.model.Store, message_id: str, mut actions: Vec<MediaDownloadsAction>) {
+    let chat_id = if state.statuses_chat_id.is_empty() { "status@broadcast".clone() } else { state.statuses_chat_id.clone() }
+    let groups: Vec<wf.protocol.StatusGroup> = []
+    let removed = false
+    for g in 0..store.statuses.len() {
+        let group = store.statuses[g].clone()
+        let kept: Vec<wf.protocol.Message> = []
+        for m in 0..group.messages.len() {
+            let message = group.messages[m].clone()
+            if !removed && message.id == message_id {
+                removed = true
+            } else {
+                kept.push(message)
+            }
+        }
+        if !kept.is_empty() {
+            let updated = group.clone()
+            updated.messages = kept
+            groups.push(updated)
+        }
+    }
+    if removed {
+        store.statuses = groups
+        if !message_id.starts_with("local-status-") {
+            actions.push(MediaDownloadsAction.DeleteStatusRemote { message_id: message_id.clone() })
+        }
+        stop_video(mut state, mut actions)
+        let label = state.catalog.t(TEXT_STATUS_DELETED)
+        state.toast_info = Option<str>.Some(label)
+        state.toast_info_expires_at_ms = Option<i64>.Some(state.now_ms + TOAST_INFO_MS)
+        actions.push(MediaDownloadsAction.ScheduleToastExpiry { delay_ms: TOAST_INFO_MS })
+        let _ = chat_id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Video (reutiliza wf.app.video para el estado del reproductor)
+// ---------------------------------------------------------------------------
+
+pub fn apply_video_volume(mut state: MediaDownloadsState, mut actions: Vec<MediaDownloadsAction>) {
+    state.video.volume = state.video_prefs.volume
+    state.video.muted = state.video_prefs.muted
+    let effective = state.video.effective_volume()
+    state.video_engine.set_volume(effective)
+    actions.push(MediaDownloadsAction.SetVideoVolume { volume: effective })
+    actions.push(MediaDownloadsAction.Redraw)
+}
+
+pub fn toggle_video_mute(mut state: MediaDownloadsState, mut actions: Vec<MediaDownloadsAction>) {
+    // El boton mira lo que suena en la sesion, no la preferencia guardada:
+    // el video de un estado arranca en silencio aunque la preferencia no.
+    let silent = state.video.muted || state.video.volume <= 0.0
+    state.video_prefs.muted = !silent
+    if !state.video_prefs.muted && state.video_prefs.volume <= 0.0 {
+        state.video_prefs.volume = 0.5
+    }
+    apply_video_volume(mut state, mut actions)
+}
+
+pub fn set_video_volume(mut state: MediaDownloadsState, volume: f32, mut actions: Vec<MediaDownloadsAction>) {
+    state.video_prefs.volume = std.f32.clamp(volume, 0.0, 1.0)
+    if state.video_prefs.volume > 0.0 {
+        state.video_prefs.muted = false
+    }
+    apply_video_volume(mut state, mut actions)
+}
+
+pub fn fail_waiting_video(mut state: MediaDownloadsState, key_tup: (str, str), message: str) {
+    let key = pair_key(key_tup.0.clone(), key_tup.1.clone())
+    if state.attachment_play_requested == Option<str>.Some(key) {
+        state.attachment_play_requested = Option<str>.None
+        state.video.waiting = false
+        state.video.error = Option<str>.Some(message.clone())
+    }
+}
+
+pub fn start_video_session(mut state: MediaDownloadsState, mut store: wf.model.Store, key: (str, str), mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Fs } {
+    let attachment = match video_attachment(store.clone(), key.1.clone()) {
+        .Some(value) => value,
+        .None => return,
+    }
+    let path = attachment.local_path.clone()
+    let duration = attachment.duration_seconds.to_f32()
+    let status = is_status_chat_id(state.clone(), key.0.clone())
+    let available = !path.is_empty() && is_file(path.clone())
+    state.video = wf.app.video.start_session(key.clone(), duration, path.clone(), available, status, state.video_prefs.volume, state.video_prefs.muted)
+    let effective = state.video.effective_volume()
+    state.video_engine.set_volume(effective)
+    actions.push(MediaDownloadsAction.SetVideoVolume { volume: effective })
+    if available {
+        state.video_engine.play(key.clone(), path.clone())
+        actions.push(MediaDownloadsAction.PlayVideo {
+            chat_id: key.0.clone(),
+            message_id: key.1.clone(),
+            path: path,
+        })
+        if !state.video_tick {
+            state.video_tick = true
+            actions.push(MediaDownloadsAction.StartVideoTick { interval_ms: wf.app.video.tick_interval(state.video.playing) })
+        }
+        return
+    }
+    let pk = pair_key(key.0.clone(), key.1.clone())
+    let already_downloading = state.attachment_download_attempted.contains(pk.clone()) && !state.attachment_failures.contains(pk.clone())
+    let _ = set_message_attachment_path(mut store, key.0.clone(), key.1.clone(), "".clone())
+    state.video.waiting = true
+    state.attachment_play_requested = Option<str>.Some(pk.clone())
+    if !already_downloading {
+        let _ = state.attachment_failures.remove(pk.clone())
+        let _ = state.attachment_download_attempted.remove(pk.clone())
+        actions.push(MediaDownloadsAction.InvalidateHeight { message_id: key.1.clone() })
+        load_message_attachment(mut state, store, key.0.clone(), key.1.clone(), mut actions)
+    }
+}
+
+pub fn stop_video(mut state: MediaDownloadsState, mut actions: Vec<MediaDownloadsAction>) {
+    if state.video.active {
+        state.video_engine.stop()
+        actions.push(MediaDownloadsAction.StopVideo)
+    }
+    state.attachment_play_requested = Option<str>.None
+    state.video_fullscreen = false
+    state.video_seek_pending = Option<VideoSeekPending>.None
+    state.video_seek_dragging = Option<(str, str)>.None
+    if state.video_tick {
+        state.video_tick = false
+        actions.push(MediaDownloadsAction.StopVideoTick)
+    }
+    state.video.stop()
+}
+
+pub fn toggle_video_playback(mut state: MediaDownloadsState, mut store: wf.model.Store, chat_id: str, message_id: str, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Fs } {
+    let key = (chat_id.clone(), message_id.clone())
+    if state.video.is_for(key.clone()) {
+        if state.video.waiting {
+            stop_video(mut state, mut actions)
+        } else if state.video.is_running() {
+            state.video_engine.pause()
+            state.video.playing = false
+            actions.push(MediaDownloadsAction.PauseVideo)
+            actions.push(MediaDownloadsAction.Redraw)
+            return
+        } else if state.video.active {
+            state.video_engine.resume()
+            state.video.playing = true
+            actions.push(MediaDownloadsAction.ResumeVideo)
+            actions.push(MediaDownloadsAction.Redraw)
+            return
+        }
+    }
+    stop_video(mut state, mut actions)
+    start_video_session(mut state, mut store, key, mut actions)
+    actions.push(MediaDownloadsAction.Redraw)
+}
+
+pub fn open_video_fullscreen(mut state: MediaDownloadsState, mut store: wf.model.Store, chat_id: str, message_id: str, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Fs } {
+    let key = (chat_id.clone(), message_id.clone())
+    if !state.video.is_for(key.clone()) {
+        stop_video(mut state, mut actions)
+        start_video_session(mut state, mut store, key, mut actions)
+    }
+    state.video_fullscreen = true
+    actions.push(MediaDownloadsAction.Redraw)
+}
+
+pub fn close_video_fullscreen(mut state: MediaDownloadsState, mut actions: Vec<MediaDownloadsAction>) {
+    state.video_fullscreen = false
+    actions.push(MediaDownloadsAction.Redraw)
+}
+
+pub fn seek_video(mut state: MediaDownloadsState, mut store: wf.model.Store, key: (str, str), seconds: f32, dispatch_engine: bool, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Fs } {
+    let fallback_duration: f32 = 0.0
+    match video_attachment(store.clone(), key.1.clone()) {
+        .Some(attachment) => fallback_duration = attachment.duration_seconds.to_f32(),
+        .None => (),
+    }
+    let duration = if state.video.is_for(key.clone()) {
+        std.f32.max(state.video.duration, fallback_duration)
+    } else {
+        fallback_duration
+    }
+    let target = wf.app.video.clamp_seek(seconds, duration)
+    if !state.video.is_for(key.clone()) || !state.video.active {
+        if !dispatch_engine {
+            return
+        }
+        stop_video(mut state, mut actions)
+        start_video_session(mut state, mut store, key.clone(), mut actions)
+        if state.video.waiting {
+            state.video_seek_pending = Option<VideoSeekPending>.Some(VideoSeekPending {
+                chat_id: key.0.clone(),
+                message_id: key.1.clone(),
+                seconds: target,
+            })
+            actions.push(MediaDownloadsAction.Redraw)
+            return
+        }
+        if !state.video.active {
+            actions.push(MediaDownloadsAction.Redraw)
+            return
+        }
+    }
+    if state.video.waiting {
+        state.video_seek_pending = Option<VideoSeekPending>.Some(VideoSeekPending {
+            chat_id: key.0.clone(),
+            message_id: key.1.clone(),
+            seconds: target,
+        })
+        actions.push(MediaDownloadsAction.Redraw)
+        return
+    }
+    state.video.position = target
+    if dispatch_engine {
+        state.video.seek_generation += 1u64
+        state.video_engine.seek(target, state.video.seek_generation)
+        actions.push(MediaDownloadsAction.SeekVideo {
+            chat_id: key.0.clone(),
+            message_id: key.1.clone(),
+            seconds: target,
+            generation: state.video.seek_generation,
+        })
+    }
+    actions.push(MediaDownloadsAction.Redraw)
+}
+
+pub fn step_active_video(mut state: MediaDownloadsState, mut store: wf.model.Store, delta_seconds: f32, mut actions: Vec<MediaDownloadsAction>) needs { std.sys.Fs } {
+    let key = match state.video.key.clone() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let target = state.video.position + delta_seconds
+    seek_video(mut state, mut store, key, target, true, mut actions)
+}
+
+pub fn tick_video(mut state: MediaDownloadsState, store: wf.model.Store, mut actions: Vec<MediaDownloadsAction>) {
+    match state.video.key.clone() {
+        .Some(key) => {
+            let selected = match store.selected_chat_id.clone() {
+                .Some(value) => value == key.0,
+                .None => false,
+            }
+            if !selected && !is_status_message(store.clone(), key.1.clone()) {
+                stop_video(mut state, mut actions)
+                actions.push(MediaDownloadsAction.Redraw)
+                return
+            }
+        },
+        .None => (),
+    }
+    let running = true
+    while running {
+        match state.video_engine.try_recv() {
+            .None => {
+                running = false
+            },
+            .Some(event) => {
+                match event.clone() {
+                    .Duration { key, duration } => {
+                        if state.video.is_for(key) && duration > state.video.duration {
+                            state.video.duration = duration
+                        }
+                    },
+                    .Frame { key, frame, position, generation } => {
+                        if !state.video.is_for(key.clone()) || generation < state.video.seek_generation {
+                            continue
+                        }
+                        match wf.app.video.render_image(frame.clone()) {
+                            .Some(rendered) => {
+                                let dragging = match state.video_seek_dragging.clone() {
+                                    .Some(current) => current.0 == key.0 && current.1 == key.1,
+                                    .None => false,
+                                }
+                                if !dragging {
+                                    state.video.position = position
+                                }
+                                actions.push(MediaDownloadsAction.PresentVideoFrame {
+                                    chat_id: key.0.clone(),
+                                    message_id: key.1.clone(),
+                                    width: rendered.width,
+                                    height: rendered.height,
+                                    bgra: rendered.bgra.clone(),
+                                    position: position,
+                                    generation: generation,
+                                })
+                            },
+                            .None => (),
+                        }
+                    },
+                    .Finished { key } => {
+                        if state.video.is_for(key) {
+                            state.video.playing = false
+                            state.video.active = false
+                            state.video.position = state.video.duration
+                        }
+                    },
+                    .Failed { key, message: _ } => {
+                        if state.video.is_for(key) {
+                            let label = state.catalog.t(TEXT_VIDEO_PLAY_FAILED)
+                            state.video.error = Option<str>.Some(label)
+                            state.video.playing = false
+                            state.video.active = false
+                            state.video.waiting = false
+                        }
+                    },
+                }
+            },
+        }
+    }
+    actions.push(MediaDownloadsAction.Redraw)
+}
+
+pub fn video_frame_ready(mut state: MediaDownloadsState, chat_id: str, message_id: str, image: ui.ImageId) {
+    let key = (chat_id.clone(), message_id.clone())
+    if state.video.is_for(key) {
+        state.video.frame = Option<ui.ImageId>.Some(image)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Errores y timeouts de media
+// ---------------------------------------------------------------------------
+
+pub fn handle_error(
+    mut state: MediaDownloadsState,
+    store: wf.model.Store,
+    pending: wf.app.rpc.PendingRequest,
+    retryable: bool,
+    mut actions: Vec<MediaDownloadsAction>,
+) needs { std.sys.Env, std.sys.Fs, wf.platform.WinPlatform } {
+    match pending.clone() {
+        .Avatar { .. } => avatar_failed(mut state, pending, retryable, mut actions),
+        .ParticipantAvatar { .. } => avatar_failed(mut state, pending, retryable, mut actions),
+        .BotPicture { .. } => bot_picture_failed(mut state, pending, retryable),
+        .MessageImage { .. } => image_failed(mut state, store, pending, retryable, mut actions),
+        .MessageAttachment { .. } => attachment_failed(mut state, store, pending, retryable, mut actions),
+        .CallAudio | .CallVideo => (),
+        .CallPlace | .CallAccept | .CallReject | .CallHangup | .CallMute => (),
+        .MessageSound { .. } => (),
+        _ => {
+            let label = state.catalog.t(TEXT_SOMETHING_WRONG)
+            set_toast_error(mut state, label)
+        },
+    }
+}
+
+pub fn handle_timeout(
+    mut state: MediaDownloadsState,
+    store: wf.model.Store,
+    pending: wf.app.rpc.PendingRequest,
+    mut actions: Vec<MediaDownloadsAction>,
+) needs { std.sys.Env, std.sys.Fs, wf.platform.WinPlatform } {
+    let _ = remove_pending(mut state, pending.clone())
+    match pending.clone() {
+        .Avatar { chat_id } => {
+            let _ = state.avatar_attempted.remove(chat_id)
+        },
+        .ParticipantAvatar { participant_id } => {
+            let _ = state.participant_avatar_attempted.remove(participant_id)
+        },
+        .MessageImage { chat_id, message_id } => {
+            image_timed_out(mut state, store, chat_id, message_id, mut actions)
+        },
+        .MessageAttachment { chat_id, message_id } => {
+            attachment_timed_out(mut state, store, chat_id, message_id, mut actions)
+        },
+        _ => {
+            let label = state.catalog.t(TEXT_BACKEND_TIMEOUT)
+            set_toast_error(mut state, label)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+pub fn update(
+    mut state: MediaDownloadsState,
+    mut store: wf.model.Store,
+    settings: wf.model.Settings,
+    move msg: MediaDownloadsMsg,
+) -> Vec<MediaDownloadsAction> needs { std.sys.Env, std.sys.Fs, wf.platform.WinPlatform } {
+    let actions: Vec<MediaDownloadsAction> = []
+    match move msg {
+        .SetNow { now_ms } => {
+            state.now_ms = now_ms
+        },
+        .SetSyncComplete { complete } => {
+            state.sync_complete = complete
+        },
+        .SetStatusesChatId { chat_id } => {
+            state.statuses_chat_id = chat_id
+        },
+        .ToastInfoExpired => {
+            clear_toast_info_if_expired(mut state)
+        },
+        .ClearToastInfo => {
+            clear_toast_info_if_expired(mut state)
+        },
+        .LoadAvatar { chat_id } => {
+            load_avatar(mut state, chat_id, mut actions)
+        },
+        .LoadParticipantAvatar { participant_id } => {
+            load_participant_avatar(mut state, participant_id, mut actions)
+        },
+        .AvatarDownloaded { chat_id, avatar_path } => {
+            avatar_downloaded(mut state, mut store, chat_id, avatar_path, mut actions)
+        },
+        .ParticipantAvatarDownloaded { participant_id, avatar_path } => {
+            participant_avatar_downloaded(mut state, participant_id, avatar_path, mut actions)
+        },
+        .AvatarRefreshTimer { key, chat_id, participant } => {
+            avatar_refresh_timer(mut state, key, chat_id, participant)
+        },
+        .AvatarRetryTimer { key, chat_id, participant } => {
+            avatar_retry_timer(mut state, key, chat_id, participant)
+        },
+        .AutoDownloadMessageMedia { message } => {
+            auto_download_message_media(mut state, mut store, settings, message, mut actions)
+        },
+        .QueueBotPictures { chat_id } => {
+            queue_bot_pictures(mut state, store, chat_id)
+        },
+        .BotPictureDownloaded { url, local_path } => {
+            bot_picture_downloaded(mut state, store, url, local_path, mut actions)
+        },
+        .LoadMessageImage { chat_id, message_id } => {
+            load_message_image(mut state, chat_id, message_id, mut actions)
+        },
+        .EnqueueMessageImage { chat_id, message_id, front } => {
+            enqueue_message_image(mut state, chat_id, message_id, front, mut actions)
+        },
+        .ImageDownloaded { chat_id, message_id, image_path, thumbnail_path } => {
+            image_downloaded(mut state, mut store, chat_id, message_id, image_path, thumbnail_path, mut actions)
+        },
+        .RetryMessageImage { chat_id, message_id } => {
+            retry_message_image(mut state, mut store, chat_id, message_id, mut actions)
+        },
+        .LoadMessageAttachment { chat_id, message_id } => {
+            load_message_attachment(mut state, store, chat_id, message_id, mut actions)
+        },
+        .EnqueueMessageAttachment { chat_id, message_id, front } => {
+            enqueue_message_attachment(mut state, store, chat_id, message_id, front, mut actions)
+        },
+        .QueueChatAudios { chat_id, limit } => {
+            queue_chat_audios(mut state, store, chat_id, limit, mut actions)
+        },
+        .AttachmentDownloaded { chat_id, message_id, local_path } => {
+            attachment_downloaded(mut state, mut store, settings, chat_id, message_id, local_path, mut actions)
+        },
+        .AttachmentFailed { chat_id, message_id, retryable } => {
+            let pending = wf.app.rpc.PendingRequest.MessageAttachment {
+                chat_id: chat_id,
+                message_id: message_id,
+            }
+            attachment_failed(mut state, store, pending, retryable, mut actions)
+        },
+        .AttachmentTimedOut { chat_id, message_id } => {
+            let _ = remove_pending(mut state, wf.app.rpc.PendingRequest.MessageAttachment {
+                chat_id: chat_id.clone(),
+                message_id: message_id.clone(),
+            })
+            attachment_timed_out(mut state, store, chat_id, message_id, mut actions)
+        },
+        .RetryMessageAttachment { chat_id, message_id } => {
+            retry_message_attachment(mut state, mut store, chat_id, message_id, mut actions)
+        },
+        .DownloadStatusMedia => {
+            download_status_media(mut state, store, mut actions)
+        },
+        .OpenMessageAttachment { chat_id, message_id } => {
+            open_message_attachment(mut state, mut store, chat_id, message_id, mut actions)
+        },
+        .OpenFileExternally { path } => {
+            open_file_externally(mut state, path, mut actions)
+        },
+        .SaveMessageAttachment { chat_id, message_id } => {
+            save_message_attachment(mut state, mut store, settings, chat_id, message_id, mut actions)
+        },
+        .SaveViewedImageAs => {
+            save_viewed_image_as(mut state, settings, mut actions)
+        },
+        .SaveImageToDownloads { path, caption, sticker } => {
+            save_image_to_downloads(mut state, settings, path, caption, sticker, mut actions)
+        },
+        .SaveMessageImage { chat_id, message_id, always_prompt } => {
+            save_message_image(mut state, store, settings, chat_id, message_id, always_prompt, mut actions)
+        },
+        .SaveImageAlbum { keys, always_prompt } => {
+            save_image_album(mut state, store, settings, keys, always_prompt, mut actions)
+        },
+        .AlbumFolderChosen { keys, batch_id, directory } => {
+            album_folder_chosen(mut state, store, settings, keys, batch_id, directory, mut actions)
+        },
+        .CopyImageForBatchResult { batch_id, ok } => {
+            finish_image_save(mut state, batch_id, ok, mut actions)
+        },
+        .FileSaveResult { ok, destination, error } => {
+            if ok && !destination.is_empty() && is_file(destination.clone()) {
+                state.toast_error = Option<str>.None
+                let label = state.catalog.t_args(TEXT_SAVED_TO, [("path", destination.clone())])
+                set_toast_info(mut state, label, mut actions)
+            } else {
+                let detail = error.clone()
+                if detail.is_empty() {
+                    detail = destination.clone()
+                }
+                let base = state.catalog.t(TEXT_SAVE_FAILED)
+                set_toast_error(mut state, "${base}: ${detail}")
+            }
+            actions.push(MediaDownloadsAction.Redraw)
+        },
+        .CopyViewedImage => {
+            copy_viewed_image(mut state, mut actions)
+        },
+        .CopyMessage { message_id, text } => {
+            copy_message(mut state, store, message_id, text, mut actions)
+        },
+        .CopyImageResult { ok, error } => {
+            copy_image_result(mut state, ok, error, mut actions)
+        },
+        .StartAvatarPress { key } => {
+            start_avatar_press(mut state, key)
+        },
+        .TakeAvatarHold { key } => {
+            let held = take_avatar_hold(mut state, key)
+            if held {
+                actions.push(MediaDownloadsAction.Redraw)
+            }
+        },
+        .OpenAvatarViewer { path, name } => {
+            open_avatar_viewer(mut state, path, name)
+        },
+        .OpenImageViewer { viewer } => {
+            open_image_viewer(mut state, viewer)
+        },
+        .OpenChatImage { chat_id, message_id } => {
+            open_chat_image(mut state, store, chat_id, message_id)
+        },
+        .StepImageViewer { forward } => {
+            step_image_viewer(mut state, store, forward)
+        },
+        .ZoomImageViewer { factor } => {
+            zoom_image_viewer(mut state, factor)
+        },
+        .GoToViewedMessage => {
+            go_to_viewed_message(mut state, mut actions)
+        },
+        .SearchViewedImage => {
+            search_viewed_image(mut state, mut actions)
+        },
+        .ToggleVideoPlayback { chat_id, message_id } => {
+            toggle_video_playback(mut state, mut store, chat_id, message_id, mut actions)
+        },
+        .OpenVideoFullscreen { chat_id, message_id } => {
+            open_video_fullscreen(mut state, mut store, chat_id, message_id, mut actions)
+        },
+        .CloseVideoFullscreen => {
+            close_video_fullscreen(mut state, mut actions)
+        },
+        .StopVideo => {
+            stop_video(mut state, mut actions)
+        },
+        .SeekVideo { chat_id, message_id, seconds, dispatch_engine } => {
+            seek_video(mut state, mut store, (chat_id, message_id), seconds, dispatch_engine, mut actions)
+        },
+        .StepActiveVideo { delta_seconds } => {
+            step_active_video(mut state, mut store, delta_seconds, mut actions)
+        },
+        .ToggleVideoMute => {
+            toggle_video_mute(mut state, mut actions)
+        },
+        .SetVideoVolume { volume } => {
+            set_video_volume(mut state, volume, mut actions)
+        },
+        .TickVideo => {
+            tick_video(mut state, store, mut actions)
+        },
+        .VideoFrameImage { chat_id, message_id, image } => {
+            video_frame_ready(mut state, chat_id, message_id, image)
+        },
+        .DeleteStatus { message_id } => {
+            delete_status(mut state, mut store, message_id, mut actions)
+        },
+        .Error { pending, retryable } => {
+            handle_error(mut state, store, pending, retryable, mut actions)
+        },
+        .Timeout { pending } => {
+            handle_timeout(mut state, store, pending, mut actions)
+        },
+    }
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Cache de imagenes (reutiliza wf.app.image_cache)
+// ---------------------------------------------------------------------------
+
+/// Decodifica un archivo de imagen con la cache acotada de la app.
+pub fn decode_image(path: str) -> Option<wf.app.image_cache.RenderImage> needs { std.sys.Fs } {
+    try {
+        Option<wf.app.image_cache.RenderImage>.Some(wf.app.image_cache.decode_path(path)?)
+    } catch {
+        _ => Option<wf.app.image_cache.RenderImage>.None,
+    }
+}

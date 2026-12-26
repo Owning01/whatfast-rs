@@ -1,0 +1,89 @@
+namespace wf.app.instance_tests
+
+// Tests de wf.app.instance: constantes, ruta del socket, plan del listener y
+// el canal acotado de avisos.
+
+test "instance: constants match the oracle" {
+    assert wf.app.instance.WAKE_SOCKET == "instance.sock"
+    assert wf.app.instance.WAKE_READ_BYTES == 8u64
+    assert wf.app.instance.WAKE_CHANNEL_CAPACITY == 4u64
+    assert wf.app.instance.WAKE_THREAD_NAME == "whatfast-wake"
+    assert wf.app.instance.lock_path("perfil") == wf.platform.instance.lock_path("perfil")
+}
+
+test "instance: wake socket lives in the data directory" {
+    let path = wf.app.instance.wake_socket_path("C:/datos/whatfast")
+    assert path == wf.model.join_path("C:/datos/whatfast", "instance.sock")
+    assert path.contains("instance.sock")
+}
+
+test "instance: unix listener plans remove, bind and reader; other targets no-op" {
+    let listener = wf.app.instance.WakeListener.new("data")
+    let none = listener.start(false, true)
+    assert none.len() == 0u64
+    assert !listener.listening
+    assert listener.socket_path == wf.app.instance.wake_socket_path("data")
+
+    let failing = wf.app.instance.WakeListener.new("data")
+    let failed = failing.start(true, false)
+    // Borra el socket viejo pero no abre ni lanza el lector.
+    assert failed.len() == 1u64
+    assert !failing.listening
+    match failed[0u64] {
+        .RemoveSocketFile { path } => assert path == failing.socket_path,
+        _ => assert false,
+    }
+
+    let ok_listener = wf.app.instance.WakeListener.new("data")
+    let effects = ok_listener.start(true, true)
+    assert ok_listener.listening
+    assert effects.len() == 3u64
+    match effects[0u64] {
+        .RemoveSocketFile { path } => assert path == ok_listener.socket_path,
+        _ => assert false,
+    }
+    match effects[1u64] {
+        .BindSocket { path } => assert path == ok_listener.socket_path,
+        _ => assert false,
+    }
+    match effects[2u64] {
+        .SpawnReader { thread_name, read_bytes, capacity } => {
+            assert thread_name == "whatfast-wake"
+            assert read_bytes == 8u64
+            assert capacity == 4u64
+        },
+        _ => assert false,
+    }
+}
+
+test "instance: bounded wake channel drops when full and drains into activations" {
+    let l = wf.app.instance.WakeListener.new("data")
+    // Un listener que no escucha no encola.
+    assert !l.on_connection()
+    let effects = l.start(true, true)
+    assert effects.len() == 3u64
+    assert l.listening
+    // Capacidad 4.
+    assert l.on_connection()
+    assert l.on_connection()
+    assert l.on_connection()
+    assert l.on_connection()
+    assert l.pending == 4u64
+    assert !l.on_connection()
+    assert l.pending == 4u64
+    assert l.dropped == 1u64
+    // Drena de a uno.
+    let first = l.drain_one()
+    assert l.pending == 3u64
+    assert l.activations == 1u64
+    match first {
+        .Some(.ActivateWindow) => (),
+        _ => assert false,
+    }
+    // Drena el resto.
+    let rest = l.drain_all()
+    assert rest == 3u64
+    assert l.pending == 0u64
+    assert l.activations == 4u64
+    assert l.drain_one() is .None
+}

@@ -1,0 +1,198 @@
+namespace wf.app.main_boot_tests
+
+// Tests de wf.app.main_boot: argumentos MCP, segunda instancia, aviso de
+// ventana, geometria, marcas del binario y la tabla completa de atajos.
+
+test "main_boot: mcp subcommand is recognized before the window" {
+    let args: [str; 4] = ["whatfast.exe".clone(), "mcp".clone(), "--agent".clone(), "a1".clone()]
+    let rest = wf.app.main_boot.mcp_subcommand_args(args) ?? Vec.new<str>()
+    assert rest.len() == 2u64
+    assert rest[0u64] == "--agent"
+    assert rest[1u64] == "a1"
+    let with_flag: [str; 2] = ["whatfast.exe".clone(), "--profile".clone()]
+    assert wf.app.main_boot.mcp_subcommand_args(with_flag) is .None
+    let empty: [str; 0] = []
+    assert wf.app.main_boot.mcp_subcommand_args(empty) is .None
+    let only_exe: [str; 1] = ["whatfast.exe".clone()]
+    assert wf.app.main_boot.mcp_subcommand_args(only_exe) is .None
+
+    match wf.app.main_boot.decide_mcp(args, true) {
+        .RunMcp { args: passed } => {
+            assert passed.len() == 2u64
+            assert passed[0u64] == "--agent"
+        },
+        _ => assert false,
+    }
+    match wf.app.main_boot.decide_mcp(args, false) {
+        .MissingFeature { message, exit_code } => {
+            assert message == "This build of Whatfast has no MCP server: compile it with the `mcp` feature."
+            assert exit_code == 1i32
+        },
+        _ => assert false,
+    }
+    match wf.app.main_boot.decide_mcp(with_flag, false) {
+        .NotMcp => (),
+        _ => assert false,
+    }
+    // Los argumentos de perfil conviven con mcp cuando no es el primero.
+    let after_profile: [str; 4] = ["whatfast.exe".clone(), "--profile".clone(), "mcp".clone(), "x".clone()]
+    assert wf.app.main_boot.mcp_subcommand_args(after_profile) is .None
+    assert wf.app.main_boot.MCP_MISSING_MESSAGE == "This build of Whatfast has no MCP server: compile it with the `mcp` feature."
+}
+
+test "main_boot: second instance queues the link and shows the running window" {
+    let free = wf.app.main_boot.plan_second_instance(true, Option<str>.Some("whatsapp://send?text=hola".clone()))
+    assert free.show_running == false
+    assert free.exit_code is .None
+    assert free.queued_link is .None
+
+    let busy = wf.app.main_boot.plan_second_instance(false, Option<str>.Some("whatsapp://send?text=hola".clone()))
+    assert busy.show_running
+    assert busy.exit_code is .Some(1i32)
+    match busy.queued_link {
+        .Some(link) => assert link == "whatsapp://send?text=hola",
+        .None => assert false,
+    }
+    let busy_no_link = wf.app.main_boot.plan_second_instance(false, Option<str>.None)
+    assert busy_no_link.show_running
+    assert busy_no_link.queued_link is .None
+    assert busy_no_link.exit_code is .Some(1i32)
+}
+
+test "main_boot: window failure warning uses dialog on Windows and stderr elsewhere" {
+    let win = wf.app.main_boot.warn_window_open_failed(true)
+    assert win.exit_code == 1i32
+    match win.channel {
+        .MessageBox { title, message, flags } => {
+            assert title == "Whatfast"
+            assert message == "Whatfast could not open its window."
+            assert flags == 0x30u32
+            assert flags == wf.app.main_boot.MB_OK | wf.app.main_boot.MB_ICONWARNING
+        },
+        _ => assert false,
+    }
+    let other = wf.app.main_boot.warn_window_open_failed(false)
+    assert other.exit_code == 1i32
+    match other.channel {
+        .Stderr { message } => assert message == "Whatfast could not open its window.",
+        _ => assert false,
+    }
+}
+
+test "main_boot: window geometry and binary flags match the oracle" {
+    let g = wf.app.main_boot.window_geometry()
+    assert g.width == 1180.0
+    assert g.height == 760.0
+    assert g.min_width == 480.0
+    assert g.min_height == 560.0
+    assert g.centered
+    let marks = wf.app.main_boot.allocator_plan()
+    assert marks.global_allocator == "mimalloc::MiMalloc"
+    assert marks.windows_subsystem == "windows"
+    assert marks.mcp_feature == "mcp"
+    assert marks.version == "0.2.32"
+    assert wf.app.main_boot.APP_NAME == "Whatfast"
+    assert wf.app.main_boot.WARNING_TITLE == "Whatfast"
+}
+
+test "main_boot: key bindings table matches main.rs in order" {
+    let b = wf.app.main_boot.key_bindings()
+    assert b.len() == 39u64
+    assert b[0u64].key == "ctrl-tab"
+    assert b[0u64].action == wf.app.app_impl.Action.CycleRecentChat
+    assert b[1u64].key == "ctrl-shift-tab"
+    assert b[1u64].action == wf.app.app_impl.Action.CycleRecentChatReverse
+    assert b[2u64].key == "ctrl-shift-s"
+    assert b[2u64].action == wf.app.app_impl.Action.ToggleStates
+    assert b[3u64].key == "ctrl-shift-n"
+    assert b[3u64].action == wf.app.app_impl.Action.ToggleChannels
+    assert b[4u64].key == "ctrl-shift-a"
+    assert b[4u64].action == wf.app.app_impl.Action.ToggleAgents
+    assert b[5u64].key == "ctrl-shift-h"
+    assert b[5u64].action == wf.app.app_impl.Action.ToggleArchived
+    assert b[6u64].key == "ctrl-f"
+    assert b[7u64].key == "cmd-f"
+    assert b[8u64].key == "ctrl-shift-q"
+    assert b[8u64].action == wf.app.app_impl.Action.OpenQuickAsk
+    assert b[9u64].key == "escape"
+    assert b[9u64].action == wf.app.app_impl.Action.EscapeAction
+    assert b[10u64].key == "ctrl-down"
+    assert b[11u64].key == "end"
+    assert b[12u64].key == "ctrl-up"
+    assert b[13u64].key == "home"
+    assert b[14u64].key == "pageup"
+    assert b[14u64].action == wf.app.app_impl.Action.PageUpMessages
+    assert b[15u64].key == "pagedown"
+    assert b[15u64].action == wf.app.app_impl.Action.PageDownMessages
+    assert b[16u64].key == "alt-up"
+    assert b[16u64].action == wf.app.app_impl.Action.SelectPreviousChat
+    assert b[17u64].key == "alt-down"
+    assert b[17u64].action == wf.app.app_impl.Action.SelectNextChat
+    assert b[18u64].key == "ctrl-,"
+    assert b[18u64].action == wf.app.app_impl.Action.OpenSettingsAction
+    assert b[19u64].key == "cmd-,"
+    assert b[20u64].key == "ctrl-shift-d"
+    assert b[20u64].action == wf.app.app_impl.Action.OpenDevStats
+    assert b[21u64].key == "ctrl-k"
+    assert b[21u64].action == wf.app.app_impl.Action.OpenCommandPalette
+    assert b[22u64].key == "cmd-k"
+    assert b[23u64].key == "ctrl-l"
+    assert b[23u64].action == wf.app.app_impl.Action.LockAppAction
+    assert b[24u64].key == "cmd-l"
+    assert b[25u64].key == "f6"
+    assert b[25u64].action == wf.app.app_impl.Action.CyclePaneFocus
+    assert b[26u64].key == "shift-f6"
+    assert b[26u64].action == wf.app.app_impl.Action.CyclePaneFocusReverse
+    assert b[27u64].key == "ctrl-e"
+    assert b[27u64].action == wf.app.app_impl.Action.FocusComposerAction
+    assert b[28u64].key == "cmd-e"
+    assert b[29u64].key == "ctrl-="
+    assert b[29u64].action == wf.app.app_impl.Action.ZoomInAction
+    assert b[30u64].key == "ctrl-+"
+    assert b[31u64].key == "cmd-="
+    assert b[32u64].key == "ctrl--"
+    assert b[32u64].action == wf.app.app_impl.Action.ZoomOutAction
+    assert b[33u64].key == "cmd--"
+    assert b[34u64].key == "ctrl-0"
+    assert b[34u64].action == wf.app.app_impl.Action.ZoomResetAction
+    assert b[35u64].key == "cmd-0"
+    assert b[36u64].key == "ctrl-/"
+    assert b[36u64].action == wf.app.app_impl.Action.ToggleShortcutsHelp
+    assert b[37u64].key == "cmd-/"
+    assert b[38u64].key == "f1"
+    assert wf.app.main_boot.key_binding_count() == 39u64
+    assert wf.app.main_boot.first_key_for(wf.app.app_impl.Action.OpenDevStats) is .Some("ctrl-shift-d")
+    assert wf.app.main_boot.first_key_for(wf.app.app_impl.Action.ZoomInAction) is .Some("ctrl-=")
+    // Todas las acciones tienen al menos una tecla.
+    let all: [wf.app.app_impl.Action; 26] = [
+        wf.app.app_impl.Action.CycleRecentChat,
+        wf.app.app_impl.Action.CycleRecentChatReverse,
+        wf.app.app_impl.Action.ToggleStates,
+        wf.app.app_impl.Action.ToggleChannels,
+        wf.app.app_impl.Action.ToggleArchived,
+        wf.app.app_impl.Action.ToggleAgents,
+        wf.app.app_impl.Action.FocusSearch,
+        wf.app.app_impl.Action.OpenQuickAsk,
+        wf.app.app_impl.Action.EscapeAction,
+        wf.app.app_impl.Action.ScrollToBottomAction,
+        wf.app.app_impl.Action.ScrollToTopAction,
+        wf.app.app_impl.Action.PageUpMessages,
+        wf.app.app_impl.Action.PageDownMessages,
+        wf.app.app_impl.Action.SelectPreviousChat,
+        wf.app.app_impl.Action.SelectNextChat,
+        wf.app.app_impl.Action.OpenSettingsAction,
+        wf.app.app_impl.Action.OpenDevStats,
+        wf.app.app_impl.Action.OpenCommandPalette,
+        wf.app.app_impl.Action.LockAppAction,
+        wf.app.app_impl.Action.FocusComposerAction,
+        wf.app.app_impl.Action.CyclePaneFocus,
+        wf.app.app_impl.Action.CyclePaneFocusReverse,
+        wf.app.app_impl.Action.ZoomInAction,
+        wf.app.app_impl.Action.ZoomOutAction,
+        wf.app.app_impl.Action.ZoomResetAction,
+        wf.app.app_impl.Action.ToggleShortcutsHelp,
+    ]
+    for i in 0..26u64 {
+        assert wf.app.main_boot.first_key_for(all[i]) is .Some(_)
+    }
+}

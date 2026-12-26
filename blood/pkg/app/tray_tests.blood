@@ -1,0 +1,313 @@
+namespace wf.app.tray_tests
+
+// Tests de wf.app.tray: constantes, etiquetas, menu, maquina de eventos y
+// efectos, inicio automatico y contador de no leidos.
+
+test "tray: constants match the oracle" {
+    assert wf.app.tray.ICON_ID == 1u32
+    assert wf.app.tray.WM_APP == 0x8000u32
+    assert wf.app.tray.WM_TRAY == 0x8001u32
+    assert wf.app.tray.CMD_OPEN == 1u32
+    assert wf.app.tray.CMD_QUIT == 2u32
+    assert wf.app.tray.TRAY_WINDOW_CLASS == "WhatfastTrayWindow"
+    assert wf.app.tray.TRAY_WINDOW_NAME == "Whatfast tray"
+    assert wf.app.tray.TRAY_THREAD_NAME == "whatfast-tray"
+    assert wf.app.tray.TRAY_TOOLTIP == "Whatfast"
+    assert wf.app.tray.INSTALL_TIMEOUT_MS == 2_000u64
+    assert wf.app.tray.SNI_CATEGORY == "Communications"
+    assert wf.app.tray.SNI_ID == "whatfast"
+    assert wf.app.tray.SNI_TITLE == "Whatfast"
+    assert wf.app.tray.SNI_STATUS == "Active"
+    assert wf.app.tray.SNI_ICON_NAME == "whatfast"
+    assert wf.app.tray.SNI_MENU_PATH == "/MenuBar"
+    assert wf.app.tray.SNI_ITEM_IS_MENU == false
+    assert wf.app.tray.DBUS_MENU_VERSION == 3u32
+    assert wf.app.tray.DBUS_MENU_STATUS == "normal"
+    assert wf.app.tray.DBUS_MENU_ROOT_VALUE == "submenu"
+    assert wf.app.tray.sni_service_name(4242u32) == "org.kde.StatusNotifierItem-4242-1"
+}
+
+test "tray: labels and menu items use the catalog" {
+    let cat = wf.i18n.Catalog.fallback()
+    let l = wf.app.tray.labels(cat)
+    assert l.open == "Open Whatfast"
+    assert l.quit == "Quit"
+    let items = wf.app.tray.menu_items(l)
+    assert items.len() == 2u64
+    assert items[0u64].id == 1u32
+    assert items[0u64].label == "Open Whatfast"
+    match items[0u64].command {
+        .Open => (),
+        _ => assert false,
+    }
+    assert items[1u64].id == 2u32
+    assert items[1u64].label == "Quit"
+    match items[1u64].command {
+        .Quit => (),
+        _ => assert false,
+    }
+    assert wf.app.tray.command_id(wf.app.tray.TrayCommand.Open) == 1u32
+    assert wf.app.tray.command_id(wf.app.tray.TrayCommand.Quit) == 2u32
+    let layout = wf.app.tray.dbus_menu_layout(l)
+    assert layout.len() == 2u64
+}
+
+test "tray: install creates the hidden window and icon only when accepted" {
+    let cat = wf.i18n.Catalog.fallback()
+    let rejected = wf.app.tray.install(wf.app.tray.TrayPlatform.Windows, cat.clone(), false, true)
+    assert !rejected.installed
+    assert !rejected.tray.installed
+    assert rejected.effects.is_empty()
+    let no_main = wf.app.tray.install(wf.app.tray.TrayPlatform.Windows, cat.clone(), true, false)
+    assert !no_main.installed
+    assert no_main.effects.is_empty()
+
+    let ok = wf.app.tray.install(wf.app.tray.TrayPlatform.Windows, cat, true, true)
+    assert ok.installed
+    assert ok.tray.installed
+    assert ok.tray.icon_present
+    assert ok.effects.len() == 3u64
+    match ok.effects[0u64] {
+        .SpawnTrayThread { thread_name } => assert thread_name == "whatfast-tray",
+        _ => assert false,
+    }
+    match ok.effects[1u64] {
+        .CreateTrayWindow { class_name, window_name } => {
+            assert class_name == "WhatfastTrayWindow"
+            assert window_name == "Whatfast tray"
+        },
+        _ => assert false,
+    }
+    match ok.effects[2u64] {
+        .AddTrayIcon { icon_id, tooltip } => {
+            assert icon_id == 1u32
+            assert tooltip == "Whatfast"
+        },
+        _ => assert false,
+    }
+}
+
+test "tray: clicks and menu commands produce the oracle effects" {
+    let cat = wf.i18n.Catalog.fallback()
+    let install = wf.app.tray.install(wf.app.tray.TrayPlatform.Windows, cat.clone(), true, true)
+    let tray = wf.app.tray.Tray {
+        platform: install.tray.platform
+        installed: install.tray.installed
+        icon_present: install.tray.icon_present
+        quitting: install.tray.quitting
+        window_hidden: install.tray.window_hidden
+        labels: install.tray.labels.clone()
+    }
+    // Clic izquierdo: muestra la ventana.
+    let open_effects = wf.app.tray.Tray.on_event(mut tray, wf.app.tray.TrayEvent.Open)
+    assert open_effects.len() == 1u64
+    match open_effects[0u64] {
+        .ShowMain => (),
+        _ => assert false,
+    }
+    // Clic derecho: abre el menu con las etiquetas.
+    let menu = wf.app.tray.Tray.on_event(mut tray, wf.app.tray.TrayEvent.RightClick)
+    assert menu.len() == 1u64
+    match menu[0u64] {
+        .ShowMenu { open_label, quit_label } => {
+            assert open_label == "Open Whatfast"
+            assert quit_label == "Quit"
+        },
+        _ => assert false,
+    }
+    // El menu tiene sus dos filas.
+    let rows = wf.app.tray.Tray.menu(tray)
+    match rows {
+        .Some(items) => assert items.len() == 2u64,
+        .None => assert false,
+    }
+    // El clic D-Bus por id 1 abre y por id 2 sale.
+    let by_id = wf.app.tray.Tray.on_event(mut tray, wf.app.tray.TrayEvent.MenuClick { id: 1i32 })
+    assert by_id.len() == 1u64
+    match by_id[0u64] {
+        .ShowMain => (),
+        _ => assert false,
+    }
+    let unknown = wf.app.tray.Tray.on_event(mut tray, wf.app.tray.TrayEvent.MenuClick { id: 99i32 })
+    assert unknown.is_empty()
+    // Arrancar sin instalacion no abre menu.
+    let bare = wf.app.tray.Tray {
+        platform: wf.app.tray.TrayPlatform.Windows
+        installed: false
+        icon_present: false
+        quitting: false
+        window_hidden: false
+        labels: install.tray.labels.clone()
+    }
+    assert wf.app.tray.Tray.on_event(mut bare, wf.app.tray.TrayEvent.RightClick).is_empty()
+    assert wf.app.tray.Tray.menu(bare) is .None
+}
+
+test "tray: quit and close handling differ per platform" {
+    let cat = wf.i18n.Catalog.fallback()
+    // Windows: cerrar esconde; salir del menu saca el icono y cierra.
+    let install = wf.app.tray.install(wf.app.tray.TrayPlatform.Windows, cat.clone(), true, true)
+    let win = install.tray
+    let close_decision = wf.app.tray.Tray.window_should_close(mut win)
+    assert !close_decision.0
+    assert close_decision.1.len() == 1u64
+    match close_decision.1[0u64] {
+        .HideMain => (),
+        _ => assert false,
+    }
+    let quit_effects = wf.app.tray.Tray.on_event(mut win, wf.app.tray.TrayEvent.CommandQuit)
+    assert win.quitting
+    assert !win.icon_present
+    assert quit_effects.len() == 2u64
+    match quit_effects[0u64] {
+        .RemoveTrayIcon { icon_id } => assert icon_id == 1u32,
+        _ => assert false,
+    }
+    match quit_effects[1u64] {
+        .PostCloseMain => (),
+        _ => assert false,
+    }
+    let after_quit = wf.app.tray.Tray.window_should_close(mut win)
+    assert after_quit.0
+    assert after_quit.1.len() == 1u64
+    match after_quit.1[0u64] {
+        .SaveDrafts => (),
+        _ => assert false,
+    }
+
+    // Linux: cerrar minimiza; salir guarda borradores y cierra la app.
+    let linux_install = wf.app.tray.install(wf.app.tray.TrayPlatform.Linux, cat.clone(), true, true)
+    let lin = linux_install.tray
+    let lin_close = wf.app.tray.Tray.window_should_close(mut lin)
+    assert !lin_close.0
+    assert lin_close.1.len() == 1u64
+    match lin_close.1[0u64] {
+        .MinimizeMain => (),
+        _ => assert false,
+    }
+    let lin_quit = wf.app.tray.Tray.on_event(mut lin, wf.app.tray.TrayEvent.CommandQuit)
+    assert lin.quitting
+    assert lin_quit.len() == 2u64
+    match lin_quit[0u64] {
+        .SaveDrafts => (),
+        _ => assert false,
+    }
+    match lin_quit[1u64] {
+        .QuitApp => (),
+        _ => assert false,
+    }
+
+    // Otra plataforma: no hay bandeja, cerrar cierra.
+    let other = wf.app.tray.install(wf.app.tray.TrayPlatform.Other, cat.clone(), true, true)
+    let other_close = wf.app.tray.Tray.window_should_close(mut other.tray)
+    assert other_close.0
+    assert other_close.1.is_empty()
+    // Sin bandeja instalada el cierre tambien se permite.
+    let rejected = wf.app.tray.install(wf.app.tray.TrayPlatform.Windows, cat, false, true)
+    let rejected_close = wf.app.tray.Tray.window_should_close(mut rejected.tray)
+    assert rejected_close.0
+}
+
+test "tray: destroy and drop remove the icon and close the hidden window" {
+    let cat = wf.i18n.Catalog.fallback()
+    let install = wf.app.tray.install(wf.app.tray.TrayPlatform.Windows, cat, true, true)
+    let tray = install.tray
+    let destroyed = wf.app.tray.Tray.on_event(mut tray, wf.app.tray.TrayEvent.Destroyed)
+    assert !tray.icon_present
+    assert destroyed.len() == 2u64
+    match destroyed[0u64] {
+        .RemoveTrayIcon { icon_id } => assert icon_id == 1u32,
+        _ => assert false,
+    }
+    match destroyed[1u64] {
+        .QuitMainLoop { code } => assert code == 0i32,
+        _ => assert false,
+    }
+    let dropped = wf.app.tray.Tray.drop_effects(mut tray)
+    assert dropped.len() == 2u64
+    assert !tray.installed
+    // Soltar dos veces no repite efectos.
+    assert wf.app.tray.Tray.drop_effects(mut tray).is_empty()
+}
+
+test "tray: autostart commands and desktop file match the oracle" {
+    let args = wf.app.tray.autostart_reg_args(true, "C:\\Program Files\\Whatfast\\whatfast.exe")
+    assert args.len() == 9u64
+    assert args[0u64] == "add"
+    assert args[1u64] == "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+    assert args[2u64] == "/v"
+    assert args[3u64] == "Whatfast"
+    assert args[4u64] == "/t"
+    assert args[5u64] == "REG_SZ"
+    assert args[6u64] == "/d"
+    assert args[7u64] == "\"C:\\Program Files\\Whatfast\\whatfast.exe\""
+    assert args[8u64] == "/f"
+    let del = wf.app.tray.autostart_reg_args(false, "x")
+    assert del.len() == 5u64
+    assert del[0u64] == "delete"
+    assert del[4u64] == "/f"
+
+    let content = wf.app.tray.autostart_desktop_content("/usr/bin/whatfast")
+    assert content == "[Desktop Entry]\nType=Application\nName=Whatfast\nExec=/usr/bin/whatfast\nX-GNOME-Autostart-enabled=true\n"
+    let path = wf.app.tray.autostart_desktop_path("/home/ana")
+    assert path.ends_with("whatfast.desktop")
+    assert path.contains(".config")
+    assert path.contains("autostart")
+
+    // Efectos por plataforma.
+    let win_on = wf.app.tray.autostart_effect(wf.app.tray.TrayPlatform.Windows, true, "C:/wf.exe", Option<str>.None)
+    match win_on {
+        .RunCommand { program, args } => {
+            assert program == "reg"
+            assert args.len() == 9u64
+        },
+        _ => assert false,
+    }
+    let win_off = wf.app.tray.autostart_effect(wf.app.tray.TrayPlatform.Windows, false, "C:/wf.exe", Option<str>.None)
+    match win_off {
+        .RunCommand { program, args } => {
+            assert program == "reg"
+            assert args[0u64] == "delete"
+        },
+        _ => assert false,
+    }
+    assert wf.app.tray.autostart_effect(wf.app.tray.TrayPlatform.Windows, true, "", Option<str>.None) is .None
+    let lin_on = wf.app.tray.autostart_effect(wf.app.tray.TrayPlatform.Linux, true, "/usr/bin/wf", Option<str>.Some("/home/ana"))
+    match lin_on {
+        .WriteFile { path, content } => {
+            assert path.ends_with("whatfast.desktop")
+            assert content.contains("Exec=/usr/bin/wf")
+        },
+        _ => assert false,
+    }
+    let lin_off = wf.app.tray.autostart_effect(wf.app.tray.TrayPlatform.Linux, false, "/usr/bin/wf", Option<str>.Some("/home/ana"))
+    match lin_off {
+        .RemoveFile { path } => assert path.ends_with("whatfast.desktop"),
+        _ => assert false,
+    }
+    assert wf.app.tray.autostart_effect(wf.app.tray.TrayPlatform.Linux, true, "/usr/bin/wf", Option<str>.None) is .None
+    assert wf.app.tray.autostart_effect(wf.app.tray.TrayPlatform.Other, true, "/x", Option<str>.Some("/h")) is .None
+}
+
+test "tray: unread badge emits the Linux LauncherEntry signal" {
+    let args = wf.app.tray.unread_badge_args(7u32)
+    assert args.len() == 6u64
+    assert args[0u64] == "--session"
+    assert args[1u64] == "--type=signal"
+    assert args[2u64] == "/com/whatfast/launcher"
+    assert args[3u64] == "com.canonical.Unity.LauncherEntry.Update"
+    assert args[4u64] == "string:application://whatfast.desktop"
+    assert args[5u64] == "dict:string:variant:count,int64:7,count-visible,boolean:true"
+    let zero = wf.app.tray.unread_badge_args(0u32)
+    assert zero[5u64] == "dict:string:variant:count,int64:0,count-visible,boolean:false"
+    let lin = wf.app.tray.update_unread_badge(wf.app.tray.TrayPlatform.Linux, 7u32)
+    match lin {
+        .Spawn { program, args: a } => {
+            assert program == "dbus-send"
+            assert a.len() == 6u64
+        },
+        _ => assert false,
+    }
+    assert wf.app.tray.update_unread_badge(wf.app.tray.TrayPlatform.Windows, 7u32) is .None
+    assert wf.app.tray.update_unread_badge(wf.app.tray.TrayPlatform.Other, 0u32) is .None
+}

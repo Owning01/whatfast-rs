@@ -1,0 +1,160 @@
+namespace wf.app.instance
+
+// El aviso a la instancia que ya corre, y el lock que la mantiene unica.
+//
+// Port 1:1 de `crates/whatfast-ui/src/instance.rs`. El lock vive en
+// `wf.platform.instance`; aca queda la parte de la ventana: el socket Unix
+// que trae adelante la ventana de la instancia que tiene el lock.
+//
+// El listener real (UnixListener::bind, hilo lector y `window.activate_window`)
+// no existe en `ui` 0.0.23: se modela con [[WakeListener]] y [[WakeEffect]]
+// (docs y pruebas del estado y de los efectos de plataforma).
+
+/// El nombre del socket de aviso dentro de la carpeta de datos.
+///
+/// port: `whatfast_platform::instance::WAKE_SOCKET`.
+pub const WAKE_SOCKET: str = "instance.sock"
+
+/// Cuantos bytes lee el hilo por conexion (`let mut buf = [0u8; 8]`).
+pub const WAKE_READ_BYTES: u64 = 8u64
+
+/// La capacidad del canal de avisos (`async_channel::bounded::<()>(4)`).
+pub const WAKE_CHANNEL_CAPACITY: u64 = 4u64
+
+/// El nombre del hilo lector (`whatfast-wake`).
+pub const WAKE_THREAD_NAME: str = "whatfast-wake"
+
+/// Lo que el lock de la instancia expone, con el nombre de siempre: las
+/// llamadas de la ventana siguen diciendo `instance::...`.
+pub fn lock_path(profile: str) -> str {
+    wf.platform.instance.lock_path(profile)
+}
+
+/// Toma el lock de la instancia unica para `profile`.
+pub fn acquire(profile: str) -> Option<wf.platform.instance.InstanceLock> needs {
+    wf.platform.WinPlatform,
+    std.sys.Fs,
+} {
+    wf.platform.instance.acquire(profile)
+}
+
+/// Suelta el lock de la instancia unica.
+pub fn release(profile: str) needs { wf.platform.WinPlatform } {
+    wf.platform.instance.release(profile)
+}
+
+/// Si otra instancia tiene el lock de `profile`.
+pub fn is_running(profile: str) -> bool needs { wf.platform.WinPlatform } {
+    wf.platform.instance.is_running(profile)
+}
+
+/// Trae adelante la ventana de la instancia que tiene el lock.
+pub fn show_running_instance(profile: str) -> bool needs { wf.platform.WinPlatform } {
+    wf.platform.instance.show_running_instance(profile)
+}
+
+/// La ruta del socket de aviso: `data_dir/instance.sock`.
+pub fn wake_socket_path(data_dir: str) -> str {
+    wf.model.join_path(data_dir, WAKE_SOCKET)
+}
+
+/// Un efecto de plataforma del listener de avisos.
+pub enum WakeEffect {
+    /// Borra el socket viejo antes de escuchar (`remove_file`).
+    RemoveSocketFile { path: str }
+    /// Escucha en el socket Unix (`UnixListener::bind`).
+    BindSocket { path: str }
+    /// Arranca el hilo lector con el canal acotado.
+    SpawnReader { thread_name: str, read_bytes: u64, capacity: u64 }
+    /// Activa la ventana de Whatfast (`window.activate_window()`).
+    ActivateWindow
+}
+
+/// El estado portable del listener de una segunda instancia.
+///
+/// En Unix el listener escucha el socket de `data_dir`; cada conexion lee
+/// hasta 8 bytes y encola un aviso en un canal de capacidad 4. El bucle de la
+/// ventana consume los avisos y activa la ventana.
+pub struct WakeListener {
+    pub socket_path: str
+    pub listening: bool
+    /// Avisos encolados por el hilo lector sin consumir.
+    pub pending: u64
+    pub capacity: u64
+    /// Cuantas veces la ventana fue traida adelante.
+    pub activations: u64
+    /// Conexiones rechazadas porque el canal estaba lleno (`try_send`).
+    pub dropped: u64
+}
+
+/// Un listener nuevo, todavia sin abrir el socket.
+pub fn WakeListener.new(data_dir: str) -> WakeListener {
+    WakeListener {
+        socket_path: wake_socket_path(data_dir)
+        listening: false
+        pending: 0u64
+        capacity: WAKE_CHANNEL_CAPACITY
+        activations: 0u64
+        dropped: 0u64
+    }
+}
+
+/// Arranca el listener: en Unix borra el socket viejo, lo abre y lanza el
+/// hilo lector. En el resto de los sistemas no hace nada (`#[cfg(not(unix))]`
+/// deja `start_wake_listener` vacio).
+pub fn WakeListener.start(mut listener: WakeListener, unix_platform: bool, bind_ok: bool) -> Vec<WakeEffect> {
+    let effects: Vec<WakeEffect> = []
+    if !unix_platform {
+        return effects
+    }
+    effects.push(WakeEffect.RemoveSocketFile { path: listener.socket_path.clone() })
+    if !bind_ok {
+        return effects
+    }
+    listener.listening = true
+    effects.push(WakeEffect.BindSocket { path: listener.socket_path.clone() })
+    effects.push(WakeEffect.SpawnReader {
+        thread_name: WAKE_THREAD_NAME.clone()
+        read_bytes: WAKE_READ_BYTES
+        capacity: WAKE_CHANNEL_CAPACITY
+    })
+    effects
+}
+
+/// Llega una conexion al socket: el hilo lee hasta 8 bytes y hace
+/// `tx.try_send(())`. Devuelve `false` cuando el canal esta lleno (el aviso
+/// se pierde, como en `let _ = tx.try_send(())`).
+pub fn WakeListener.on_connection(mut listener: WakeListener) -> bool {
+    if !listener.listening {
+        return false
+    }
+    if listener.pending >= listener.capacity {
+        listener.dropped += 1u64
+        return false
+    }
+    listener.pending += 1u64
+    true
+}
+
+/// El bucle de la ventana consume un aviso y activa la ventana. Devuelve
+/// `None` cuando no hay nada encolado (`rx.recv().await` bloquea).
+pub fn WakeListener.drain_one(mut listener: WakeListener) -> Option<WakeEffect> {
+    if listener.pending == 0u64 {
+        return Option<WakeEffect>.None
+    }
+    listener.pending -= 1u64
+    listener.activations += 1u64
+    Option<WakeEffect>.Some(WakeEffect.ActivateWindow)
+}
+
+/// Drena todos los avisos pendientes y devuelve cuantas ventanas se
+/// activaron.
+pub fn WakeListener.drain_all(mut listener: WakeListener) -> u64 {
+    let count = 0u64
+    while listener.pending > 0u64 {
+        listener.pending -= 1u64
+        listener.activations += 1u64
+        count += 1u64
+    }
+    count
+}

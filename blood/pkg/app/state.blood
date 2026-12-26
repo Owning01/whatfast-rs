@@ -1,0 +1,1647 @@
+// Estado de la ventana y scroll suave (port de
+// `crates/whatfast-ui/src/app/state.rs` y de `SmoothScrollState` de `app/mod.rs`).
+//
+// Blood no tiene GPUI ni entidades: los campos que en el oraculo son
+// handles/inputs/suscripciones se modelan como valores puros. El estado de
+// navegacion compartido vive en `nav` (wf.app.navigation.NavigationState) y
+// las peticiones en vuelo se guardan en `inflight` con su deadline para que
+// `expire_stalled_requests` pueda vencerlas sin el RpcClient linear.
+namespace wf.app.state
+
+pub const MARK_READ_RETRY_MS: i64 = 10_000i64
+pub const STATUS_REFRESH_MS: i64 = 45_000i64
+pub const TYPING_INDICATOR_TTL_MS: i64 = 10_000i64
+pub const TYPING_RESIGNAL_MS: i64 = 8_000i64
+pub const AUTH_PROBE_DELAY_MS: i64 = 200i64
+pub const DRAFTS_SAVE_MS: i64 = 500i64
+pub const TOAST_ERROR_TTL_MS: i64 = 8_000i64
+pub const DEFAULT_MESSAGE_WRAP_WIDTH: f32 = 536.0
+pub const MIN_BUBBLE_MAX_WIDTH: f32 = 320.0
+pub const DEFAULT_BUBBLE_MAX_WIDTH: f32 = 560.0
+
+pub const SMOOTH_SCROLL_INPUT_RESET_MS: i64 = 180i64
+pub const SMOOTH_SCROLL_FRAME_MS: i64 = 16i64
+pub const SMOOTH_SCROLL_IMPULSE: f32 = 900.0
+pub const SMOOTH_SCROLL_MAX_VELOCITY: f32 = 3_600.0
+pub const SMOOTH_SCROLL_FRICTION: f32 = 10.0
+pub const SMOOTH_SCROLL_STOP_VELOCITY: f32 = 18.0
+pub const SMOOTH_SCROLL_WHEEL_STEP: f32 = 20.0
+
+/// Las superficies con scroll suave (las cinco del oraculo; la de
+/// `navigation.blood` solo tiene tres y no incluye ChatInfo/Settings).
+@derive(Copy, Eq)
+pub enum ScrollSurface {
+    ChatList
+    Search
+    Messages
+    ChatInfo
+    Settings
+}
+
+/// Donde esta la fase de la actualizacion automatica.
+@derive(Copy, Eq)
+pub enum UpdatePhase {
+    Idle
+    Checking
+    UpToDate
+    Available
+    Downloading
+    Ready
+    Installing
+    Unsupported
+    Failed
+}
+
+/// El scroll inercial de una superficie.
+pub struct SmoothScrollState {
+    pub velocity_y: f32 = 0.0
+    pub last_input_ms: Option<i64> = Option<i64>.None
+    pub running: bool = false
+    pub generation: u64 = 0u64
+}
+
+pub fn SmoothScrollState.new() -> SmoothScrollState {
+    SmoothScrollState {}
+}
+
+pub fn SmoothScrollState.push_wheel(mut state: SmoothScrollState, delta_y: f32, now_ms: i64) -> Option<u64> {
+    if delta_y == 0.0 || std.f32.is_nan(delta_y) {
+        return Option<u64>.None
+    }
+    let direction = std.f32.signum(delta_y)
+    if direction == 0.0 {
+        return Option<u64>.None
+    }
+    let continues = false
+    if std.f32.signum(state.velocity_y) == direction {
+        match state.last_input_ms {
+            .Some(last) => {
+                if now_ms >= last && now_ms - last <= SMOOTH_SCROLL_INPUT_RESET_MS {
+                    continues = true
+                }
+            }
+            .None => ()
+        }
+    }
+    if !continues {
+        state.velocity_y = 0.0
+    }
+    state.velocity_y = std.f32.clamp(
+        state.velocity_y + direction * SMOOTH_SCROLL_IMPULSE,
+        -SMOOTH_SCROLL_MAX_VELOCITY,
+        SMOOTH_SCROLL_MAX_VELOCITY,
+    )
+    state.last_input_ms = Option<i64>.Some(now_ms)
+    if state.running {
+        return Option<u64>.None
+    }
+    state.running = true
+    state.generation = std.u64.wrapping_add(state.generation, 1u64)
+    Option<u64>.Some(state.generation)
+}
+
+pub fn SmoothScrollState.advance(mut state: SmoothScrollState, generation: u64, elapsed_seconds: f32) -> Option<f32> {
+    if !state.running || state.generation != generation {
+        return Option<f32>.None
+    }
+    if std.f32.abs(state.velocity_y) < SMOOTH_SCROLL_STOP_VELOCITY {
+        state.finish()
+        return Option<f32>.None
+    }
+    let distance = state.velocity_y * elapsed_seconds
+    state.velocity_y *= std.f32.exp(-SMOOTH_SCROLL_FRICTION * elapsed_seconds)
+    Option<f32>.Some(distance)
+}
+
+pub fn SmoothScrollState.finish(mut state: SmoothScrollState) {
+    state.velocity_y = 0.0
+    state.running = false
+    state.generation = std.u64.wrapping_add(state.generation, 1u64)
+}
+
+/// Reemplaza al ScrollHandle del oraculo: el desplazamiento actual (negativo
+/// o cero) y el maximo positivo de la superficie.
+pub struct ScrollHandle {
+    pub offset_y: f32 = 0.0
+    pub max_offset_y: f32 = 0.0
+}
+
+/// Entrada del gesto: solo Lines mueve el scroll; un gesto preciso (touchpad)
+/// detiene la animacion en curso como el oraculo.
+pub enum ScrollInput {
+    Lines { y: f32 }
+    Pixels { x: f32, y: f32 }
+}
+
+pub struct SmoothScrollResult {
+    pub offset_y: f32 = 0.0
+    pub max_offset_y: f32 = 0.0
+    pub generation: Option<u64> = Option<u64>.None
+    pub running: bool = false
+    pub changed: bool = false
+}
+
+/// Peticion en vuelo con su deadline (sustituye al tracker del RpcClient).
+pub struct InflightRequest {
+    pub request_id: u64 = 0u64
+    pub pending: wf.app.rpc.PendingRequest = wf.app.rpc.PendingRequest.SetTyping
+    pub expires_at_ms: i64 = 0i64
+}
+
+/// Efecto que el host ejecuta despues de una operacion del estado.
+pub enum StateEffect {
+    Request {
+        pending: wf.app.rpc.PendingRequest
+        request: wf.protocol.RpcRequest_Request
+    }
+    SaveDrafts
+}
+
+// ---------------------------------------------------------------------------
+// Estado de la aplicacion
+// ---------------------------------------------------------------------------
+
+pub struct AppState {
+    pub settings: wf.model.Settings = wf.model.Settings.default()
+    pub store: wf.model.Store = wf.model.Store.new()
+    pub nav: wf.app.navigation.NavigationState = wf.app.navigation.NavigationState.new()
+    pub catalog: wf.i18n.Catalog = wf.i18n.Catalog.fallback()
+    pub overlays: wf.app.overlays.OverlaysState = wf.app.overlays.OverlaysState.new()
+
+    pub ui_scale: f32 = 1.0
+    pub density: wf.model.Density = wf.model.Density.Comfortable
+    pub enter_to_send: bool = true
+    pub split_view: bool = false
+    pub battery_saver: bool = false
+    pub do_not_disturb: bool = false
+    pub high_contrast: bool = false
+    pub reduced_motion: bool = false
+    pub theme_id: str = ""
+    pub custom_themes: Vec<wf.core.theme.Theme> = []
+    pub editing_theme: Option<str> = Option<str>.None
+    pub editing_token: Option<wf.core.theme.ThemeToken> = Option<wf.core.theme.ThemeToken>.None
+    pub theme_token_draft: str = ""
+    pub check_updates: bool = true
+    pub update_phase: UpdatePhase = UpdatePhase.Idle
+    pub update_version: str = ""
+    pub update_error: str = ""
+    pub update_manifest: Option<wf.platform.update.Manifest> = Option<wf.platform.update.Manifest>.None
+    pub update_staging: Option<str> = Option<str>.None
+    pub update_received: u64 = 0u64
+    pub update_total: u64 = 0u64
+    pub update_ready_at_ms: Option<i64> = Option<i64>.None
+
+    pub profiles: Vec<wf.app.profiles.Profile> = []
+    pub profile_error: Option<str> = Option<str>.None
+    pub message_wrap_width: f32 = DEFAULT_MESSAGE_WRAP_WIDTH
+    pub last_activity_ms: i64 = 0i64
+    pub locked: bool = false
+    pub pin_buffer: str = ""
+    pub lock_error: Option<str> = Option<str>.None
+    pub pin_dialog: Option<wf.app.overlays.PinDialogState> = Option<wf.app.overlays.PinDialogState>.None
+    pub create_group: Option<wf.app.overlays.CreateGroupState> = Option<wf.app.overlays.CreateGroupState>.None
+    pub confirming_logout: bool = false
+    pub confirm_logout_open: bool = false
+
+    pub message_generation: u64 = 0u64
+    pub auth_probe: u8 = 0u8
+    pub sync_complete_reloaded: bool = false
+    pub last_event_sequence: u64 = 0u64
+    pub drafts_saved_at_ms: i64 = 0i64
+    pub toast_error_seen: Option<str> = Option<str>.None
+    pub toast_error_at_ms: i64 = 0i64
+
+    pub mention_directories: Map<str, Vec<wf.protocol.ChatParticipant>> = Map.new()
+    pub mention_directory_pending: Set<str> = Set.new()
+    pub typing_indicators: Map<str, Map<str, wf.app.text.TypingIndicator>> = Map.new()
+    pub typing_signal: Option<(str, i64)> = Option<(str, i64)>.None
+
+    pub avatar_attempted: Set<str> = Set.new()
+    pub participant_avatar_attempted: Set<str> = Set.new()
+    pub image_download_attempted: Set<str> = Set.new()
+    pub image_failures: Map<str, str> = Map.new()
+    pub reaction_repair_attempted: Set<str> = Set.new()
+    pub latest_reaction_intents: Map<str, str> = Map.new()
+    pub poll_vote_generations: Map<str, u64> = Map.new()
+    pub pending_poll_votes: Map<str, wf.app.composer.PollVoteIntent> = Map.new()
+    pub pending_message_deletes: Map<str, wf.protocol.Message> = Map.new()
+    pub pin_generations: Map<str, u64> = Map.new()
+
+    pub attachment_download_attempted: Set<str> = Set.new()
+    pub attachment_failures: Map<str, str> = Map.new()
+    pub attachment_open_requested: Option<(str, str)> = Option<(str, str)>.None
+    pub attachment_save_requested: Option<(str, str)> = Option<(str, str)>.None
+    pub attachment_play_requested: Option<(str, str)> = Option<(str, str)>.None
+    pub sticker_sound_wanted: Set<str> = Set.new()
+
+    pub integrity_checking: bool = false
+    pub storage_usage: Option<wf.protocol.StorageUsageResponse> = Option<wf.protocol.StorageUsageResponse>.None
+    pub storage_clearing: bool = false
+    pub sticker_library_loading: bool = false
+    pub sticker_refresh_pending: bool = false
+    pub newsletters_loading: bool = false
+    pub selected_newsletter: Option<str> = Option<str>.None
+    pub last_status_refresh_ms: i64 = 0i64
+
+    pub statuses: wf.app.statuses.StatusState = wf.app.statuses.StatusState.new()
+    pub newsletter_panel: wf.app.newsletters.NewsletterPanelState = wf.app.newsletters.NewsletterPanelState.new()
+    pub member_panel: wf.app.members.MemberPanelState = wf.app.members.MemberPanelState.new()
+    pub sticker_tray: wf.app.stickers.StickerTrayState = wf.app.stickers.StickerTrayState {}
+    pub sticker_tray_open: bool = false
+    pub gif_tray: wf.app.gif_tray.GifTrayState = wf.app.gif_tray.GifTrayState {}
+    pub gif_tray_open: bool = false
+    pub agents_panel: wf.app.agents_panel.AgentsState = wf.app.agents_panel.AgentsState.new()
+    pub automations_panel: wf.app.automations_panel.AutomationsState = wf.app.automations_panel.AutomationsState {}
+    pub autoreply_panel: wf.app.autoreply_panel.AutoreplyState = wf.app.autoreply_panel.AutoreplyState.new()
+    pub quick_ask: wf.app.quick_ask.QuickAskState = wf.app.quick_ask.QuickAskState.new()
+    pub command_palette: wf.app.command_palette.CommandPaletteState = wf.app.command_palette.CommandPaletteState.new()
+    pub composer_link: wf.app.composer.ComposerLinkPreview = wf.app.composer.ComposerLinkPreview.new()
+    pub pending_images: wf.app.composer_attachments.PendingImages = wf.app.composer_attachments.PendingImages.new()
+    pub pending_files: wf.app.composer_attachments.PendingFiles = wf.app.composer_attachments.PendingFiles.new()
+    pub drop_flash: Option<wf.app.composer_attachments.DropFlash> = Option<wf.app.composer_attachments.DropFlash>.None
+    pub voice: wf.app.audio.VoiceState = wf.app.audio.VoiceState.default()
+    pub voice_audio: wf.app.audio.VoiceAudio = wf.app.audio.VoiceAudio.new()
+    pub video: wf.app.video.VideoPlayback = wf.app.video.VideoPlayback.default()
+    pub video_engine: wf.app.video.VideoEngine = wf.app.video.VideoEngine.new()
+    pub video_volume: f32 = 1.0
+    pub video_muted: bool = false
+    pub video_fullscreen: bool = false
+    pub sounds: wf.app.sounds.Sounds = wf.app.sounds.Sounds.new()
+    pub recording: Option<wf.app.composer.RecordingState> = Option<wf.app.composer.RecordingState>.None
+    pub image_viewer: Option<wf.app.viewers.ImageViewer> = Option<wf.app.viewers.ImageViewer>.None
+    pub avatar_viewer: Option<wf.app.viewers.AvatarViewer> = Option<wf.app.viewers.AvatarViewer>.None
+    pub zap_viewer: Option<wf.app.zaps.ZapViewerState> = Option<wf.app.zaps.ZapViewerState>.None
+    pub zap_composer: Option<wf.app.zaps.ZapComposerState> = Option<wf.app.zaps.ZapComposerState>.None
+    pub message_menu: Option<wf.app.message_actions.MessageMenu> = Option<wf.app.message_actions.MessageMenu>.None
+    pub forward_picker: Option<wf.app.message_actions.ForwardPicker> = Option<wf.app.message_actions.ForwardPicker>.None
+    pub poll_composer: Option<wf.app.message_actions.PollComposerState> = Option<wf.app.message_actions.PollComposerState>.None
+    pub selection: Option<wf.app.sidebar.ChatSelection> = Option<wf.app.sidebar.ChatSelection>.None
+
+    pub chat_search_open: bool = false
+    pub chat_search_query: str = ""
+    pub chat_search_matches: Vec<str> = []
+    pub chat_search_current: u64 = 0u64
+    pub emoji_query: str = ""
+    pub emoji_category: wf.model.EmojiCategory = wf.model.EmojiCategory.All
+    pub emoji_target: Option<wf.app.composer.EmojiTarget> = Option<wf.app.composer.EmojiTarget>.None
+    pub reaction_details: Option<str> = Option<str>.None
+    pub active_chat_folder: Option<str> = Option<str>.None
+    pub sidebar_dragging: bool = false
+    pub dev_stats_open: bool = false
+    pub dev_stats_snapshot: Option<str> = Option<str>.None
+
+    pub nav_rail: wf.app.navrail.NavRail
+    pub tab_strip: wf.app.tabs.TabStrip
+
+    pub next_request_id: u64 = 1u64
+    pub inflight: Vec<InflightRequest> = []
+
+    pub chat_smooth_scroll: SmoothScrollState = SmoothScrollState {}
+    pub search_smooth_scroll: SmoothScrollState = SmoothScrollState {}
+    pub message_smooth_scroll: SmoothScrollState = SmoothScrollState {}
+    pub chat_info_smooth_scroll: SmoothScrollState = SmoothScrollState {}
+    pub settings_smooth_scroll: SmoothScrollState = SmoothScrollState {}
+    pub chat_scroll: ScrollHandle = ScrollHandle {}
+    pub search_scroll: ScrollHandle = ScrollHandle {}
+    pub message_scroll: ScrollHandle = ScrollHandle {}
+    pub chat_info_scroll: ScrollHandle = ScrollHandle {}
+    pub settings_scroll: ScrollHandle = ScrollHandle {}
+}
+
+// ---------------------------------------------------------------------------
+// Drafts en disco (composer_drafts.rs)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct MentionRecord {
+    display_name: str = ""
+    jid: str = ""
+}
+
+@derive(std.Json)
+priv struct DraftRecord {
+    text: str = ""
+    reply_to_message_id: Option<str> = Option<str>.None
+    mentions: Vec<MentionRecord> = []
+    editing_message_id: Option<str> = Option<str>.None
+    pending_attachment_paths: Vec<str> = []
+}
+
+priv fn drafts_disk_path() -> str needs { std.sys.Env } {
+    wf.app.composer_drafts.drafts_path()
+}
+
+priv fn drafts_utf8(text: str) -> Vec<u8> {
+    let buffer = std.bytes.Bytes.with_capacity(text.len)
+    buffer.push_str(text)
+    std.bytes.Bytes.into_vec(move buffer)
+}
+
+priv fn drafts_ensure_parent(path: str) needs { std.sys.Fs } {
+    let bytes: [u8] = path
+    let last: i64 = -1
+    for i in 0..bytes.len {
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            last = i.to_i64()
+        }
+    }
+    if last <= 0 {
+        return
+    }
+    let cut = last.to_u64()
+    if cut == 2u64 && bytes.len > 1 && bytes[1] == ':' {
+        return
+    }
+    let parent = path[..cut].clone()
+    let _ = try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn load_drafts() -> Map<str, wf.app.navigation.ChatDraft> needs { std.sys.Env, std.sys.Fs } {
+    let empty: Map<str, wf.app.navigation.ChatDraft> = Map.new()
+    let path = drafts_disk_path()
+    let text_opt = try {
+        Option<str>.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }
+    let text = match text_opt {
+        .Some(value) => value,
+        .None => return empty,
+    }
+    let decoded: Option<Map<str, DraftRecord>> = try {
+        Option<Map<str, DraftRecord>>.Some(std.json.decode<Map<str, DraftRecord>>(text)?)
+    } catch {
+        _ => Option<Map<str, DraftRecord>>.None,
+    }
+    let records = match decoded {
+        .Some(value) => value,
+        .None => return empty,
+    }
+    let out: Map<str, wf.app.navigation.ChatDraft> = Map.new()
+    for key in records.keys() {
+        if records.lookup_str(key.clone()) is .Some(record) {
+            let mentions: Vec<wf.app.text.MentionEntry> = []
+            for m in record.mentions.clone() {
+                mentions.push(wf.app.text.MentionEntry {
+                    display_name: m.display_name.clone()
+                    jid: m.jid.clone()
+                })
+            }
+            out.insert(key.clone(), wf.app.navigation.ChatDraft {
+                text: record.text.clone()
+                reply_to_message_id: record.reply_to_message_id.clone()
+                mentions: mentions
+                editing_message_id: record.editing_message_id.clone()
+                pending_attachment_paths: record.pending_attachment_paths.clone()
+            })
+        }
+    }
+    out
+}
+
+pub fn save_drafts(state: AppState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let records: Map<str, DraftRecord> = Map.new()
+    for key in state.nav.chat_drafts.keys() {
+        if state.nav.chat_drafts.lookup_str(key.clone()) is .Some(draft) {
+            let mentions: Vec<MentionRecord> = []
+            for m in draft.mentions.clone() {
+                mentions.push(MentionRecord {
+                    display_name: m.display_name.clone()
+                    jid: m.jid.clone()
+                })
+            }
+            records.insert(key.clone(), DraftRecord {
+                text: draft.text.clone()
+                reply_to_message_id: draft.reply_to_message_id.clone()
+                mentions: mentions
+                editing_message_id: draft.editing_message_id.clone()
+                pending_attachment_paths: draft.pending_attachment_paths.clone()
+            })
+        }
+    }
+    let text = std.json.encode<Map<str, DraftRecord>>(records)
+    let path = drafts_disk_path()
+    drafts_ensure_parent(path.clone())
+    try {
+        std.sys.Fs.write_atomic(path, drafts_utf8(text))?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn save_drafts_if_due(mut state: AppState, now_ms: i64) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !state.nav.drafts_dirty {
+        return false
+    }
+    let elapsed = if now_ms >= state.drafts_saved_at_ms {
+        now_ms - state.drafts_saved_at_ms
+    } else {
+        0i64
+    }
+    if elapsed < DRAFTS_SAVE_MS {
+        return false
+    }
+    let _ = save_drafts(state.clone())
+    state.nav.drafts_dirty = false
+    state.drafts_saved_at_ms = now_ms
+    true
+}
+
+pub fn save_drafts_now(mut state: AppState, now_ms: i64) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let ok = save_drafts(state.clone())
+    state.nav.drafts_dirty = false
+    state.drafts_saved_at_ms = now_ms
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Inicializacion
+// ---------------------------------------------------------------------------
+
+pub fn new() -> AppState needs { std.sys.Env, std.sys.Fs, std.sys.Clock, wf.platform.WinPlatform } {
+    let now_ms = clock_now_ms()
+    let settings = wf.model.load_settings()
+    let catalog = wf.i18n.Catalog.fallback()
+    let language = std.text.lower(settings.language.trim())
+    match wf.i18n.Locale.try_from_code(language.clone()) {
+        .Some(locale) => {
+            wf.i18n.set_locale(mut catalog, locale)
+        }
+        .None => {
+            wf.i18n.set_locale(mut catalog, wf.i18n.Locale.En)
+        }
+    }
+    let visible_language = match wf.i18n.Locale.try_from_code(language.clone()) {
+        .Some(locale) => locale.code().clone(),
+        .None => "en".clone(),
+    }
+    settings.language = visible_language.clone()
+    let ui_scale = wf.app.settings_panel.normalize_ui_scale(settings.ui_scale)
+    settings.ui_scale = ui_scale
+    settings.normalize()
+
+    let custom_themes: Vec<wf.core.theme.Theme> = []
+    for value in settings.custom_themes_json.clone() {
+        let raw = std.json.encode<std.json.Value>(value.clone())
+        match wf.core.theme.normalize_theme(raw) {
+            .Some(theme) => custom_themes.push(theme),
+            .None => ()
+        }
+    }
+
+    let drafts = load_drafts()
+    let nav = wf.app.navigation.NavigationState.new()
+    nav.language = visible_language.clone()
+    nav.ui_scale = ui_scale
+    nav.split_view = settings.split_view
+    nav.sidebar_view = wf.app.navrail.SidebarView.Chats
+    nav.chat_drafts = drafts
+    nav.locked = !settings.app_lock_hash.is_empty()
+    let tab_strip = wf.app.tabs.TabStrip.new("whatfast", ui_scale)
+    let nav_rail = wf.app.navrail.NavRail.new(ui_scale)
+
+    let state = AppState {
+        settings: settings.clone()
+        catalog: catalog.clone()
+        nav: nav
+        ui_scale: ui_scale
+        density: settings.density
+        enter_to_send: settings.enter_to_send
+        split_view: settings.split_view
+        battery_saver: settings.battery_saver
+        do_not_disturb: settings.do_not_disturb
+        high_contrast: settings.high_contrast
+        reduced_motion: settings.reduced_motion
+        theme_id: settings.theme_id.clone()
+        custom_themes: custom_themes
+        check_updates: settings.check_updates
+        profiles: wf.app.profiles.list()
+        message_wrap_width: DEFAULT_MESSAGE_WRAP_WIDTH
+        last_activity_ms: now_ms
+        locked: !settings.app_lock_hash.is_empty()
+        drafts_saved_at_ms: now_ms
+        last_status_refresh_ms: now_ms
+        nav_rail: nav_rail
+        tab_strip: tab_strip
+        chat_smooth_scroll: SmoothScrollState.new()
+        search_smooth_scroll: SmoothScrollState.new()
+        message_smooth_scroll: SmoothScrollState.new()
+        chat_info_smooth_scroll: SmoothScrollState.new()
+        settings_smooth_scroll: SmoothScrollState.new()
+    }
+    let state = state
+    state.overlays.configure_lock(settings.app_lock_salt.clone(), settings.app_lock_hash.clone())
+    if wf.platform.update.ready() is .Some(pair) {
+        let manifest = pair.0.clone()
+        state.update_version = manifest.version.clone()
+        state.update_manifest = Option<wf.platform.update.Manifest>.Some(manifest)
+        state.update_staging = Option<str>.Some(pair.1.clone())
+        state.update_phase = UpdatePhase.Ready
+        state.update_ready_at_ms = Option<i64>.Some(now_ms)
+    }
+    state
+}
+
+pub fn clock_now_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+// ---------------------------------------------------------------------------
+// Scroll suave
+// ---------------------------------------------------------------------------
+
+pub fn smooth_scroll_state(state: AppState, surface: ScrollSurface) -> SmoothScrollState {
+    match surface {
+        .ChatList => state.chat_smooth_scroll.clone(),
+        .Search => state.search_smooth_scroll.clone(),
+        .Messages => state.message_smooth_scroll.clone(),
+        .ChatInfo => state.chat_info_smooth_scroll.clone(),
+        .Settings => state.settings_smooth_scroll.clone(),
+    }
+}
+
+pub fn set_smooth_scroll_state(mut state: AppState, surface: ScrollSurface, value: SmoothScrollState) {
+    match surface {
+        .ChatList => state.chat_smooth_scroll = value.clone(),
+        .Search => state.search_smooth_scroll = value.clone(),
+        .Messages => state.message_smooth_scroll = value.clone(),
+        .ChatInfo => state.chat_info_smooth_scroll = value.clone(),
+        .Settings => state.settings_smooth_scroll = value.clone(),
+    }
+}
+
+/// En Blood los valores se copian: esto reemplaza al `smooth_scroll_state_mut`
+/// del oraculo (que devolvia una referencia mutable).
+pub fn smooth_scroll_state_mut(state: AppState, surface: ScrollSurface) -> SmoothScrollState {
+    smooth_scroll_state(state, surface)
+}
+
+pub fn smooth_scroll_handle(state: AppState, surface: ScrollSurface) -> ScrollHandle {
+    match surface {
+        .ChatList => state.chat_scroll.clone(),
+        .Search => state.search_scroll.clone(),
+        .Messages => state.message_scroll.clone(),
+        .ChatInfo => state.chat_info_scroll.clone(),
+        .Settings => state.settings_scroll.clone(),
+    }
+}
+
+pub fn set_smooth_scroll_handle(mut state: AppState, surface: ScrollSurface, handle: ScrollHandle) {
+    match surface {
+        .ChatList => state.chat_scroll = handle.clone(),
+        .Search => state.search_scroll = handle.clone(),
+        .Messages => state.message_scroll = handle.clone(),
+        .ChatInfo => state.chat_info_scroll = handle.clone(),
+        .Settings => state.settings_scroll = handle.clone(),
+    }
+}
+
+pub fn stop_smooth_scroll(mut state: AppState, surface: ScrollSurface) {
+    let scroll = smooth_scroll_state(state.clone(), surface)
+    scroll.finish()
+    set_smooth_scroll_state(mut state, surface, scroll)
+}
+
+pub fn handle_smooth_scroll_input(
+    mut state: AppState,
+    surface: ScrollSurface,
+    input: ScrollInput,
+    now_ms: i64,
+) -> SmoothScrollResult {
+    match input {
+        .Pixels { .. } => {
+            stop_smooth_scroll(mut state, surface)
+            let handle = smooth_scroll_handle(state.clone(), surface)
+            SmoothScrollResult {
+                offset_y: handle.offset_y
+                max_offset_y: handle.max_offset_y
+                generation: Option<u64>.None
+                running: false
+                changed: false
+            }
+        }
+        .Lines { y } => {
+            if state.battery_saver {
+                let handle = smooth_scroll_handle(state.clone(), surface)
+                let offset = handle.offset_y
+                let maximum = handle.max_offset_y
+                let distance = y * SMOOTH_SCROLL_WHEEL_STEP * state.ui_scale
+                let target_y = std.f32.clamp(offset + distance, -maximum, 0.0)
+                let changed = target_y != offset
+                handle.offset_y = target_y
+                set_smooth_scroll_handle(mut state, surface, handle.clone())
+                return SmoothScrollResult {
+                    offset_y: handle.offset_y
+                    max_offset_y: maximum
+                    generation: Option<u64>.None
+                    running: false
+                    changed: changed
+                }
+            }
+            let scroll = smooth_scroll_state(state.clone(), surface)
+            let generation = scroll.push_wheel(y, now_ms)
+            set_smooth_scroll_state(mut state, surface, scroll.clone())
+            let handle = smooth_scroll_handle(state.clone(), surface)
+            SmoothScrollResult {
+                offset_y: handle.offset_y
+                max_offset_y: handle.max_offset_y
+                generation: generation
+                running: scroll.running
+                changed: false
+            }
+        }
+    }
+}
+
+pub fn advance_smooth_scroll(
+    mut state: AppState,
+    surface: ScrollSurface,
+    generation: u64,
+    elapsed_seconds: f32,
+) -> Option<f32> {
+    let scroll = smooth_scroll_state(state.clone(), surface)
+    let distance = scroll.advance(generation, elapsed_seconds)
+    set_smooth_scroll_state(mut state, surface, scroll)
+    distance
+}
+
+/// Un cuadro de animacion: avanza el estado y mueve el handle con clamp.
+pub fn smooth_scroll_tick(
+    mut state: AppState,
+    surface: ScrollSurface,
+    generation: u64,
+    elapsed_seconds: f32,
+) -> SmoothScrollResult {
+    let scroll = smooth_scroll_state(state.clone(), surface)
+    let maybe_distance = scroll.advance(generation, elapsed_seconds)
+    set_smooth_scroll_state(mut state, surface, scroll)
+    let distance = match maybe_distance {
+        .Some(value) => value,
+        .None => {
+            let handle = smooth_scroll_handle(state.clone(), surface)
+            return SmoothScrollResult {
+                offset_y: handle.offset_y
+                max_offset_y: handle.max_offset_y
+                generation: Option<u64>.None
+                running: false
+                changed: false
+            }
+        }
+    }
+    let handle = smooth_scroll_handle(state.clone(), surface)
+    let offset = handle.offset_y
+    let maximum = handle.max_offset_y
+    let target_y = std.f32.clamp(offset + distance, -maximum, 0.0)
+    if maximum <= 0.0 || target_y == offset {
+        stop_smooth_scroll(mut state, surface)
+        return SmoothScrollResult {
+            offset_y: offset
+            max_offset_y: maximum
+            generation: Option<u64>.None
+            running: false
+            changed: false
+        }
+    }
+    handle.offset_y = target_y
+    set_smooth_scroll_handle(mut state, surface, handle.clone())
+    let still_running = smooth_scroll_state(state.clone(), surface).running
+    SmoothScrollResult {
+        offset_y: target_y
+        max_offset_y: maximum
+        generation: if still_running { Option<u64>.Some(generation) } else { Option<u64>.None }
+        running: still_running
+        changed: true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Peticiones en vuelo, mark_read y expire_stalled_requests
+// ---------------------------------------------------------------------------
+
+pub fn track_request(mut state: AppState, pending: wf.app.rpc.PendingRequest, now_ms: i64) -> u64 {
+    let id = state.next_request_id
+    state.next_request_id += 1u64
+    let timeout = pending.class().timeout_ms()
+    let expires = now_ms + timeout.to_i64()
+    state.inflight.push(InflightRequest {
+        request_id: id
+        pending: pending.clone()
+        expires_at_ms: expires
+    })
+    id
+}
+
+/// Igualdad de pendientes para el dedupe de peticiones en vuelo.
+///
+/// `wf.app.navigation.pending_matches` solo cubre los pedidos de mensajes y
+/// conversaciones; esta suma el resto de las variantes que usa el estado.
+pub fn pending_same(a: wf.app.rpc.PendingRequest, b: wf.app.rpc.PendingRequest) -> bool {
+    if wf.app.navigation.pending_matches(a.clone(), b.clone()) {
+        return true
+    }
+    match (a, b) {
+        (wf.app.rpc.PendingRequest.Hello, wf.app.rpc.PendingRequest.Hello)
+        | (wf.app.rpc.PendingRequest.Auth, wf.app.rpc.PendingRequest.Auth)
+        | (wf.app.rpc.PendingRequest.Pairing, wf.app.rpc.PendingRequest.Pairing)
+        | (wf.app.rpc.PendingRequest.Logout, wf.app.rpc.PendingRequest.Logout)
+        | (wf.app.rpc.PendingRequest.CreateGroup, wf.app.rpc.PendingRequest.CreateGroup)
+        | (wf.app.rpc.PendingRequest.SendSticker, wf.app.rpc.PendingRequest.SendSticker)
+        | (wf.app.rpc.PendingRequest.CallPlace, wf.app.rpc.PendingRequest.CallPlace)
+        | (wf.app.rpc.PendingRequest.CallAccept, wf.app.rpc.PendingRequest.CallAccept)
+        | (wf.app.rpc.PendingRequest.CallReject, wf.app.rpc.PendingRequest.CallReject)
+        | (wf.app.rpc.PendingRequest.CallHangup, wf.app.rpc.PendingRequest.CallHangup)
+        | (wf.app.rpc.PendingRequest.CallMute, wf.app.rpc.PendingRequest.CallMute)
+        | (wf.app.rpc.PendingRequest.CallAudio, wf.app.rpc.PendingRequest.CallAudio)
+        | (wf.app.rpc.PendingRequest.CallVideo, wf.app.rpc.PendingRequest.CallVideo)
+        | (wf.app.rpc.PendingRequest.SyncStatus, wf.app.rpc.PendingRequest.SyncStatus)
+        | (wf.app.rpc.PendingRequest.HistoryOverview, wf.app.rpc.PendingRequest.HistoryOverview)
+        | (wf.app.rpc.PendingRequest.IntegrityStatus, wf.app.rpc.PendingRequest.IntegrityStatus)
+        | (wf.app.rpc.PendingRequest.RepairLocalCache, wf.app.rpc.PendingRequest.RepairLocalCache)
+        | (wf.app.rpc.PendingRequest.StorageUsage, wf.app.rpc.PendingRequest.StorageUsage)
+        | (wf.app.rpc.PendingRequest.ClearMediaCache, wf.app.rpc.PendingRequest.ClearMediaCache)
+        | (wf.app.rpc.PendingRequest.Reconnect, wf.app.rpc.PendingRequest.Reconnect)
+        | (wf.app.rpc.PendingRequest.Stickers, wf.app.rpc.PendingRequest.Stickers)
+        | (wf.app.rpc.PendingRequest.Shutdown, wf.app.rpc.PendingRequest.Shutdown)
+        | (wf.app.rpc.PendingRequest.Schedules, wf.app.rpc.PendingRequest.Schedules)
+        | (wf.app.rpc.PendingRequest.SchedulePut, wf.app.rpc.PendingRequest.SchedulePut)
+        | (wf.app.rpc.PendingRequest.Statuses, wf.app.rpc.PendingRequest.Statuses)
+        => true,
+        (wf.app.rpc.PendingRequest.OlderHistory { chat_id: ca }, wf.app.rpc.PendingRequest.OlderHistory { chat_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.HistoryCoverage { chat_id: ca }, wf.app.rpc.PendingRequest.HistoryCoverage { chat_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.Avatar { chat_id: ca }, wf.app.rpc.PendingRequest.Avatar { chat_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.ParticipantAvatar { participant_id: pa }, wf.app.rpc.PendingRequest.ParticipantAvatar { participant_id: pb }) => pa == pb,
+        (wf.app.rpc.PendingRequest.SendImage { chat_id: ca, .. }, wf.app.rpc.PendingRequest.SendImage { chat_id: cb, .. }) => ca == cb,
+        (wf.app.rpc.PendingRequest.SendZap { chat_id: ca }, wf.app.rpc.PendingRequest.SendZap { chat_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.SendAttachment { chat_id: ca, .. }, wf.app.rpc.PendingRequest.SendAttachment { chat_id: cb, .. }) => ca == cb,
+        (wf.app.rpc.PendingRequest.MessageAttachment { chat_id: ca, message_id: ma }, wf.app.rpc.PendingRequest.MessageAttachment { chat_id: cb, message_id: mb }) => ca == cb && ma == mb,
+        (wf.app.rpc.PendingRequest.MessageSound { chat_id: ca, message_id: ma }, wf.app.rpc.PendingRequest.MessageSound { chat_id: cb, message_id: mb }) => ca == cb && ma == mb,
+        (wf.app.rpc.PendingRequest.MessageImage { chat_id: ca, message_id: ma }, wf.app.rpc.PendingRequest.MessageImage { chat_id: cb, message_id: mb }) => ca == cb && ma == mb,
+        (wf.app.rpc.PendingRequest.BotPicture { message_id: ma, url: ua }, wf.app.rpc.PendingRequest.BotPicture { message_id: mb, url: ub }) => ma == mb && ua == ub,
+        (wf.app.rpc.PendingRequest.SendReaction { chat_id: ca, message_id: ma, client_reaction_id: ia, .. }, wf.app.rpc.PendingRequest.SendReaction { chat_id: cb, message_id: mb, client_reaction_id: ib, .. }) => ca == cb && ma == mb && ia == ib,
+        (wf.app.rpc.PendingRequest.InteractiveReply { chat_id: ca, message_id: ma, label: la }, wf.app.rpc.PendingRequest.InteractiveReply { chat_id: cb, message_id: mb, label: lb }) => ca == cb && ma == mb && la == lb,
+        (wf.app.rpc.PendingRequest.SendStickerFromLibrary { chat_id: ca, sticker_id: sa }, wf.app.rpc.PendingRequest.SendStickerFromLibrary { chat_id: cb, sticker_id: sb }) => ca == cb && sa == sb,
+        (wf.app.rpc.PendingRequest.EditMessage { chat_id: ca, message_id: ma, .. }, wf.app.rpc.PendingRequest.EditMessage { chat_id: cb, message_id: mb, .. }) => ca == cb && ma == mb,
+        (wf.app.rpc.PendingRequest.CreatePoll { chat_id: ca }, wf.app.rpc.PendingRequest.CreatePoll { chat_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.VotePoll { chat_id: ca, poll_message_id: ma, generation: ga }, wf.app.rpc.PendingRequest.VotePoll { chat_id: cb, poll_message_id: mb, generation: gb }) => ca == cb && ma == mb && ga == gb,
+        (wf.app.rpc.PendingRequest.AgentAsk { chat_id: ca }, wf.app.rpc.PendingRequest.AgentAsk { chat_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.SchedulePause { id: ia }, wf.app.rpc.PendingRequest.SchedulePause { id: ib }) => ia == ib,
+        (wf.app.rpc.PendingRequest.ScheduleRemove { id: ia }, wf.app.rpc.PendingRequest.ScheduleRemove { id: ib }) => ia == ib,
+        (wf.app.rpc.PendingRequest.LinkPreview { url: ua }, wf.app.rpc.PendingRequest.LinkPreview { url: ub }) => ua == ub,
+        _ => false
+    }
+}
+
+pub fn has_inflight(state: AppState, pending: wf.app.rpc.PendingRequest) -> bool {
+    for i in 0..state.inflight.len() {
+        if pending_same(state.inflight[i].pending.clone(), pending.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn clear_inflight(mut state: AppState) {
+    state.inflight = []
+}
+
+pub fn restore_failed_draft(
+    mut state: AppState,
+    chat_id: str,
+    draft_text: str,
+    reply_to_message_id: Option<str>,
+    mentions: Vec<wf.app.text.MentionEntry>,
+) -> bool {
+    if draft_text.is_empty() && reply_to_message_id.is_none() && mentions.is_empty() {
+        return false
+    }
+    let draft = match state.nav.chat_drafts.lookup_str(chat_id.clone()) {
+        .Some(existing) => existing.clone(),
+        .None => wf.app.navigation.ChatDraft.new(),
+    }
+    draft.text = draft_text.clone()
+    draft.reply_to_message_id = reply_to_message_id.clone()
+    draft.mentions = mentions.clone()
+    state.nav.chat_drafts.insert(chat_id.clone(), draft)
+    state.nav.drafts_dirty = true
+    true
+}
+
+pub fn restore_failed_edit(
+    mut state: AppState,
+    chat_id: str,
+    message_id: str,
+    draft_text: str,
+) -> bool {
+    let draft = match state.nav.chat_drafts.lookup_str(chat_id.clone()) {
+        .Some(existing) => existing.clone(),
+        .None => wf.app.navigation.ChatDraft.new(),
+    }
+    draft.text = draft_text.clone()
+    draft.editing_message_id = Option<str>.Some(message_id.clone())
+    state.nav.chat_drafts.insert(chat_id.clone(), draft)
+    state.nav.drafts_dirty = true
+    true
+}
+
+pub fn mark_read(mut state: AppState, now_ms: i64) -> Vec<StateEffect> {
+    let effects: Vec<StateEffect> = []
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return effects,
+    }
+    let probe = wf.app.rpc.PendingRequest.MarkRead {
+        chat_id: chat_id.clone()
+        previous_unread: 0u32
+    }
+    if has_inflight(state.clone(), probe) {
+        return effects
+    }
+    if state.nav.mark_read_retry_at is .Some(at) {
+        if now_ms < at {
+            return effects
+        }
+    }
+    let previous_unread = state.store.mark_chat_read(chat_id.clone())
+    let messages = state.store.messages_for(chat_id.clone())
+    let through_message_id = {
+        let found = ""
+        let idx: u64 = messages.len()
+        while idx > 0u64 {
+            let candidate = messages[idx - 1u64].clone()
+            if !candidate.from_me {
+                found = candidate.id.clone()
+                break
+            }
+            idx -= 1u64
+        }
+        found
+    }
+    if through_message_id.is_empty() {
+        return effects
+    }
+    let same_last = match state.nav.last_mark_read_id.clone() {
+        .Some(id) => id == through_message_id && previous_unread == 0u32,
+        .None => false,
+    }
+    if same_last {
+        return effects
+    }
+    state.nav.last_mark_read_id = Option<str>.Some(through_message_id.clone())
+    let pending = wf.app.rpc.PendingRequest.MarkRead {
+        chat_id: chat_id.clone()
+        previous_unread: previous_unread
+    }
+    let _ = track_request(mut state, pending.clone(), now_ms)
+    effects.push(StateEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.MarkRead(wf.protocol.MarkReadRequest {
+            chat_id: chat_id.clone()
+            through_message_id: through_message_id.clone()
+        })
+    })
+    effects
+}
+
+pub fn expire_stalled_requests(
+    mut state: AppState,
+    now_ms: i64,
+) -> Vec<StateEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<StateEffect> = []
+    let _ = save_drafts_if_due(mut state, now_ms)
+
+    // Toast de error con vencimiento de 8 segundos.
+    let current_toast = state.nav.toast_error.clone()
+    if current_toast != state.toast_error_seen {
+        state.toast_error_seen = current_toast
+        state.toast_error_at_ms = now_ms
+    } else if current_toast.is_some() {
+        if now_ms - state.toast_error_at_ms >= TOAST_ERROR_TTL_MS {
+            state.nav.toast_error = Option<str>.None
+            state.toast_error_seen = Option<str>.None
+        }
+    }
+
+    // Los indicadores de "escribiendo" vencen solos.
+    let chat_keys = state.typing_indicators.keys()
+    for ci in 0..chat_keys.len() {
+        let chat_key = chat_keys[ci].clone()
+        if state.typing_indicators.lookup_str(chat_key.clone()) is .Some(map) {
+            let kept: Map<str, wf.app.text.TypingIndicator> = Map.new()
+            let sender_keys = map.keys()
+            for si in 0..sender_keys.len() {
+                let sender_key = sender_keys[si].clone()
+                if map.lookup_str(sender_key.clone()) is .Some(indicator) {
+                    if indicator.expires_at_ms > now_ms {
+                        kept.insert(sender_key.clone(), indicator.clone())
+                    }
+                }
+            }
+            if kept.len() == 0u64 {
+                let _ = state.typing_indicators.remove(chat_key.clone())
+            } else {
+                state.typing_indicators.insert(chat_key.clone(), kept)
+            }
+        }
+    }
+
+    // Refresco de estados cada 45 s estando conectado.
+    let is_connected = match state.store.connection_state {
+        .Connected => true,
+        _ => false,
+    }
+    if is_connected && now_ms - state.last_status_refresh_ms >= STATUS_REFRESH_MS {
+        state.last_status_refresh_ms = now_ms
+        let pending = wf.app.rpc.PendingRequest.Statuses
+        let _ = track_request(mut state, pending.clone(), now_ms)
+        effects.push(StateEffect.Request {
+            pending: pending
+            request: wf.protocol.RpcRequest_Request.ListStatuses(wf.protocol.ListStatusesRequest {})
+        })
+    }
+
+    // Vencimiento de las peticiones en vuelo.
+    let kept: Vec<InflightRequest> = []
+    let expired: Vec<InflightRequest> = []
+    for i in 0..state.inflight.len() {
+        let item = state.inflight[i].clone()
+        if now_ms >= item.expires_at_ms {
+            expired.push(item)
+        } else {
+            kept.push(item)
+        }
+    }
+    state.inflight = kept
+    let catalog = state.catalog.clone()
+
+    for i in 0..expired.len() {
+        let pending = expired[i].pending.clone()
+        match pending {
+            .Hello | .Auth => {
+                state.nav.screen = wf.app.navigation.Screen.Fatal
+                state.nav.fatal_error = Option<str>.Some(catalog.t(
+                    "The local backend stopped responding during startup. Restart Whatfast to reconnect."
+                ))
+            }
+            .Avatar { chat_id } => {
+                let _ = state.avatar_attempted.remove(chat_id)
+            }
+            .ParticipantAvatar { participant_id } => {
+                let _ = state.participant_avatar_attempted.remove(participant_id)
+            }
+            .ChatInfo { chat_id } => {
+                match state.nav.chat_info.clone() {
+                    .Some(info) => {
+                        if info.chat_id == chat_id {
+                            info.loading = false
+                            info.error = Option<str>.Some(catalog.t("Loading chat info timed out. Try again."))
+                            state.nav.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(info)
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            .MentionDirectory { chat_id } => {
+                let _ = state.mention_directory_pending.remove(chat_id)
+            }
+            .MessageImage { chat_id, message_id } => {
+                let sticker = match state.store.message_by_id(chat_id.clone(), message_id.clone()) {
+                    .Some(message) => match message.content.clone() {
+                        .Some(.Image(image)) => image.sticker,
+                        _ => false,
+                    }
+                    .None => false,
+                }
+                let key = "${chat_id}|${message_id}"
+                let text = if sticker {
+                    catalog.t("Sticker download timed out · Click to retry")
+                } else {
+                    catalog.t("Photo download timed out · Click to retry")
+                }
+                state.image_failures.insert(key.clone(), text)
+            }
+            .Search { generation, .. } => {
+                if generation == state.nav.search_generation {
+                    state.nav.search_error = Option<str>.Some(catalog.t("Search timed out. Try again."))
+                }
+            }
+            .SendText { chat_id, draft_text, reply_to_message_id, mentions, draft_id } => {
+                let entries: Vec<wf.app.text.MentionEntry> = []
+                for j in 0..mentions.len() {
+                    entries.push(wf.app.text.MentionEntry {
+                        display_name: mentions[j].0.clone()
+                        jid: mentions[j].1.clone()
+                    })
+                }
+                let restored = restore_failed_draft(
+                    mut state,
+                    chat_id.clone(),
+                    draft_text.clone(),
+                    reply_to_message_id.clone(),
+                    entries,
+                )
+                let _ = draft_id
+                state.nav.toast_error = Option<str>.Some(if restored {
+                    catalog.t("Sending timed out. Your draft was restored; try again.")
+                } else {
+                    catalog.t("Sending timed out. Try again.")
+                })
+            }
+            .SendImage { chat_id, draft_text, reply_to_message_id, image_path } => {
+                let restored = restore_failed_draft(
+                    mut state,
+                    chat_id.clone(),
+                    draft_text.clone(),
+                    reply_to_message_id.clone(),
+                    [],
+                )
+                let _ = image_path
+                state.nav.toast_error = Option<str>.Some(if restored {
+                    catalog.t("Sending timed out. Your draft was restored; try again.")
+                } else {
+                    catalog.t("Sending timed out. Try again.")
+                })
+            }
+            .SendAttachment { chat_id, draft_text, reply_to_message_id, tray_file } => {
+                if !draft_text.is_empty() || reply_to_message_id.is_some() {
+                    let _ = restore_failed_draft(
+                        mut state,
+                        chat_id.clone(),
+                        draft_text.clone(),
+                        reply_to_message_id.clone(),
+                        [],
+                    )
+                }
+                let _ = tray_file
+            }
+            .SendZap { chat_id } => {
+                let _ = chat_id
+                match state.zap_composer.clone() {
+                    .Some(zap) => {
+                        zap.pending = false
+                        zap.error = Option<str>.Some(catalog.t("Sending timed out. Try again."))
+                        state.zap_composer = Option<wf.app.zaps.ZapComposerState>.Some(zap)
+                    }
+                    .None => ()
+                }
+            }
+            .SendReaction { chat_id, message_id, client_reaction_id, .. } => {
+                let key = wf.app.navigation.pair_key(chat_id.clone(), message_id.clone())
+                let current = match state.latest_reaction_intents.lookup_str(key.clone()) {
+                    .Some(value) => value == client_reaction_id,
+                    .None => false,
+                }
+                if current {
+                    let _ = state.latest_reaction_intents.remove(key)
+                }
+                state.nav.toast_error = Option<str>.Some(catalog.t("Reaction timed out. Try again."))
+            }
+            .MarkRead { chat_id, previous_unread } => {
+                let selected = state.store.selected_chat_id.clone()
+                let is_selected = match selected {
+                    .Some(id) => id == chat_id,
+                    .None => false,
+                }
+                if !is_selected {
+                    state.store.restore_unread(chat_id.clone(), previous_unread)
+                    state.nav.last_mark_read_id = Option<str>.None
+                } else {
+                    state.nav.last_mark_read_id = Option<str>.None
+                    state.nav.mark_read_retry_at = Option<i64>.Some(now_ms + MARK_READ_RETRY_MS)
+                }
+            }
+            .Messages { prepend, .. } => {
+                if prepend {
+                    state.nav.pending_prepend_anchor = Option<wf.app.navigation.PendingPrependAnchor>.None
+                    state.nav.toast_error = Option<str>.Some(catalog.t("Loading messages timed out. Try again."))
+                }
+            }
+            .MessagesAfter { .. } => {
+                state.nav.newer_load_failed = true
+                state.nav.toast_error = Option<str>.Some(catalog.t("Loading newer messages timed out. Try again."))
+            }
+            .Logout => {
+                state.confirm_logout_open = false
+                state.confirming_logout = false
+                state.nav.toast_error = Option<str>.Some(catalog.t("Logout timed out. Try again."))
+            }
+            .CreateGroup => {
+                match state.create_group.clone() {
+                    .Some(group) => {
+                        group.pending = false
+                        state.create_group = Option<wf.app.overlays.CreateGroupState>.Some(group)
+                    }
+                    .None => ()
+                }
+                state.nav.toast_error = Option<str>.Some(catalog.t("The group could not be created"))
+            }
+            .SetChatPin { chat_id, previous_pinned } => {
+                let _ = state.store.set_chat_pinned(chat_id.clone(), previous_pinned)
+                state.nav.toast_error = Option<str>.Some(catalog.t("Pinning the chat timed out. Try again."))
+            }
+            .SetChatArchive { chat_id, previous_archived } => {
+                let _ = state.store.set_chat_archived(chat_id.clone(), previous_archived)
+                state.nav.toast_error = Option<str>.Some(catalog.t("Archiving the chat timed out. Try again."))
+            }
+            .SetChatMute { chat_id, previous_muted, previous_mute_until_ms } => {
+                let _ = state.store.set_chat_muted(chat_id.clone(), previous_muted, previous_mute_until_ms)
+                state.nav.toast_error = Option<str>.Some(catalog.t("Muting the chat timed out. Try again."))
+            }
+            .SetChatBlock { chat_id, previous_blocked } => {
+                let _ = state.store.set_chat_blocked(chat_id.clone(), previous_blocked)
+                state.nav.toast_error = Option<str>.Some(catalog.t("Blocking the chat timed out. Try again."))
+            }
+            .DeleteMessage { chat_id, message_id } => {
+                let key = wf.app.navigation.pair_key(chat_id.clone(), message_id.clone())
+                let previous = state.pending_message_deletes.remove(key)
+                if previous is .Some(message) {
+                    state.store.upsert_message(message)
+                }
+                state.nav.toast_error = Option<str>.Some(catalog.t("Deleting the message timed out. Try again."))
+            }
+            .VotePoll { chat_id, poll_message_id, generation } => {
+                let key = wf.app.navigation.pair_key(chat_id.clone(), poll_message_id.clone())
+                let current = match state.poll_vote_generations.lookup_str(key.clone()) {
+                    .Some(value) => value,
+                    .None => 0u64,
+                }
+                if current == generation {
+                    if state.pending_poll_votes.remove(key.clone()) is .Some(intent) {
+                        let _ = restore_poll_content(
+                            mut state.store,
+                            chat_id.clone(),
+                            poll_message_id.clone(),
+                            intent.previous.clone(),
+                        )
+                    }
+                    let _ = state.poll_vote_generations.remove(key)
+                }
+                state.nav.toast_error = Option<str>.Some(catalog.t("The vote timed out. Try again."))
+            }
+            .EditMessage { chat_id, message_id, draft_text } => {
+                let _ = restore_failed_edit(mut state, chat_id.clone(), message_id.clone(), draft_text.clone())
+                state.nav.toast_error = Option<str>.Some(catalog.t(
+                    "Editing the message timed out. Your draft was restored; try again."
+                ))
+            }
+            .OlderHistory { chat_id } => {
+                let pending_cov = wf.app.rpc.PendingRequest.HistoryCoverage { chat_id: chat_id.clone() }
+                let _ = track_request(mut state, pending_cov.clone(), now_ms)
+                effects.push(StateEffect.Request {
+                    pending: pending_cov
+                    request: wf.protocol.RpcRequest_Request.GetChatHistoryCoverage(
+                        wf.protocol.GetChatHistoryCoverageRequest { chat_id: chat_id.clone() }
+                    )
+                })
+                state.nav.toast_error = Option<str>.Some(catalog.t("Asking for older history timed out. Try again."))
+            }
+            .Reconnect => {
+                state.store.connection_state = wf.protocol.ConnectionState.Offline
+                state.nav.toast_error = Option<str>.Some(catalog.t("Reconnect timed out. Try again."))
+            }
+            .IntegrityStatus | .RepairLocalCache => {
+                state.integrity_checking = false
+                state.nav.toast_error = Option<str>.Some(catalog.t("Checking the local storage timed out. Try again."))
+            }
+            .StorageUsage | .ClearMediaCache => {
+                state.storage_clearing = false
+                state.nav.toast_error = Option<str>.Some(catalog.t("Reading the space of the media timed out. Try again."))
+            }
+            .Stickers => {
+                state.sticker_library_loading = false
+                state.nav.toast_error = Option<str>.Some(catalog.t("Loading the stickers timed out. Try again."))
+            }
+            .LinkPreview { url } => {
+                if state.composer_link.url == url {
+                    state.composer_link.loading = false
+                }
+            }
+            .Newsletters => {
+                state.newsletters_loading = false
+                state.nav.toast_error = Option<str>.Some(catalog.t("Loading the newsletters timed out. Try again."))
+            }
+            .MessageAttachment { chat_id, message_id } => {
+                let key = "${chat_id}|${message_id}"
+                state.attachment_open_requested = Option<(str, str)>.None
+                if state.attachment_save_requested is .Some(pair) {
+                    if pair.0 == chat_id && pair.1 == message_id {
+                        state.attachment_save_requested = Option<(str, str)>.None
+                    }
+                }
+                state.attachment_failures.insert(
+                    key.clone(),
+                    catalog.t("Downloading the file timed out · Click to retry"),
+                )
+            }
+            .ChatMedia { chat_id, category } => {
+                match state.nav.chat_info.clone() {
+                    .Some(info) => {
+                        if info.chat_id == chat_id && info.media_tab == category {
+                            info.media_loading = false
+                            state.nav.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(info)
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            .AgentAsk { .. } => {
+                let quick = state.quick_ask.clone()
+                wf.app.quick_ask.fail(mut quick, catalog.t("The agent did not answer in time.").clone())
+                state.quick_ask = quick
+            }
+            .Schedules | .SchedulePut | .SchedulePause { .. } | .ScheduleRemove { .. } => {
+                state.nav.toast_error = Option<str>.Some(catalog.t(
+                    "The automations did not answer in time."
+                ))
+            }
+            _ => {
+                state.nav.toast_error = Option<str>.Some(catalog.t("Backend request timed out. Try again."))
+            }
+        }
+    }
+    effects
+}
+
+priv fn restore_poll_content(
+    mut store: wf.model.Store,
+    chat_id: str,
+    message_id: str,
+    previous: wf.protocol.PollContent,
+) -> bool {
+    match store.message_by_id(chat_id.clone(), message_id.clone()) {
+        .Some(existing) => {
+            let updated = existing.clone()
+            match updated.content.clone() {
+                .Some(.Poll(_)) => {
+                    updated.content = Option<wf.protocol.Message_Content>.Some(
+                        wf.protocol.Message_Content.Poll(previous.clone())
+                    )
+                }
+                _ => ()
+            }
+            store.upsert_message(updated)
+            true
+        }
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metodos de peticiones
+// ---------------------------------------------------------------------------
+
+pub fn load_sync_status(mut state: AppState, now_ms: i64) -> Vec<StateEffect> {
+    let effects: Vec<StateEffect> = []
+    let pending = wf.app.rpc.PendingRequest.SyncStatus
+    let _ = track_request(mut state, pending.clone(), now_ms)
+    effects.push(StateEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.GetSyncStatus(wf.protocol.GetSyncStatusRequest {})
+    })
+    effects
+}
+
+pub fn request_older_history(mut state: AppState, chat_id: str, now_ms: i64) -> Vec<StateEffect> {
+    let effects: Vec<StateEffect> = []
+    let pending = wf.app.rpc.PendingRequest.OlderHistory { chat_id: chat_id.clone() }
+    let _ = track_request(mut state, pending.clone(), now_ms)
+    effects.push(StateEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.RequestOlderHistory(
+            wf.protocol.RequestOlderHistoryRequest { chat_id: chat_id.clone() }
+        )
+    })
+    effects
+}
+
+pub fn load_history_coverage(mut state: AppState, chat_id: str, now_ms: i64) -> Vec<StateEffect> {
+    let effects: Vec<StateEffect> = []
+    let pending = wf.app.rpc.PendingRequest.HistoryCoverage { chat_id: chat_id.clone() }
+    let _ = track_request(mut state, pending.clone(), now_ms)
+    effects.push(StateEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.GetChatHistoryCoverage(
+            wf.protocol.GetChatHistoryCoverageRequest { chat_id: chat_id.clone() }
+        )
+    })
+    effects
+}
+
+pub fn load_history_overview(mut state: AppState, now_ms: i64) -> Vec<StateEffect> {
+    let effects: Vec<StateEffect> = []
+    let pending = wf.app.rpc.PendingRequest.HistoryOverview
+    let _ = track_request(mut state, pending.clone(), now_ms)
+    effects.push(StateEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.GetHistoryOverview(wf.protocol.GetHistoryOverviewRequest {})
+    })
+    effects
+}
+
+pub fn load_integrity_status(mut state: AppState, now_ms: i64) -> Vec<StateEffect> {
+    let effects: Vec<StateEffect> = []
+    state.integrity_checking = true
+    let pending = wf.app.rpc.PendingRequest.IntegrityStatus
+    let _ = track_request(mut state, pending.clone(), now_ms)
+    effects.push(StateEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.GetIntegrityStatus(wf.protocol.GetIntegrityStatusRequest {})
+    })
+    effects
+}
+
+pub fn repair_local_cache(mut state: AppState, now_ms: i64) -> Vec<StateEffect> {
+    let effects: Vec<StateEffect> = []
+    state.integrity_checking = true
+    let pending = wf.app.rpc.PendingRequest.RepairLocalCache
+    let _ = track_request(mut state, pending.clone(), now_ms)
+    effects.push(StateEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.RepairLocalCache(wf.protocol.RepairLocalCacheRequest {})
+    })
+    effects
+}
+
+pub fn load_storage_usage(mut state: AppState, now_ms: i64) -> Vec<StateEffect> {
+    let effects: Vec<StateEffect> = []
+    let pending = wf.app.rpc.PendingRequest.StorageUsage
+    let _ = track_request(mut state, pending.clone(), now_ms)
+    effects.push(StateEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.StorageUsage(wf.protocol.StorageUsageRequest {})
+    })
+    effects
+}
+
+pub fn clear_media_cache(mut state: AppState, now_ms: i64) -> Vec<StateEffect> {
+    let effects: Vec<StateEffect> = []
+    if state.storage_clearing {
+        return effects
+    }
+    state.storage_clearing = true
+    let pending = wf.app.rpc.PendingRequest.ClearMediaCache
+    let _ = track_request(mut state, pending.clone(), now_ms)
+    effects.push(StateEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.ClearMediaCache(wf.protocol.ClearMediaCacheRequest {})
+    })
+    effects
+}
+
+pub fn request_reconnect(mut state: AppState, now_ms: i64) -> Vec<StateEffect> {
+    let effects: Vec<StateEffect> = []
+    let busy = match state.store.connection_state {
+        .Connected => true,
+        .Connecting => true,
+        _ => false,
+    }
+    if busy {
+        return effects
+    }
+    state.store.connection_state = wf.protocol.ConnectionState.Connecting
+    let pending = wf.app.rpc.PendingRequest.Reconnect
+    let _ = track_request(mut state, pending.clone(), now_ms)
+    effects.push(StateEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.Reconnect(wf.protocol.ReconnectRequest {})
+    })
+    effects
+}
+
+pub fn shutdown(mut state: AppState, now_ms: i64) -> Vec<StateEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<StateEffect> = []
+    let _ = save_drafts_now(mut state, now_ms)
+    effects.push(StateEffect.SaveDrafts)
+    let pending = wf.app.rpc.PendingRequest.Shutdown
+    let _ = track_request(mut state, pending.clone(), now_ms)
+    effects.push(StateEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.Shutdown(wf.protocol.ShutdownRequest {})
+    })
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Shell, estados, escribiendo y medidas
+// ---------------------------------------------------------------------------
+
+pub fn sync_shell(mut state: AppState, now_ms: u64) {
+    let link = match state.nav.screen {
+        wf.app.navigation.Screen.Pairing => wf.app.navrail.LinkState.Pairing,
+        _ => wf.app.navrail.LinkState.Linked,
+    }
+    let unread: u32 = 0u32
+    for i in 0..state.store.chats.len() {
+        let chat = state.store.chats[i].clone()
+        if !chat.archived && !is_status_chat(state.clone(), chat) {
+            unread += chat.unread_count
+        }
+    }
+    let states_unseen = false
+    for i in 0..state.store.statuses.len() {
+        if wf.app.statuses.has_unseen(state.statuses.strip.clone(), state.store.statuses[i].clone()) {
+            states_unseen = true
+            break
+        }
+    }
+    let sidebar_open = !state.nav.sidebar_hidden
+    let view = state.nav.sidebar_view
+    state.nav_rail.set_link(link)
+    state.nav_rail.set_sidebar_open(sidebar_open)
+    state.nav_rail.set_view(view)
+    state.nav_rail.set_unread(unread)
+    state.nav_rail.set_states_unseen(states_unseen)
+
+    let entries: Vec<wf.app.tabs.TabEntry> = []
+    for i in 0..state.nav.recent_chat_ids.len() {
+        let chat_id = state.nav.recent_chat_ids[i].clone()
+        match state.store.chat_by_id(chat_id.clone()) {
+            .Some(chat) => entries.push(wf.app.tabs.TabEntry.from_chat(chat))
+            .None => ()
+        }
+    }
+    let selected = state.store.selected_chat_id.clone().unwrap_or("".clone())
+    let active = "".clone()
+    for i in 0..entries.len() {
+        if entries[i].chat_id == selected {
+            active = selected.clone()
+            break
+        }
+    }
+    state.tab_strip.set_tabs(entries, active, now_ms)
+}
+
+pub fn is_status_chat(state: AppState, chat: wf.protocol.Chat) -> bool {
+    let statuses = wf.app.statuses.statuses_chat_id(state.statuses.clone())
+    if chat.id == "status@broadcast" || chat.transport_jid == "status@broadcast" {
+        return true
+    }
+    !statuses.is_empty() && chat.id == statuses
+}
+
+pub fn is_status_chat_id(state: AppState, chat_id: str) -> bool {
+    let statuses = wf.app.statuses.statuses_chat_id(state.statuses.clone())
+    chat_id == "status@broadcast" || (!statuses.is_empty() && chat_id == statuses)
+}
+
+pub fn is_status_message(state: AppState, message_id: str) -> bool {
+    for i in 0..state.store.statuses.len() {
+        let group = state.store.statuses[i].clone()
+        for j in 0..group.messages.len() {
+            if group.messages[j].id == message_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn participant_name_in(
+    directories: Map<str, Vec<wf.protocol.ChatParticipant>>,
+    store: wf.model.Store,
+    chat_id: str,
+    sender_id: str,
+) -> Option<str> {
+    if directories.lookup_str(chat_id.clone()) is .Some(members) {
+        for i in 0..members.len() {
+            let participant = members[i].clone()
+            let matches = participant.participant_id == sender_id
+                || (!participant.phone_number.is_empty() && sender_id.starts_with(participant.phone_number.clone()))
+                || (!participant.participant_id.is_empty() && {
+                    let p_left = participant.participant_id.split("@")
+                    let s_left = sender_id.split("@")
+                    p_left.len() > 0u64 && s_left.len() > 0u64 && p_left[0] == s_left[0]
+                })
+            if matches {
+                let name = wf.app.text.mention_display_name(participant)
+                if !name.trim().is_empty() {
+                    return Option<str>.Some(name)
+                }
+            }
+        }
+    }
+    let sender_parts = sender_id.split("@")
+    let digits = if sender_parts.len() > 0u64 {
+        sender_parts[0].trim().clone()
+    } else {
+        "".clone()
+    }
+    if digits.is_empty() {
+        return Option<str>.None
+    }
+    for i in 0..store.chats.len() {
+        let chat = store.chats[i].clone()
+        let chat_parts = chat.id.split("@")
+        let cid = if chat_parts.len() > 0u64 { chat_parts[0].clone() } else { "".clone() }
+        if !cid.is_empty() && cid == digits {
+            let title = chat.title.trim()
+            if !title.is_empty() {
+                return Option<str>.Some(title.clone())
+            }
+        }
+    }
+    Option<str>.None
+}
+
+pub fn participant_display_name(state: AppState, chat_id: str, sender_id: str) -> Option<str> {
+    participant_name_in(
+        state.mention_directories.clone(),
+        state.store.clone(),
+        chat_id,
+        sender_id,
+    )
+}
+
+pub fn typing_label(state: AppState, chat_id: str, group: bool, now_ms: i64) -> Option<str> {
+    let indicators = match state.typing_indicators.lookup_str(chat_id.clone()) {
+        .Some(value) => value.clone(),
+        .None => return Option<str>.None,
+    }
+    let directories = state.mention_directories.clone()
+    let store = state.store.clone()
+    let chat = chat_id.clone()
+    wf.app.text.format_typing_label(indicators, group, now_ms, { sender_id, indicator => {
+        match participant_name_in(directories.clone(), store.clone(), chat.clone(), sender_id.clone()) {
+            .Some(name) => name
+            .None => {
+                let raw = indicator.sender_name.trim()
+                if raw.is_empty() || raw.contains("@") {
+                    "".clone()
+                } else {
+                    raw.clone()
+                }
+            }
+        }
+    }})
+}
+
+pub fn signal_typing(mut state: AppState, composing: bool, now_ms: i64) -> Vec<StateEffect> {
+    let effects: Vec<StateEffect> = []
+    let connected = match state.store.connection_state {
+        .Connected => true,
+        _ => false,
+    }
+    if !connected {
+        return effects
+    }
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return effects,
+    }
+    if composing {
+        if state.typing_signal is .Some(pair) {
+            if pair.0 == chat_id && now_ms - pair.1 < TYPING_RESIGNAL_MS {
+                return effects
+            }
+        }
+    } else {
+        if state.typing_signal is .None {
+            return effects
+        }
+        if state.typing_signal is .Some(pair) {
+            if pair.0 != chat_id {
+                state.typing_signal = Option<(str, i64)>.None
+                return effects
+            }
+        }
+    }
+    state.typing_signal = if composing {
+        Option<(str, i64)>.Some((chat_id.clone(), now_ms))
+    } else {
+        Option<(str, i64)>.None
+    }
+    let pending = wf.app.rpc.PendingRequest.SetTyping
+    let _ = track_request(mut state, pending.clone(), now_ms)
+    effects.push(StateEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.SetTyping(wf.protocol.SetTypingRequest {
+            chat_id: chat_id.clone()
+            typing: composing
+        })
+    })
+    effects
+}
+
+pub fn message_font_size(state: AppState) -> f32 {
+    wf.app.theme.BASE_UI_FONT_SIZE * state.settings.message_font_scale
+}
+
+pub fn bubble_max_width(state: AppState) -> f32 {
+    match state.settings.effective_bubble_width() {
+        .Some(part) => std.f32.max(
+            state.message_wrap_width * part,
+            MIN_BUBBLE_MAX_WIDTH * state.ui_scale,
+        ),
+        .None => DEFAULT_BUBBLE_MAX_WIDTH,
+    }
+}
+
+pub fn active_theme(state: AppState) -> wf.core.theme.Theme {
+    wf.app.tokens.theme_by_id(state.theme_id.clone(), state.custom_themes.clone())
+}

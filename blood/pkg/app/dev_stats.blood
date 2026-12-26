@@ -1,0 +1,555 @@
+namespace wf.app.dev_stats
+
+// El inspector tecnico de diagnostico (Ctrl+Shift+D).
+//
+// Port 1:1 de `crates/whatfast-ui/src/dev_stats.rs`. Junta los tiempos del
+// arranque en frio, las metricas de `BoundedImageCache`, el uso de disco de
+// SQLite/WAL, el estado de los subsistemas (ffmpeg, tray, video, audio) y el
+// final del log reciente.
+//
+// En el oraculo los contadores viven en `static OnceLock/AtomicU64`; en Blood
+// el estado vive en [[DevStats]] (sin estado global mutable) y las funciones
+// de lectura/escritura reciben los milisegundos del reloj, asi las pruebas son
+// deterministas.
+
+/// Cuantos bytes del final del log se leen como maximo (`MAX_TAIL_BYTES`).
+pub const MAX_TAIL_BYTES: u64 = 65_536u64
+
+/// Cuantas lineas del final se muestran por defecto.
+pub const LOG_TAIL_LINES: u64 = 30u64
+
+/// Los archivos de log candidatos, en el orden del oraculo.
+pub const LOG_CANDIDATES: [str; 4] = [
+    "backend.log",
+    "whatfast.log",
+    "logs/whatfast.log",
+    "sidecar.log",
+]
+
+/// Los tamanos de las tarjetas del modal.
+pub const MODAL_WIDTH: f32 = 680.0
+pub const MODAL_MAX_HEIGHT: f32 = 620.0
+pub const CARD_MIN_WIDTH: f32 = 170.0
+pub const LOG_HEIGHT: f32 = 220.0
+pub const LOG_FONT_FAMILY: str = "Consolas"
+pub const MODAL_BACKDROP_HEX: u32 = 0x00000088
+
+/// Tiempos del arranque en frio.
+@derive(Copy)
+pub struct StartupTimings {
+    pub emoji_font_ms: u64
+    pub window_open_ms: u64
+    pub total_startup_ms: u64
+}
+
+/// El estado de los contadores que el oraculo guarda en atomics.
+pub struct DevStats {
+    /// El instante (ms) en que arranco el proceso, cuando ya se registro.
+    pub boot_start_ms: Option<u64>
+    pub emoji_font_ms: u64
+    pub window_open_ms: u64
+    pub total_startup_ms: u64
+    pub last_rpc_rtt_ms: u64
+}
+
+/// Un estado de estadisticas en cero, como los atomics recien creados.
+pub fn DevStats.new() -> DevStats {
+    DevStats {
+        boot_start_ms: Option<u64>.None
+        emoji_font_ms: 0u64
+        window_open_ms: 0u64
+        total_startup_ms: 0u64
+        last_rpc_rtt_ms: 0u64
+    }
+}
+
+/// Borra todos los contadores y olvida el arranque (reset para pruebas).
+pub fn DevStats.reset(mut stats: DevStats) {
+    stats.boot_start_ms = Option<u64>.None
+    stats.emoji_font_ms = 0u64
+    stats.window_open_ms = 0u64
+    stats.total_startup_ms = 0u64
+    stats.last_rpc_rtt_ms = 0u64
+}
+
+/// Registra el arranque del proceso (`BOOT_START.set(Instant::now())`).
+pub fn record_boot_start(mut stats: DevStats, now_ms: u64) {
+    if stats.boot_start_ms.is_none() {
+        stats.boot_start_ms = Option<u64>.Some(now_ms)
+    }
+}
+
+/// La fuente de emojis esta lista: guarda el tiempo desde el arranque.
+pub fn record_emoji_font_ready(mut stats: DevStats, now_ms: u64) {
+    match stats.boot_start_ms {
+        .Some(t0) => {
+            stats.emoji_font_ms = now_ms.saturating_sub(t0)
+        }
+        .None => (),
+    }
+}
+
+/// La ventana esta abierta: el tiempo total desde el arranque y el de
+/// apertura de la ventana, que es el total menos el de las fuentes.
+pub fn record_window_ready(mut stats: DevStats, now_ms: u64) {
+    match stats.boot_start_ms {
+        .Some(t0) => {
+            let total = now_ms.saturating_sub(t0)
+            let emoji = stats.emoji_font_ms
+            stats.window_open_ms = total.saturating_sub(emoji)
+            stats.total_startup_ms = total
+        }
+        .None => (),
+    }
+}
+
+/// Guarda el ultimo RTT de una peticion RPC.
+pub fn record_rpc_rtt_ms(mut stats: DevStats, ms: u64) {
+    stats.last_rpc_rtt_ms = ms
+}
+
+/// Los tiempos del arranque listos para mostrar.
+pub fn startup_timings(stats: DevStats) -> StartupTimings {
+    StartupTimings {
+        emoji_font_ms: stats.emoji_font_ms
+        window_open_ms: stats.window_open_ms
+        total_startup_ms: stats.total_startup_ms
+    }
+}
+
+/// Lo que la ventana leyo del disco para armar la instantanea.
+pub struct CollectInput {
+    pub cache: wf.app.image_cache.ImageCacheStats
+    pub db_bytes: u64
+    pub wal_bytes: u64
+    pub media_files: u64
+    pub media_bytes: u64
+    pub platform: str
+    pub ffmpeg_found: bool
+    pub tray_active: bool
+    pub video_running: bool
+    pub audio_playing: bool
+    pub log_tail: Vec<str>
+}
+
+/// La instantanea que pinta el modal de diagnosticos.
+pub struct DevStatsSnapshot {
+    pub startup: StartupTimings
+    pub cache: wf.app.image_cache.ImageCacheStats
+    pub db_bytes: u64
+    pub wal_bytes: u64
+    pub media_files: u64
+    pub media_bytes: u64
+    pub last_rpc_rtt_ms: u64
+    pub platform: str
+    pub ffmpeg_found: bool
+    pub tray_active: bool
+    pub video_running: bool
+    pub audio_playing: bool
+    pub log_tail: Vec<str>
+}
+
+/// Arma la instantanea con lo leido y los contadores del proceso.
+pub fn DevStatsSnapshot.collect(stats: DevStats, move input: CollectInput) -> DevStatsSnapshot {
+    DevStatsSnapshot {
+        startup: startup_timings(stats)
+        cache: input.cache
+        db_bytes: input.db_bytes
+        wal_bytes: input.wal_bytes
+        media_files: input.media_files
+        media_bytes: input.media_bytes
+        last_rpc_rtt_ms: stats.last_rpc_rtt_ms
+        platform: input.platform.clone()
+        ffmpeg_found: input.ffmpeg_found
+        tray_active: input.tray_active
+        video_running: input.video_running
+        audio_playing: input.audio_playing
+        log_tail: input.log_tail
+    }
+}
+
+/// El uso de una carpeta: cuantos archivos hay y cuantos bytes suman.
+///
+/// El oraculo recorre el directorio con `read_dir`; aca se separa el calculo
+/// puro de los tamanos ([[dir_usage_sizes]]) de la lectura del disco
+/// ([[dir_usage]]).
+pub fn dir_usage_sizes(file_sizes: [u64]) -> (u64, u64) {
+    let count = file_sizes.len()
+    let bytes = 0u64
+    for i in 0..file_sizes.len() {
+        bytes = bytes.saturating_add(file_sizes[i])
+    }
+    (count, bytes)
+}
+
+/// El uso de una carpeta en disco: cuenta solo los archivos regulares.
+pub fn dir_usage(dir: str) -> (u64, u64) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        _ => return (0u64, 0u64),
+    }
+    let sizes: Vec<u64> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let path = wf.model.join_path(dir, name)
+        let stat: Option<std.sys.Stat> = try {
+            Option<std.sys.Stat>.Some(std.sys.Fs.stat(path)?)
+        } catch {
+            _ => Option<std.sys.Stat>.None,
+        }
+        match stat {
+            .Some(s) => {
+                if s.kind == std.sys.FileKind.File {
+                    sizes.push(s.len)
+                }
+            }
+            .None => (),
+        }
+    }
+    dir_usage_sizes(sizes)
+}
+
+/// El nombre del sistema que muestra la cabecera del modal.
+pub fn platform_label(windows: bool, linux: bool, wayland: bool, os: str) -> str {
+    if windows {
+        return "Windows".clone()
+    }
+    if linux {
+        if wayland {
+            return "Linux (Wayland)".clone()
+        }
+        return "Linux (X11)".clone()
+    }
+    os.clone()
+}
+
+/// Recorta el final de un log: si se salteo el principio, la primera linea
+/// (que puede estar cortada) se descarta, y se devuelven las ultimas
+/// `max_lines` lineas.
+pub fn tail_lines(text: str, skip_first: bool, max_lines: u64) -> Vec<str> {
+    let lines = std.text.lines(text)
+    let total = lines.len()
+    let skip: u64 = if skip_first && total > 0u64 { 1u64 } else { 0u64 }
+    let start: u64 = if total - skip > max_lines {
+        total - max_lines
+    } else {
+        skip
+    }
+    let out: Vec<str> = []
+    for i in start..total {
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+/// Lee el final del primer log que exista en la carpeta de datos.
+///
+/// Si el archivo pesa mas que [[MAX_TAIL_BYTES]] se leen solo los ultimos
+/// 64 KiB y se descarta la primera linea (puede venir cortada). El oraculo
+/// abre los candidatos en orden: backend.log, whatfast.log, logs/whatfast.log
+/// y sidecar.log.
+pub fn read_log_tail(data_dir: str, max_lines: u64) -> Vec<str> needs { std.sys.Fs } {
+    for candidate in LOG_CANDIDATES {
+        let path = if candidate == LOG_CANDIDATES[2u64] {
+            let logs_dir = wf.model.join_path(data_dir, "logs")
+            wf.model.join_path(logs_dir, "whatfast.log")
+        } else {
+            wf.model.join_path(data_dir, candidate)
+        }
+        let bytes: Vec<u8> = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            _ => continue,
+        }
+        let len = bytes.len()
+        let skip_first = len > MAX_TAIL_BYTES
+        let slice_bytes: Vec<u8> = if skip_first {
+            bytes.slice(len - MAX_TAIL_BYTES, len)
+        } else {
+            bytes
+        }
+        let text = std.text.from_utf8_lossy(slice_bytes.view_of())
+        return tail_lines(text, skip_first, max_lines)
+    }
+    Vec.new<str>()
+}
+
+/// Formatea un tamano en bytes como el oraculo: GiB con dos decimales, MiB
+/// y KiB con uno, y bytes pelados abajo de 1 KiB.
+pub fn format_bytes(bytes: u64) -> str {
+    let kib = 1024u64
+    let mib = 1024u64 * 1024u64
+    let gib = 1024u64 * 1024u64 * 1024u64
+    if bytes >= gib {
+        let value = bytes.to_f64() / gib.to_f64()
+        return "${std.text.fmt_f64_fixed(value, 2u64)} GiB"
+    }
+    if bytes >= mib {
+        let value = bytes.to_f64() / mib.to_f64()
+        return "${std.text.fmt_f64_fixed(value, 1u64)} MiB"
+    }
+    if bytes >= kib {
+        let value = bytes.to_f64() / kib.to_f64()
+        return "${std.text.fmt_f64_fixed(value, 1u64)} KiB"
+    }
+    "$bytes B"
+}
+
+// ---------------------------------------------------------------------------
+// Textos y etiquetas del modal (las mismas cadenas que arma el oraculo)
+// ---------------------------------------------------------------------------
+
+pub const KEY_TITLE: str = "DevStats Inspector"
+pub const KEY_REFRESH: str = "Refresh"
+pub const KEY_COLD_STARTUP: str = "Cold Startup"
+pub const KEY_IMAGE_CACHE: str = "Image Cache"
+pub const KEY_SQLITE_MEDIA: str = "SQLite & Media"
+pub const KEY_SUBSYSTEMS: str = "Subsystems"
+pub const KEY_RECENT_LOG: str = "Recent Log Tail"
+pub const KEY_NO_LOG: str = "No log file entries found."
+
+pub fn startup_value(t: StartupTimings) -> str {
+    "${t.total_startup_ms} ms"
+}
+
+pub fn startup_detail(t: StartupTimings) -> str {
+    "fonts ${t.emoji_font_ms} ms · window ${t.window_open_ms} ms"
+}
+
+pub fn cache_value(stats: wf.app.image_cache.ImageCacheStats) -> str {
+    "${format_bytes(stats.bytes)} / ${format_bytes(stats.max_bytes)}"
+}
+
+pub fn cache_detail(stats: wf.app.image_cache.ImageCacheStats) -> str {
+    let eco = if stats.battery_saver { " (eco)" } else { "" }
+    "${stats.entries}/${stats.max_entries} items · ${stats.in_flight} in-flight · hits ${stats.hits} / misses ${stats.misses} · evictions ${stats.evictions}$eco"
+}
+
+pub fn storage_value(snap: DevStatsSnapshot) -> str {
+    format_bytes(snap.db_bytes.saturating_add(snap.wal_bytes))
+}
+
+pub fn storage_detail(snap: DevStatsSnapshot) -> str {
+    "db ${format_bytes(snap.db_bytes)} · wal ${format_bytes(snap.wal_bytes)} · ${snap.media_files} media (${format_bytes(snap.media_bytes)})"
+}
+
+pub fn subsystems_value(snap: DevStatsSnapshot) -> str {
+    let ffmpeg = if snap.ffmpeg_found { "ok" } else { "missing" }
+    let tray = if snap.tray_active { "ok" } else { "off" }
+    "ffmpeg: $ffmpeg · tray: $tray"
+}
+
+pub fn subsystems_detail(snap: DevStatsSnapshot) -> str {
+    let video = if snap.video_running { "playing" } else { "idle" }
+    let audio = if snap.audio_playing { "playing" } else { "idle" }
+    "video: $video · audio: $audio · RPC RTT: ${snap.last_rpc_rtt_ms} ms"
+}
+
+pub fn modal_title(snap: DevStatsSnapshot, catalog: wf.i18n.Catalog) -> str {
+    "${catalog.t(KEY_TITLE)} (${snap.platform})"
+}
+
+pub fn log_empty_label(catalog: wf.i18n.Catalog) -> str {
+    catalog.t(KEY_NO_LOG)
+}
+
+/// El estado de apertura del modal y la ultima instantanea leida.
+pub struct DevStatsUi {
+    pub open: bool
+    pub snapshot: Option<DevStatsSnapshot>
+}
+
+pub fn DevStatsUi.new() -> DevStatsUi {
+    DevStatsUi { open: false, snapshot: Option<DevStatsSnapshot>.None }
+}
+
+/// Abre o cierra el modal. Al abrir guarda la instantanea recien leida; al
+/// cerrar la instantanea queda como estaba (igual que el oraculo).
+pub fn DevStatsUi.toggle(mut ui: DevStatsUi, move fresh: DevStatsSnapshot) {
+    if ui.open {
+        ui.open = false
+    } else {
+        ui.snapshot = Option<DevStatsSnapshot>.Some(fresh)
+        ui.open = true
+    }
+}
+
+/// Vuelve a leer la instantanea mientras el modal esta abierto.
+pub fn DevStatsUi.refresh(mut ui: DevStatsUi, move fresh: DevStatsSnapshot) {
+    ui.snapshot = Option<DevStatsSnapshot>.Some(fresh)
+}
+
+/// Los eventos del modal.
+@derive(Copy, Eq)
+pub enum Msg {
+    Close
+    Refresh
+    Backdrop
+}
+
+/// Dibuja el modal de diagnosticos con el mismo contenido y las mismas
+/// medidas que el oraculo.
+pub fn draw(
+    snap: DevStatsSnapshot,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    mut v: ui.View<Msg>,
+) {
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.srgb(0x00u8, 0x00u8, 0x00u8, 0x88u32.to_f32() / 255.0))
+    })
+    let modal_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_app)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 12.0 * scale
+        shadow_blur: 24.0 * scale
+        shadow_dy: 8.0 * scale
+        shadow_alpha: 0.25
+    })
+    let section_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    let title_st = v.style(wf.app.theme.text_style(16.0 * scale, pal.fg))
+    let log_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.all(8.0 * scale)
+    })
+    let log_line_st = v.style(wf.app.theme.mono_style(11.0 * scale, pal.fg))
+    let empty_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let btn_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        hover_bg: .Some(pal.bg_hover)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 6.0 * scale
+        pad: ui.Insets.xy(10.0 * scale, 4.0 * scale)
+    })
+    let btn_text_st = v.style(wf.app.theme.semi_style(12.0 * scale, pal.fg))
+
+    let title_text = modal_title(snap, catalog.clone())
+    let startup_text = startup_value(snap.startup)
+    let startup_sub = startup_detail(snap.startup)
+    let cache_text = cache_value(snap.cache)
+    let cache_sub = cache_detail(snap.cache)
+    let storage_text = storage_value(snap)
+    let storage_sub = storage_detail(snap)
+    let subsystems_text = subsystems_value(snap)
+    let subsystems_sub = subsystems_detail(snap)
+    let empty_text = log_empty_label(catalog)
+
+    v.col("dev-stats-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        style: scrim_st
+    }, { mut v =>
+        v.on_click(Msg.Backdrop)
+        v.col("dev-stats-modal", ui.Box {
+            w: .Fixed { pt: MODAL_WIDTH * scale }
+            h: .Hug
+            gap: 12.0 * scale
+            pad: ui.Insets.all(16.0 * scale)
+            style: modal_st
+        }, { mut v =>
+            v.row("header", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .SpaceBetween
+                gap: 8.0 * scale
+            }, { mut v =>
+                v.text("title", title_text, title_st)
+                v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 * scale }) { mut v =>
+                    v.row("refresh", ui.Box { w: .Hug, h: .Hug, style: btn_st }) { mut v =>
+                        v.on_click(Msg.Refresh)
+                        v.text("lbl", catalog.t(KEY_REFRESH), btn_text_st)
+                    }
+                    v.row("close", ui.Box { w: .Hug, h: .Hug, align: .Center, style: btn_st }) { mut v =>
+                        v.on_click(Msg.Close)
+                        wf.app.uix.icon_view(mut v, "ic", 14.0 * scale, wf.app.icons.Icon.Close, pal.fg, 1.7)
+                    }
+                }
+            })
+            v.row("cards-1", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 8.0 * scale
+                align: .Start
+            }, { mut v =>
+                metric_card(mut v, "card-startup", catalog.t(KEY_COLD_STARTUP), startup_text, startup_sub, pal, scale)
+                metric_card(mut v, "card-cache", catalog.t(KEY_IMAGE_CACHE), cache_text, cache_sub, pal, scale)
+                metric_card(mut v, "card-storage", catalog.t(KEY_SQLITE_MEDIA), storage_text, storage_sub, pal, scale)
+            })
+            v.row("cards-2", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 8.0 * scale
+                align: .Start
+            }, { mut v =>
+                metric_card(mut v, "card-subsystems", catalog.t(KEY_SUBSYSTEMS), subsystems_text, subsystems_sub, pal, scale)
+            })
+            v.col("logs-section", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 4.0 * scale
+            }, { mut v =>
+                v.text("logs-label", catalog.t(KEY_RECENT_LOG), section_st)
+                v.col("dev-stats-logs", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: LOG_HEIGHT * scale }
+                    gap: 4.0 * scale
+                    style: log_st
+                }, { mut v =>
+                    if snap.log_tail.is_empty() {
+                        v.text("empty", empty_text, empty_st)
+                    } else {
+                        for i in 0..snap.log_tail.len() {
+                            let line = snap.log_tail[i].clone()
+                            v.text("line-${i}", line, log_line_st)
+                        }
+                    }
+                })
+            })
+        })
+    })
+}
+
+priv fn metric_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    detail: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0 * scale
+        pad: ui.Insets.all(12.0 * scale)
+    })
+    let label_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let value_st = v.style(wf.app.theme.text_style(16.0 * scale, pal.fg))
+    let detail_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    v.col(key, ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 4.0 * scale
+        style: card_st
+    }, { mut v =>
+        v.text("label", label, label_st)
+        v.text("value", value, value_st)
+        v.text("detail", detail, detail_st)
+    })
+}

@@ -1,0 +1,1358 @@
+namespace wf.app.calls
+
+// Puerto 1:1 de crates/whatfast-ui/src/app/calls.rs, call_view.rs y del
+// render de llamadas de render/mod.rs.
+//
+// El modulo es un reductor puro: CallsState guarda la llamada activa, el
+// estado visible del video (CallVideo) y las banderas del hardware modelado
+// (microfono, parlante, camara, decodificadores, ffmpeg). Las funciones con
+// los nombres del oracle mutan el estado y devuelven acciones que el host
+// traduce a pedidos RPC, notificaciones, apertura/cierre de audio y video y
+// redibujado. Lo que dependia de GPUI, del hardware real o de ffmpeg queda
+// como accion o bandera de disponibilidad (ver el reporte).
+
+pub const TEXT_CALLING: str = "Calling."
+pub const TEXT_RINGING: str = "Ringing."
+pub const TEXT_INCOMING_CALL: str = "Incoming call"
+pub const TEXT_CONNECTING: str = "Connecting."
+pub const TEXT_IN_CALL: str = "In call"
+pub const TEXT_VIDEO_CALL: str = "Video call"
+pub const TEXT_VOICE_CALL: str = "Voice call"
+pub const TEXT_MIC_FAILED: str = "The microphone could not open for the call."
+pub const TEXT_SPEAKER_FAILED: str = "The speaker could not open for the call."
+pub const TEXT_CAMERA_FAILED: str = "The camera could not open."
+pub const TEXT_CAMERA_STOPPED: str = "The camera stopped."
+pub const TEXT_FFMPEG_NEEDED: str = "Video calls need ffmpeg, which is not installed."
+pub const TEXT_CALL_CONNECT_FAILED: str = "The call could not connect."
+pub const TEXT_VIDEO_START_FAILED: str = "The video could not start."
+pub const TEXT_INCOMING_CALL_NOTIFICATION: str = "Incoming WhatsApp call"
+pub const TEXT_INCOMING_CALL_BODY: str = "Open Whatfast to answer."
+pub const TEXT_WHATSAPP: str = "WhatsApp"
+pub const TEXT_ANSWER: str = "Answer"
+pub const TEXT_DECLINE: str = "Decline"
+pub const TEXT_MUTE: str = "Mute"
+pub const TEXT_UNMUTE: str = "Unmute"
+pub const TEXT_CAMERA_ON: str = "Camera on"
+pub const TEXT_CAMERA_OFF: str = "Camera off"
+pub const TEXT_HANG_UP: str = "Hang up"
+pub const TEXT_WAITING_FOR_VIDEO: str = "Waiting for video"
+pub const TEXT_SOMETHING_WRONG: str = "Something went wrong. Try again."
+pub const TEXT_BACKEND_TIMEOUT: str = "Backend request timed out. Try again."
+
+/// El estado visible del video de una llamada (port de call_view.rs).
+pub struct CallVideo {
+    /// True cuando esta llamada lleva video: el overlay muestra el panel.
+    pub on: bool = false,
+    /// True mientras la camara manda: la barra ofrece apagarla.
+    pub camera_on: bool = false,
+    /// La ultima imagen del otro lado.
+    pub remote: Option<ui.ImageId> = Option<ui.ImageId>.None,
+    /// La ultima imagen de la camara propia, chica sobre la remota.
+    pub local: Option<ui.ImageId> = Option<ui.ImageId>.None,
+    /// Por que no hay video, cuando no lo hay.
+    pub error: Option<str> = Option<str>.None,
+}
+
+pub fn CallVideo.default() -> CallVideo {
+    CallVideo {}
+}
+
+pub fn CallVideo.reset(mut video: CallVideo) {
+    video.on = false
+    video.camera_on = false
+    video.remote = Option<ui.ImageId>.None
+    video.local = Option<ui.ImageId>.None
+    video.error = Option<str>.None
+}
+
+/// Una llamada en curso (port de model::CallState).
+pub struct CallState {
+    pub call_id: str = ""
+    pub chat_id: str = ""
+    pub phase: str = ""
+    pub muted: bool = false,
+    /// True cuando la llamada vino del otro lado: la tarjeta ofrece contestar
+    /// y rechazar en vez de silenciar y cortar.
+    pub incoming: bool = false,
+    /// True cuando lleva video en cualquiera de los dos sentidos.
+    pub video: bool = false,
+}
+
+pub fn CallState.default() -> CallState {
+    CallState {}
+}
+
+/// Registra el id que el backend le dio a la llamada que se esta marcando.
+pub fn CallState.placed(call: CallState, call_id: str) -> CallState {
+    let out = call.clone()
+    if out.call_id.is_empty() {
+        out.call_id = call_id.clone()
+        if out.phase == "placing" {
+            out.phase = "dialing".clone()
+        }
+    }
+    out
+}
+
+/// El contacto de una llamada: nombre visible, avatar y si es grupo.
+pub struct CallContact {
+    pub name: Option<str> = Option<str>.None
+    pub avatar: str = ""
+    pub group: bool = false,
+}
+
+/// El estado completo de las llamadas.
+pub struct CallsState {
+    pub catalog: wf.i18n.Catalog = wf.i18n.Catalog.fallback()
+    pub call: Option<CallState> = Option<CallState>.None
+    pub call_video: CallVideo = CallVideo.default()
+    pub call_audio_id: Option<str> = Option<str>.None
+    pub call_video_id: Option<str> = Option<str>.None
+    pub call_video_generation: u64 = 0u64
+
+    // Banderas del hardware/decodificadores que en el oracle son procesos o
+    // dispositivos abiertos. El host las maneja al ejecutar las acciones.
+    pub call_capture_open: bool = false
+    pub call_capture_muted: bool = false
+    pub call_playback_open: bool = false
+    pub call_camera_open: bool = false
+    pub local_decoder_open: bool = false
+    pub call_decoder_open: bool = false
+
+    // Disponibilidad del equipo (adaptador). Por defecto todo esta disponible;
+    // el host las actualiza al sondear el sistema.
+    pub ffmpeg_available: bool = true
+    pub microphone_available: bool = true
+    pub speaker_available: bool = true
+    pub camera_available: bool = true
+    pub local_decoder_available: bool = true
+    pub call_decoder_available: bool = true
+
+    // Datos inyectados por el adaptador de media (camara/decodificadores).
+    pub camera_chunks: Vec<Vec<u8>> = []
+    pub camera_failed: bool = false
+    pub camera_ended: bool = false
+    pub local_decoder_alive: bool = true
+    pub call_decoder_alive: bool = true
+    pub local_call_frames: Vec<ui.ImageId> = []
+    pub remote_call_frames: Vec<ui.ImageId> = []
+
+    pub do_not_disturb: bool = false
+    pub toast_error: Option<str> = Option<str>.None
+}
+
+pub fn CallsState.new() -> CallsState {
+    CallsState {}
+}
+
+/// Lo que el reductor le pide al host.
+pub enum CallAction {
+    EnqueueRequest {
+        pending: wf.app.rpc.PendingRequest,
+        request: wf.protocol.RpcRequest_Request,
+    },
+    NotifyIncomingCall {
+        title: str,
+        body: str,
+    },
+    OpenCallAudio {
+        call_id: str,
+        muted: bool,
+    },
+    SetCallCaptureMuted {
+        muted: bool,
+    },
+    CloseCallAudio,
+    FlushCallPlayback,
+    PlayCallAudio {
+        call_id: str,
+        pcm: Vec<i16>,
+    },
+    OpenCallCamera,
+    CloseCallCamera,
+    OpenLocalCallDecoder,
+    CloseLocalCallDecoder,
+    OpenCallDecoder,
+    CloseCallDecoder,
+    PushLocalCallDecoder {
+        data: Vec<u8>,
+    },
+    PushCallDecoder {
+        data: Vec<u8>,
+    },
+    StartCallVideoPump {
+        generation: u64,
+    },
+    StopCallVideoPump {
+        generation: u64,
+    },
+    Redraw,
+}
+
+/// Los mensajes del reductor de llamadas.
+pub enum CallMsg {
+    Accept,
+    Reject,
+    ToggleMuteIncoming,
+    ToggleMute,
+    ToggleCamera,
+    Hangup,
+
+    SetDoNotDisturb { enabled: bool },
+    CallPlace { chat_id: str, video: bool },
+    StartCallAudio { call_id: str },
+    StopCallAudio,
+    PumpCallAudio { frames: Vec<Vec<i16>> },
+    StartCallVideo { call_id: str },
+    StopCallVideo,
+    PumpCallVideo,
+
+    CallPlaceSucceeded { call_id: str },
+    CallAcceptSucceeded,
+    CallOffer { offer: wf.protocol.CallOffer },
+    CallUpdate { update: wf.protocol.CallUpdate },
+    CallEnded { ended: wf.protocol.CallEnded },
+    CallAudioOut { audio: wf.protocol.CallAudio },
+    CallVideoOut { video: wf.protocol.CallVideo },
+
+    CameraChunk { data: Vec<u8> },
+    CameraFailed,
+    CameraEnded,
+    LocalCallFrame { image: ui.ImageId },
+    RemoteCallFrame { image: ui.ImageId },
+    LocalDecoderDied,
+    CallDecoderDied,
+
+    Error { pending: wf.app.rpc.PendingRequest, retryable: bool },
+    Timeout { pending: wf.app.rpc.PendingRequest },
+}
+
+pub fn emit_call_request(mut actions: Vec<CallAction>, pending: wf.app.rpc.PendingRequest, request: wf.protocol.RpcRequest_Request) {
+    actions.push(CallAction.EnqueueRequest {
+        pending: pending.clone(),
+        request: request.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Acciones del usuario
+// ---------------------------------------------------------------------------
+
+/// Marca una llamada a la conversacion, con video cuando se pide.
+pub fn call_place(mut state: CallsState, store: wf.model.Store, chat_id: str, video: bool, mut actions: Vec<CallAction>) {
+    match state.call.clone() {
+        .Some(_) => return,
+        .None => (),
+    }
+    // El video necesita el codificador y el decodificador de esta maquina:
+    // sin ellos la llamada sale como llamada de voz.
+    let wants_video = video && state.ffmpeg_available
+    let transport = chat_id.clone()
+    match store.chat_by_id(chat_id.clone()) {
+        .Some(chat) => {
+            if !chat.transport_jid.is_empty() {
+                transport = chat.transport_jid.clone()
+            }
+        },
+        .None => (),
+    }
+    state.call = Option<CallState>.Some(CallState {
+        call_id: "",
+        chat_id: chat_id.clone(),
+        phase: "placing".clone(),
+        muted: false,
+        incoming: false,
+        video: wants_video,
+    })
+    let request = wf.protocol.RpcRequest_Request.CallPlace(wf.protocol.CallPlaceRequest {
+        chat_id: transport.clone(),
+        video: wants_video,
+    })
+    emit_call_request(mut actions, wf.app.rpc.PendingRequest.CallPlace, request)
+}
+
+pub fn call_accept(mut state: CallsState, mut actions: Vec<CallAction>) {
+    let call = match state.call.clone() {
+        .Some(value) => value.clone(),
+        .None => return,
+    }
+    // Contestar con video necesita que la oferta lo traiga y el ffmpeg.
+    let video = call.video && state.ffmpeg_available
+    let updated = call.clone()
+    updated.video = video
+    let call_id = call.call_id.clone()
+    // La barra cambia ahora, no cuando llegue el proximo update del backend.
+    updated.phase = "connecting".clone()
+    state.call = Option<CallState>.Some(updated)
+    let request = wf.protocol.RpcRequest_Request.CallAccept(wf.protocol.CallAcceptRequest {
+        call_id: call_id.clone(),
+        video: video,
+    })
+    emit_call_request(mut actions, wf.app.rpc.PendingRequest.CallAccept, request)
+}
+
+pub fn call_reject(mut state: CallsState, mut actions: Vec<CallAction>) {
+    let call = match state.call.clone() {
+        .Some(value) => value.clone(),
+        .None => return,
+    }
+    state.call = Option<CallState>.None
+    stop_call_video(mut state, mut actions)
+    let request = wf.protocol.RpcRequest_Request.CallReject(wf.protocol.CallRejectRequest {
+        call_id: call.call_id.clone(),
+    })
+    emit_call_request(mut actions, wf.app.rpc.PendingRequest.CallReject, request)
+}
+
+pub fn call_hangup(mut state: CallsState, mut actions: Vec<CallAction>) {
+    let call = match state.call.clone() {
+        .Some(value) => value.clone(),
+        .None => return,
+    }
+    // Una llamada sin id todavia se esta marcando: la respuesta del backend
+    // la termina, asi que no sale ningun pedido con id vacio.
+    if !call.call_id.is_empty() {
+        let request = wf.protocol.RpcRequest_Request.CallHangup(wf.protocol.CallHangupRequest {
+            call_id: call.call_id.clone(),
+        })
+        emit_call_request(mut actions, wf.app.rpc.PendingRequest.CallHangup, request)
+    }
+    state.call = Option<CallState>.None
+    stop_call_audio(mut state, mut actions)
+    stop_call_video(mut state, mut actions)
+}
+
+pub fn call_toggle_mute(mut state: CallsState, mut actions: Vec<CallAction>) {
+    let call = match state.call.clone() {
+        .Some(value) => value.clone(),
+        .None => return,
+    }
+    let muted = !call.muted
+    let request = wf.protocol.RpcRequest_Request.CallMute(wf.protocol.CallMuteRequest {
+        call_id: call.call_id.clone(),
+        muted: muted,
+    })
+    emit_call_request(mut actions, wf.app.rpc.PendingRequest.CallMute, request)
+    match state.call.clone() {
+        .Some(live) => {
+            if live.call_id == call.call_id {
+                let updated = live.clone()
+                updated.muted = muted
+                state.call = Option<CallState>.Some(updated)
+            }
+        },
+        .None => (),
+    }
+    if state.call_capture_open {
+        state.call_capture_muted = muted
+        actions.push(CallAction.SetCallCaptureMuted { muted: muted })
+    }
+}
+
+/// Apaga la camara de una llamada de video, o la vuelve a prender.
+pub fn call_toggle_camera(mut state: CallsState, mut actions: Vec<CallAction>) {
+    let call = match state.call.clone() {
+        .Some(value) => value.clone(),
+        .None => return,
+    }
+    if !call.video {
+        return
+    }
+    if state.call_video.camera_on {
+        state.call_video.camera_on = false
+        // Apagar la camara la suelta y deja de mandar: el otro lado conserva
+        // la ultima imagen.
+        state.call_camera_open = false
+        state.local_decoder_open = false
+        state.call_video.local = Option<ui.ImageId>.None
+        actions.push(CallAction.CloseCallCamera)
+        actions.push(CallAction.CloseLocalCallDecoder)
+        return
+    }
+    state.call_video.camera_on = true
+    if state.camera_available {
+        state.call_camera_open = true
+        state.camera_chunks = []
+        state.camera_failed = false
+        state.camera_ended = false
+        actions.push(CallAction.OpenCallCamera)
+    } else {
+        state.call_video.error = Option<str>.Some(state.catalog.t(TEXT_CAMERA_FAILED))
+    }
+}
+
+/// Abre el microfono y el parlante para la llamada viva, y arranca la bomba
+/// que lleva los cuadros del microfono al puente.
+pub fn start_call_audio(mut state: CallsState, call_id: str, mut actions: Vec<CallAction>) {
+    if state.call_capture_open {
+        return // ya esta fluyendo
+    }
+    if !state.microphone_available {
+        state.toast_error = Option<str>.Some(state.catalog.t(TEXT_MIC_FAILED))
+        return
+    }
+    // El silencio de la llamada anterior no sigue a la nueva: la captura
+    // arranca en el estado que muestra la barra.
+    let muted = match state.call.clone() {
+        .Some(call) => call.muted,
+        .None => false,
+    }
+    if !state.speaker_available {
+        state.toast_error = Option<str>.Some(state.catalog.t(TEXT_SPEAKER_FAILED))
+        state.call_capture_muted = false
+        return
+    }
+    state.call_playback_open = true
+    state.call_capture_open = true
+    state.call_capture_muted = muted
+    state.call_audio_id = Option<str>.Some(call_id.clone())
+    actions.push(CallAction.OpenCallAudio {
+        call_id: call_id.clone(),
+        muted: muted,
+    })
+}
+
+pub fn stop_call_audio(mut state: CallsState, mut actions: Vec<CallAction>) {
+    let was_capture = state.call_capture_open
+    let was_playback = state.call_playback_open
+    state.call_audio_id = Option<str>.None
+    if state.call_capture_open {
+        // El silencio es una bandera estatica que sobrevive a la captura: no
+        // sigue a la llamada siguiente.
+        state.call_capture_muted = false
+    }
+    state.call_capture_open = false
+    if state.call_playback_open {
+        state.call_playback_open = false
+        actions.push(CallAction.FlushCallPlayback)
+    }
+    if was_capture || was_playback {
+        actions.push(CallAction.CloseCallAudio)
+    }
+}
+
+/// Un paso de la bomba de audio: convierte cada cuadro PCM a bytes LE y
+/// encola un pedido CallAudio por cuadro.
+pub fn pump_call_audio(mut state: CallsState, frames: Vec<Vec<i16>>, mut actions: Vec<CallAction>) {
+    for f in 0..frames.len() {
+        let call_id = match state.call_audio_id.clone() {
+            .Some(value) => value,
+            .None => return,
+        }
+        if !state.call_capture_open {
+            return
+        }
+        let frame = frames[f].clone()
+        let pcm: Vec<u8> = []
+        for i in 0..frame.len() {
+            let raw = frame[i].to_u16()
+            pcm.push((raw & 0xffu16).to_u8())
+            pcm.push(((raw >> 8u16) & 0xffu16).to_u8())
+        }
+        let request = wf.protocol.RpcRequest_Request.CallAudio(wf.protocol.CallAudioRequest {
+            call_id: call_id.clone(),
+            pcm: pcm.clone(),
+        })
+        emit_call_request(mut actions, wf.app.rpc.PendingRequest.CallAudio, request)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Video de la llamada
+// ---------------------------------------------------------------------------
+
+/// Abre la camara y los dos decodificadores de una llamada de video.
+pub fn start_call_video(mut state: CallsState, call_id: str, mut actions: Vec<CallAction>) {
+    let wants_video = match state.call.clone() {
+        .Some(call) => call.video,
+        .None => false,
+    }
+    if !wants_video || state.call_video_id == Option<str>.Some(call_id.clone()) {
+        return
+    }
+    state.call_video_id = Option<str>.Some(call_id.clone())
+    state.call_video.on = true
+    state.call_video.error = Option<str>.None
+    if !state.ffmpeg_available {
+        state.call_video.on = false
+        state.call_video.error = Option<str>.Some(state.catalog.t(TEXT_FFMPEG_NEEDED))
+        match state.call.clone() {
+            .Some(call) => {
+                let updated = call.clone()
+                updated.video = false
+                state.call = Option<CallState>.Some(updated)
+            },
+            .None => (),
+        }
+        return
+    }
+    if state.camera_available {
+        state.call_camera_open = true
+        state.call_video.camera_on = true
+        state.camera_chunks = []
+        state.camera_failed = false
+        state.camera_ended = false
+        actions.push(CallAction.OpenCallCamera)
+        if state.local_decoder_available {
+            state.local_decoder_open = true
+            state.local_decoder_alive = true
+            actions.push(CallAction.OpenLocalCallDecoder)
+        }
+    } else {
+        state.call_video.camera_on = false
+        state.call_video.error = Option<str>.Some(state.catalog.t(TEXT_CAMERA_FAILED))
+    }
+    start_call_video_pump(mut state, mut actions)
+}
+
+/// El reloj del video: la camara afuera, las imagenes adentro.
+pub fn start_call_video_pump(mut state: CallsState, mut actions: Vec<CallAction>) {
+    state.call_video_generation = state.call_video_generation.wrapping_add(1u64)
+    let generation = state.call_video_generation
+    actions.push(CallAction.StartCallVideoPump { generation: generation })
+}
+
+/// Un paso de la bomba de video: la camara hacia el puente y los cuadros
+/// decodificados hacia el overlay.
+pub fn pump_call_video(mut state: CallsState, mut actions: Vec<CallAction>) {
+    let call_id = match state.call_video_id.clone() {
+        .Some(value) => value,
+        .None => return,
+    }
+    if state.call_camera_open {
+        let batch = state.camera_chunks.clone()
+        state.camera_chunks = []
+        let failed = state.camera_failed
+        let ended = state.camera_ended
+        state.camera_failed = false
+        state.camera_ended = false
+        if failed {
+            state.call_video.camera_on = false
+            state.call_video.error = Option<str>.Some(state.catalog.t(TEXT_CAMERA_FAILED))
+            state.call_camera_open = false
+            actions.push(CallAction.CloseCallCamera)
+        } else if ended {
+            state.call_video.camera_on = false
+            state.call_video.error = Option<str>.Some(state.catalog.t(TEXT_CAMERA_STOPPED))
+            state.call_camera_open = false
+            actions.push(CallAction.CloseCallCamera)
+        }
+        for i in 0..batch.len() {
+            let chunk = batch[i].clone()
+            if state.local_decoder_open {
+                actions.push(CallAction.PushLocalCallDecoder { data: chunk.clone() })
+            }
+            let request = wf.protocol.RpcRequest_Request.CallVideo(wf.protocol.CallVideoRequest {
+                call_id: call_id.clone(),
+                data: chunk.clone(),
+            })
+            emit_call_request(mut actions, wf.app.rpc.PendingRequest.CallVideo, request)
+        }
+    }
+    let painted = false
+    // Un decodificador que murio recibe un proceso nuevo: el codificador
+    // repite sus cabeceras, asi que el proximo keyframe lo resincroniza.
+    if !state.local_decoder_open && state.call_camera_open {
+        if state.local_decoder_available {
+            state.local_decoder_open = true
+            state.local_decoder_alive = true
+            actions.push(CallAction.OpenLocalCallDecoder)
+        }
+    }
+    if state.local_decoder_open {
+        let alive = state.local_decoder_alive
+        let frames = state.local_call_frames.clone()
+        state.local_call_frames = []
+        for i in 0..frames.len() {
+            state.call_video.local = Option<ui.ImageId>.Some(frames[i].clone())
+            painted = true
+        }
+        if !alive {
+            state.local_decoder_open = false
+            actions.push(CallAction.CloseLocalCallDecoder)
+        }
+    }
+    if state.call_decoder_open {
+        let alive = state.call_decoder_alive
+        let frames = state.remote_call_frames.clone()
+        state.remote_call_frames = []
+        for i in 0..frames.len() {
+            state.call_video.remote = Option<ui.ImageId>.Some(frames[i].clone())
+            painted = true
+        }
+        if !alive {
+            state.call_decoder_open = false
+            actions.push(CallAction.CloseCallDecoder)
+        }
+    }
+    if painted {
+        actions.push(CallAction.Redraw)
+    }
+}
+
+pub fn stop_call_video(mut state: CallsState, mut actions: Vec<CallAction>) {
+    state.call_video_id = Option<str>.None
+    // La bomba de esta llamada se detiene en su proximo paso.
+    state.call_video_generation = state.call_video_generation.wrapping_add(1u64)
+    let generation = state.call_video_generation
+    let was_camera = state.call_camera_open
+    let was_decoder = state.call_decoder_open
+    let was_local = state.local_decoder_open
+    state.call_camera_open = false
+    state.call_decoder_open = false
+    state.local_decoder_open = false
+    state.camera_chunks = []
+    state.camera_failed = false
+    state.camera_ended = false
+    state.local_call_frames = []
+    state.remote_call_frames = []
+    state.call_video.reset()
+    if was_camera {
+        actions.push(CallAction.CloseCallCamera)
+    }
+    if was_local {
+        actions.push(CallAction.CloseLocalCallDecoder)
+    }
+    if was_decoder {
+        actions.push(CallAction.CloseCallDecoder)
+    }
+    actions.push(CallAction.StopCallVideoPump { generation: generation })
+}
+
+// ---------------------------------------------------------------------------
+// Respuestas, eventos, errores y timeouts
+// ---------------------------------------------------------------------------
+
+pub fn handle_place_response(mut state: CallsState, call_id: str, mut actions: Vec<CallAction>) {
+    match state.call.clone() {
+        .Some(call) => {
+            // Una llamada colocada no tiene id hasta esta respuesta: los
+            // updates y el colgar del backend llevan el que da aca.
+            let updated = call.placed(call_id.clone())
+            state.call = Option<CallState>.Some(updated)
+        },
+        .None => {
+            // El usuario colgo antes de que llegara el id: la llamada seguiria
+            // sonando en el otro telefono sin nadie que la termine.
+            let request = wf.protocol.RpcRequest_Request.CallHangup(wf.protocol.CallHangupRequest {
+                call_id: call_id.clone(),
+            })
+            emit_call_request(mut actions, wf.app.rpc.PendingRequest.CallHangup, request)
+        },
+    }
+}
+
+pub fn handle_accept_response(mut state: CallsState) {
+    match state.call.clone() {
+        .Some(call) => {
+            let updated = call.clone()
+            updated.phase = "connecting".clone()
+            state.call = Option<CallState>.Some(updated)
+        },
+        .None => (),
+    }
+}
+
+pub fn handle_error(mut state: CallsState, pending: wf.app.rpc.PendingRequest, retryable: bool, mut actions: Vec<CallAction>) {
+    match pending.clone() {
+        .CallPlace | .CallAccept => {
+            // Una llamada que el backend rechazo no deja barra atras.
+            state.call = Option<CallState>.None
+            stop_call_audio(mut state, mut actions)
+            stop_call_video(mut state, mut actions)
+        },
+        .CallAudio | .CallVideo => {
+            // Cuadros fire-and-forget: uno perdido no es un error que mostrar.
+            return
+        },
+        _ => (),
+    }
+    let _ = retryable
+    state.toast_error = Option<str>.Some(state.catalog.t(TEXT_SOMETHING_WRONG))
+}
+
+pub fn handle_timeout(mut state: CallsState, pending: wf.app.rpc.PendingRequest) {
+    let _ = pending
+    state.toast_error = Option<str>.Some(state.catalog.t(TEXT_BACKEND_TIMEOUT))
+}
+
+/// Una oferta entrante enciende la tarjeta de llamada entrante.
+pub fn handle_call_offer(mut state: CallsState, offer: wf.protocol.CallOffer, mut actions: Vec<CallAction>) {
+    match state.call.clone() {
+        .Some(_) => return, // una llamada a la vez tambien en la compu
+        .None => (),
+    }
+    state.call = Option<CallState>.Some(CallState {
+        call_id: offer.call_id.clone(),
+        chat_id: offer.chat_id.clone(),
+        phase: "incoming".clone(),
+        muted: false,
+        incoming: true,
+        video: offer.video,
+    })
+    if !state.do_not_disturb {
+        actions.push(CallAction.NotifyIncomingCall {
+            title: state.catalog.t(TEXT_INCOMING_CALL_NOTIFICATION),
+            body: state.catalog.t(TEXT_INCOMING_CALL_BODY),
+        })
+    }
+    actions.push(CallAction.Redraw)
+}
+
+pub fn handle_call_update(mut state: CallsState, update: wf.protocol.CallUpdate, mut actions: Vec<CallAction>) {
+    let ours = match state.call.clone() {
+        .Some(call) => call.call_id == update.call_id,
+        .None => false,
+    }
+    if !ours {
+        return
+    }
+    if update.phase == "failed" || update.phase == "ended" {
+        // La media nunca subio: la barra se va y el usuario lee por que, en
+        // vez de una llamada clavada en una fase.
+        state.call = Option<CallState>.None
+        stop_call_audio(mut state, mut actions)
+        stop_call_video(mut state, mut actions)
+        state.toast_error = Option<str>.Some(state.catalog.t(TEXT_CALL_CONNECT_FAILED))
+        actions.push(CallAction.Redraw)
+        return
+    }
+    match state.call.clone() {
+        .Some(call) => {
+            let updated = call.clone()
+            updated.phase = update.phase.clone()
+            state.call = Option<CallState>.Some(updated)
+        },
+        .None => (),
+    }
+    if update.phase == "active" {
+        start_call_audio(mut state, update.call_id.clone(), mut actions)
+        start_call_video(mut state, update.call_id.clone(), mut actions)
+    }
+    actions.push(CallAction.Redraw)
+}
+
+pub fn handle_call_ended(mut state: CallsState, ended: wf.protocol.CallEnded, mut actions: Vec<CallAction>) {
+    let ended_call = match state.call.clone() {
+        .Some(call) => call.call_id == ended.call_id,
+        .None => false,
+    }
+    // Solo la llamada duena de la media la detiene: un fin viejo de otra
+    // llamada no corta la que esta arriba.
+    let ended_audio = state.call_audio_id == Option<str>.Some(ended.call_id.clone())
+    let ended_video = state.call_video_id == Option<str>.Some(ended.call_id.clone())
+    if ended_call {
+        state.call = Option<CallState>.None
+    }
+    if ended_call || ended_audio {
+        stop_call_audio(mut state, mut actions)
+    }
+    if ended_call || ended_video {
+        stop_call_video(mut state, mut actions)
+    }
+    if ended_call || ended_audio || ended_video {
+        actions.push(CallAction.Redraw)
+    }
+}
+
+pub fn handle_call_audio_out(mut state: CallsState, audio: wf.protocol.CallAudio, mut actions: Vec<CallAction>) {
+    if !state.call_playback_open {
+        return
+    }
+    let expected = match state.call.clone() {
+        .Some(call) => call.call_id.clone(),
+        .None => "",
+    }
+    if audio.call_id != expected {
+        return
+    }
+    let pcm: Vec<i16> = []
+    let pairs = audio.pcm.len() / 2u64
+    for i in 0..pairs {
+        let lo = audio.pcm[i * 2u64].to_u16()
+        let hi = audio.pcm[i * 2u64 + 1u64].to_u16()
+        let value = lo | (hi << 8u16)
+        pcm.push(value.to_i16())
+    }
+    actions.push(CallAction.PlayCallAudio {
+        call_id: audio.call_id.clone(),
+        pcm: pcm,
+    })
+}
+
+pub fn handle_call_video_out(mut state: CallsState, video: wf.protocol.CallVideo, mut actions: Vec<CallAction>) {
+    // Los cuadros de una llamada que esta arriba llegan antes de que la
+    // camara caliente: el id de la bomba no es la puerta, la llamada si, y
+    // tiene que llevar video.
+    let belongs = match state.call.clone() {
+        .Some(call) => call.call_id == video.call_id && call.video,
+        .None => false,
+    }
+    if !belongs {
+        return
+    }
+    // Un decodificador arranca con un keyframe con sus parameter sets, y se
+    // reinicia igual cuando el proceso murio.
+    let dead = state.call_decoder_open && !state.call_decoder_alive
+    if dead {
+        state.call_decoder_open = false
+        actions.push(CallAction.CloseCallDecoder)
+    }
+    if !state.call_decoder_open && video.keyframe {
+        if state.call_decoder_available {
+            state.call_decoder_open = true
+            state.call_decoder_alive = true
+            actions.push(CallAction.OpenCallDecoder)
+        } else {
+            state.call_video.error = Option<str>.Some(state.catalog.t(TEXT_VIDEO_START_FAILED))
+        }
+    }
+    if state.call_decoder_open {
+        actions.push(CallAction.PushCallDecoder { data: video.au.clone() })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Etiquetas del overlay
+// ---------------------------------------------------------------------------
+
+pub fn phase_label(phase: str, catalog: wf.i18n.Catalog) -> str {
+    match phase.clone() {
+        "placing" | "dialing" => catalog.t(TEXT_CALLING),
+        "ringing" => catalog.t(TEXT_RINGING),
+        "incoming" => catalog.t(TEXT_INCOMING_CALL),
+        "connecting" => catalog.t(TEXT_CONNECTING),
+        "active" => catalog.t(TEXT_IN_CALL),
+        other => other.clone(),
+    }
+}
+
+pub fn call_kind_label(video: bool, catalog: wf.i18n.Catalog) -> str {
+    if video {
+        catalog.t(TEXT_VIDEO_CALL)
+    } else {
+        catalog.t(TEXT_VOICE_CALL)
+    }
+}
+
+pub fn is_incoming_ringing(call: CallState) -> bool {
+    call.incoming && call.phase == "incoming"
+}
+
+pub fn show_camera_button(call: CallState) -> bool {
+    call.video && (call.phase == "connecting" || call.phase == "active")
+}
+
+pub fn mute_label(call: CallState, catalog: wf.i18n.Catalog) -> str {
+    if call.muted {
+        catalog.t(TEXT_UNMUTE)
+    } else {
+        catalog.t(TEXT_MUTE)
+    }
+}
+
+pub fn camera_label(video: CallVideo, catalog: wf.i18n.Catalog) -> str {
+    if video.camera_on {
+        catalog.t(TEXT_CAMERA_OFF)
+    } else {
+        catalog.t(TEXT_CAMERA_ON)
+    }
+}
+
+pub fn call_contact(store: wf.model.Store, call: CallState, catalog: wf.i18n.Catalog) -> CallContact {
+    let _ = catalog
+    match store.chat_by_id(call.chat_id.clone()) {
+        .Some(chat) => {
+            let raw = chat.title.trim().clone()
+            let name: Option<str> = if raw.is_empty() { Option<str>.None } else { Option<str>.Some(raw) }
+            CallContact {
+                name: name,
+                avatar: chat.avatar_path.clone(),
+                group: chat.kind is .Group,
+            }
+        },
+        .None => CallContact {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+pub fn update(mut state: CallsState, store: wf.model.Store, move msg: CallMsg) -> Vec<CallAction> {
+    let actions: Vec<CallAction> = []
+    match move msg {
+        .Accept => {
+            call_accept(mut state, mut actions)
+        },
+        .Reject => {
+            call_reject(mut state, mut actions)
+        },
+        .ToggleMuteIncoming => {
+            match state.call.clone() {
+                .Some(call) => {
+                    let updated = call.clone()
+                    updated.muted = !call.muted
+                    state.call = Option<CallState>.Some(updated)
+                },
+                .None => (),
+            }
+        },
+        .ToggleMute => {
+            call_toggle_mute(mut state, mut actions)
+        },
+        .ToggleCamera => {
+            call_toggle_camera(mut state, mut actions)
+        },
+        .Hangup => {
+            call_hangup(mut state, mut actions)
+        },
+        .SetDoNotDisturb { enabled } => {
+            state.do_not_disturb = enabled
+        },
+        .CallPlace { chat_id, video } => {
+            call_place(mut state, store, chat_id, video, mut actions)
+        },
+        .StartCallAudio { call_id } => {
+            start_call_audio(mut state, call_id, mut actions)
+        },
+        .StopCallAudio => {
+            stop_call_audio(mut state, mut actions)
+        },
+        .PumpCallAudio { frames } => {
+            pump_call_audio(mut state, frames, mut actions)
+        },
+        .StartCallVideo { call_id } => {
+            start_call_video(mut state, call_id, mut actions)
+        },
+        .StopCallVideo => {
+            stop_call_video(mut state, mut actions)
+        },
+        .PumpCallVideo => {
+            pump_call_video(mut state, mut actions)
+        },
+        .CallPlaceSucceeded { call_id } => {
+            handle_place_response(mut state, call_id, mut actions)
+        },
+        .CallAcceptSucceeded => {
+            handle_accept_response(mut state)
+        },
+        .CallOffer { offer } => {
+            handle_call_offer(mut state, offer, mut actions)
+        },
+        .CallUpdate { update: update_event } => {
+            handle_call_update(mut state, update_event, mut actions)
+        },
+        .CallEnded { ended } => {
+            handle_call_ended(mut state, ended, mut actions)
+        },
+        .CallAudioOut { audio } => {
+            handle_call_audio_out(mut state, audio, mut actions)
+        },
+        .CallVideoOut { video } => {
+            handle_call_video_out(mut state, video, mut actions)
+        },
+        .CameraChunk { data } => {
+            state.camera_chunks.push(data)
+        },
+        .CameraFailed => {
+            state.camera_failed = true
+        },
+        .CameraEnded => {
+            state.camera_ended = true
+        },
+        .LocalCallFrame { image } => {
+            state.local_call_frames.push(image)
+        },
+        .RemoteCallFrame { image } => {
+            state.remote_call_frames.push(image)
+        },
+        .LocalDecoderDied => {
+            state.local_decoder_alive = false
+        },
+        .CallDecoderDied => {
+            state.call_decoder_alive = false
+        },
+        .Error { pending, retryable } => {
+            handle_error(mut state, pending, retryable, mut actions)
+        },
+        .Timeout { pending } => {
+            handle_timeout(mut state, pending)
+        },
+    }
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Render (port de render/mod.rs: call card, bar y panel de video)
+// ---------------------------------------------------------------------------
+
+priv fn color_rgb(rgb: u32) -> ui.Color {
+    let r = ((rgb >> 16u32) & 255u32).to_u8()
+    let g = ((rgb >> 8u32) & 255u32).to_u8()
+    let b = (rgb & 255u32).to_u8()
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+priv fn color_rgba(rgb: u32, alpha: f32) -> ui.Color {
+    let r = ((rgb >> 16u32) & 255u32).to_u8()
+    let g = ((rgb >> 8u32) & 255u32).to_u8()
+    let b = (rgb & 255u32).to_u8()
+    ui.Color.srgb(r, g, b, alpha)
+}
+
+priv fn call_white() -> ui.Color {
+    ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+}
+
+/// La tarjeta de una llamada entrante, como la ventana de WhatsApp.
+pub fn render_call_card(
+    mut v: ui.View<CallMsg>,
+    store: wf.model.Store,
+    call: CallState,
+    avatar_image: ui.ImageId,
+    width: f32,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let white = call_white()
+    let contact = call_contact(store, call.clone(), catalog.clone())
+    let name = match contact.name.clone() {
+        .Some(value) => value,
+        .None => catalog.t(TEXT_INCOMING_CALL),
+    }
+    let kind = call_kind_label(call.video, catalog.clone())
+    let muted = call.muted
+    let call_type_icon = if call.video { wf.app.icons.Icon.Video } else { wf.app.icons.Icon.Phone }
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(color_rgb(0x111b21u32)),
+        border: .Some(white.with_alpha(0.09)),
+        border_w: 1.0,
+        radius: 16.0 * scale,
+        pad: ui.Insets.all(20.0 * scale),
+    })
+    let icon_bg_st = v.style(ui.Style { bg: .Some(color_rgb(0x25d366u32)), radius: 999.0 })
+    let title_st = v.style(wf.app.theme.semi_style(14.0 * scale, white))
+    let close_st = v.style(ui.Style {
+        hover_bg: .Some(white.with_alpha(0.08)),
+        pressed_bg: .Some(white.with_alpha(0.08)),
+        radius: 999.0,
+    })
+    let close_icon_color = white.with_alpha(0.6)
+    let name_st = v.style(wf.app.theme.semi_style(22.0 * scale, white))
+    let kind_st = v.style(wf.app.theme.text_style(14.0 * scale, white.with_alpha(0.65)))
+    let mute_st = v.style(ui.Style {
+        bg: .Some(color_rgb(0x2a3942u32)),
+        hover_bg: .Some(color_rgb(0x3b4a54u32)),
+        pressed_bg: .Some(color_rgb(0x3b4a54u32)),
+        radius: 999.0,
+    })
+    let mic_color = if muted { color_rgb(0xf15c6du32) } else { white }
+    let answer_st = v.style(ui.Style {
+        bg: .Some(color_rgb(0x25d366u32)),
+        hover_bg: .Some(color_rgb(0x2ee06fu32)),
+        pressed_bg: .Some(color_rgb(0x2ee06fu32)),
+        radius: 999.0,
+    })
+    let answer_text_st = v.style(wf.app.theme.semi_style(16.0 * scale, white))
+    let decline_st = v.style(ui.Style {
+        bg: .Some(color_rgb(0xe74c3cu32)),
+        hover_bg: .Some(color_rgb(0xf15c6du32)),
+        pressed_bg: .Some(color_rgb(0xf15c6du32)),
+        radius: 999.0,
+    })
+
+    v.col("call-card", ui.Box {
+        w: .Fixed { pt: width }
+        h: .Hug
+        gap: 16.0 * scale
+        style: card_st
+    }, { mut v =>
+        // Encabezado: icono de la aplicacion y la cruz que rechaza.
+        v.row("call-card-header", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            gap: 9.0 * scale
+        }, { mut v =>
+            v.row("call-card-app-icon", ui.Box {
+                w: .Fixed { pt: 26.0 * scale }
+                h: .Fixed { pt: 26.0 * scale }
+                align: .Center
+                justify: .Center
+                style: icon_bg_st
+            }, { mut v =>
+                wf.app.uix.icon_view(mut v, "ic", 15.0 * scale, call_type_icon, white, 1.7)
+            })
+            v.row("call-card-title-slot", ui.Box { w: .Fill, h: .Hug }, { mut v =>
+                v.text("title", catalog.t(TEXT_WHATSAPP), title_st)
+            })
+            v.row("call-close", ui.Box {
+                w: .Fixed { pt: 26.0 * scale }
+                h: .Fixed { pt: 26.0 * scale }
+                align: .Center
+                justify: .Center
+                style: close_st
+            }, { mut v =>
+                v.on_click(CallMsg.Reject)
+                wf.app.uix.icon_view(mut v, "ic", 16.0 * scale, wf.app.icons.Icon.Close, close_icon_color, 1.7)
+            })
+        })
+        v.col("call-card-who", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            gap: 3.0 * scale
+        }, { mut v =>
+            wf.app.uix.avatar_circle(
+                mut v,
+                "call-avatar",
+                call.chat_id.clone(),
+                name.clone(),
+                96.0 * scale,
+                true,
+                avatar_image,
+            )
+            v.text("call-name", name.clone(), name_st)
+            v.text("call-kind", kind.clone(), kind_st)
+        })
+        v.col("call-card-controls", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            gap: 14.0 * scale
+        }, { mut v =>
+            v.row("call-mute-incoming", ui.Box {
+                w: .Fixed { pt: 44.0 * scale }
+                h: .Fixed { pt: 44.0 * scale }
+                align: .Center
+                justify: .Center
+                style: mute_st
+            }, { mut v =>
+                v.on_click(CallMsg.ToggleMuteIncoming)
+                wf.app.uix.icon_view(mut v, "ic", 19.0 * scale, wf.app.icons.Icon.Mic, mic_color, 1.7)
+            })
+            v.row("call-card-buttons", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                gap: 12.0 * scale
+            }, { mut v =>
+                v.row("call-answer", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: 50.0 * scale }
+                    align: .Center
+                    justify: .Center
+                    gap: 8.0 * scale
+                    style: answer_st
+                }, { mut v =>
+                    v.on_click(CallMsg.Accept)
+                    wf.app.uix.icon_view(mut v, "ic", 19.0 * scale, wf.app.icons.Icon.Phone, white, 1.7)
+                    v.text("label", catalog.t(TEXT_ANSWER), answer_text_st)
+                })
+                v.row("call-decline", ui.Box {
+                    w: .Fixed { pt: 50.0 * scale }
+                    h: .Fixed { pt: 50.0 * scale }
+                    align: .Center
+                    justify: .Center
+                    style: decline_st
+                }, { mut v =>
+                    v.on_click(CallMsg.Reject)
+                    wf.app.uix.icon_view(mut v, "ic", 21.0 * scale, wf.app.icons.Icon.Phone, white, 1.7)
+                })
+            })
+        })
+    })
+}
+
+priv fn call_bar_button(
+    mut v: ui.View<CallMsg>,
+    key: str,
+    label: str,
+    danger: bool,
+    scale: f32,
+    move msg: CallMsg,
+) {
+    let white = call_white()
+    let bg = if danger { color_rgb(0xe74c3cu32) } else { white.with_alpha(0.12) }
+    let hover = if danger { color_rgb(0xf15c6du32) } else { white.with_alpha(0.2) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(hover),
+        radius: 8.0 * scale,
+        pad: ui.Insets.xy(10.0 * scale, 5.0 * scale),
+    })
+    let txt = v.style(wf.app.theme.semi_style(12.5 * scale, white))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: st }, { mut v =>
+        v.on_click(move msg)
+        v.text("lbl", label, txt)
+    })
+}
+
+/// La barra de una llamada viva: quien llama, la fase, silencio y cortar; o
+/// contestar y rechazar cuando suena una entrante.
+pub fn render_call_bar(
+    mut v: ui.View<CallMsg>,
+    store: wf.model.Store,
+    call: CallState,
+    call_video: CallVideo,
+    avatar_image: ui.ImageId,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let white = call_white()
+    let phase = phase_label(call.phase.clone(), catalog.clone())
+    let contact = call_contact(store, call.clone(), catalog.clone())
+    let name = match contact.name.clone() {
+        .Some(value) => value,
+        .None => phase.clone(),
+    }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(color_rgba(0x000000u32, 0.85)),
+        radius: 12.0 * scale,
+        pad: ui.Insets.xy(12.0 * scale, 8.0 * scale),
+    })
+    let name_st = v.style(wf.app.theme.text_style(14.0 * scale, white))
+    let phase_st = v.style(wf.app.theme.text_style(12.0 * scale, white.with_alpha(0.7)))
+    let icon_color = white.with_alpha(0.7)
+    let camera_on = call_video.camera_on
+    let camera_text = camera_label(call_video.clone(), catalog.clone())
+    let mute_text = mute_label(call.clone(), catalog.clone())
+    let answer_text = catalog.t(TEXT_ANSWER)
+    let decline_text = catalog.t(TEXT_DECLINE)
+    let hangup_text = catalog.t(TEXT_HANG_UP)
+    let camera_visible = show_camera_button(call.clone())
+    v.row("call-bar", ui.Box {
+        w: .Hug
+        h: .Hug
+        align: .Center
+        gap: 8.0 * scale
+        style: pill_st
+    }, { mut v =>
+        wf.app.uix.avatar_circle(
+            mut v,
+            "call-bar-avatar",
+            call.chat_id.clone(),
+            name.clone(),
+            24.0 * scale,
+            true,
+            avatar_image,
+        )
+        v.text("name", name.clone(), name_st)
+        if name != phase {
+            v.text("phase", phase.clone(), phase_st)
+        }
+        if call.video {
+            wf.app.uix.icon_view(mut v, "ic-video", 16.0 * scale, wf.app.icons.Icon.Video, icon_color, 1.7)
+        }
+        if is_incoming_ringing(call.clone()) {
+            call_bar_button(mut v, "call-answer", answer_text, false, scale, CallMsg.Accept)
+            call_bar_button(mut v, "call-decline", decline_text, false, scale, CallMsg.Reject)
+        } else {
+            call_bar_button(mut v, "call-mute", mute_text, false, scale, CallMsg.ToggleMute)
+            if camera_visible {
+                let _ = camera_on
+                call_bar_button(mut v, "call-camera", camera_text, false, scale, CallMsg.ToggleCamera)
+            }
+            call_bar_button(mut v, "call-hangup", hangup_text, true, scale, CallMsg.Hangup)
+        }
+    })
+}
+
+/// El panel del video de una llamada: la imagen del otro lado, la vista chica
+/// de la camara propia y, cuando algo falla, el motivo.
+pub fn render_call_video(
+    mut v: ui.View<CallMsg>,
+    key: str,
+    video: CallVideo,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let white = call_white()
+    let width = 480.0 * scale
+    let height = 270.0 * scale
+    let root_st = v.style(ui.Style {
+        bg: .Some(color_rgb(0x111111u32)),
+        radius: 12.0 * scale,
+        clip_children: true,
+    })
+    let remote_id: ui.ImageId = match video.remote.clone() {
+        .Some(id) => id,
+        .None => ui.ImageId.none(),
+    }
+    let local_id: ui.ImageId = match video.local.clone() {
+        .Some(id) => id,
+        .None => ui.ImageId.none(),
+    }
+    let has_remote = !remote_id.is_none()
+    let has_local = !local_id.is_none()
+    let waiting_st = v.style(wf.app.theme.text_style(14.0 * scale, white.with_alpha(0.6)))
+    let local_st = v.style(ui.Style {
+        bg: .Some(color_rgb(0x000000u32)),
+        border: .Some(color_rgba(0xffffffu32, 0.27)),
+        border_w: 1.0,
+        radius: 8.0 * scale,
+        clip_children: true,
+    })
+    let error_bg_st = v.style(ui.Style { bg: .Some(color_rgba(0x000000u32, 0.7)) })
+    let error_text_st = v.style(wf.app.theme.text_style(12.0 * scale, color_rgba(0xffffffu32, 0.8)))
+    v.stack(key, ui.Box {
+        w: .Fixed { pt: width }
+        h: .Fixed { pt: height }
+        style: root_st
+    }, { mut v =>
+        if has_remote {
+            v.image("remote", ui.Size { w: width, h: height }, remote_id)
+        } else {
+            v.col("waiting", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+                gap: 8.0 * scale
+            }, { mut v =>
+                wf.app.uix.icon_view(mut v, "ic", 34.0 * scale, wf.app.icons.Icon.Video, color_rgba(0xffffffu32, 0.4), 1.7)
+                v.text("label", catalog.t(TEXT_WAITING_FOR_VIDEO), waiting_st)
+            })
+        }
+        if has_local {
+            v.row("local-layer", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .End
+                justify: .End
+                pad: ui.Insets.all(8.0 * scale)
+            }, { mut v =>
+                v.row("local", ui.Box {
+                    w: .Fixed { pt: 144.0 * scale }
+                    h: .Fixed { pt: 81.0 * scale }
+                    style: local_st
+                }, { mut v =>
+                    v.image("local-img", ui.Size { w: 144.0 * scale, h: 81.0 * scale }, local_id)
+                })
+            })
+        }
+        match video.error.clone() {
+            .Some(message) => {
+                v.row("error-layer", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .End
+                    justify: .Start
+                }, { mut v =>
+                    v.row("error-strip", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        pad: ui.Insets.xy(8.0 * scale, 4.0 * scale)
+                        style: error_bg_st
+                    }, { mut v =>
+                        v.text("error", message.clone(), error_text_st)
+                    })
+                })
+            },
+            .None => (),
+        }
+    })
+}

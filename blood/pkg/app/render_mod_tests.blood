@@ -1,0 +1,1954 @@
+namespace wf.app.render_mod_tests
+
+// Tests de wf.app.render_mod: constantes, filas de la conversacion
+// (ChatDisplayRow, albumes y pilas de Zaps), ayudantes puros de texto/fecha/
+// busqueda/menciones/HTML, visor, sonidos y llamadas, y smoke render de la
+// composicion raiz en ui.View con tema claro y oscuro: pantallas, columnas,
+// vistas especiales y todas las capas flotantes.
+
+priv const BASE_MS: i64 = 1_700_000_000_000i64
+
+priv fn approx(a: f32, b: f32) -> bool {
+    let diff = a - b
+    if diff < 0.0 {
+        diff = -diff
+    }
+    diff <= 0.0005
+}
+
+priv fn chars_of(text: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for ch in text.chars() {
+        out.push(ch)
+    }
+    out
+}
+
+priv fn chars_to_str(chars: Vec<std.text.Char>) -> str {
+    let out = ""
+    for i in 0..chars.len() {
+        out.push_char(chars[i])
+    }
+    out
+}
+
+priv fn text_msg(
+    id: str,
+    sender: str,
+    from_me: bool,
+    timestamp_ms: i64,
+    text: str,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "c1"
+        sender_id: sender.clone()
+        sender_name: "Ana"
+        from_me: from_me
+        timestamp_ms: timestamp_ms
+        content: Option.Some(wf.protocol.Message_Content.Text(wf.protocol.TextContent {
+            text: text.clone()
+        }))
+    }
+}
+
+priv fn own_text_msg(id: str, timestamp_ms: i64, text: str) -> wf.protocol.Message {
+    text_msg(id, "me@s.whatsapp.net", true, timestamp_ms, text)
+}
+
+priv fn image_msg(
+    id: str,
+    sender: str,
+    from_me: bool,
+    timestamp_ms: i64,
+    caption: str,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "c1"
+        sender_id: sender.clone()
+        sender_name: "Ana"
+        from_me: from_me
+        timestamp_ms: timestamp_ms
+        content: Option.Some(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {
+            caption: caption.clone()
+            local_path: "C:/media/${id}.jpg"
+            thumbnail_path: "C:/thumbs/${id}.jpg"
+        }))
+    }
+}
+
+priv fn zap_msg(
+    id: str,
+    sender: str,
+    from_me: bool,
+    timestamp_ms: i64,
+    expires_at_ms: i64,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "c1"
+        sender_id: sender.clone()
+        sender_name: "Ana"
+        from_me: from_me
+        is_zap: true
+        timestamp_ms: timestamp_ms
+        expires_at_ms: expires_at_ms
+        content: Option.Some(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {
+            local_path: "C:/zaps/${id}.jpg"
+            thumbnail_path: ""
+        }))
+    }
+}
+
+priv fn placeholder_msg(
+    id: str,
+    sender: str,
+    from_me: bool,
+    timestamp_ms: i64,
+    type_name: str,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "c1"
+        sender_id: sender.clone()
+        sender_name: "Ana"
+        from_me: from_me
+        timestamp_ms: timestamp_ms
+        content: Option.Some(wf.protocol.Message_Content.Unsupported(wf.protocol.UnsupportedContent {
+            type_name: type_name.clone()
+            fallback_text: "Album (3 items)".clone()
+        }))
+    }
+}
+
+priv fn attachment_msg(id: str, kind: str, voice_note: bool, caption: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "c1"
+        sender_id: "ana@s.whatsapp.net"
+        sender_name: "Ana"
+        timestamp_ms: BASE_MS
+        content: Option.Some(wf.protocol.Message_Content.Attachment(wf.protocol.AttachmentContent {
+            kind: kind.clone()
+            caption: caption.clone()
+            voice_note: voice_note
+        }))
+    }
+}
+
+priv fn reaction(emoji: str, from_me: bool) -> wf.protocol.Reaction {
+    wf.protocol.Reaction {
+        chat_id: "c1"
+        message_id: "m1"
+        sender_id: "ana@s.whatsapp.net"
+        emoji: emoji.clone()
+        timestamp_ms: BASE_MS
+        from_me: from_me
+        sender_name: "Ana"
+    }
+}
+
+priv fn participant(
+    id: str,
+    display_name: str,
+    phone_number: str,
+) -> wf.protocol.ChatParticipant {
+    wf.protocol.ChatParticipant {
+        participant_id: id.clone()
+        display_name: display_name.clone()
+        phone_number: phone_number.clone()
+    }
+}
+
+priv fn seed_store() -> wf.model.Store {
+    let store = wf.model.Store.new()
+    store.set_connection_state(wf.protocol.ConnectionState.Connected)
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c1"
+        kind: wf.protocol.ChatKind.Direct
+        title: "Ana"
+        avatar_path: "C:/avatars/ana.jpg"
+        last_message_preview: "Hola"
+        last_message_timestamp_ms: BASE_MS + 7000i64
+        unread_count: 2u32
+        phone_number: "+54 9 11 5555-1234"
+    })
+    store.upsert_chat(wf.protocol.Chat {
+        id: "g1"
+        kind: wf.protocol.ChatKind.Group
+        title: "Equipo"
+        last_message_preview: "Listo"
+        last_message_timestamp_ms: BASE_MS + 6000i64
+    })
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c3"
+        kind: wf.protocol.ChatKind.Direct
+        title: "Viejo"
+        last_message_preview: "Chau"
+        last_message_timestamp_ms: BASE_MS + 5000i64
+        archived: true
+    })
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c4"
+        kind: wf.protocol.ChatKind.Direct
+        title: "Fijado"
+        last_message_preview: "Fijo"
+        last_message_timestamp_ms: BASE_MS + 4000i64
+        pinned: true
+    })
+    store.upsert_chat(wf.protocol.Chat {
+        id: "news@newsletter"
+        kind: wf.protocol.ChatKind.Direct
+        title: "Noticias"
+        last_message_preview: "Hoy"
+        last_message_timestamp_ms: BASE_MS + 3000i64
+        transport_jid: "news@newsletter"
+    })
+
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(text_msg("m1", "ana@s.whatsapp.net", false, BASE_MS, "Hola"))
+    msgs.push(own_text_msg("m2", BASE_MS + 1000i64, "Respuesta"))
+    msgs.push(image_msg("m3", "ana@s.whatsapp.net", false, BASE_MS + 2000i64, ""))
+    msgs.push(image_msg("m4", "ana@s.whatsapp.net", false, BASE_MS + 3000i64, ""))
+    msgs.push(image_msg("m5", "ana@s.whatsapp.net", false, BASE_MS + 4000i64, ""))
+    msgs.push(text_msg("m6", "ana@s.whatsapp.net", false, BASE_MS + 5000i64, "Chau"))
+    store.set_messages("c1", msgs.clone())
+
+    let group_msgs: Vec<wf.protocol.Message> = []
+    group_msgs.push(text_msg("gm1", "beto@s.whatsapp.net", false, BASE_MS, "Listo"))
+    store.set_messages("g1", group_msgs.clone())
+
+    store.set_group_info("g1", wf.protocol.GetChatInfoResponse {
+        participant_count: 3u32
+        participants: [
+            participant("u1@s.whatsapp.net", "Ana", "+54 9 11 5555-1234"),
+            participant("u2@s.whatsapp.net", "Beto", "+54 9 11 6666-7777"),
+        ]
+    })
+    store
+}
+
+priv fn base_state() -> wf.app.render_mod.RenderState {
+    let state = wf.app.render_mod.RenderState.new()
+    state.store = seed_store()
+    state.screen = wf.app.navigation.Screen.Chats
+    state.now_ms = BASE_MS + 3_600_000i64
+    state.tz_offset_min = 0i32
+    state.sidebar.now_ms = state.now_ms
+    state.sidebar.tz_offset_min = 0i32
+    state.conversation.now_ms = state.now_ms
+    state.conversation.tz_offset_min = 0i32
+    state.sidebar_width = 312.0
+    state
+}
+
+pub fn render_nodes(
+    state: wf.app.render_mod.RenderState,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+    w: f32,
+    h: f32,
+) -> u64 needs { std.sys.Fs, wf.platform.WinPlatform } {
+    let view = ui.View.new<wf.app.render_mod.RenderMsg>(4096u64, w, h)
+    wf.app.render_mod.draw(mut view, state, pal, catalog)
+    view.node_count()
+}
+
+priv fn sample_cache() -> wf.app.image_cache.ImageCacheStats {
+    wf.app.image_cache.ImageCacheStats {
+        entries: 12u64
+        max_entries: 1024u64
+        bytes: 1024u64 * 1024u64
+        max_bytes: 384u64 * 1024u64 * 1024u64
+        in_flight: 2u64
+        hits: 30u64
+        misses: 4u64
+        evictions: 1u64
+        battery_saver: true
+    }
+}
+
+priv fn sample_snapshot() -> wf.app.dev_stats.DevStatsSnapshot {
+    let stats = wf.app.dev_stats.DevStats.new()
+    wf.app.dev_stats.record_boot_start(mut stats, 1000u64)
+    wf.app.dev_stats.record_emoji_font_ready(mut stats, 1250u64)
+    wf.app.dev_stats.record_window_ready(mut stats, 1600u64)
+    wf.app.dev_stats.record_rpc_rtt_ms(mut stats, 42u64)
+    let input = wf.app.dev_stats.CollectInput {
+        cache: sample_cache()
+        db_bytes: 2048u64
+        wal_bytes: 512u64
+        media_files: 3u64
+        media_bytes: 5u64 * 1024u64 * 1024u64
+        platform: "Windows".clone()
+        ffmpeg_found: true
+        tray_active: false
+        video_running: true
+        audio_playing: false
+        log_tail: ["line one".clone(), "line two".clone()]
+    }
+    wf.app.dev_stats.DevStatsSnapshot.collect(stats, move input)
+}
+
+priv enum SoundProbe {
+    Set { value: str }
+    ChooseFile
+}
+
+priv fn probe_of(action: wf.app.render_mod.SoundRowAction) -> SoundProbe {
+    match action {
+        .Set { value } => SoundProbe.Set { value: value.clone() },
+        .ChooseFile => SoundProbe.ChooseFile,
+    }
+}
+
+priv fn viewer_state_with_image() -> wf.app.viewers.ViewerState {
+    let state = wf.app.viewers.ViewerState.new()
+    let item = wf.app.viewers.ViewerItem {
+        message_id: "m3".clone()
+        path: "C:/img/a.jpg".clone()
+        caption: "Atardecer".clone()
+        width: 640u32
+        height: 480u32
+        sender_name: "Ana".clone()
+        timestamp_ms: BASE_MS
+    }
+    let gallery: Vec<wf.app.viewers.ViewerItem> = []
+    gallery.push(item)
+    let viewer = wf.app.viewers.ImageViewer {
+        chat_id: "c1".clone()
+        gallery: gallery
+    }
+    viewer.show(0u64)
+    state.open_image(viewer)
+    state
+}
+
+// ---------------------------------------------------------------------------
+// Constantes y filas
+// ---------------------------------------------------------------------------
+
+test "render_mod: constants match the oracle values" {
+    assert wf.app.render_mod.ALBUM_MAX_WIDTH == 336.0
+    assert wf.app.render_mod.ALBUM_GAP == 3.0
+    assert wf.app.render_mod.ALBUM_THREE_TOP == 172.0
+    assert wf.app.render_mod.ALBUM_THREE_BOTTOM == 136.0
+    assert wf.app.render_mod.ALBUM_FOUR_CELL == 156.0
+    assert wf.app.render_mod.ALBUM_FOOTER_HEIGHT == 28.0
+    assert wf.app.render_mod.LINE_HEIGHT == 1.53
+    assert wf.app.render_mod.PREVIEW_FONT_RATIO == 0.875
+    assert wf.app.render_mod.SEARCH_HEADER_HEIGHT == 42.0
+    assert wf.app.render_mod.SEARCH_RESULT_HEIGHT == 76.0
+    assert wf.app.render_mod.SEARCH_CONTACT_HEIGHT == 68.0
+    assert wf.app.render_mod.DAY_SEPARATOR_HEIGHT == 22.0
+    assert wf.app.render_mod.CLUSTER_SEPARATOR_GAP == 10.0
+    assert wf.app.render_mod.WALLPAPER_OPACITY == 0.055
+    assert wf.app.render_mod.WALLPAPER_STEP_X == 120.0
+    assert wf.app.render_mod.WALLPAPER_STEP_Y == 104.0
+    assert wf.app.render_mod.WALLPAPER_GLYPH_SIZE == 54.0
+    assert wf.app.render_mod.BUBBLE_TAIL_SIZE == 14.0
+    assert wf.app.render_mod.BUBBLE_TAIL_OFFSET == -6.0
+    assert wf.app.render_mod.TEXT_MAX_WIDTH == 512.0
+    assert wf.app.render_mod.VIEW_ONCE_WIDTH == 330.0
+    assert wf.app.render_mod.VIEW_ONCE_BADGE == 22.0
+    assert wf.app.render_mod.VIEWER_BACKGROUND == 0x0c0c0cu32
+    assert wf.app.render_mod.VIEWER_BAR == 0x1c1c1cu32
+    assert wf.app.render_mod.VIEWER_MUTED == 0xa8a8a8u32
+    assert wf.app.render_mod.VIEWER_ACCENT == 0x00a884u32
+    assert wf.app.render_mod.VIEWER_QUICK_REACTIONS.len() == 6u64
+    assert wf.app.render_mod.VIEWER_QUICK_REACTIONS[0u64] == "👍"
+    assert wf.app.render_mod.VIEWER_QUICK_REACTIONS[5u64] == "🙏"
+    assert wf.app.render_mod.TAB_STRIP_HEIGHT == 40.0
+    assert wf.app.render_mod.MEMBER_PANEL_WIDTH == 240.0
+    assert wf.app.render_mod.CHAT_INFO_DOCK_WIDTH == 400.0
+    assert wf.app.render_mod.CHAT_INFO_DOCK_VIEWPORT == 1080.0
+    assert wf.app.render_mod.ALBUM_CHILD_WINDOW_MS == 15_000i64
+}
+
+test "render_mod: ChatDisplayRow first index, matches_id and len" {
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(text_msg("m0", "ana@s.whatsapp.net", false, BASE_MS, "uno"))
+    msgs.push(image_msg("m1", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, ""))
+    msgs.push(image_msg("m2", "ana@s.whatsapp.net", false, BASE_MS + 2000i64, ""))
+
+    let single = wf.app.render_mod.ChatDisplayRow.Single(1u64)
+    assert wf.app.render_mod.ChatDisplayRow.first_message_index(single.clone()) == 1u64
+    assert single.clone().len() == 1u64
+    assert single.clone().matches_id(msgs.clone(), "m1".clone())
+    assert !single.clone().matches_id(msgs.clone(), "m0".clone())
+    assert !single.clone().matches_id(msgs.clone(), "m2".clone())
+
+    let bad_single = wf.app.render_mod.ChatDisplayRow.Single(9u64)
+    assert !bad_single.clone().matches_id(msgs.clone(), "m1".clone())
+    assert bad_single.clone().len() == 1u64
+
+    let indices: Vec<u64> = []
+    indices.push(1u64)
+    indices.push(2u64)
+    let album = wf.app.render_mod.ChatDisplayRow.PhotoAlbum { indices: indices.clone() }
+    assert wf.app.render_mod.ChatDisplayRow.first_message_index(album.clone()) == 1u64
+    assert album.clone().len() == 2u64
+    assert album.clone().matches_id(msgs.clone(), "m1".clone())
+    assert album.clone().matches_id(msgs.clone(), "m2".clone())
+    assert !album.clone().matches_id(msgs.clone(), "m0".clone())
+    assert !album.clone().matches_id(msgs.clone(), "nope".clone())
+
+    let pile = wf.app.render_mod.ChatDisplayRow.ZapPile { indices: indices.clone() }
+    assert wf.app.render_mod.ChatDisplayRow.first_message_index(pile.clone()) == 1u64
+    assert pile.clone().len() == 2u64
+    assert pile.clone().matches_id(msgs.clone(), "m2".clone())
+    assert !pile.clone().matches_id(msgs.clone(), "m0".clone())
+
+    let none_indices: Vec<u64> = []
+    let empty_album = wf.app.render_mod.ChatDisplayRow.PhotoAlbum { indices: none_indices.clone() }
+    assert wf.app.render_mod.ChatDisplayRow.first_message_index(empty_album.clone()) == 0u64
+    assert empty_album.clone().len() == 0u64
+    assert !empty_album.clone().matches_id(msgs.clone(), "m0".clone())
+    let empty_pile = wf.app.render_mod.ChatDisplayRow.ZapPile { indices: none_indices.clone() }
+    assert wf.app.render_mod.ChatDisplayRow.first_message_index(empty_pile.clone()) == 0u64
+    assert empty_pile.clone().len() == 0u64
+}
+
+test "render_mod: photo_albums groups three or more photos and cuts on reply, caption, sender or gap" {
+    let now = BASE_MS + 3_600_000i64
+
+    // Tres fotos seguidas del mismo remitente -> un album.
+    let photos: Vec<wf.protocol.Message> = []
+    photos.push(image_msg("p1", "ana@s.whatsapp.net", false, BASE_MS, ""))
+    photos.push(image_msg("p2", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, ""))
+    photos.push(image_msg("p3", "ana@s.whatsapp.net", false, BASE_MS + 2000i64, ""))
+    let rows = wf.app.render_mod.photo_albums(photos.clone(), now, 0i32)
+    assert rows.len() == 1u64
+    match rows[0u64].clone() {
+        .PhotoAlbum { indices } => {
+            assert indices.len() == 3u64
+            assert indices[0u64] == 0u64
+            assert indices[1u64] == 1u64
+            assert indices[2u64] == 2u64
+        },
+        _ => assert false,
+    }
+
+    // Dos fotos seguidas se quedan sueltas.
+    let two: Vec<wf.protocol.Message> = []
+    two.push(image_msg("p1", "ana@s.whatsapp.net", false, BASE_MS, ""))
+    two.push(image_msg("p2", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, ""))
+    let rows_two = wf.app.render_mod.photo_albums(two.clone(), now, 0i32)
+    assert rows_two.len() == 2u64
+    match rows_two[0u64].clone() {
+        .Single(index) => assert index == 0u64,
+        _ => assert false,
+    }
+    match rows_two[1u64].clone() {
+        .Single(index) => assert index == 1u64,
+        _ => assert false,
+    }
+
+    // Una cita propia corta la cadena.
+    let with_reply: Vec<wf.protocol.Message> = []
+    with_reply.push(image_msg("p1", "ana@s.whatsapp.net", false, BASE_MS, ""))
+    let replied = image_msg("p2", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, "")
+    replied.reply_to_message_id = "m1".clone()
+    with_reply.push(replied)
+    with_reply.push(image_msg("p3", "ana@s.whatsapp.net", false, BASE_MS + 2000i64, ""))
+    let rows_reply = wf.app.render_mod.photo_albums(with_reply.clone(), now, 0i32)
+    assert rows_reply.len() == 3u64
+    for i in 0..rows_reply.len() {
+        match rows_reply[i].clone() {
+            .Single(index) => assert index == i,
+            _ => assert false,
+        }
+    }
+
+    // Un segundo epigrafe distinto corta la cadena.
+    let captions: Vec<wf.protocol.Message> = []
+    captions.push(image_msg("p1", "ana@s.whatsapp.net", false, BASE_MS, "A"))
+    captions.push(image_msg("p2", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, "B"))
+    captions.push(image_msg("p3", "ana@s.whatsapp.net", false, BASE_MS + 2000i64, "B"))
+    let rows_cap = wf.app.render_mod.photo_albums(captions.clone(), now, 0i32)
+    assert rows_cap.len() == 3u64
+    for i in 0..rows_cap.len() {
+        match rows_cap[i].clone() {
+            .Single(index) => assert index == i,
+            _ => assert false,
+        }
+    }
+
+    // Epigrafe unico: se permite en una foto y las vacias no lo borran.
+    let caption_album: Vec<wf.protocol.Message> = []
+    caption_album.push(image_msg("p1", "ana@s.whatsapp.net", false, BASE_MS, ""))
+    caption_album.push(image_msg("p2", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, "Album"))
+    caption_album.push(image_msg("p3", "ana@s.whatsapp.net", false, BASE_MS + 2000i64, ""))
+    let rows_ca = wf.app.render_mod.photo_albums(caption_album.clone(), now, 0i32)
+    assert rows_ca.len() == 1u64
+    match rows_ca[0u64].clone() {
+        .PhotoAlbum { indices } => assert indices.len() == 3u64,
+        _ => assert false,
+    }
+
+    // Cambio de remitente o mas de un minuto entre fotos corta el album.
+    let mixed_sender: Vec<wf.protocol.Message> = []
+    mixed_sender.push(image_msg("p1", "ana@s.whatsapp.net", false, BASE_MS, ""))
+    mixed_sender.push(image_msg("p2", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, ""))
+    mixed_sender.push(image_msg("p3", "beto@s.whatsapp.net", false, BASE_MS + 2000i64, ""))
+    let rows_ms = wf.app.render_mod.photo_albums(mixed_sender.clone(), now, 0i32)
+    assert rows_ms.len() == 3u64
+
+    let late: Vec<wf.protocol.Message> = []
+    late.push(image_msg("p1", "ana@s.whatsapp.net", false, BASE_MS, ""))
+    late.push(image_msg("p2", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, ""))
+    late.push(image_msg("p3", "ana@s.whatsapp.net", false, BASE_MS + 1000i64 + 61_000i64, ""))
+    let rows_late = wf.app.render_mod.photo_albums(late.clone(), now, 0i32)
+    assert rows_late.len() == 3u64
+
+    // Una foto suelta entre textos no se junta con otras.
+    let with_text: Vec<wf.protocol.Message> = []
+    with_text.push(text_msg("t1", "ana@s.whatsapp.net", false, BASE_MS, "hola"))
+    with_text.push(image_msg("p1", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, ""))
+    with_text.push(image_msg("p2", "ana@s.whatsapp.net", false, BASE_MS + 2000i64, ""))
+    with_text.push(image_msg("p3", "ana@s.whatsapp.net", false, BASE_MS + 3000i64, ""))
+    let rows_wt = wf.app.render_mod.photo_albums(with_text.clone(), now, 0i32)
+    assert rows_wt.len() == 2u64
+    match rows_wt[0u64].clone() {
+        .Single(index) => assert index == 0u64,
+        _ => assert false,
+    }
+    match rows_wt[1u64].clone() {
+        .PhotoAlbum { indices } => assert indices.len() == 3u64,
+        _ => assert false,
+    }
+
+    // Sticker, revocado, view-once y Zap no cuentan como foto de album.
+    let no_album: Vec<wf.protocol.Message> = []
+    let mut_sticker = image_msg("s1", "ana@s.whatsapp.net", false, BASE_MS, "")
+    match mut_sticker.content.clone() {
+        .Some(.Image(img)) => {
+            img.sticker = true
+            mut_sticker.content = Option.Some(wf.protocol.Message_Content.Image(img))
+        },
+        _ => assert false,
+    }
+    no_album.push(mut_sticker)
+    let revoked = image_msg("s2", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, "")
+    revoked.revoked = true
+    no_album.push(revoked)
+    no_album.push(placeholder_msg("s3", "ana@s.whatsapp.net", false, BASE_MS + 2000i64, "view_once"))
+    no_album.push(zap_msg("s4", "ana@s.whatsapp.net", false, BASE_MS + 3000i64, BASE_MS + 86_400_000i64))
+    let rows_na = wf.app.render_mod.photo_albums(no_album.clone(), now, 0i32)
+    assert rows_na.len() == 4u64
+    assert !wf.app.render_mod.is_album_photo(no_album[0u64].clone())
+    assert wf.app.render_mod.is_view_once_message(no_album[2u64].clone())
+    assert !wf.app.render_mod.is_album_placeholder(no_album[2u64].clone())
+    assert wf.app.render_mod.is_album_placeholder(placeholder_msg("ph", "ana@s.whatsapp.net", false, BASE_MS, "album"))
+    assert wf.app.render_mod.album_caption(no_album[0u64].clone()) == ""
+}
+
+test "render_mod: photo_albums piles active Zaps of the same sender" {
+    let now = BASE_MS + 3_600_000i64
+    let far = BASE_MS + 2i64 * 86_400_000i64
+
+    let zaps: Vec<wf.protocol.Message> = []
+    zaps.push(zap_msg("z1", "ana@s.whatsapp.net", false, BASE_MS, far))
+    zaps.push(zap_msg("z2", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, far))
+    zaps.push(zap_msg("z3", "ana@s.whatsapp.net", false, BASE_MS + 2000i64, far))
+    let rows = wf.app.render_mod.photo_albums(zaps.clone(), now, 0i32)
+    assert rows.len() == 1u64
+    match rows[0u64].clone() {
+        .ZapPile { indices } => {
+            assert indices.len() == 3u64
+            assert indices[0u64] == 0u64
+            assert indices[2u64] == 2u64
+        },
+        _ => assert false,
+    }
+
+    // Un Zap suelto queda como Single.
+    let one: Vec<wf.protocol.Message> = []
+    one.push(zap_msg("z1", "ana@s.whatsapp.net", false, BASE_MS, far))
+    let rows_one = wf.app.render_mod.photo_albums(one.clone(), now, 0i32)
+    assert rows_one.len() == 1u64
+    match rows_one[0u64].clone() {
+        .Single(index) => assert index == 0u64,
+        _ => assert false,
+    }
+
+    // Distinto remitente o propio/intercalado corta la pila.
+    let mixed: Vec<wf.protocol.Message> = []
+    mixed.push(zap_msg("z1", "ana@s.whatsapp.net", false, BASE_MS, far))
+    mixed.push(zap_msg("z2", "beto@s.whatsapp.net", false, BASE_MS + 1000i64, far))
+    mixed.push(zap_msg("z3", "ana@s.whatsapp.net", false, BASE_MS + 2000i64, far))
+    let rows_mixed = wf.app.render_mod.photo_albums(mixed.clone(), now, 0i32)
+    assert rows_mixed.len() == 3u64
+
+    let own_and_other: Vec<wf.protocol.Message> = []
+    own_and_other.push(zap_msg("z1", "me@s.whatsapp.net", true, BASE_MS, far))
+    own_and_other.push(zap_msg("z2", "me@s.whatsapp.net", true, BASE_MS + 1000i64, far))
+    own_and_other.push(zap_msg("z3", "ana@s.whatsapp.net", false, BASE_MS + 2000i64, far))
+    let rows_own = wf.app.render_mod.photo_albums(own_and_other.clone(), now, 0i32)
+    assert rows_own.len() == 2u64
+    match rows_own[0u64].clone() {
+        .ZapPile { indices } => assert indices.len() == 2u64,
+        _ => assert false,
+    }
+    match rows_own[1u64].clone() {
+        .Single(index) => assert index == 2u64,
+        _ => assert false,
+    }
+
+    // Un Zap vencido no entra en la pila.
+    let expired: Vec<wf.protocol.Message> = []
+    expired.push(zap_msg("z1", "ana@s.whatsapp.net", false, BASE_MS - 200_000i64, BASE_MS - 100_000i64))
+    expired.push(zap_msg("z2", "ana@s.whatsapp.net", false, BASE_MS, far))
+    let rows_exp = wf.app.render_mod.photo_albums(expired.clone(), now, 0i32)
+    assert rows_exp.len() == 2u64
+    match rows_exp[0u64].clone() {
+        .Single(index) => assert index == 0u64,
+        _ => assert false,
+    }
+
+    // Cambio de dia corta la pila.
+    let day_end = 1_699_920_000_000i64
+    let day_zaps: Vec<wf.protocol.Message> = []
+    day_zaps.push(zap_msg("z1", "ana@s.whatsapp.net", false, day_end - 60_000i64, far))
+    day_zaps.push(zap_msg("z2", "ana@s.whatsapp.net", false, day_end + 60_000i64, far))
+    let rows_day = wf.app.render_mod.photo_albums(day_zaps.clone(), now, 0i32)
+    assert rows_day.len() == 2u64
+    match rows_day[0u64].clone() {
+        .Single(index) => assert index == 0u64,
+        _ => assert false,
+    }
+}
+
+test "render_mod: album placeholders hide only when their photos arrived" {
+    let now = BASE_MS + 3_600_000i64
+    let with_child: Vec<wf.protocol.Message> = []
+    with_child.push(placeholder_msg("ph", "ana@s.whatsapp.net", false, BASE_MS, "album"))
+    with_child.push(image_msg("p1", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, ""))
+    assert wf.app.render_mod.album_placeholder_has_children(with_child.clone(), 0u64)
+    let rows = wf.app.render_mod.photo_albums(with_child.clone(), now, 0i32)
+    assert rows.len() == 1u64
+    match rows[0u64].clone() {
+        .Single(index) => assert index == 1u64,
+        _ => assert false,
+    }
+
+    // Un hijo antes del contenedor tambien cuenta.
+    let before_child: Vec<wf.protocol.Message> = []
+    before_child.push(image_msg("p0", "ana@s.whatsapp.net", false, BASE_MS, ""))
+    before_child.push(placeholder_msg("ph", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, "album"))
+    assert wf.app.render_mod.album_placeholder_has_children(before_child.clone(), 1u64)
+
+    // Fuera de la ventana de 15s, o de otro remitente, el contenedor queda visible.
+    let orphan: Vec<wf.protocol.Message> = []
+    orphan.push(placeholder_msg("ph", "ana@s.whatsapp.net", false, BASE_MS, "album"))
+    orphan.push(image_msg("p1", "ana@s.whatsapp.net", false, BASE_MS + 16_000i64, ""))
+    assert !wf.app.render_mod.album_placeholder_has_children(orphan.clone(), 0u64)
+    let rows_orphan = wf.app.render_mod.photo_albums(orphan.clone(), now, 0i32)
+    assert rows_orphan.len() == 2u64
+    match rows_orphan[0u64].clone() {
+        .Single(index) => assert index == 0u64,
+        _ => assert false,
+    }
+
+    let other_sender: Vec<wf.protocol.Message> = []
+    other_sender.push(placeholder_msg("ph", "ana@s.whatsapp.net", false, BASE_MS, "album"))
+    other_sender.push(image_msg("p1", "beto@s.whatsapp.net", false, BASE_MS + 1000i64, ""))
+    assert !wf.app.render_mod.album_placeholder_has_children(other_sender.clone(), 0u64)
+
+    // Un video del mismo remitente tambien es hijo del album.
+    let video_child: Vec<wf.protocol.Message> = []
+    video_child.push(placeholder_msg("ph", "ana@s.whatsapp.net", false, BASE_MS, "album"))
+    let video = wf.protocol.Message {
+        id: "v1".clone()
+        chat_id: "c1"
+        sender_id: "ana@s.whatsapp.net"
+        sender_name: "Ana"
+        timestamp_ms: BASE_MS + 1000i64
+        content: Option.Some(wf.protocol.Message_Content.Attachment(wf.protocol.AttachmentContent {
+            kind: "video".clone()
+            local_path: "C:/v.mp4"
+        }))
+    }
+    video_child.push(video)
+    assert wf.app.render_mod.album_placeholder_has_children(video_child.clone(), 0u64)
+}
+
+test "render_mod: display index, album ids, grid height and aggregated reactions" {
+    let now = BASE_MS + 3_600_000i64
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(text_msg("m0", "ana@s.whatsapp.net", false, BASE_MS, "hola"))
+    msgs.push(image_msg("p1", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, ""))
+    msgs.push(image_msg("p2", "ana@s.whatsapp.net", false, BASE_MS + 2000i64, ""))
+    msgs.push(image_msg("p3", "ana@s.whatsapp.net", false, BASE_MS + 3000i64, ""))
+
+    match wf.app.render_mod.display_index_for_message(msgs.clone(), "m0".clone(), now, 0i32) {
+        Option.Some(index) => assert index == 0u64,
+        Option.None => assert false,
+    }
+    match wf.app.render_mod.display_index_for_message(msgs.clone(), "p2".clone(), now, 0i32) {
+        Option.Some(index) => assert index == 1u64,
+        Option.None => assert false,
+    }
+    assert wf.app.render_mod.display_index_for_message(msgs.clone(), "nope".clone(), now, 0i32) is Option.None
+
+    let single_ids = wf.app.render_mod.album_ids_for_message(msgs.clone(), "m0".clone(), now, 0i32)
+    assert single_ids.len() == 1u64
+    assert single_ids[0u64] == "m0"
+    let album_ids = wf.app.render_mod.album_ids_for_message(msgs.clone(), "p2".clone(), now, 0i32)
+    assert album_ids.len() == 3u64
+    assert album_ids[0u64] == "p1"
+    assert album_ids[1u64] == "p2"
+    assert album_ids[2u64] == "p3"
+    assert wf.app.render_mod.album_ids_for_message(msgs.clone(), "nope".clone(), now, 0i32).len() == 0u64
+
+    assert approx(wf.app.render_mod.album_grid_height(3u64, 1.0), 311.0)
+    assert approx(wf.app.render_mod.album_grid_height(4u64, 1.0), 315.0)
+    assert approx(wf.app.render_mod.album_grid_height(5u64, 1.5), 472.5)
+
+    // Reacciones sumadas entre dos fotos del album.
+    let reacted: Vec<wf.protocol.Message> = []
+    let a = image_msg("a1", "ana@s.whatsapp.net", false, BASE_MS, "")
+    a.reactions.push(reaction("👍", false))
+    a.reactions.push(reaction("❤️", true))
+    reacted.push(a)
+    let b = image_msg("a2", "ana@s.whatsapp.net", false, BASE_MS + 1000i64, "")
+    b.reactions.push(reaction("👍", true))
+    b.reactions.push(reaction("❤️", false))
+    reacted.push(b)
+    let indices: Vec<u64> = []
+    indices.push(0u64)
+    indices.push(1u64)
+    indices.push(9u64)
+    let summed = wf.app.render_mod.album_reactions(reacted.clone(), indices.clone())
+    assert summed.len() == 2u64
+    assert summed[0u64].emoji == "👍"
+    assert summed[0u64].count == 2u64
+    assert summed[0u64].from_me
+    assert summed[0u64].message_id == "a1"
+    assert summed[1u64].emoji == "❤️"
+    assert summed[1u64].count == 2u64
+    assert summed[1u64].from_me
+    assert summed[1u64].message_id == "a1"
+
+    // starts_a_day / starts_cluster delegan en shell con el huso dado.
+    let day_msgs: Vec<wf.protocol.Message> = []
+    day_msgs.push(text_msg("d1", "ana@s.whatsapp.net", false, BASE_MS, "uno"))
+    day_msgs.push(text_msg("d2", "ana@s.whatsapp.net", false, BASE_MS + 120_000i64, "dos"))
+    assert wf.app.render_mod.starts_a_day(day_msgs.clone(), 0u64, 0i32)
+    assert !wf.app.render_mod.starts_a_day(day_msgs.clone(), 1u64, 0i32)
+    assert wf.app.render_mod.starts_cluster(day_msgs.clone(), 0u64, 0i32)
+    assert wf.app.render_mod.starts_cluster(day_msgs.clone(), 1u64, 0i32)
+}
+
+// ---------------------------------------------------------------------------
+// Ayudantes puros
+// ---------------------------------------------------------------------------
+
+test "render_mod: status reply helpers" {
+    let cat = wf.i18n.Catalog.fallback()
+
+    let reply = text_msg("r1", "me@s.whatsapp.net", true, BASE_MS, "Que lindo")
+    reply.reply_to_message_id = "s1".clone()
+    reply.reply_to_chat_id = "status@broadcast".clone()
+    assert wf.app.render_mod.answers_a_status(reply.clone(), "")
+    assert wf.app.render_mod.answers_a_status(reply.clone(), "custom@broadcast")
+
+    let custom = reply.clone()
+    custom.reply_to_chat_id = "custom@broadcast".clone()
+    assert wf.app.render_mod.answers_a_status(custom.clone(), "custom@broadcast")
+    assert !wf.app.render_mod.answers_a_status(custom.clone(), "")
+    assert !wf.app.render_mod.answers_a_status(custom.clone(), "otro@broadcast")
+
+    let no_reply = reply.clone()
+    no_reply.reply_to_message_id = ""
+    assert !wf.app.render_mod.answers_a_status(no_reply.clone(), "custom@broadcast")
+
+    // status_message encuentra el mensaje dentro de cualquier grupo.
+    let status_a = text_msg("s1", "ana@s.whatsapp.net", false, BASE_MS, "Estado A")
+    let status_b = image_msg("s2", "beto@s.whatsapp.net", false, BASE_MS, "")
+    let group_a = wf.protocol.StatusGroup {
+        sender_id: "ana@s.whatsapp.net".clone()
+        sender_name: "Ana".clone()
+        messages: [status_a.clone()]
+    }
+    let group_b = wf.protocol.StatusGroup {
+        sender_id: "beto@s.whatsapp.net".clone()
+        sender_name: "Beto".clone()
+        messages: [status_b.clone()]
+    }
+    let groups: Vec<wf.protocol.StatusGroup> = [group_a.clone(), group_b.clone()]
+    match wf.app.render_mod.status_message(groups.clone(), "s2".clone()) {
+        Option.Some(found) => {
+            assert found.id == "s2"
+            assert found.sender_id == "beto@s.whatsapp.net"
+        },
+        Option.None => assert false,
+    }
+    assert wf.app.render_mod.status_message(groups.clone(), "nope".clone()) is Option.None
+
+    // status_preview: epigrafe, texto o tipo para fotos sin leyenda.
+    assert wf.app.render_mod.status_preview(status_a.clone(), cat.clone()) == "Estado A"
+    assert wf.app.render_mod.status_preview(status_b.clone(), cat.clone()) == cat.t("Photo")
+    let captioned = image_msg("s3", "ana@s.whatsapp.net", false, BASE_MS, "Atardecer")
+    assert wf.app.render_mod.status_preview(captioned.clone(), cat.clone()) == "Atardecer"
+    let doc = attachment_msg("d1", "", false, "")
+    assert wf.app.render_mod.status_preview(doc.clone(), cat.clone()) == cat.t("Document")
+    let video = attachment_msg("v1", "video", false, "")
+    assert wf.app.render_mod.status_preview(video.clone(), cat.clone()) == "video"
+}
+
+test "render_mod: bot_pictures_side mirrors the oracle formula" {
+    assert approx(wf.app.render_mod.bot_pictures_side(1u64, 300.0, 1.0), 300.0)
+    assert approx(wf.app.render_mod.bot_pictures_side(2u64, 300.0, 1.0), (300.0 - 4.0) / 2.0)
+    assert approx(wf.app.render_mod.bot_pictures_side(3u64, 300.0, 1.0), (300.0 - 8.0) / 3.0)
+    assert approx(wf.app.render_mod.bot_pictures_side(5u64, 300.0, 1.0), (300.0 - 8.0) / 3.0)
+    assert approx(wf.app.render_mod.bot_pictures_side(0u64, 50.0, 1.0), 50.0)
+    assert approx(wf.app.render_mod.bot_pictures_side(3u64, 50.0, 1.0), 40.0)
+    assert approx(wf.app.render_mod.bot_pictures_side(2u64, 300.0, 1.5), (300.0 - 6.0) / 2.0)
+}
+
+test "render_mod: viewer_item picks the full file, falls back to the thumbnail and skips non-photos" {
+    let photo = image_msg("p1", "ana@s.whatsapp.net", false, BASE_MS, "Atardecer")
+    photo.sender_name = "  Ana  ".clone()
+    photo.sender_avatar_path = "C:/avatars/ana.jpg".clone()
+    photo.from_me = true
+    match photo.content.clone() {
+        .Some(.Image(img)) => {
+            img.width = 640u32
+            img.height = 480u32
+            photo.content = Option.Some(wf.protocol.Message_Content.Image(img))
+        },
+        _ => assert false,
+    }
+
+    let local = wf.app.render_mod.viewer_item(photo.clone(), { path => path == "C:/media/p1.jpg" })
+    match local {
+        Option.Some(item) => {
+            assert item.message_id == "p1"
+            assert item.path == "C:/media/p1.jpg"
+            assert item.caption == "Atardecer"
+            assert item.width == 640u32
+            assert item.height == 480u32
+            assert item.from_me
+            assert item.sender_name == "Ana"
+            assert item.sender_avatar == "C:/avatars/ana.jpg"
+            assert item.timestamp_ms == BASE_MS
+            assert !item.sticker
+        },
+        Option.None => assert false,
+    }
+
+    // Si no existe el archivo completo, cae a la miniatura.
+    let thumb = wf.app.render_mod.viewer_item(photo.clone(), { path => path == "C:/thumbs/p1.jpg" })
+    match thumb {
+        Option.Some(item) => assert item.path == "C:/thumbs/p1.jpg",
+        Option.None => assert false,
+    }
+    assert wf.app.render_mod.viewer_item(photo.clone(), { path => false }) is Option.None
+
+    // Un sticker conserva la ruta del sticker; un Zap o un texto no son fotos.
+    let sticker = image_msg("s1", "ana@s.whatsapp.net", false, BASE_MS, "")
+    match sticker.content.clone() {
+        .Some(.Image(img)) => {
+            img.sticker = true
+            img.local_path = "C:/media/s1.webp".clone()
+            img.thumbnail_path = "C:/thumbs/s1.webp".clone()
+            sticker.content = Option.Some(wf.protocol.Message_Content.Image(img))
+        },
+        _ => assert false,
+    }
+    match wf.app.render_mod.viewer_item(sticker.clone(), { path => path == "C:/media/s1.webp" }) {
+        Option.Some(item) => assert item.sticker,
+        Option.None => assert false,
+    }
+    let zap = zap_msg("z1", "ana@s.whatsapp.net", false, BASE_MS, BASE_MS + 86_400_000i64)
+    assert wf.app.render_mod.viewer_item(zap.clone(), { path => true }) is Option.None
+    let text = text_msg("t1", "ana@s.whatsapp.net", false, BASE_MS, "hola")
+    assert wf.app.render_mod.viewer_item(text.clone(), { path => true }) is Option.None
+}
+
+test "render_mod: viewer_item_fs checks the file through std.sys.Fs" {
+    provide { std.sys.MemFs, wf.platform.WinPlatform } {
+        let msg = wf.protocol.Message {
+            id: "p1".clone()
+            chat_id: "c1".clone()
+            sender_id: "ana@s.whatsapp.net".clone()
+            sender_name: "Ana".clone()
+            timestamp_ms: BASE_MS
+            content: Option.Some(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {
+                caption: "Foto".clone()
+                local_path: "wf-render-foto.jpg".clone()
+                thumbnail_path: "wf-render-thumb.jpg".clone()
+                width: 100u32
+                height: 80u32
+            }))
+        }
+        assert wf.app.render_mod.viewer_item_fs(msg.clone()) is Option.None
+        std.sys.Fs.write("wf-render-thumb.jpg".clone(), std.bytes.of_str("thumb"))?
+        match wf.app.render_mod.viewer_item_fs(msg.clone()) {
+            Option.Some(item) => assert item.path == "wf-render-thumb.jpg",
+            Option.None => assert false,
+        }
+        std.sys.Fs.write("wf-render-foto.jpg".clone(), std.bytes.of_str("full"))?
+        match wf.app.render_mod.viewer_item_fs(msg.clone()) {
+            Option.Some(item) => assert item.path == "wf-render-foto.jpg",
+            Option.None => assert false,
+        }
+        let text = text_msg("t1", "ana@s.whatsapp.net", false, BASE_MS, "hola")
+        assert wf.app.render_mod.viewer_item_fs(text.clone()) is Option.None
+    }
+}
+
+test "render_mod: labels, dates and previews follow the catalog and explicit timezone" {
+    let cat = wf.i18n.Catalog.fallback()
+    assert wf.app.render_mod.date_locale(cat.clone()) == wf.core.message_format.DateLocale.EnUs
+    assert wf.app.render_mod.bubble_time_label(BASE_MS, 0i32) == "22:13"
+    assert wf.app.render_mod.bubble_time_label(BASE_MS, 60i32) == "23:13"
+    assert wf.app.render_mod.bubble_time_label(BASE_MS, -180i32) == "19:13"
+    assert wf.app.render_mod.bubble_time_width("22:13", 14.0) > 0.0
+    assert wf.app.render_mod.bubble_time_width("22:13", 14.0)
+        == wf.app.measure.bubble_time_width_estimate("22:13", 14.0)
+    // day_key conserva el mes base cero del oracle (noviembre = 10).
+    assert wf.app.render_mod.message_day_key(BASE_MS, 0i32) == "2023-10-14"
+    assert wf.app.render_mod.message_day_label(BASE_MS, BASE_MS + 3_600_000i64, 0i32, cat.clone()) == "Today"
+    assert wf.app.render_mod.message_day_label_at(
+        BASE_MS,
+        BASE_MS + 86_400_000i64,
+        0i32,
+        0i32,
+        cat.clone(),
+    ) == "Yesterday"
+    let day_later = wf.app.render_mod.message_day_label(BASE_MS, BASE_MS + 86_400_000i64, 0i32, cat.clone())
+    assert day_later == "Yesterday"
+    assert wf.app.render_mod.chat_time_label_at(BASE_MS, BASE_MS + 3_600_000i64, 0i32, 0i32, cat.clone()) == "22:13"
+    assert wf.app.render_mod.chat_time_label_at(
+        BASE_MS,
+        BASE_MS + 86_400_000i64,
+        0i32,
+        0i32,
+        cat.clone(),
+    ) == "Yesterday"
+
+    assert wf.app.render_mod.viewer_status_label(wf.protocol.MessageStatus.Pending, cat.clone()) == cat.t("Pending")
+    assert wf.app.render_mod.viewer_status_label(wf.protocol.MessageStatus.Sent, cat.clone()) == cat.t("Sent")
+    assert wf.app.render_mod.viewer_status_label(wf.protocol.MessageStatus.Delivered, cat.clone()) == cat.t("Delivered")
+    assert wf.app.render_mod.viewer_status_label(wf.protocol.MessageStatus.Read, cat.clone()) == cat.t("Read")
+    assert wf.app.render_mod.viewer_status_label(wf.protocol.MessageStatus.Failed, cat.clone()) == cat.t("Failed")
+    assert wf.app.render_mod.viewer_status_label(wf.protocol.MessageStatus.Unspecified, cat.clone()) == cat.t("Unknown")
+    assert wf.app.render_mod.viewer_status_label(wf.protocol.MessageStatus.Unknown(77i32), cat.clone()) == cat.t("Unknown")
+
+    assert wf.app.render_mod.chat_preview("Message deleted".clone(), cat.clone()) == cat.t("This message was deleted")
+    assert wf.app.render_mod.chat_preview("This message was deleted".clone(), cat.clone()) == cat.t("This message was deleted")
+    assert wf.app.render_mod.chat_preview("One-time message".clone(), cat.clone()) == cat.t("One-time message")
+    assert wf.app.render_mod.chat_preview("Voice message".clone(), cat.clone()) == cat.t("Voice message")
+    let voice = cat.t("Voice message")
+    assert wf.app.render_mod.chat_preview("🎤 Voice message".clone(), cat.clone()) == "🎤 ${voice}"
+    assert wf.app.render_mod.chat_preview("Hola".clone(), cat.clone()) == "Hola"
+
+    // chat_subtitle: preview, preview propio, numero de telefono o vacio.
+    let chat = wf.protocol.Chat {
+        id: "c1".clone()
+        title: "Ana".clone()
+        last_message_preview: "Hola".clone()
+    }
+    assert wf.app.render_mod.chat_subtitle(chat.clone(), cat.clone()) == "Hola"
+    let own = chat.clone()
+    own.last_message_from_me = true
+    let expected_own = cat.t_args("You: {preview}", [("preview", "Hola".clone())])
+    assert wf.app.render_mod.chat_subtitle(own.clone(), cat.clone()) == expected_own
+    let phone_chat = wf.protocol.Chat {
+        id: "c2".clone()
+        title: "Contacto".clone()
+        phone_number: "+54 9 11 5555-1234".clone()
+    }
+    let formatted = wf.core.phone.format(phone_chat.phone_number.clone())
+    assert wf.app.render_mod.chat_subtitle(phone_chat.clone(), cat.clone()) == formatted
+    let same_title = phone_chat.clone()
+    same_title.title = formatted.clone()
+    assert wf.app.render_mod.chat_subtitle(same_title.clone(), cat.clone()) == cat.t("No messages yet")
+    let empty_chat = wf.protocol.Chat {
+        id: "c3".clone()
+        title: "Nuevo".clone()
+    }
+    assert wf.app.render_mod.chat_subtitle(empty_chat.clone(), cat.clone()) == cat.t("No messages yet")
+    // Un preview vacio con from_me no lleva "You:".
+    let empty_own = empty_chat.clone()
+    empty_own.last_message_from_me = true
+    assert wf.app.render_mod.chat_subtitle(empty_own.clone(), cat.clone()) == cat.t("No messages yet")
+
+    // empty_label para los seis filtros de la columna.
+    let filters: [wf.app.sidebar.SidebarFilter; 6] = [
+        wf.app.sidebar.SidebarFilter.All,
+        wf.app.sidebar.SidebarFilter.Unread,
+        wf.app.sidebar.SidebarFilter.Favorites,
+        wf.app.sidebar.SidebarFilter.Groups,
+        wf.app.sidebar.SidebarFilter.Mentions,
+        wf.app.sidebar.SidebarFilter.Archived,
+    ]
+    for filter in filters {
+        let label = wf.app.render_mod.empty_label(filter, cat.clone())
+        assert label == wf.app.sidebar.empty_label(filter, cat.clone())
+        assert !label.is_empty()
+    }
+
+    // builtin_label cubre los diez integrados y Trash.
+    assert wf.app.render_mod.builtin_label(wf.app.sounds.Builtin.Trash) == "Trash"
+    for builtin in wf.app.sounds.BUILTIN_ALL {
+        assert wf.app.render_mod.builtin_label(builtin)
+            == wf.app.settings_panel.builtin_label_key(builtin)
+    }
+    assert wf.app.render_mod.wallpaper_glyphs().len() == 8u64
+}
+
+test "render_mod: now_ms uses the clock service" {
+    provide { std.sys.Clock.Test } {
+        assert wf.app.render_mod.now_ms() >= 0i64
+    }
+}
+
+test "render_mod: chat_time_label uses the machine zone" {
+    provide { wf.platform.WinPlatform } {
+        let cat = wf.i18n.Catalog.fallback()
+        let label = wf.app.render_mod.chat_time_label(BASE_MS, BASE_MS + 3_600_000i64, cat.clone())
+        assert !label.is_empty()
+        let offset = wf.platform.local_time.local_offset_minutes(BASE_MS)
+        let same_day = offset == wf.platform.local_time.local_offset_minutes(BASE_MS + 3_600_000i64)
+        if same_day {
+            assert label == wf.app.render_mod.bubble_time_label(BASE_MS, offset)
+        }
+    }
+}
+
+test "render_mod: search helpers find exact and fuzzy highlights" {
+    assert wf.app.render_mod.search_lower(std.text.Char('A')) == std.text.Char('a')
+    assert wf.app.render_mod.search_lower(std.text.Char('z')) == std.text.Char('z')
+
+    let hay_a = chars_of("Abcabc")
+    let needle_a = chars_of("aBc")
+    let occ = wf.app.render_mod.occurrences(hay_a.clone(), needle_a.clone())
+    assert occ.len() == 2u64
+    assert occ[0u64].0 == 0u64
+    assert occ[0u64].1 == 3u64
+    assert occ[1u64].0 == 3u64
+    assert occ[1u64].1 == 6u64
+
+    let hay_b = chars_of("aaaa")
+    let needle_b = chars_of("aa")
+    let occ_b = wf.app.render_mod.occurrences(hay_b.clone(), needle_b.clone())
+    assert occ_b.len() == 2u64
+    assert occ_b[0u64].0 == 0u64
+    assert occ_b[1u64].0 == 2u64
+    assert wf.app.render_mod.occurrences(hay_a.clone(), chars_of("")).len() == 0u64
+    assert wf.app.render_mod.occurrences(hay_a.clone(), chars_of("abcdefgh")).len() == 0u64
+
+    let frag = wf.app.render_mod.longest_common_fragment(
+        chars_of("hello world"),
+        chars_of("wor"),
+    )
+    match frag {
+        Option.Some(chars) => assert chars_to_str(chars) == "wor",
+        Option.None => assert false,
+    }
+    match wf.app.render_mod.longest_common_fragment(chars_of("abcdef"), chars_of("ab")) {
+        Option.Some(chars) => assert chars_to_str(chars) == "ab",
+        Option.None => assert false,
+    }
+    assert wf.app.render_mod.longest_common_fragment(chars_of("abcdef"), chars_of("z")).is_none()
+    assert wf.app.render_mod.longest_common_fragment(chars_of("abcdef"), chars_of("xy")).is_none()
+    assert wf.app.render_mod.longest_common_fragment(chars_of(""), chars_of("abc")).is_none()
+
+    let exact = wf.app.render_mod.search_match_ranges("Hola Mundo".clone(), "mundo".clone())
+    assert exact.len() == 1u64
+    assert exact[0u64].0 == 5u64
+    assert exact[0u64].1 == 10u64
+    let fuzzy = wf.app.render_mod.search_match_ranges("Hola Mundo".clone(), "MundoXYZ".clone())
+    assert fuzzy.len() == 1u64
+    assert fuzzy[0u64].0 == 5u64
+    assert fuzzy[0u64].1 == 10u64
+    assert wf.app.render_mod.search_match_ranges("Hola".clone(), "".clone()).len() == 0u64
+    assert wf.app.render_mod.search_match_ranges("".clone(), "x".clone()).len() == 0u64
+    let highlight = wf.app.render_mod.search_highlight_ranges("Hola Mundo".clone(), "mundo".clone())
+    assert highlight.len() == 1u64
+    assert highlight[0u64].0 == exact[0u64].0
+    assert highlight[0u64].1 == exact[0u64].1
+}
+
+test "render_mod: escape_html escapes the five characters" {
+    assert wf.app.render_mod.escape_html("a & b < c > d \"e\" 'f'".clone())
+        == "a &amp; b &lt; c &gt; d &quot;e&quot; &#39;f&#39;"
+    assert wf.app.render_mod.escape_html("texto".clone()) == "texto"
+    assert wf.app.render_mod.escape_html("".clone()) == ""
+}
+
+test "render_mod: resolve_mention matches ids, phones, names and chat titles" {
+    let members: Vec<wf.protocol.ChatParticipant> = []
+    members.push(participant("123:4@s.whatsapp.net", " Ana ", "+54 9 11 5555-1234"))
+    members.push(participant("999@s.whatsapp.net", "", "+54 11 1234-5678"))
+
+    match wf.app.render_mod.resolve_mention(
+        "hola @123 rest".clone(),
+        Option.Some(members.clone()),
+        [],
+    ) {
+        Option.Some(parts) => {
+            assert parts.prefix == "hola "
+            assert parts.name == "Ana"
+            assert parts.suffix == " rest"
+        },
+        Option.None => assert false,
+    }
+
+    // Coincidencia por telefono limpio aunque el id no coincida.
+    match wf.app.render_mod.resolve_mention(
+        "@5491155551234!".clone(),
+        Option.Some(members.clone()),
+        [],
+    ) {
+        Option.Some(parts) => {
+            assert parts.prefix == ""
+            assert parts.name == "Ana"
+            assert parts.suffix == "!"
+        },
+        Option.None => assert false,
+    }
+    match wf.app.render_mod.resolve_mention(
+        "@999541112345678".clone(),
+        Option.Some(members.clone()),
+        [],
+    ) {
+        Option.Some(parts) => {
+            assert parts.name == "+54 11 1234-5678"
+            assert parts.suffix == ""
+        },
+        Option.None => assert false,
+    }
+    match wf.app.render_mod.resolve_mention(
+        "@999".clone(),
+        Option.Some(members.clone()),
+        [],
+    ) {
+        Option.Some(parts) => assert parts.name == "+54 11 1234-5678",
+        Option.None => assert false,
+    }
+
+    // Sin participantes cae al titulo del chat.
+    let chats: Vec<wf.protocol.Chat> = []
+    chats.push(wf.protocol.Chat {
+        id: "abc:2@s.whatsapp.net".clone()
+        title: "Equipo".clone()
+    })
+    match wf.app.render_mod.resolve_mention("@abc".clone(), Option.None, chats.clone()) {
+        Option.Some(parts) => assert parts.name == "Equipo",
+        Option.None => assert false,
+    }
+
+    // Tokens invalidos.
+    assert wf.app.render_mod.resolve_mention("sin arroba".clone(), Option.None, chats.clone()) is Option.None
+    assert wf.app.render_mod.resolve_mention("@".clone(), Option.None, chats.clone()) is Option.None
+    assert wf.app.render_mod.resolve_mention("@!".clone(), Option.None, chats.clone()) is Option.None
+    assert wf.app.render_mod.resolve_mention("@desconocido".clone(), Option.None, chats.clone()) is Option.None
+    // Un chat con titulo vacio no resuelve.
+    let empty_title: Vec<wf.protocol.Chat> = []
+    empty_title.push(wf.protocol.Chat { id: "vacio@s.whatsapp.net".clone() })
+    assert wf.app.render_mod.resolve_mention("@vacio".clone(), Option.None, empty_title.clone()) is Option.None
+}
+
+test "render_mod: message_html_with_mentions builds pre lines, links and mentions" {
+    let cat_members: Vec<wf.protocol.ChatParticipant> = []
+    cat_members.push(participant("123@s.whatsapp.net", "Ana", "+54 9 11 5555-1234"))
+    let chats: Vec<wf.protocol.Chat> = []
+
+    assert wf.app.render_mod.message_html_with_mentions("hola".clone(), Option.None, chats.clone())
+        == "<div><pre>hola</pre></div>"
+    assert wf.app.render_mod.message_html_with_mentions("a & b < c".clone(), Option.None, chats.clone())
+        == "<div><pre>a &amp; b &lt; c</pre></div>"
+    assert wf.app.render_mod.message_html_with_mentions("a  b".clone(), Option.None, chats.clone())
+        == "<div><pre>a  b</pre></div>"
+    assert wf.app.render_mod.message_html_with_mentions("a\tb".clone(), Option.None, chats.clone())
+        == "<div><pre>a    b</pre></div>"
+    assert wf.app.render_mod.message_html_with_mentions("a\r\nb\rc".clone(), Option.None, chats.clone())
+        == "<div><pre>a</pre></div><div><pre>b</pre></div><div><pre>c</pre></div>"
+    assert wf.app.render_mod.message_html_with_mentions("".clone(), Option.None, chats.clone())
+        == "<div><pre>&#8203;</pre></div>"
+    assert wf.app.render_mod.message_html_with_mentions("   ".clone(), Option.None, chats.clone())
+        == "<div><pre>&#8203;   </pre></div>"
+    assert wf.app.render_mod.message_html_with_mentions(
+        "ver https://ejemplo.com ya".clone(),
+        Option.None,
+        chats.clone(),
+    ) == "<div><pre>ver <a href=\"https://ejemplo.com\">https://ejemplo.com</a> ya</pre></div>"
+    assert wf.app.render_mod.message_html_with_mentions(
+        "@123 hola".clone(),
+        Option.Some(cat_members.clone()),
+        chats.clone(),
+    ) == "<div><pre><a href=\"#\">@Ana</a> hola</pre></div>"
+    // Mencion sin resolver: se conserva el token escapado.
+    assert wf.app.render_mod.message_html_with_mentions("@123 hola".clone(), Option.None, chats.clone())
+        == "<div><pre>@123 hola</pre></div>"
+    // Enlace con puntuacion final: la coma queda fuera del ancla.
+    assert wf.app.render_mod.message_html_with_mentions(
+        "https://ejemplo.com,".clone(),
+        Option.None,
+        chats.clone(),
+    ) == "<div><pre><a href=\"https://ejemplo.com\">https://ejemplo.com</a>,</pre></div>"
+}
+
+test "render_mod: conversation width, bubble width and colors" {
+    assert approx(wf.app.render_mod.conversation_width(1400.0, 70.0, 312.0, 240.0), 778.0)
+    assert approx(wf.app.render_mod.conversation_width(100.0, 70.0, 312.0, 240.0), 0.0)
+    assert approx(wf.app.render_mod.conversation_width(800.0, 0.0, 0.0, 0.0), 800.0)
+
+    // Tope por TEXT_MAX_WIDTH + padding (536) a escala 1.
+    assert approx(wf.app.render_mod.conversation_bubble_width(1200.0, 1.0), 536.0)
+    // Ventana angosta: se encoge con el padding de 32.
+    assert approx(wf.app.render_mod.conversation_bubble_width(200.0, 1.0), 168.0)
+    // Suelo de 160.
+    assert approx(wf.app.render_mod.conversation_bubble_width(50.0, 1.0), 160.0)
+    // Escala 1.5: el hueco es 48 y el suelo 240.
+    assert approx(wf.app.render_mod.conversation_bubble_width(300.0, 1.5), 252.0)
+    assert approx(wf.app.render_mod.conversation_bubble_width(5000.0, 1.5), 536.0 * 1.5)
+
+    assert wf.app.render_mod.hex_color(0x112233u32) == ui.Color.srgb(0x11u8, 0x22u8, 0x33u8, 1.0)
+    assert wf.app.render_mod.hex_color(0x000000u32) == ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+    assert wf.app.render_mod.hex_color_alpha(0xff0000u32, 0.5) == ui.Color.srgb(255u8, 0u8, 0u8, 0.5)
+}
+
+test "render_mod: RenderState starts in a complete default state" {
+    let state = wf.app.render_mod.RenderState.new()
+    assert state.screen == wf.app.navigation.Screen.Starting
+    assert state.fatal_error is Option.None
+    assert state.sync_chats == 0u64
+    assert state.sync_messages == 0u64
+    assert state.toast_info is Option.None
+    assert state.toast_error is Option.None
+    assert state.sidebar_view == wf.app.navrail.SidebarView.Chats
+    assert !state.sidebar_hidden
+    assert state.sidebar_width == 312.0
+    assert !state.split_view
+    assert state.call is Option.None
+    assert state.call_video.remote is Option.None
+    assert state.call_video.local is Option.None
+    assert state.call_video.error is Option.None
+    assert state.call_video.camera_on
+    match state.viewer_status.clone() {
+        .Unspecified => (),
+        _ => assert false,
+    }
+    assert !state.viewer_starred
+    assert !state.viewer_pinned
+    assert state.image_fit_override is Option.None
+    assert state.video_playback.key is Option.None
+    assert state.video_attachment is Option.None
+    assert !state.video_dragging
+    assert state.ui_scale == 1.0
+    assert state.now_ms == 0i64
+    assert state.tz_offset_min == 0i32
+    assert state.show_shortcuts_help == false
+    assert !state.dev_stats.open
+    assert state.dev_stats.snapshot is Option.None
+    assert !state.command_palette.open
+    assert !wf.app.quick_ask.is_open(state.quick_ask.clone())
+    assert !wf.app.chat_info.ChatInfoPanel.is_open(state.chat_info.clone())
+    assert !wf.app.chat_info.ParticipantMenuPanel.is_open(state.participant_menu.clone())
+    assert !wf.app.chat_info.ReactionDetailsPanel.is_open(state.reaction_details.clone())
+    assert state.message_menu is Option.None
+    assert state.forward_picker is Option.None
+    assert state.poll_composer is Option.None
+    assert state.viewers.image_viewer is Option.None
+    assert state.zaps.viewer is Option.None
+    assert state.zaps.composer is Option.None
+    assert state.overlays.confirm_logout_open == false
+    assert state.overlays.locked == false
+    assert state.overlays.pin_dialog is Option.None
+    assert state.overlays.create_group is Option.None
+    assert state.overlays.confirm_delete_message is Option.None
+    assert state.overlays.confirm_chat_action is Option.None
+    assert state.member_panel.open == false
+    let default_state = wf.app.render_mod.RenderState.default()
+    assert default_state.screen == wf.app.navigation.Screen.Starting
+    assert default_state.store.chats.len() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Ayudantes de dibujo
+// ---------------------------------------------------------------------------
+
+test "render_mod: drawing helpers paint without errors" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+
+    // bubble_tail en ambos lados y escalas.
+    let vt = ui.View.new<wf.app.render_mod.RenderMsg>(512u64, 200.0, 100.0)
+    wf.app.render_mod.bubble_tail(mut vt, "tail-me", wf.app.render_mod.hex_color(0x25d366u32), true, 1.0)
+    wf.app.render_mod.bubble_tail(mut vt, "tail-you", wf.app.render_mod.hex_color(0x202c33u32), false, 1.5)
+    assert vt.node_count() > 0u64
+
+    // Botones e iconos del visor y filas del menu/info.
+    let vv = ui.View.new<wf.app.viewers.ViewerMsg>(512u64, 300.0, 200.0)
+    wf.app.render_mod.viewer_icon_button(mut vv, "icon", wf.app.icons.Icon.Close, 1.0)
+    wf.app.render_mod.viewer_arrow_button(mut vv, "back", true, 1.0)
+    wf.app.render_mod.viewer_arrow_button(mut vv, "fwd", false, 1.5)
+    wf.app.render_mod.image_menu_row(
+        mut vv,
+        "row",
+        wf.app.icons.Icon.Download,
+        "Guardar",
+        wf.app.viewers.image_menu_hover_color(),
+        1.0,
+    )
+    wf.app.render_mod.viewer_info_row(mut vv, "info", "Fecha", "Hoy", 1.0)
+    assert vv.node_count() > 5u64
+
+    // Tildes de estado para todos los glifos.
+    let vst = ui.View.new<wf.app.render_mod.RenderMsg>(512u64, 200.0, 100.0)
+    let glyphs: [wf.app.helpers.StatusGlyph; 5] = [
+        wf.app.helpers.StatusGlyph.Clock,
+        wf.app.helpers.StatusGlyph.Single,
+        wf.app.helpers.StatusGlyph.Double,
+        wf.app.helpers.StatusGlyph.Read,
+        wf.app.helpers.StatusGlyph.Failed,
+    ]
+    for i in 0..glyphs.len() {
+        wf.app.render_mod.status_tick(
+            mut vst,
+            "tick-${i}",
+            glyphs[i],
+            dark.fg_muted,
+            1.0,
+        )
+    }
+    assert vst.node_count() >= 5u64
+
+    // sound_row: activo, archivo, silencio y deshabilitado en ambos temas.
+    let vs = ui.View.new<SoundProbe>(1024u64, 500.0, 200.0)
+    wf.app.render_mod.sound_row(
+        mut vs,
+        wf.app.sounds.SoundEvent.Received,
+        "builtin:ding".clone(),
+        true,
+        dark.clone(),
+        1.0,
+        cat.clone(),
+        { action => probe_of(action) },
+    )
+    wf.app.render_mod.sound_row(
+        mut vs,
+        wf.app.sounds.SoundEvent.Sent,
+        "file:/tmp/ding.ogg".clone(),
+        true,
+        light.clone(),
+        1.25,
+        cat.clone(),
+        { action => probe_of(action) },
+    )
+    wf.app.render_mod.sound_row(
+        mut vs,
+        wf.app.sounds.SoundEvent.Notification,
+        "none".clone(),
+        false,
+        dark.clone(),
+        1.0,
+        cat.clone(),
+        { action => probe_of(action) },
+    )
+    assert vs.node_count() > 30u64
+
+    // call_contact: directo, grupo, titulo vacio y desconocido.
+    let store = seed_store()
+    let direct = wf.app.render_mod.CallInfo {
+        chat_id: "c1".clone()
+    }
+    let contact = wf.app.render_mod.call_contact(store.clone(), direct.clone())
+    match contact.name.clone() {
+        Option.Some(name) => assert name == "Ana",
+        Option.None => assert false,
+    }
+    assert contact.avatar == "C:/avatars/ana.jpg"
+    assert !contact.group
+    let group = wf.app.render_mod.call_contact(store.clone(), wf.app.render_mod.CallInfo {
+        chat_id: "g1".clone()
+    })
+    assert group.group
+    let unknown = wf.app.render_mod.call_contact(store.clone(), wf.app.render_mod.CallInfo {
+        chat_id: "nope".clone()
+    })
+    assert unknown.name is Option.None
+    assert unknown.avatar == ""
+    assert !unknown.group
+    let custom_store = wf.model.Store.new()
+    custom_store.upsert_chat(wf.protocol.Chat {
+        id: "blank".clone()
+        title: "   ".clone()
+        kind: wf.protocol.ChatKind.Direct
+    })
+    let blank = wf.app.render_mod.call_contact(custom_store.clone(), wf.app.render_mod.CallInfo {
+        chat_id: "blank".clone()
+    })
+    assert blank.name is Option.None
+}
+
+test "render_mod: call card, call bar and call video render across states" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+    let store = seed_store()
+    let contact = wf.app.render_mod.call_contact(store.clone(), wf.app.render_mod.CallInfo {
+        chat_id: "c1".clone()
+    })
+    let ringing = wf.app.render_mod.CallInfo {
+        chat_id: "c1".clone()
+        incoming: true
+        phase: "incoming".clone()
+        video: false
+        muted: false
+    }
+
+    // Tarjeta entrante de voz y de video.
+    let vcard = ui.View.new<wf.app.render_mod.RenderMsg>(1024u64, 500.0, 500.0)
+    wf.app.render_mod.render_call_card(
+        mut vcard,
+        "card",
+        ringing.clone(),
+        contact.clone(),
+        ui.ImageId.none(),
+        dark.clone(),
+        1.0,
+        cat.clone(),
+        360.0,
+        wf.app.render_mod.RenderMsg.CallReject,
+        wf.app.render_mod.RenderMsg.CallAccept,
+        wf.app.render_mod.RenderMsg.CallReject,
+        wf.app.render_mod.RenderMsg.CallToggleMute,
+    )
+    assert vcard.node_count() > 15u64
+    let video_ringing = ringing.clone()
+    video_ringing.video = true
+    video_ringing.muted = true
+    let vcard_video = ui.View.new<wf.app.render_mod.RenderMsg>(1024u64, 500.0, 500.0)
+    wf.app.render_mod.render_call_card(
+        mut vcard_video,
+        "card",
+        video_ringing.clone(),
+        contact.clone(),
+        ui.ImageId.none(),
+        light.clone(),
+        1.25,
+        cat.clone(),
+        400.0,
+        wf.app.render_mod.RenderMsg.CallReject,
+        wf.app.render_mod.RenderMsg.CallAccept,
+        wf.app.render_mod.RenderMsg.CallReject,
+        wf.app.render_mod.RenderMsg.CallToggleMute,
+    )
+    assert vcard_video.node_count() > 15u64
+
+    // Barra de llamada en cada fase: entrante, saliente, conectando, activa y video.
+    let phases: [str; 7] = [
+        "placing".clone(),
+        "dialing".clone(),
+        "ringing".clone(),
+        "incoming".clone(),
+        "connecting".clone(),
+        "active".clone(),
+        "custom".clone(),
+    ]
+    for i in 0..phases.len() {
+        let call = wf.app.render_mod.CallInfo {
+            chat_id: "c1".clone()
+            incoming: phases[i] == "incoming"
+            phase: phases[i].clone()
+            video: i % 2u64 == 1u64
+            muted: i % 2u64 == 0u64
+        }
+        let vbar = ui.View.new<wf.app.render_mod.RenderMsg>(1024u64, 700.0, 120.0)
+        wf.app.render_mod.render_call_bar(
+            mut vbar,
+            "bar",
+            call.clone(),
+            contact.clone(),
+            ui.ImageId.none(),
+            if i % 2u64 == 0u64 { dark.clone() } else { light.clone() },
+            1.0,
+            cat.clone(),
+            i % 2u64 == 0u64,
+            wf.app.render_mod.RenderMsg.CallAccept,
+            wf.app.render_mod.RenderMsg.CallReject,
+            wf.app.render_mod.RenderMsg.CallToggleMute,
+            wf.app.render_mod.RenderMsg.CallToggleCamera,
+            wf.app.render_mod.RenderMsg.CallHangup,
+        )
+        assert vbar.node_count() > 5u64
+    }
+
+    // Video de llamada: vacio, con remoto/local y con error.
+    let vempty = ui.View.new<wf.app.render_mod.RenderMsg>(512u64, 800.0, 500.0)
+    wf.app.render_mod.render_call_video(
+        mut vempty,
+        "vid",
+        wf.app.render_mod.CallVideoState {},
+        dark.clone(),
+        1.0,
+        cat.clone(),
+    )
+    assert vempty.node_count() > 3u64
+
+    let full = wf.app.render_mod.CallVideoState {
+        remote: Option.Some(ui.ImageId.none())
+        local: Option.Some(ui.ImageId.none())
+        error: Option.Some("Sin camara".clone())
+        camera_on: false
+    }
+    let vfull = ui.View.new<wf.app.render_mod.RenderMsg>(1024u64, 800.0, 500.0)
+    wf.app.render_mod.render_call_video(
+        mut vfull,
+        "vid",
+        full.clone(),
+        light.clone(),
+        1.25,
+        cat.clone(),
+    )
+    assert vfull.node_count() > vempty.node_count()
+}
+
+// ---------------------------------------------------------------------------
+// Smoke render raiz: pantallas, columnas y capas flotantes
+// ---------------------------------------------------------------------------
+
+test "render_mod: draw screens root in light and dark" {
+    provide { std.sys.MemFs, wf.platform.WinPlatform } {
+        let cat = wf.i18n.Catalog.fallback()
+        let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+        let light = wf.app.theme.palette_for_id("whatsapp-light")
+
+        let starting = wf.app.render_mod.RenderState.new()
+        starting.screen = wf.app.navigation.Screen.Starting
+        assert render_nodes(starting.clone(), dark.clone(), cat.clone(), 1100.0, 720.0) > 8u64
+        assert render_nodes(starting.clone(), light.clone(), cat.clone(), 1100.0, 720.0) > 8u64
+
+        let pairing = wf.app.render_mod.RenderState.new()
+        pairing.screen = wf.app.navigation.Screen.Pairing
+        pairing.overlays.pairing.qr_code = "https://example.invalid/qr".clone()
+        pairing.overlays.pairing.status = wf.app.overlays.PairingStatus.Qr
+        pairing.overlays.pairing.qr_expires_at_ms = BASE_MS + 60_000i64
+        assert render_nodes(pairing.clone(), light.clone(), cat.clone(), 1100.0, 720.0) > 8u64
+        assert render_nodes(pairing.clone(), dark.clone(), cat.clone(), 1100.0, 720.0) > 8u64
+
+        let syncing = wf.app.render_mod.RenderState.new()
+        syncing.screen = wf.app.navigation.Screen.Syncing
+        syncing.sync_chats = 12u64
+        syncing.sync_messages = 345u64
+        assert render_nodes(syncing.clone(), dark.clone(), cat.clone(), 1100.0, 720.0) > 3u64
+        assert render_nodes(syncing.clone(), light.clone(), cat.clone(), 1100.0, 720.0) > 3u64
+
+        let fatal = wf.app.render_mod.RenderState.new()
+        fatal.screen = wf.app.navigation.Screen.Fatal
+        fatal.fatal_error = Option.Some("Sin backend".clone())
+        fatal.overlays.backend_restarting = true
+        assert render_nodes(fatal.clone(), dark.clone(), cat.clone(), 1100.0, 720.0) > 8u64
+        assert render_nodes(fatal.clone(), light.clone(), cat.clone(), 1100.0, 720.0) > 8u64
+
+        let fatal_none = wf.app.render_mod.RenderState.new()
+        fatal_none.screen = wf.app.navigation.Screen.Fatal
+        assert render_nodes(fatal_none.clone(), dark.clone(), cat.clone(), 1100.0, 720.0) > 8u64
+    }
+}
+
+test "render_mod: draw chats layout, compact mode, split view and special sidebar views" {
+    provide { std.sys.MemFs, wf.platform.WinPlatform } {
+        let cat = wf.i18n.Catalog.fallback()
+        let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+        let light = wf.app.theme.palette_for_id("whatsapp-light")
+
+        // Sin chats: estado vacio de la columna y conversacion vacia.
+        let empty = wf.app.render_mod.RenderState.new()
+        empty.screen = wf.app.navigation.Screen.Chats
+        empty.now_ms = BASE_MS
+        let empty_dark = render_nodes(empty.clone(), dark.clone(), cat.clone(), 1400.0, 900.0)
+        assert empty_dark > 20u64
+        let empty_light = render_nodes(empty.clone(), light.clone(), cat.clone(), 1400.0, 900.0)
+        assert empty_light > 20u64
+
+        // Con chats y conversacion seleccionada (texto + album de fotos).
+        let state = base_state()
+        let _ = wf.model.Store.select_chat(mut state.store, "c1".clone())
+        let wide_dark = render_nodes(state.clone(), dark.clone(), cat.clone(), 1400.0, 900.0)
+        assert wide_dark > empty_dark + 30u64
+        let wide_light = render_nodes(state.clone(), light.clone(), cat.clone(), 1400.0, 900.0)
+        assert wide_light > empty_light + 30u64
+
+        // Escala 1.5 con tema claro: el arbol se dibuja igual de completo.
+        let scaled = state.clone()
+        scaled.ui_scale = 1.5
+        assert render_nodes(scaled.clone(), light.clone(), cat.clone(), 1600.0, 1000.0) > 20u64
+
+        // Ventana angosta (< 800): compacta, sin columna y con conversacion.
+        let narrow = render_nodes(state.clone(), dark.clone(), cat.clone(), 600.0, 800.0)
+        assert narrow > 15u64
+        // En modo compacto sin chat seleccionado queda la columna a ancho completo.
+        let narrow_unselected = base_state()
+        let narrow_column = render_nodes(narrow_unselected.clone(), light.clone(), cat.clone(), 600.0, 800.0)
+        assert narrow_column > 20u64
+        // split_view fuerza el modo ancho aun en 600 px.
+        let split = state.clone()
+        split.split_view = true
+        assert render_nodes(split.clone(), dark.clone(), cat.clone(), 600.0, 800.0) > 20u64
+        // sidebar_hidden esconde la columna en ventana ancha.
+        let hidden = state.clone()
+        hidden.sidebar_hidden = true
+        assert render_nodes(hidden.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > 20u64
+        // Sin chat seleccionado y columna visible: la conversacion muestra el vacio.
+        let unselected = base_state()
+        assert render_nodes(unselected.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > 20u64
+
+        // Vista de estados: el modulo dibuja lista y panel completos.
+        let states = base_state()
+        states.sidebar_view = wf.app.navrail.SidebarView.States
+        states.statuses.groups = [wf.protocol.StatusGroup {
+            sender_id: "ana@s.whatsapp.net".clone()
+            sender_name: "Ana".clone()
+            messages: [text_msg("s1", "ana@s.whatsapp.net", false, BASE_MS, "Mi estado")]
+        }]
+        assert render_nodes(states.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > 30u64
+        assert render_nodes(states.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > 30u64
+
+        // Vista de agentes: lista de arneses y panel de permisos.
+        let agents = base_state()
+        agents.sidebar_view = wf.app.navrail.SidebarView.Agents
+        assert render_nodes(agents.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > 15u64
+        assert render_nodes(agents.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > 15u64
+
+        // Vista de archivados: columna con archivados y conversacion.
+        let archived = base_state()
+        archived.sidebar_view = wf.app.navrail.SidebarView.Archived
+        assert render_nodes(archived.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > 20u64
+        assert render_nodes(archived.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > 20u64
+        let archived_empty = wf.app.render_mod.RenderState.new()
+        archived_empty.screen = wf.app.navigation.Screen.Chats
+        archived_empty.sidebar_view = wf.app.navrail.SidebarView.Archived
+        assert render_nodes(archived_empty.clone(), dark.clone(), cat.clone(), 900.0, 700.0) > 10u64
+
+        // Vista de canales: lista y panel de descubrimiento.
+        let channels = base_state()
+        channels.sidebar_view = wf.app.navrail.SidebarView.Channels
+        channels.newsletter_panel.newsletters = [wf.protocol.Newsletter {
+            jid: "news1@newsletter".clone()
+            name: "Noticias".clone()
+            subscribed_at_ms: BASE_MS
+        }]
+        assert render_nodes(channels.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > 20u64
+        assert render_nodes(channels.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > 20u64
+
+        // Canal abierto: la lista queda a la izquierda y los posts a la derecha.
+        let channel_open = channels.clone()
+        channel_open.newsletter_panel.selected = Option.Some("news1@newsletter".clone())
+        let posts: Vec<wf.protocol.Message> = []
+        let post = text_msg("np1", "news1@newsletter", false, BASE_MS, "Novedades del canal")
+        post.chat_id = "news1@newsletter".clone()
+        posts.push(post)
+        channel_open.newsletter_panel.posts.insert("news1@newsletter".clone(), posts.clone())
+        let open_dark = render_nodes(channel_open.clone(), dark.clone(), cat.clone(), 1400.0, 900.0)
+        assert open_dark > 20u64
+        assert render_nodes(channel_open.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > 20u64
+
+        // Vista de ajustes: columna base + panel de ajustes encima.
+        let settings = base_state()
+        settings.sidebar_view = wf.app.navrail.SidebarView.Settings
+        let settings_dark = render_nodes(settings.clone(), dark.clone(), cat.clone(), 1400.0, 900.0)
+        assert settings_dark > wide_dark
+        let settings_light = settings.clone()
+        settings_light.settings.open_section = Option.Some(wf.app.settings_panel.Section.Language)
+        assert render_nodes(settings_light.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > 20u64
+
+        // Grupo seleccionado con panel de miembros abierto (docked).
+        let group_state = base_state()
+        let _ = wf.model.Store.select_chat(mut group_state.store, "g1".clone())
+        group_state.member_panel.open = true
+        group_state.chat_info.state = Option.Some(wf.app.chat_info.ChatInfoState.new("g1".clone()))
+        group_state.chat_info.state = Option.Some(wf.app.chat_info.ChatInfoState.new("g1".clone()))
+        assert render_nodes(group_state.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > 30u64
+        // En ventana angosta el panel de info se vuelve capa flotante.
+        assert render_nodes(group_state.clone(), light.clone(), cat.clone(), 900.0, 700.0) > 30u64
+    }
+}
+
+test "render_mod: draw toasts and root overlays in light and dark" {
+    provide { std.sys.MemFs, wf.platform.WinPlatform } {
+        let cat = wf.i18n.Catalog.fallback()
+        let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+        let light = wf.app.theme.palette_for_id("whatsapp-light")
+
+        let base = base_state()
+        let _ = wf.model.Store.select_chat(mut base.store, "c1".clone())
+        let base_dark = render_nodes(base.clone(), dark.clone(), cat.clone(), 1400.0, 900.0)
+        let base_light = render_nodes(base.clone(), light.clone(), cat.clone(), 1400.0, 900.0)
+        assert base_dark > 50u64
+        assert base_light > 50u64
+
+        // Avisos flotantes.
+        let info = base.clone()
+        info.toast_info = Option.Some("Guardado".clone())
+        assert render_nodes(info.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+        let err = base.clone()
+        err.toast_error = Option.Some("Fallo algo".clone())
+        assert render_nodes(err.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > base_light
+
+        // Modal de reacciones.
+        let reactions = base.clone()
+        reactions.reaction_details.state = Option.Some(wf.app.chat_info.ReactionDetailsState {
+            chat_id: "c1".clone()
+            message_id: "m1".clone()
+            emoji: "👍".clone()
+            reactions: [wf.protocol.Reaction {
+                chat_id: "c1".clone()
+                message_id: "m1".clone()
+                sender_id: "ana@s.whatsapp.net".clone()
+                sender_name: "Ana".clone()
+                emoji: "👍".clone()
+            }]
+        })
+        assert render_nodes(reactions.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+
+        // Video a pantalla completa (con key de reproduccion para que dibuje).
+        let video = base.clone()
+        video.viewers.video_fullscreen = true
+        video.video_playback.key = Option.Some(("video".clone(), "c1".clone()))
+        video.video_playback.path = "C:/video.mp4".clone()
+        video.video_playback.duration = 30.0
+        video.video_attachment = Option.Some(wf.protocol.AttachmentContent {
+            kind: "video".clone()
+            local_path: "C:/video.mp4".clone()
+            file_name: "video.mp4".clone()
+            width: 640u32
+            height: 360u32
+            duration_seconds: 30u32
+        })
+        video.video_dragging = true
+        assert render_nodes(video.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > base_light
+
+        // Visor de fotos y menu del visor.
+        let image = base.clone()
+        image.viewers = viewer_state_with_image()
+        assert render_nodes(image.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+        let menu = image.clone()
+        menu.viewers.image_context_menu = Option.Some(wf.app.viewers.ImageContextMenu {
+            x: 120.0
+            y: 140.0
+        })
+        assert render_nodes(menu.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > base_light
+
+        // Visor de Zaps.
+        let zap = base.clone()
+        let zap_items: Vec<wf.app.zaps.ZapViewerItem> = [wf.app.zaps.ZapViewerItem {
+            message_id: "z1".clone()
+            path: "C:/zaps/z1.jpg".clone()
+            caption: "Zap".clone()
+            sender_name: "Ana".clone()
+            timestamp_ms: BASE_MS
+            expires_at_ms: BASE_MS + 86_400_000i64
+            width: 640u32
+            height: 480u32
+        }]
+        zap.zaps.viewer = Option.Some(wf.app.zaps.ZapViewerState.new(
+            "c1".clone(),
+            zap_items,
+            0u64,
+            zap.now_ms,
+        ))
+        assert render_nodes(zap.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+
+        // Diálogos de confirmacion.
+        let logout = base.clone()
+        logout.overlays.confirm_logout_open = true
+        assert render_nodes(logout.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+
+        let delete_msg = base.clone()
+        delete_msg.overlays.confirm_delete_message = Option.Some(
+            wf.app.overlays.ConfirmDeleteMessageState.single("m1".clone(), false),
+        )
+        assert render_nodes(delete_msg.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > base_light
+        let delete_everyone = base.clone()
+        delete_everyone.overlays.confirm_delete_message = Option.Some(
+            wf.app.overlays.ConfirmDeleteMessageState.single("m1".clone(), true),
+        )
+        assert render_nodes(delete_everyone.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+
+        let chat_action = base.clone()
+        chat_action.overlays.confirm_chat_action = Option.Some(wf.app.overlays.ConfirmChatActionState {
+            chat_id: "c1".clone()
+            title: "Ana".clone()
+            delete: true
+        })
+        assert render_nodes(chat_action.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+
+        // Aviso de visualizacion unica.
+        let view_once = base.clone()
+        view_once.viewers.view_once_info_open = true
+        assert render_nodes(view_once.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > base_light
+
+        // Dialogo de crear grupo.
+        let create = base.clone()
+        create.overlays.create_group = Option.Some(wf.app.overlays.CreateGroupState {
+            name: "Nuevo".clone()
+            filter: "".clone()
+            selected: ["c1".clone()]
+            pending: false
+        })
+        assert render_nodes(create.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+
+        // Visor de avatar.
+        let avatar = base.clone()
+        avatar.viewers.open_avatar("C:/avatars/ana.jpg".clone(), "Ana".clone())
+        avatar.avatar_viewer_image = ui.ImageId.none()
+        assert render_nodes(avatar.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > base_light
+
+        // Visor de estados como capa raiz (fuera de la vista States).
+        let status_viewer = base.clone()
+        status_viewer.statuses.groups = [wf.protocol.StatusGroup {
+            sender_id: "ana@s.whatsapp.net".clone()
+            sender_name: "Ana".clone()
+            messages: [text_msg("s1", "ana@s.whatsapp.net", false, BASE_MS, "Mi estado")]
+        }]
+        status_viewer.statuses.strip.viewer = Option.Some(wf.app.statuses.StatusViewer {
+            group_index: 0u64
+            message_index: 0u64
+        })
+        assert render_nodes(status_viewer.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+
+        // Confirmar borrado de estado.
+        let delete_status = base.clone()
+        delete_status.viewers.confirm_delete_status = Option.Some("s1".clone())
+        assert render_nodes(delete_status.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > base_light
+
+        // Estadisticas de desarrollo: abierto con y sin instantanea.
+        let dev = base.clone()
+        dev.dev_stats.open = true
+        dev.dev_stats.snapshot = Option.Some(sample_snapshot())
+        assert render_nodes(dev.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+        let dev_none = base.clone()
+        dev_none.dev_stats.open = true
+        assert render_nodes(dev_none.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) == base_dark
+
+        // Paleta de comandos y ayuda de atajos.
+        let palette = base.clone()
+        palette.command_palette.open = true
+        palette.command_palette.query = "chat".clone()
+        assert render_nodes(palette.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > base_light
+
+        let shortcuts = base.clone()
+        shortcuts.show_shortcuts_help = true
+        assert render_nodes(shortcuts.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+
+        // Panel de info del chat como capa flotante en ventana angosta (< 1080).
+        let narrow_base = render_nodes(base.clone(), dark.clone(), cat.clone(), 900.0, 700.0)
+        let chat_info = base.clone()
+        chat_info.chat_info.state = Option.Some(wf.app.chat_info.ChatInfoState.new("c1".clone()))
+        assert render_nodes(chat_info.clone(), dark.clone(), cat.clone(), 900.0, 700.0) > narrow_base
+
+        // Menu de participante (grupo) y quick ask.
+        let participant_menu = base.clone()
+        participant_menu.participant_menu.state = Option.Some(wf.app.chat_info.ParticipantMenuState {
+            chat_id: "g1".clone()
+            participant_id: "u1@s.whatsapp.net".clone()
+            name: "Ana".clone()
+            phone_number: "+54 9 11 5555-1234".clone()
+            shows_number: true
+            message_id: "gm1".clone()
+            preview: "Listo".clone()
+            x: 100.0
+            y: 100.0
+        })
+        assert render_nodes(participant_menu.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > base_light
+
+        let quick = base.clone()
+        quick.quick_ask.chat_id = Option.Some("c1".clone())
+        quick.quick_ask.question = "Que dijo?".clone()
+        assert render_nodes(quick.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+
+        // Menu de mensaje, reenviar y composer de encuesta.
+        let msg_menu = base.clone()
+        let target = text_msg("m1", "ana@s.whatsapp.net", false, BASE_MS, "Hola")
+        msg_menu.message_menu = Option.Some(wf.app.message_actions.MessageMenu.new(
+            "c1".clone(),
+            target.clone(),
+            false,
+            false,
+            msg_menu.now_ms,
+            1.0,
+            0u64,
+        ))
+        assert render_nodes(msg_menu.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+
+        let forward = base.clone()
+        let picker = wf.app.message_actions.ForwardPicker.new("c1".clone(), "m1".clone())
+        picker.chats = forward.store.chats.clone()
+        forward.forward_picker = Option.Some(picker)
+        assert render_nodes(forward.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > base_light
+
+        let poll = base.clone()
+        poll.poll_composer = Option.Some(wf.app.message_actions.PollComposerState.new(cat.clone()))
+        assert render_nodes(poll.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+
+        // Compositor de Zap y llamadas (entrante y activa con video).
+        let zap_composer = base.clone()
+        zap_composer.zaps.composer = Option.Some(wf.app.zaps.ZapComposerState {
+            chat_id: "c1".clone()
+            path: Option.Some("C:/zaps/nuevo.jpg".clone())
+            kind: Option.Some(wf.app.zaps.ZapMediaKind.Photo)
+        })
+        assert render_nodes(zap_composer.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > base_light
+
+        let call_in = base.clone()
+        call_in.call = Option.Some(wf.app.render_mod.CallInfo {
+            chat_id: "c1".clone()
+            incoming: true
+            phase: "incoming".clone()
+            video: false
+            muted: false
+        })
+        assert render_nodes(call_in.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+
+        let call_video = base.clone()
+        call_video.call = Option.Some(wf.app.render_mod.CallInfo {
+            chat_id: "c1".clone()
+            incoming: false
+            phase: "active".clone()
+            video: true
+            muted: true
+        })
+        call_video.call_video = wf.app.render_mod.CallVideoState {
+            remote: Option.Some(ui.ImageId.none())
+            local: Option.Some(ui.ImageId.none())
+            error: Option.Some("Camara apagada".clone())
+            camera_on: false
+        }
+        call_video.call_avatar = ui.ImageId.none()
+        assert render_nodes(call_video.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > base_light
+
+        // Dialogo de PIN y bloqueo de la app.
+        let pin = base.clone()
+        pin.overlays.pin_dialog = Option.Some(wf.app.overlays.PinDialogState {
+            mode: wf.app.overlays.PinDialogMode.Enable
+            pin: "12".clone()
+            repeat: "".clone()
+            error: Option.None
+        })
+        assert render_nodes(pin.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+
+        let pin_off = base.clone()
+        pin_off.overlays.pin_dialog = Option.Some(wf.app.overlays.PinDialogState {
+            mode: wf.app.overlays.PinDialogMode.Disable
+            pin: "".clone()
+            repeat: "".clone()
+            error: Option.Some("PIN incorrecto".clone())
+        })
+        assert render_nodes(pin_off.clone(), light.clone(), cat.clone(), 1400.0, 900.0) > base_light
+
+        let lock = base.clone()
+        lock.overlays.configure_lock("salt".clone(), "hash".clone())
+        lock.overlays.pin_buffer = "1234".clone()
+        lock.overlays.lock_error = Option.Some("PIN incorrecto".clone())
+        assert render_nodes(lock.clone(), dark.clone(), cat.clone(), 1400.0, 900.0) > base_dark
+    }
+}

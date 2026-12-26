@@ -1,0 +1,58 @@
+namespace wf.app.scrollbar_tests
+
+// Tests de wf.app.scrollbar: constantes, geometria del overlay y el pulgar.
+
+test "scrollbar: constants and overlay spec match the oracle" {
+    assert wf.app.scrollbar.LANE == 16.0
+    assert wf.app.scrollbar.OVERLAY_TOP == 0.0
+    assert wf.app.scrollbar.OVERLAY_RIGHT == 0.0
+    assert wf.app.scrollbar.OVERLAY_FULL_HEIGHT
+    assert wf.app.scrollbar.OVERLAY_VERTICAL
+    assert wf.app.scrollbar.OVERLAY_ALWAYS_VISIBLE
+    let spec = wf.app.scrollbar.overlay_spec()
+    assert spec.lane == 16.0
+    assert spec.top == 0.0
+    assert spec.right == 0.0
+    assert spec.full_height
+    assert spec.vertical
+    assert spec.always_visible
+}
+
+test "scrollbar: thumb metrics match viewport, content and offset" {
+    // Todo el contenido entra: el pulgar ocupa todo el alto.
+    let full = wf.app.scrollbar.thumb_metrics(300.0, 300.0, 0.0, 16.0)
+    assert full.size == 300.0
+    assert full.offset == 0.0
+    // La mitad del contenido: el pulgar mide la mitad y recorre el resto.
+    let half = wf.app.scrollbar.thumb_metrics(300.0, 600.0, 0.0, 16.0)
+    assert half.size == 150.0
+    assert half.offset == 0.0
+    let bottom = wf.app.scrollbar.thumb_metrics(300.0, 600.0, 300.0, 16.0)
+    assert bottom.size == 150.0
+    assert bottom.offset == 150.0
+    let middle = wf.app.scrollbar.thumb_metrics(300.0, 600.0, 150.0, 16.0)
+    assert middle.offset == 75.0
+    // Desplazamiento fuera de rango: se limita.
+    let over = wf.app.scrollbar.thumb_metrics(300.0, 600.0, 9999.0, 16.0)
+    assert over.offset == 150.0
+    let under = wf.app.scrollbar.thumb_metrics(300.0, 600.0, -50.0, 16.0)
+    assert under.offset == 0.0
+    // Contenido enorme: el pulgar no baja del minimo.
+    let tiny = wf.app.scrollbar.thumb_metrics(300.0, 30_000.0, 0.0, 16.0)
+    assert tiny.size == 24.0
+    // Contenido vacio o ventana nula.
+    let empty = wf.app.scrollbar.thumb_metrics(0.0, 100.0, 0.0, 16.0)
+    assert empty.size == 0.0
+    assert empty.offset == 0.0
+}
+
+test "scrollbar: draw builds the overlay nodes" {
+    let v = ui.View.new<i32>(64u64, 320.0, 240.0)
+    let clear = ui.Color.clear()
+    let thumb = ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 0.4)
+    wf.app.scrollbar.draw(mut v, "bar", 240.0, 800.0, 120.0, clear, thumb)
+    assert v.node_count() > 0u64
+    let v2 = ui.View.new<i32>(64u64, 320.0, 240.0)
+    wf.app.scrollbar.draw(mut v2, "bar", 240.0, 100.0, 0.0, clear, thumb)
+    assert v2.node_count() > 0u64
+}

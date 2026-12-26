@@ -1,0 +1,1377 @@
+// Ajustes: temas, perfiles, PIN, actualizacion y permisos (port de
+// `crates/whatfast-ui/src/app/settings.rs`).
+//
+// Las operaciones que en el oraculo hablan con GPUI o abren dialogos del
+// sistema devuelven `SettingsEffect` para que el host las ejecute. La
+// persistencia de los ajustes, la exportacion de chats y la copia del
+// wallpaper si tocan el disco, igual que el oraculo.
+namespace wf.app.settings_actions
+
+pub const AUTH_PROBE_DELAY_MS: i64 = wf.app.state.AUTH_PROBE_DELAY_MS
+pub const LIGHT_THEME_ID: str = "whatsapp-light"
+pub const DARK_THEME_ID: str = "whatsapp-dark"
+
+/// Lo que el host debe hacer despues de una accion de ajustes.
+pub enum SettingsEffect {
+    SaveSettings
+    ApplyTheme { theme_id: str }
+    ApplyScale { scale: f32 }
+    InvalidateMessageHeights
+    RefreshPlaceholders
+    LanguageChanged { code: str }
+    DownloadStatusMedia
+    SetBatterySaver { enabled: bool }
+    StopSmoothScroll { surface: wf.app.state.ScrollSurface }
+    StartUpdateCheck { automatic: bool, base: str, manifest: str }
+    StartUpdateDownload { version: str, base: str, staging: str }
+    InstallUpdate { version: str, staging: str }
+    ClearToastInfoLater
+    SaveDraftsNow
+    StopBackend
+    Exported { path: str }
+    ExportFailed { error: str }
+    ExportTheme { directory: str, suggested: str, json: str }
+    ImportTheme
+    ChooseWallpaper
+    ChooseDownloadDir
+    RefreshProfiles
+    OpenProfile { target: Option<str> }
+    SwitchProfile { target: Option<str> }
+    ReleaseInstance
+    Quit
+    Lock
+    Unlock
+    OpenSettings
+    ConfirmLogout
+    ScheduleAuthProbe { delay_ms: i64 }
+    BeginPairing
+    Request {
+        pending: wf.app.rpc.PendingRequest
+        request: wf.protocol.RpcRequest_Request
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers de color / uuid / paths
+// ---------------------------------------------------------------------------
+
+priv fn hex_nibble(value: u32) -> str {
+    let digits = "0123456789abcdef"
+    let index = (value & 15u32).to_u64()
+    digits[index..index + 1u64].clone()
+}
+
+priv fn hex6(color: u32) -> str {
+    let out = "#"
+    out.push(hex_nibble(color >> 20u32))
+    out.push(hex_nibble(color >> 16u32))
+    out.push(hex_nibble(color >> 12u32))
+    out.push(hex_nibble(color >> 8u32))
+    out.push(hex_nibble(color >> 4u32))
+    out.push(hex_nibble(color))
+    out
+}
+
+priv fn shade_color(color: u32, factor: f32) -> str {
+    let red = std.f32.round(((color >> 16u32) & 0xffu32).to_f32() * factor).to_u32()
+    let green = std.f32.round(((color >> 8u32) & 0xffu32).to_f32() * factor).to_u32()
+    let blue = std.f32.round((color & 0xffu32).to_f32() * factor).to_u32()
+    "#${hex_nibble(red >> 4u32)}${hex_nibble(red)}${hex_nibble(green >> 4u32)}${hex_nibble(green)}${hex_nibble(blue >> 4u32)}${hex_nibble(blue)}"
+}
+
+priv fn rgba_color(color: u32, alpha: f32) -> str {
+    let red = (color >> 16u32) & 0xffu32
+    let green = (color >> 8u32) & 0xffu32
+    let blue = color & 0xffu32
+    "rgba(${red}, ${green}, ${blue}, ${alpha})"
+}
+
+priv fn accent_foreground(color: u32) -> str {
+    let red = ((color >> 16u32) & 0xffu32).to_f32() / 255.0
+    let green = ((color >> 8u32) & 0xffu32).to_f32() / 255.0
+    let blue = (color & 0xffu32).to_f32() / 255.0
+    let luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    if luminance > 0.55 {
+        "#000000"
+    } else {
+        "#ffffff"
+    }
+}
+
+priv fn uuid4_fallback() -> str needs { std.sys.Clock } {
+    let bytes: [u8; 16] = [0u8; 16]
+    let stamp: u64 = std.time.wall_ns().to_u64()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        bytes[i] = ((stamp >> ((i % 8u64) * 8u64)) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    bytes[6] = (bytes[6] & 0x0fu8) | 0x40u8
+    bytes[8] = (bytes[8] & 0x3fu8) | 0x80u8
+    let hex = "0123456789abcdef"
+    let out = ""
+    let index: u64 = 0u64
+    while index < 16u64 {
+        let byte: u64 = bytes[index].to_u64()
+        if index == 4u64 || index == 6u64 || index == 8u64 || index == 10u64 {
+            out.push("-")
+        }
+        let high: u64 = (byte >> 4u64) & 0x0fu64
+        let low: u64 = byte & 0x0fu64
+        out.push(hex[high..high + 1u64])
+        out.push(hex[low..low + 1u64])
+        index += 1u64
+    }
+    out
+}
+
+priv fn new_uuid4() -> str needs { std.sys.Random, std.sys.Clock } {
+    let generated: Option<std.Uuid> = try {
+        Option<std.Uuid>.Some(std.Uuid.v4()?)
+    } catch {
+        _ => Option<std.Uuid>.None,
+    }
+    match generated {
+        .Some(value) => value.text(),
+        .None => uuid4_fallback(),
+    }
+}
+
+priv fn new_theme_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    "custom-${new_uuid4()}"
+}
+
+priv fn extension_lower(path: str) -> str {
+    let bytes: [u8] = path
+    let last_dot: i64 = -1
+    let last_sep: i64 = -1
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b == '/' || b == '\\' {
+            last_sep = i.to_i64()
+        } else if b == '.' {
+            last_dot = i.to_i64()
+        }
+    }
+    if last_dot < 0 || last_dot < last_sep || last_dot + 1i64 >= bytes.len.to_i64() {
+        return "".clone()
+    }
+    let start = (last_dot + 1i64).to_u64()
+    std.text.lower(path[start..path.len()].clone())
+}
+
+priv fn hex_of_digest(bytes: [u8], count: u64) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    let limit = if count < bytes.len { count } else { bytes.len }
+    for i in 0..limit {
+        let byte: u64 = bytes[i].to_u64()
+        let high: u64 = (byte >> 4u64) & 0x0fu64
+        let low: u64 = byte & 0x0fu64
+        out.push(hex[high..high + 1u64])
+        out.push(hex[low..low + 1u64])
+    }
+    out
+}
+
+priv fn push_all(mut target: Vec<SettingsEffect>, extra: Vec<SettingsEffect>) {
+    for i in 0..extra.len() {
+        target.push(extra[i].clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistencia, bloqueo, exportacion y temas
+// ---------------------------------------------------------------------------
+
+/// Copia los espejos de la interfaz a los ajustes y los guarda en disco.
+pub fn save_settings(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    state.settings.ui_scale = state.ui_scale
+    state.settings.density = state.density.clone()
+    state.settings.enter_to_send = state.enter_to_send
+    state.settings.split_view = state.split_view
+    state.settings.battery_saver = state.battery_saver
+    state.settings.do_not_disturb = state.do_not_disturb
+    state.settings.high_contrast = state.high_contrast
+    state.settings.reduced_motion = state.reduced_motion
+    state.settings.theme_id = state.theme_id.clone()
+    let themes_json: Vec<std.json.Value> = []
+    for i in 0..state.custom_themes.len() {
+        let text = wf.core.theme.export_theme(state.custom_themes[i].clone())
+        let parsed: Option<std.json.Value> = try {
+            Option<std.json.Value>.Some(std.json.Value.parse(text)?)
+        } catch {
+            _ => Option<std.json.Value>.None,
+        }
+        if parsed is .Some(value) {
+            themes_json.push(value)
+        }
+    }
+    state.settings.custom_themes_json = themes_json
+    let failed: Option<str> = try {
+        wf.model.save_settings(state.settings.clone())?
+        Option<str>.None
+    } catch {
+        error => Option<str>.Some("${error}")
+    }
+    if failed is .Some(error) {
+        let catalog = state.catalog.clone()
+        state.nav.toast_error = Option<str>.Some("${catalog.t("Could not save the settings")}: ${error}")
+    }
+    effects.push(SettingsEffect.SaveSettings)
+    effects
+}
+
+pub fn check_auto_lock(mut state: wf.app.state.AppState, now_ms: i64) -> Vec<SettingsEffect> {
+    if state.locked || state.settings.app_lock_hash.is_empty() {
+        return []
+    }
+    let last = if state.last_activity_ms < 0i64 { 0u64 } else { state.last_activity_ms.to_u64() }
+    let now = if now_ms < 0i64 { 0u64 } else { now_ms.to_u64() }
+    if !wf.platform.app_lock.should_auto_lock(last, now, state.settings.auto_lock_minutes) {
+        return []
+    }
+    lock_now(mut state)
+}
+
+pub fn lock_now(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> {
+    let effects: Vec<SettingsEffect> = []
+    if !state.settings.app_lock_hash.is_empty() {
+        state.locked = true
+        state.overlays.locked = true
+        state.nav.locked = true
+        state.pin_buffer = ""
+        state.lock_error = Option<str>.None
+        effects.push(SettingsEffect.Lock)
+    } else {
+        state.nav.sidebar_view = wf.app.navrail.SidebarView.Settings
+        let catalog = state.catalog.clone()
+        state.nav.toast_info = Option<str>.Some(catalog.t("Set an App Lock PIN in Settings first"))
+        effects.push(SettingsEffect.OpenSettings)
+    }
+    effects
+}
+
+pub fn export_active_chat_txt(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    wf.platform.WinPlatform,
+} {
+    export_active_chat_as(mut state, "txt")
+}
+
+pub fn export_active_chat_as(
+    mut state: wf.app.state.AppState,
+    format: str,
+) -> Vec<SettingsEffect> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    wf.platform.WinPlatform,
+} {
+    let effects: Vec<SettingsEffect> = []
+    let catalog = state.catalog.clone()
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => {
+            let text = catalog.t("Select a conversation first")
+            state.nav.toast_error = Option<str>.Some(text.clone())
+            effects.push(SettingsEffect.ExportFailed { error: text })
+            return effects
+        }
+    }
+    let title = match state.store.chat_by_id(chat_id.clone()) {
+        .Some(chat) => if !chat.title.is_empty() { chat.title.clone() } else { chat_id.clone() }
+        .None => chat_id.clone()
+    }
+    let messages = state.store.messages_for(chat_id.clone())
+    match wf.app.export.export_chat_file(title, messages, format.clone()) {
+        .Ok(path) => {
+            state.nav.toast_info = Option<str>.Some("${catalog.t("Exported")}: ${path}")
+            effects.push(SettingsEffect.Exported { path: path })
+        }
+        .Err(error) => {
+            let text = catalog.t_args("The export failed: {error}", [("error", error.clone())])
+            state.nav.toast_error = Option<str>.Some(text.clone())
+            effects.push(SettingsEffect.ExportFailed { error: error })
+        }
+    }
+    effects
+}
+
+pub fn apply_active_theme(state: wf.app.state.AppState) -> Vec<SettingsEffect> {
+    let theme = wf.app.state.active_theme(state)
+    [
+        SettingsEffect.ApplyTheme { theme_id: theme.id.clone() },
+        SettingsEffect.InvalidateMessageHeights,
+    ]
+}
+
+pub fn select_theme(mut state: wf.app.state.AppState, id: str) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    state.theme_id = id.clone()
+    let effects = apply_active_theme(state.clone())
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+
+pub fn toggle_theme(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let theme = wf.app.state.active_theme(state.clone())
+    let light = theme.appearance is wf.core.theme.ThemeAppearance.Light
+    let id = if light { DARK_THEME_ID.clone() } else { LIGHT_THEME_ID.clone() }
+    select_theme(mut state, id)
+}
+
+pub fn set_ui_scale(mut state: wf.app.state.AppState, scale: f32) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    let normalized = wf.app.settings_panel.normalize_ui_scale(scale)
+    state.ui_scale = normalized
+    state.nav.ui_scale = normalized
+    effects.push(SettingsEffect.ApplyScale { scale: normalized })
+    effects.push(SettingsEffect.InvalidateMessageHeights)
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+
+pub fn adjust_ui_scale(mut state: wf.app.state.AppState, delta: f32) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let next = state.ui_scale + delta
+    set_ui_scale(mut state, next)
+}
+
+pub fn set_language(mut state: wf.app.state.AppState, code: str) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    let locale = match wf.i18n.Locale.try_from_code(code.clone()) {
+        .Some(value) => value,
+        .None => return effects,
+    }
+    let catalog = state.catalog.clone()
+    wf.i18n.set_locale(mut catalog, locale)
+    state.catalog = catalog
+    let canonical = locale.code().clone()
+    state.settings.language = canonical.clone()
+    state.nav.language = canonical.clone()
+    effects.push(SettingsEffect.LanguageChanged { code: canonical })
+    effects.push(SettingsEffect.RefreshPlaceholders)
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+
+pub fn refresh_placeholders(state: wf.app.state.AppState) -> Vec<SettingsEffect> {
+    let _ = state
+    [SettingsEffect.RefreshPlaceholders]
+}
+
+pub fn set_density(mut state: wf.app.state.AppState, density: wf.model.Density) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    if state.density == density {
+        return effects
+    }
+    state.density = density.clone()
+    effects.push(SettingsEffect.InvalidateMessageHeights)
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+
+pub fn set_enter_to_send(mut state: wf.app.state.AppState, enabled: bool) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    if state.enter_to_send == enabled {
+        return []
+    }
+    state.enter_to_send = enabled
+    save_settings(mut state)
+}
+
+pub fn set_notifications(mut state: wf.app.state.AppState, enabled: bool) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    if state.settings.notifications_enabled == enabled {
+        return []
+    }
+    state.settings.notifications_enabled = enabled
+    save_settings(mut state)
+}
+
+pub fn set_notification_previews(mut state: wf.app.state.AppState, enabled: bool) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    if state.settings.notification_previews == enabled {
+        return []
+    }
+    state.settings.notification_previews = enabled
+    save_settings(mut state)
+}
+
+pub fn set_split_view(mut state: wf.app.state.AppState, enabled: bool) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    if state.split_view == enabled {
+        return []
+    }
+    state.split_view = enabled
+    state.nav.split_view = enabled
+    save_settings(mut state)
+}
+
+pub fn set_battery_saver(mut state: wf.app.state.AppState, enabled: bool) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    if state.battery_saver == enabled {
+        return effects
+    }
+    state.battery_saver = enabled
+    state.settings.battery_saver = enabled
+    effects.push(SettingsEffect.SetBatterySaver { enabled: enabled })
+    if enabled {
+        wf.app.state.stop_smooth_scroll(mut state, wf.app.state.ScrollSurface.Messages)
+        effects.push(SettingsEffect.StopSmoothScroll { surface: wf.app.state.ScrollSurface.Messages })
+        wf.app.state.stop_smooth_scroll(mut state, wf.app.state.ScrollSurface.ChatList)
+        effects.push(SettingsEffect.StopSmoothScroll { surface: wf.app.state.ScrollSurface.ChatList })
+    }
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+pub fn set_statuses_gallery(mut state: wf.app.state.AppState, enabled: bool) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    if state.settings.statuses_gallery == enabled {
+        return effects
+    }
+    state.settings.statuses_gallery = enabled
+    push_all(mut effects, save_settings(mut state))
+    if enabled {
+        effects.push(SettingsEffect.DownloadStatusMedia)
+    }
+    effects
+}
+
+pub fn set_check_updates(mut state: wf.app.state.AppState, enabled: bool) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    if state.check_updates == enabled {
+        return []
+    }
+    state.check_updates = enabled
+    state.settings.check_updates = enabled
+    save_settings(mut state)
+}
+
+// ---------------------------------------------------------------------------
+// Actualizaciones
+// ---------------------------------------------------------------------------
+
+pub fn start_update_check(mut state: wf.app.state.AppState, automatic: bool) -> Vec<SettingsEffect> needs { std.sys.Env } {
+    let effects: Vec<SettingsEffect> = []
+    match state.update_phase {
+        .Checking | .Downloading | .Installing | .Ready => return effects,
+        _ => ()
+    }
+    let catalog = state.catalog.clone()
+    if !wf.platform.update.enabled() {
+        state.update_phase = .Failed
+        state.update_error = catalog.t("The automatic update is off in this copy.").clone()
+        return effects
+    }
+    let manifest_name = match wf.platform.update.platform_manifest() {
+        .Some(value) => value,
+        .None => {
+            state.update_phase = .Unsupported
+            return effects
+        }
+    }
+    state.update_phase = .Checking
+    state.update_error = "".clone()
+    state.update_received = 0u64
+    state.update_total = 0u64
+    effects.push(SettingsEffect.StartUpdateCheck {
+        automatic: automatic
+        base: wf.platform.update.base_url()
+        manifest: manifest_name
+    })
+    effects
+}
+
+pub fn on_update_event(
+    mut state: wf.app.state.AppState,
+    event: wf.platform.update.Event,
+    automatic: bool,
+    now_ms: i64,
+) -> Vec<SettingsEffect> {
+    let effects: Vec<SettingsEffect> = []
+    let catalog = state.catalog.clone()
+    match event {
+        .Found(manifest) => {
+            state.update_version = manifest.version.clone()
+            state.update_manifest = Option<wf.platform.update.Manifest>.Some(manifest.clone())
+            state.update_phase = .Available
+            state.update_error = "".clone()
+            if automatic {
+                state.nav.toast_info = Option<str>.Some(catalog.t_args(
+                    "Whatfast {version} is available. Open Settings, Updates.",
+                    [("version", manifest.version.clone())],
+                ))
+                effects.push(SettingsEffect.ClearToastInfoLater)
+            }
+        }
+        .Current => {
+            state.update_phase = .UpToDate
+            state.update_error = "".clone()
+        }
+        .Failed(error) => {
+            state.update_phase = .Failed
+            state.update_error = error.clone()
+        }
+        .Progress { received, total } => {
+            state.update_phase = .Downloading
+            state.update_received = received
+            state.update_total = total
+        }
+        .Downloaded(folder) => {
+            state.update_phase = .Ready
+            state.update_staging = Option<str>.Some(folder.clone())
+            state.update_ready_at_ms = Option<i64>.Some(now_ms)
+            state.update_received = 0u64
+            state.update_total = 0u64
+            state.nav.toast_info = Option<str>.Some(catalog.t_args(
+                "Whatfast {version} is ready. Restart from Settings, Updates.",
+                [("version", state.update_version.clone())],
+            ))
+            effects.push(SettingsEffect.ClearToastInfoLater)
+        }
+    }
+    effects
+}
+
+pub fn start_update_download(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs { std.sys.Env } {
+    let effects: Vec<SettingsEffect> = []
+    if state.update_phase != .Available {
+        return effects
+    }
+    let manifest = match state.update_manifest.clone() {
+        .Some(value) => value,
+        .None => return effects,
+    }
+    state.update_phase = .Downloading
+    state.update_error = "".clone()
+    state.update_received = 0u64
+    state.update_total = 0u64
+    effects.push(SettingsEffect.StartUpdateDownload {
+        version: manifest.version.clone()
+        base: wf.platform.update.base_url()
+        staging: wf.platform.update.staging_root()
+    })
+    effects
+}
+
+pub fn install_update(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> {
+    let effects: Vec<SettingsEffect> = []
+    if state.update_phase != .Ready {
+        return effects
+    }
+    let manifest = match state.update_manifest.clone() {
+        .Some(value) => value,
+        .None => return effects,
+    }
+    let staging = match state.update_staging.clone() {
+        .Some(value) => value,
+        .None => return effects,
+    }
+    state.update_phase = .Installing
+    state.update_error = "".clone()
+    effects.push(SettingsEffect.SaveDraftsNow)
+    effects.push(SettingsEffect.StopBackend)
+    effects.push(SettingsEffect.InstallUpdate {
+        version: manifest.version.clone()
+        staging: staging.clone()
+    })
+    effects
+}
+
+pub fn set_download_dir(mut state: wf.app.state.AppState, directory: Option<str>) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    state.settings.download_dir = match directory {
+        .Some(path) => path.clone()
+        .None => "".clone()
+    }
+    save_settings(mut state)
+}
+
+pub fn choose_download_dir(state: wf.app.state.AppState) -> Vec<SettingsEffect> {
+    let _ = state
+    [SettingsEffect.ChooseDownloadDir]
+}
+
+// ---------------------------------------------------------------------------
+// Temas propios y tokens
+// ---------------------------------------------------------------------------
+
+pub fn create_custom_theme(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    let effects: Vec<SettingsEffect> = []
+    let theme = wf.app.state.active_theme(state.clone())
+    let count = state.custom_themes.len() + 1u64
+    let count_text = "${count}"
+    let catalog = state.catalog.clone()
+    let id = new_theme_id()
+    let mut_theme = theme.clone()
+    mut_theme.id = id.clone()
+    mut_theme.name = catalog.t_args("My theme {count}", [("count", count_text)])
+    mut_theme.builtin = Option<bool>.None
+    state.custom_themes.push(mut_theme)
+    state.theme_id = id.clone()
+    state.editing_theme = Option<str>.Some(id.clone())
+    push_all(mut effects, apply_active_theme(state.clone()))
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+
+pub fn delete_custom_theme(mut state: wf.app.state.AppState, id: str) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    let kept: Vec<wf.core.theme.Theme> = []
+    for i in 0..state.custom_themes.len() {
+        if state.custom_themes[i].id != id {
+            kept.push(state.custom_themes[i].clone())
+        }
+    }
+    state.custom_themes = kept
+    if state.theme_id == id {
+        state.theme_id = "".clone()
+    }
+    let editing = match state.editing_theme.clone() {
+        .Some(value) => value == id,
+        .None => false,
+    }
+    if editing {
+        state.editing_theme = Option<str>.None
+    }
+    push_all(mut effects, apply_active_theme(state.clone()))
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+
+pub fn set_theme_accent(mut state: wf.app.state.AppState, id: str, color: u32) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    let hex = hex6(color)
+    let hover = shade_color(color, 0.82)
+    let soft = rgba_color(color, 0.18)
+    let fg = accent_foreground(color)
+    for i in 0..state.custom_themes.len() {
+        if state.custom_themes[i].id == id {
+            let mut_theme = state.custom_themes[i].clone()
+            mut_theme.tokens.set(wf.core.theme.ThemeToken.Accent, hex.clone())
+            mut_theme.tokens.set(wf.core.theme.ThemeToken.AccentHover, hover.clone())
+            mut_theme.tokens.set(wf.core.theme.ThemeToken.AccentSoft, soft.clone())
+            mut_theme.tokens.set(wf.core.theme.ThemeToken.AccentFg, fg.clone())
+            mut_theme.tokens.set(wf.core.theme.ThemeToken.QuoteBar, hex.clone())
+            state.custom_themes[i] = mut_theme
+        }
+    }
+    if state.theme_id == id {
+        push_all(mut effects, apply_active_theme(state.clone()))
+    }
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+
+pub fn set_bubble_radius(mut state: wf.app.state.AppState, radius: Option<f32>) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    state.settings.bubble_radius = match radius {
+        .Some(value) => value
+        .None => -1.0
+    }
+    state.settings.normalize()
+    effects.push(SettingsEffect.InvalidateMessageHeights)
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+
+pub fn set_bubble_width(mut state: wf.app.state.AppState, width: Option<f32>) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    state.settings.bubble_width = match width {
+        .Some(value) => value
+        .None => -1.0
+    }
+    state.settings.normalize()
+    effects.push(SettingsEffect.InvalidateMessageHeights)
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+
+pub fn set_message_font_scale(mut state: wf.app.state.AppState, scale: f32) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    state.settings.message_font_scale = scale
+    state.settings.normalize()
+    effects.push(SettingsEffect.InvalidateMessageHeights)
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+
+pub fn set_chat_background(mut state: wf.app.state.AppState, background: wf.model.ChatBackground) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    if state.settings.chat_background == background && background == wf.model.ChatBackground.Image {
+        return []
+    }
+    state.settings.chat_background = background.clone()
+    if background != wf.model.ChatBackground.Image {
+        state.settings.chat_wallpaper = "".clone()
+    }
+    save_settings(mut state)
+}
+
+pub fn set_chat_background_color(mut state: wf.app.state.AppState, color: str) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    state.settings.chat_background_color = color.clone()
+    state.settings.normalize()
+    save_settings(mut state)
+}
+
+pub fn set_chat_wallpaper(mut state: wf.app.state.AppState, relative: str) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    state.settings.chat_wallpaper = relative.clone()
+    state.settings.chat_background = wf.model.ChatBackground.Image
+    state.settings.normalize()
+    save_settings(mut state)
+}
+
+pub fn select_gallery_wallpaper(mut state: wf.app.state.AppState, id: str) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    match wf.assets.wallpaper_by_id(id.clone()) {
+        .None => return effects,
+        .Some(_) => ()
+    }
+    let relative = wf.assets.wallpaper_relative_path(id)
+    set_chat_wallpaper(mut state, relative)
+}
+
+pub fn choose_chat_wallpaper(state: wf.app.state.AppState) -> Vec<SettingsEffect> {
+    let _ = state
+    [SettingsEffect.ChooseWallpaper]
+}
+
+pub fn copy_chat_wallpaper(mut state: wf.app.state.AppState, path: str) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    let catalog = state.catalog.clone()
+    let ext = extension_lower(path.clone())
+    let extension = if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" {
+        ext.clone()
+    } else {
+        "png".clone()
+    }
+    let loaded: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.read(path.clone())?)
+    } catch {
+        error => Result.Err(error)
+    }
+    let bytes = match loaded {
+        .Ok(value) => value,
+        .Err(error) => {
+            state.nav.toast_error = Option<str>.Some("${catalog.t("Could not read the image")}: ${error}")
+            return effects
+        }
+    }
+    let digest = std.crypto.sha256(bytes.view_of())
+    let name = "${hex_of_digest(digest, 8u64)}.${extension}"
+    let directory = wf.model.join_path(wf.model.config_dir(), "wallpapers")
+    let target = wf.model.join_path(directory.clone(), name.clone())
+    let saved: Option<str> = try {
+        std.sys.Fs.make_dir_all(directory.clone())?
+        std.sys.Fs.write(target.clone(), bytes)?
+        Option<str>.None
+    } catch {
+        error => Option<str>.Some("${error}")
+    }
+    if saved is .Some(error) {
+        state.nav.toast_error = Option<str>.Some("${catalog.t("Could not copy the image")}: ${error}")
+        return effects
+    }
+    set_chat_wallpaper(mut state, "wallpapers/${name}")
+}
+
+pub fn set_chat_wallpaper_opacity(mut state: wf.app.state.AppState, opacity: f32) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    state.settings.chat_wallpaper_opacity = opacity
+    state.settings.normalize()
+    save_settings(mut state)
+}
+
+pub fn clear_chat_wallpaper(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    set_chat_background(mut state, wf.model.ChatBackground.Pattern)
+}
+
+pub fn duplicate_theme(mut state: wf.app.state.AppState, id: str) -> Vec<SettingsEffect> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    let effects: Vec<SettingsEffect> = []
+    let source_opt: Option<wf.core.theme.Theme> = Option<wf.core.theme.Theme>.None
+    for i in 0..wf.core.theme.builtin_themes().len() {
+        let theme = wf.core.theme.builtin_themes()[i].clone()
+        if theme.id == id {
+            source_opt = Option<wf.core.theme.Theme>.Some(theme)
+            break
+        }
+    }
+    if source_opt is .None {
+        for i in 0..state.custom_themes.len() {
+            if state.custom_themes[i].id == id {
+                source_opt = Option<wf.core.theme.Theme>.Some(state.custom_themes[i].clone())
+                break
+            }
+        }
+    }
+    let source = match source_opt {
+        .Some(value) => value,
+        .None => return effects,
+    }
+    let count = state.custom_themes.len() + 1u64
+    let count_text = "${count}"
+    let catalog = state.catalog.clone()
+    let name = catalog.t_args("My theme {count}", [("count", count_text)])
+    let mut_theme = wf.core.theme.clone_theme(source, name)
+    let new_id = new_theme_id()
+    mut_theme.id = new_id.clone()
+    state.custom_themes.push(mut_theme)
+    state.theme_id = new_id.clone()
+    state.editing_theme = Option<str>.Some(new_id.clone())
+    state.editing_token = Option<wf.core.theme.ThemeToken>.None
+    push_all(mut effects, apply_active_theme(state.clone()))
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+
+pub fn export_theme(state: wf.app.state.AppState, id: str) -> Vec<SettingsEffect> needs { std.sys.Env } {
+    let effects: Vec<SettingsEffect> = []
+    let found_opt: Option<wf.core.theme.Theme> = Option<wf.core.theme.Theme>.None
+    let builtins = wf.core.theme.builtin_themes()
+    for i in 0..builtins.len() {
+        if builtins[i].id == id {
+            found_opt = Option<wf.core.theme.Theme>.Some(builtins[i].clone())
+            break
+        }
+    }
+    if found_opt is .None {
+        for i in 0..state.custom_themes.len() {
+            if state.custom_themes[i].id == id {
+                found_opt = Option<wf.core.theme.Theme>.Some(state.custom_themes[i].clone())
+                break
+            }
+        }
+    }
+    let theme = match found_opt {
+        .Some(value) => value,
+        .None => return effects,
+    }
+    let json = wf.core.theme.export_theme(theme.clone())
+    let trimmed = state.settings.download_dir.trim().clone()
+    let directory = if trimmed.is_empty() {
+        wf.model.config_dir()
+    } else {
+        trimmed
+    }
+    let suggested = "${theme.id}.json"
+    effects.push(SettingsEffect.ExportTheme {
+        directory: directory
+        suggested: suggested
+        json: json
+    })
+    effects
+}
+
+pub fn import_theme(state: wf.app.state.AppState) -> Vec<SettingsEffect> {
+    let _ = state
+    [SettingsEffect.ImportTheme]
+}
+
+pub fn add_imported_theme(mut state: wf.app.state.AppState, value: std.json.Value) -> Vec<SettingsEffect> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+} {
+    let effects: Vec<SettingsEffect> = []
+    let catalog = state.catalog.clone()
+    let raw = std.json.encode<std.json.Value>(value.clone())
+    let theme_opt = wf.core.theme.normalize_theme(raw)
+    let mut_theme = match theme_opt {
+        .Some(value) => value,
+        .None => {
+            state.nav.toast_error = Option<str>.Some(catalog.t("That file is not a theme").clone())
+            return effects
+        }
+    }
+    let id = new_theme_id()
+    mut_theme.id = id.clone()
+    mut_theme.builtin = Option<bool>.None
+    state.custom_themes.push(mut_theme)
+    state.theme_id = id.clone()
+    state.editing_theme = Option<str>.Some(id.clone())
+    state.editing_token = Option<wf.core.theme.ThemeToken>.None
+    push_all(mut effects, apply_active_theme(state.clone()))
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+
+pub fn begin_editing_token(mut state: wf.app.state.AppState, token: wf.core.theme.ThemeToken) -> Vec<SettingsEffect> {
+    let effects: Vec<SettingsEffect> = []
+    let editing_id = match state.editing_theme.clone() {
+        .Some(value) => value,
+        .None => return effects
+    }
+    let theme_opt: Option<wf.core.theme.Theme> = Option<wf.core.theme.Theme>.None
+    for i in 0..state.custom_themes.len() {
+        if state.custom_themes[i].id == editing_id {
+            theme_opt = Option<wf.core.theme.Theme>.Some(state.custom_themes[i].clone())
+            break
+        }
+    }
+    let theme = match theme_opt {
+        .Some(value) => value,
+        .None => return effects,
+    }
+    let value = theme.tokens.get(token).clone()
+    state.editing_token = Option<wf.core.theme.ThemeToken>.Some(token)
+    state.theme_token_draft = value.clone()
+    effects
+}
+
+pub fn apply_theme_token(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs { std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    let token = match state.editing_token.clone() {
+        .Some(value) => value,
+        .None => return effects,
+    }
+    let id = match state.editing_theme.clone() {
+        .Some(value) => value,
+        .None => return effects,
+    }
+    let value = state.theme_token_draft.trim().clone()
+    if value.is_empty() {
+        return effects
+    }
+    for i in 0..state.custom_themes.len() {
+        if state.custom_themes[i].id == id {
+            let mut_theme = state.custom_themes[i].clone()
+            mut_theme.tokens.set(token, value.clone())
+            state.custom_themes[i] = mut_theme
+        }
+    }
+    if state.theme_id == id {
+        push_all(mut effects, apply_active_theme(state.clone()))
+    }
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Cierre de sesion y PIN
+// ---------------------------------------------------------------------------
+
+pub fn ask_logout(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> {
+    state.nav.chat_list_menu = false
+    state.confirm_logout_open = true
+    [SettingsEffect.ConfirmLogout]
+}
+
+pub fn try_unlock(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> {
+    let effects: Vec<SettingsEffect> = []
+    let pin = state.pin_buffer.clone()
+    let catalog = state.catalog.clone()
+    if wf.platform.app_lock.verify(
+        pin.clone(),
+        state.settings.app_lock_salt.clone(),
+        state.settings.app_lock_hash.clone(),
+    ) {
+        state.locked = false
+        state.overlays.locked = false
+        state.nav.locked = false
+        state.lock_error = Option<str>.None
+        effects.push(SettingsEffect.Unlock)
+    } else {
+        state.lock_error = Option<str>.Some(catalog.t("Wrong PIN. Try again.").clone())
+    }
+    state.pin_buffer = "".clone()
+    effects
+}
+
+pub fn lock_key(mut state: wf.app.state.AppState, key: str) -> bool {
+    if key == "enter" {
+        let _ = try_unlock(mut state)
+    } else if key == "backspace" {
+        if !state.pin_buffer.is_empty() {
+            let count = state.pin_buffer.len()
+            state.pin_buffer = state.pin_buffer[..count - 1u64].clone()
+        }
+        state.lock_error = Option<str>.None
+    } else if key == "escape" {
+        return true
+    } else {
+        let chars: Vec<std.text.Char> = []
+        for ch in key.chars() {
+            chars.push(ch)
+        }
+        if chars.len() != 1u64 {
+            return false
+        }
+        let ch = chars[0]
+        if ch < '0' || ch > '9' || state.pin_buffer.len() >= wf.platform.app_lock.MAX_PIN_LENGTH {
+            return false
+        }
+        state.pin_buffer.push_char(ch)
+        state.lock_error = Option<str>.None
+    }
+    true
+}
+
+pub fn open_pin_dialog(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> {
+    let effects: Vec<SettingsEffect> = []
+    state.nav.chat_list_menu = false
+    let mode = if state.settings.app_lock_hash.is_empty() {
+        wf.app.overlays.PinDialogMode.Enable
+    } else {
+        wf.app.overlays.PinDialogMode.Disable
+    }
+    state.pin_dialog = Option<wf.app.overlays.PinDialogState>.Some(wf.app.overlays.PinDialogState {
+        mode: mode
+        pin: "".clone()
+        repeat: "".clone()
+        error: Option<str>.None
+    })
+    effects
+}
+
+pub fn close_pin_dialog(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> {
+    state.pin_dialog = Option<wf.app.overlays.PinDialogState>.None
+    []
+}
+
+pub fn submit_pin_dialog(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs { std.sys.Random, std.sys.Env, std.sys.Fs } {
+    let effects: Vec<SettingsEffect> = []
+    let dialog = match state.pin_dialog.clone() {
+        .Some(value) => value,
+        .None => return effects,
+    }
+    let catalog = state.catalog.clone()
+    let pin = dialog.pin.trim().clone()
+    let repeat = dialog.repeat.trim().clone()
+    if dialog.mode is wf.app.overlays.PinDialogMode.Enable {
+        if !wf.platform.app_lock.is_valid_pin(pin.clone()) {
+            state.pin_dialog = Option<wf.app.overlays.PinDialogState>.Some(wf.app.overlays.PinDialogState {
+                mode: dialog.mode
+                pin: dialog.pin.clone()
+                repeat: dialog.repeat.clone()
+                error: Option<str>.Some(catalog.t("The PIN needs 4 to 8 digits"))
+            })
+            return effects
+        }
+        if pin != repeat {
+            state.pin_dialog = Option<wf.app.overlays.PinDialogState>.Some(wf.app.overlays.PinDialogState {
+                mode: dialog.mode
+                pin: dialog.pin.clone()
+                repeat: dialog.repeat.clone()
+                error: Option<str>.Some(catalog.t("The two PINs are not the same"))
+            })
+            return effects
+        }
+        let salt_opt: Option<str> = try {
+            Option<str>.Some(wf.platform.app_lock.new_salt()?)
+        } catch {
+            _ => Option<str>.None
+        }
+        let salt = match salt_opt {
+            .Some(value) => value,
+            .None => {
+                state.pin_dialog = Option<wf.app.overlays.PinDialogState>.Some(wf.app.overlays.PinDialogState {
+                    mode: dialog.mode
+                    pin: dialog.pin.clone()
+                    repeat: dialog.repeat.clone()
+                    error: Option<str>.Some(catalog.t("Could not save the settings"))
+                })
+                return effects
+            }
+        }
+        let hash = wf.platform.app_lock.hash_pin(pin.clone(), salt.clone())
+        state.settings.app_lock_salt = salt
+        state.settings.app_lock_hash = hash
+        state.pin_dialog = Option<wf.app.overlays.PinDialogState>.None
+    } else {
+        if !wf.platform.app_lock.verify(
+            pin.clone(),
+            state.settings.app_lock_salt.clone(),
+            state.settings.app_lock_hash.clone(),
+        ) {
+            state.pin_dialog = Option<wf.app.overlays.PinDialogState>.Some(wf.app.overlays.PinDialogState {
+                mode: dialog.mode
+                pin: dialog.pin.clone()
+                repeat: dialog.repeat.clone()
+                error: Option<str>.Some(catalog.t("Wrong PIN. Try again."))
+            })
+            return effects
+        }
+        state.settings.app_lock_salt = "".clone()
+        state.settings.app_lock_hash = "".clone()
+        state.locked = false
+        state.overlays.locked = false
+        state.nav.locked = false
+        state.pin_dialog = Option<wf.app.overlays.PinDialogState>.None
+        effects.push(SettingsEffect.Unlock)
+    }
+    push_all(mut effects, save_settings(mut state))
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Grupo nuevo
+// ---------------------------------------------------------------------------
+
+pub fn open_create_group(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> {
+    let effects: Vec<SettingsEffect> = []
+    state.nav.chat_list_menu = false
+    state.create_group = Option<wf.app.overlays.CreateGroupState>.Some(wf.app.overlays.CreateGroupState {
+        name: "".clone()
+        filter: "".clone()
+        selected: []
+        pending: false
+    })
+    effects
+}
+
+pub fn close_create_group(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> {
+    state.create_group = Option<wf.app.overlays.CreateGroupState>.None
+    []
+}
+
+pub fn toggle_group_participant(mut state: wf.app.state.AppState, jid: str) -> Vec<SettingsEffect> {
+    let effects: Vec<SettingsEffect> = []
+    let group = match state.create_group.clone() {
+        .Some(value) => value,
+        .None => return effects,
+    }
+    let mut_group = group.clone()
+    let found = false
+    let kept: Vec<str> = []
+    for i in 0..mut_group.selected.len() {
+        if mut_group.selected[i] == jid {
+            found = true
+        } else {
+            kept.push(mut_group.selected[i].clone())
+        }
+    }
+    if found {
+        mut_group.selected = kept
+    } else {
+        mut_group.selected.push(jid.clone())
+    }
+    state.create_group = Option<wf.app.overlays.CreateGroupState>.Some(mut_group)
+    effects
+}
+
+pub fn submit_create_group(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs { std.sys.Clock } {
+    let effects: Vec<SettingsEffect> = []
+    let group = match state.create_group.clone() {
+        .Some(value) => value,
+        .None => return effects,
+    }
+    if group.pending {
+        return effects
+    }
+    let subject = group.name.trim().clone()
+    if subject.is_empty() || group.selected.is_empty() {
+        return effects
+    }
+    let participant_jids = group.selected.clone()
+    let mut_group = group.clone()
+    mut_group.pending = true
+    state.create_group = Option<wf.app.overlays.CreateGroupState>.Some(mut_group)
+    let pending = wf.app.rpc.PendingRequest.CreateGroup
+    let _ = wf.app.state.track_request(mut state, pending.clone(), wf.app.state.clock_now_ms())
+    effects.push(SettingsEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.CreateGroup(wf.protocol.CreateGroupRequest {
+            subject: subject
+            participant_jids: participant_jids
+        })
+    })
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Perfiles
+// ---------------------------------------------------------------------------
+
+pub fn refresh_profiles(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+} {
+    state.profiles = wf.app.profiles.list()
+    state.profile_error = Option<str>.None
+    state.nav.profile_error = Option<str>.None
+    [SettingsEffect.RefreshProfiles]
+}
+
+pub fn open_profile_window(mut state: wf.app.state.AppState, target: Option<str>) -> Vec<SettingsEffect> {
+    state.profile_error = Option<str>.None
+    state.nav.profile_error = Option<str>.None
+    [SettingsEffect.OpenProfile { target: target.clone() }]
+}
+
+pub fn switch_profile(mut state: wf.app.state.AppState, target: Option<str>) -> Vec<SettingsEffect> {
+    state.profile_error = Option<str>.None
+    [
+        SettingsEffect.SwitchProfile { target: target.clone() },
+        SettingsEffect.ReleaseInstance,
+        SettingsEffect.Quit,
+    ]
+}
+
+pub fn add_profile(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+} {
+    let effects: Vec<SettingsEffect> = []
+    let name = wf.app.profiles.next_name(state.profiles.clone())
+    let created: Result<(), std.sys.IoError> = try {
+        wf.app.profiles.create(name.clone())?
+        Result.Ok(())
+    } catch {
+        error => Result.Err(error)
+    }
+    match created {
+        .Ok(_) => {
+            push_all(mut effects, refresh_profiles(mut state))
+            effects.push(SettingsEffect.OpenProfile { target: Option<str>.Some(name.clone()) })
+        }
+        .Err(error) => {
+            state.profile_error = Option<str>.Some("${error}")
+            state.nav.profile_error = state.profile_error.clone()
+        }
+    }
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Vinculacion / logout / auth probe
+// ---------------------------------------------------------------------------
+
+pub fn begin_pairing(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let effects: Vec<SettingsEffect> = []
+    state.auth_probe = 0u8
+    state.nav.account_ready = false
+    if state.nav.screen is wf.app.navigation.Screen.Pairing
+        && state_actions_has_inflight(state, wf.app.rpc.PendingRequest.Pairing)
+    {
+        return effects
+    }
+    state.store.clear_account_state()
+    state.inflight = []
+    state.nav.pending = []
+    state.nav.screen = wf.app.navigation.Screen.Pairing
+    state.store.connection_state = wf.protocol.ConnectionState.Pairing
+    state.message_generation = std.u64.wrapping_add(state.message_generation, 1u64)
+    state.nav.pending_prepend_anchor = Option<wf.app.navigation.PendingPrependAnchor>.None
+    state.sync_complete_reloaded = false
+    state.last_event_sequence = 0u64
+    state.confirming_logout = false
+    state.confirm_logout_open = false
+    state.avatar_attempted = Set.new()
+    state.participant_avatar_attempted = Set.new()
+    state.image_download_attempted = Set.new()
+    state.image_failures = Map.new()
+    state.reaction_repair_attempted = Set.new()
+    state.latest_reaction_intents = Map.new()
+    state.poll_vote_generations = Map.new()
+    state.pending_poll_votes = Map.new()
+    state.pending_message_deletes = Map.new()
+    state.pin_generations = Map.new()
+    state.attachment_download_attempted = Set.new()
+    state.attachment_failures = Map.new()
+    state.attachment_open_requested = Option<(str, str)>.None
+    state.attachment_save_requested = Option<(str, str)>.None
+    state.recording = Option<wf.app.composer.RecordingState>.None
+    state.integrity_checking = false
+    state.sticker_library_loading = false
+    state.newsletters_loading = false
+    state.selected_newsletter = Option<str>.None
+    state.emoji_target = Option<wf.app.composer.EmojiTarget>.None
+    state.reaction_details = Option<str>.None
+    state.image_viewer = Option<wf.app.viewers.ImageViewer>.None
+    state.nav.replying_to_message_id = Option<str>.None
+    state.nav.chat_drafts = Map.new()
+    state.nav.recent_chat_ids = []
+    state.nav.chat_switcher = Option<wf.app.sidebar.ChatSwitcher>.None
+    state.nav.chat_info = Option<wf.app.chat_info.ChatInfoState>.None
+    state.nav.chat_filter = wf.model.ChatFilter.All
+    state.nav.drafts_dirty = true
+    let now_ms = wf.app.state.clock_now_ms()
+    let _ = wf.app.state.save_drafts_now(mut state, now_ms)
+    effects.push(SettingsEffect.SaveDraftsNow)
+    effects.push(SettingsEffect.BeginPairing)
+    let pending = wf.app.rpc.PendingRequest.Pairing
+    let _ = wf.app.state.track_request(mut state, pending.clone(), now_ms)
+    effects.push(SettingsEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.StartPairing(wf.protocol.StartPairingRequest {})
+    })
+    effects
+}
+
+pub fn request_pairing(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs { std.sys.Clock } {
+    let effects: Vec<SettingsEffect> = []
+    let pending = wf.app.rpc.PendingRequest.Pairing
+    if state_actions_has_inflight(state, pending.clone()) {
+        return effects
+    }
+    let _ = wf.app.state.track_request(mut state, pending.clone(), wf.app.state.clock_now_ms())
+    effects.push(SettingsEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.StartPairing(wf.protocol.StartPairingRequest {})
+    })
+    effects
+}
+
+pub fn schedule_auth_probe(state: wf.app.state.AppState) -> Vec<SettingsEffect> {
+    let _ = state
+    [SettingsEffect.ScheduleAuthProbe { delay_ms: AUTH_PROBE_DELAY_MS }]
+}
+
+pub fn auth_probe_tick(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs { std.sys.Clock } {
+    let effects: Vec<SettingsEffect> = []
+    if state.nav.account_ready {
+        return effects
+    }
+    match state.nav.screen {
+        .Pairing | .Fatal => return effects,
+        _ => ()
+    }
+    let pending = wf.app.rpc.PendingRequest.Auth
+    if state_actions_has_inflight(state, pending.clone()) {
+        return effects
+    }
+    let _ = wf.app.state.track_request(mut state, pending.clone(), wf.app.state.clock_now_ms())
+    if state.auth_probe < 255u8 {
+        state.auth_probe += 1u8
+    }
+    effects.push(SettingsEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.GetAuthState(wf.protocol.GetAuthStateRequest {})
+    })
+    effects
+}
+
+pub fn request_logout(mut state: wf.app.state.AppState) -> Vec<SettingsEffect> needs { std.sys.Clock } {
+    let effects: Vec<SettingsEffect> = []
+    let pending = wf.app.rpc.PendingRequest.Logout
+    if state_actions_has_inflight(state, pending.clone()) {
+        return effects
+    }
+    let _ = wf.app.state.track_request(mut state, pending.clone(), wf.app.state.clock_now_ms())
+    effects.push(SettingsEffect.Request {
+        pending: pending
+        request: wf.protocol.RpcRequest_Request.Logout(wf.protocol.LogoutRequest {})
+    })
+    effects
+}
+
+priv fn state_actions_has_inflight(state: wf.app.state.AppState, pending: wf.app.rpc.PendingRequest) -> bool {
+    for i in 0..state.inflight.len() {
+        if wf.app.state.pending_same(state.inflight[i].pending.clone(), pending.clone()) {
+            return true
+        }
+    }
+    false
+}

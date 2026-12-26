@@ -1,0 +1,244 @@
+namespace wf.app.mini_player_tests
+
+// Tests de wf.app.mini_player: resolucion del medio activo, progreso,
+// titulos, velocidad siguiente, acciones/efectos y smoke draw.
+
+priv fn voice_with(chat_id: str, paused: bool, speed: f32, base: f32, duration: f32) -> wf.app.audio.VoiceState {
+    let v = wf.app.audio.VoiceState.default()
+    v.key = Option<(str, str)>.Some((chat_id.clone(), "m1".clone()))
+    v.paused = paused
+    v.speed = speed
+    v.base = base
+    v.clock_ms = 1000u64
+    v.duration = duration
+    v.waiting = false
+    v
+}
+
+priv fn video_with(key_chat: str, playing: bool, position: f32, duration: f32) -> wf.app.video.VideoPlayback {
+    let v = wf.app.video.VideoPlayback.default()
+    v.key = Option<(str, str)>.Some((key_chat.clone(), "v1".clone()))
+    v.playing = playing
+    v.position = position
+    v.duration = duration
+    v
+}
+
+priv fn chats() -> Vec<wf.protocol.Chat> {
+    let out: Vec<wf.protocol.Chat> = []
+    out.push(wf.protocol.Chat { id: "chat-ana".clone(), title: "Ana".clone() })
+    out.push(wf.protocol.Chat { id: "chat-beto".clone(), title: "Beto".clone() })
+    out
+}
+
+test "mini_player: no medium in another chat means no bar" {
+    let voice = wf.app.audio.VoiceState.default()
+    let video = wf.app.video.VideoPlayback.default()
+    let list = chats()
+    assert wf.app.mini_player.resolve(Option<str>.None, voice, video, list, 2000u64) is .None
+    // El audio del chat seleccionado no arma la barra.
+    let same = voice_with("chat-ana", false, 1.0, 0.0, 10.0)
+    let none = wf.app.mini_player.resolve(Option<str>.Some("chat-ana".clone()), same, video, list, 2000u64)
+    assert none is .None
+}
+
+test "mini_player: voice in another chat wins over video and reports progress" {
+    let voice = voice_with("chat-ana", false, 1.5, 5.0, 10.0)
+    // position_at = 5 + (3000-1000)/1000 * 1.5 = 8.0 -> 0.8
+    let video = video_with("chat:chat-beto", true, 2.0, 10.0)
+    let list = chats()
+    let model = wf.app.mini_player.resolve(Option<str>.Some("chat-beto".clone()), voice, video, list, 3000u64) ?? wf.app.mini_player.MiniPlayerModel {
+        chat_id: "x".clone()
+        is_voice: false
+        paused: false
+        speed: 1.0
+        progress: 0.0
+        has_progress: false
+        title: "".clone()
+    }
+    assert model.chat_id == "chat-ana"
+    assert model.is_voice
+    assert !model.paused
+    assert model.speed == 1.5
+    assert model.has_progress
+    assert model.progress > 0.79 && model.progress < 0.81
+    assert model.title == "Ana"
+    // Si el audio es del chat seleccionado, manda el video del otro chat.
+    let voice_same = voice_with("chat-beto", false, 1.0, 0.0, 10.0)
+    let video_other = video_with("chat:chat-ana", false, 5.0, 10.0)
+    let m2 = wf.app.mini_player.resolve(Option<str>.Some("chat-beto".clone()), voice_same, video_other, list, 2000u64) ?? model
+    assert m2.chat_id == "chat-ana"
+    assert !m2.is_voice
+    assert m2.paused
+    assert m2.speed == 1.0
+    assert m2.has_progress
+    assert m2.progress == 0.5
+    assert m2.title == "Ana"
+    // El prefijo chat: se quita; sin prefijo la clave entera es el chat.
+    assert wf.app.mini_player.video_chat_id("chat:abc") == "abc"
+    assert wf.app.mini_player.video_chat_id("abc") == "abc"
+    // Un video sin duracion no tiene progreso.
+    let no_dur = video_with("chat-ana", true, 3.0, 0.0)
+    let m3 = wf.app.mini_player.resolve(Option<str>.Some("chat-beto".clone()), wf.app.audio.VoiceState.default(), no_dur, list, 2000u64) ?? model
+    assert !m3.has_progress
+    assert m3.progress == 0.0
+    assert !m3.paused
+    assert m3.title == "Ana"
+    // Si el chat no esta en la lista, el titulo cae al id.
+    let unknown = video_with("chat:desconocido", false, 0.0, 0.0)
+    let m4 = wf.app.mini_player.resolve(Option<str>.None, wf.app.audio.VoiceState.default(), unknown, list, 2000u64) ?? model
+    assert m4.title == "desconocido"
+}
+
+test "mini_player: speed cycle, labels and icon match the oracle" {
+    assert wf.app.mini_player.next_speed(1.0) == 1.5
+    assert wf.app.mini_player.next_speed(1.2) == 1.5
+    assert wf.app.mini_player.next_speed(1.25) == 2.0
+    assert wf.app.mini_player.next_speed(1.5) == 2.0
+    assert wf.app.mini_player.next_speed(1.75) == 1.0
+    assert wf.app.mini_player.next_speed(2.0) == 1.0
+    assert wf.app.mini_player.speed_label(1.0) == "1.0x"
+    assert wf.app.mini_player.speed_label(1.5) == "1.5x"
+    assert wf.app.mini_player.speed_label(2.0) == "2.0x"
+    match wf.app.mini_player.icon_for(true) {
+        .Bell => (),
+        _ => assert false,
+    }
+    match wf.app.mini_player.icon_for(false) {
+        .Eye => (),
+        _ => assert false,
+    }
+    let model = wf.app.mini_player.MiniPlayerModel {
+        chat_id: "chat-ana".clone()
+        is_voice: true
+        paused: false
+        speed: 1.0
+        progress: 0.0
+        has_progress: false
+        title: "Ana".clone()
+    }
+    let cat = wf.i18n.Catalog.fallback()
+    assert wf.app.mini_player.title_label(model, cat) == "Voice note: Ana"
+    let video_model = wf.app.mini_player.MiniPlayerModel {
+        chat_id: "chat-ana".clone()
+        is_voice: false
+        paused: true
+        speed: 1.0
+        progress: 0.0
+        has_progress: false
+        title: "Ana".clone()
+    }
+    assert wf.app.mini_player.title_label(video_model, cat) == "Video: Ana"
+}
+
+test "mini_player: actions update state and emit effects" {
+    let state = wf.app.mini_player.MiniPlayerState.new()
+    assert state.selected_chat_id is .None
+    // Select chat.
+    let eff = wf.app.mini_player.apply(mut state, wf.app.mini_player.Msg.SelectChat { chat_id: "chat-ana".clone() }, 2000u64)
+    assert eff.len() == 2u64
+    match state.selected_chat_id {
+        .Some(id) => assert id == "chat-ana",
+        .None => assert false,
+    }
+    match eff[0u64] {
+        .SelectChat { chat_id } => assert chat_id == "chat-ana",
+        _ => assert false,
+    }
+    match eff[1u64] {
+        .LoadSelectedChat { chat_id } => assert chat_id == "chat-ana",
+        _ => assert false,
+    }
+    // Cycle speed on voice updates voice.speed.
+    let eff2 = wf.app.mini_player.apply(mut state, wf.app.mini_player.Msg.CycleSpeed { is_voice: true, speed: 1.5 }, 2000u64)
+    assert state.voice.speed == 1.5
+    match eff2[0u64] {
+        .VoiceSpeed { speed } => assert speed == 1.5,
+        _ => assert false,
+    }
+    // Cycle speed on video only emits the effect.
+    let eff3 = wf.app.mini_player.apply(mut state, wf.app.mini_player.Msg.CycleSpeed { is_voice: false, speed: 2.0 }, 2000u64)
+    match eff3[0u64] {
+        .VideoSpeed { speed } => assert speed == 2.0,
+        _ => assert false,
+    }
+    // Toggle voice: arranca pausada -> resume; despues pausa.
+    state.voice = voice_with("chat-ana", true, 1.5, 5.0, 10.0)
+    state.voice.path = "voice.ogg".clone()
+    let resume = wf.app.mini_player.apply(mut state, wf.app.mini_player.Msg.TogglePlay { is_voice: true }, 4000u64)
+    assert !state.voice.paused
+    match resume[0u64] {
+        .VoiceResume { position, speed, session, path } => {
+            assert position == 5.0
+            assert speed == 1.5
+            assert session == state.voice.session
+            assert path == "voice.ogg"
+        },
+        _ => assert false,
+    }
+    let pause = wf.app.mini_player.apply(mut state, wf.app.mini_player.Msg.TogglePlay { is_voice: true }, 6000u64)
+    assert state.voice.paused
+    match pause[0u64] {
+        .VoicePause => (),
+        _ => assert false,
+    }
+    // Stop voice clears the key.
+    let stop = wf.app.mini_player.apply(mut state, wf.app.mini_player.Msg.Stop { is_voice: true }, 7000u64)
+    assert state.voice.key is .None
+    match stop[0u64] {
+        .VoiceStop => (),
+        _ => assert false,
+    }
+    // Toggle video: pausado -> playing; playing -> pausado.
+    state.video = video_with("chat-ana", false, 2.0, 10.0)
+    let vres = wf.app.mini_player.apply(mut state, wf.app.mini_player.Msg.TogglePlay { is_voice: false }, 8000u64)
+    assert state.video.playing
+    match vres[0u64] {
+        .VideoResume => (),
+        _ => assert false,
+    }
+    let vpause = wf.app.mini_player.apply(mut state, wf.app.mini_player.Msg.TogglePlay { is_voice: false }, 9000u64)
+    assert !state.video.playing
+    match vpause[0u64] {
+        .VideoPause => (),
+        _ => assert false,
+    }
+    let vstop = wf.app.mini_player.apply(mut state, wf.app.mini_player.Msg.Stop { is_voice: false }, 10000u64)
+    assert state.video.key is .None
+    match vstop[0u64] {
+        .VideoStop => (),
+        _ => assert false,
+    }
+}
+
+test "mini_player: draw renders the bar with and without progress" {
+    let cat = wf.i18n.Catalog.fallback()
+    let pal = wf.app.theme.palette_for_id("whatsapp-dark")
+    let with = wf.app.mini_player.MiniPlayerModel {
+        chat_id: "chat-ana".clone()
+        is_voice: true
+        paused: false
+        speed: 1.5
+        progress: 0.4
+        has_progress: true
+        title: "Ana".clone()
+    }
+    let v = ui.View.new<wf.app.mini_player.Msg>(256u64, 600.0, 40.0)
+    wf.app.mini_player.draw(with, cat.clone(), pal, 1.0, 600.0, mut v)
+    let full_nodes = v.node_count()
+    assert full_nodes > 8u64
+
+    let without = wf.app.mini_player.MiniPlayerModel {
+        chat_id: "chat-ana".clone()
+        is_voice: false
+        paused: true
+        speed: 1.0
+        progress: 0.0
+        has_progress: false
+        title: "Ana".clone()
+    }
+    let v2 = ui.View.new<wf.app.mini_player.Msg>(256u64, 600.0, 40.0)
+    wf.app.mini_player.draw(without, cat, pal, 1.25, 600.0, mut v2)
+    assert v2.node_count() > 6u64
+    assert v2.node_count() < full_nodes
+}

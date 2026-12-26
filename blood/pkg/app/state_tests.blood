@@ -1,0 +1,520 @@
+namespace wf.app.state_tests
+
+priv fn approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001
+}
+
+priv fn isolate(dir: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("WHATFAST_CONFIG_DIR", dir.clone())
+    std.sys.Env.Test.set("WHATFAST_DATA_DIR", dir.clone())
+}
+
+priv fn msg(id: str, chat_id: str, from_me: bool, text: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: chat_id.clone()
+        sender_id: if from_me { "me" } else { "ana" }
+        sender_name: if from_me { "Me" } else { "Ana" }
+        from_me: from_me
+        timestamp_ms: 1000i64
+        content: .Some(.Text(wf.protocol.TextContent { text: text.clone() }))
+    }
+}
+
+priv fn chat(id: str, title: str, unread: u32) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone()
+        title: title.clone()
+        unread_count: unread
+    }
+}
+
+test "state.new: settings, custom themes, drafts and defaults" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-state-new")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        isolate(dir.clone())
+
+        let settings = wf.model.Settings.default()
+        settings.language = "es".clone()
+        settings.ui_scale = 1.25
+        settings.theme_id = "whatsapp-light".clone()
+        let dark = wf.core.theme.find_builtin_theme("midnight").unwrap_or(wf.core.theme.default_theme())
+        let theme_json = wf.core.theme.export_theme(dark)
+        settings.custom_themes_json.push(std.json.Value.parse(theme_json)?)
+        settings.custom_themes_json.push(std.json.Value.parse("[]")?)
+        wf.model.save_settings(settings)?
+
+        let drafts_path = wf.model.join_path(dir.clone(), "drafts.json")
+        std.sys.write_text(drafts_path, "{\"c1\":{\"text\":\"hola\",\"reply_to_message_id\":\"m9\",\"mentions\":[{\"display_name\":\"Ana\",\"jid\":\"1@s.whatsapp.net\"}]}}")?
+
+        let state = wf.app.state.new()
+        assert state.settings.language == "es"
+        assert wf.i18n.locale(state.catalog) == wf.i18n.Locale.Es
+        assert approx(state.ui_scale, 1.3)
+        assert state.density == wf.model.Density.Comfortable
+        assert state.enter_to_send
+        assert state.split_view == false
+        assert state.battery_saver == false
+        assert state.do_not_disturb == false
+        assert state.high_contrast == false
+        assert state.reduced_motion == false
+        assert state.check_updates
+        assert !state.locked
+        assert state.nav.screen == wf.app.navigation.Screen.Starting
+        assert state.nav.sidebar_view == wf.app.navrail.SidebarView.Chats
+        assert state.store.chats.is_empty()
+        assert state.theme_id == "whatsapp-light"
+        assert state.custom_themes.len() == 1u64
+        assert state.custom_themes[0].id == "midnight"
+        assert wf.app.state.active_theme(state).id == "whatsapp-light"
+        assert state.nav.chat_drafts.len() == 1u64
+        match state.nav.chat_drafts.lookup_str("c1") {
+            .Some(draft) => {
+                assert draft.text == "hola"
+                assert draft.reply_to_message_id == Option<str>.Some("m9")
+                assert draft.mentions.len() == 1u64
+                assert draft.mentions[0].display_name == "Ana"
+            }
+            .None => assert false
+        }
+        assert !state.nav.drafts_dirty
+        assert state.update_phase == wf.app.state.UpdatePhase.Idle
+        assert state.nav_rail.unread == 0u32
+        assert state.tab_strip.tabs.is_empty()
+    }
+}
+
+test "state.new: unknown language falls back to English and a hash locks" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-state-fallback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        isolate(dir.clone())
+        let settings = wf.model.Settings.default()
+        settings.language = "xx".clone()
+        settings.app_lock_hash = "hash".clone()
+        settings.app_lock_salt = "salt".clone()
+        wf.model.save_settings(settings)?
+        let state = wf.app.state.new()
+        assert state.settings.language == "en"
+        assert wf.i18n.locale(state.catalog) == wf.i18n.Locale.En
+        assert state.locked
+        assert state.nav.locked
+        assert state.overlays.locked
+    }
+}
+
+test "smooth scroll: impulse, clamp, friction, stop and generation" {
+    let scroll = wf.app.state.SmoothScrollState.new()
+    assert approx(scroll.velocity_y, 0.0)
+    let first = scroll.push_wheel(10.0, 1000i64)
+    assert first is .Some(_)
+    let generation = match first { .Some(v) => v, .None => 0u64 }
+    assert generation == 1u64
+    assert scroll.running
+    assert approx(scroll.velocity_y, wf.app.state.SMOOTH_SCROLL_IMPULSE)
+    // Mientras corre, otro giro solo suma impulso (hasta el tope).
+    let again = scroll.push_wheel(10.0, 1100i64)
+    assert again is .None
+    assert approx(scroll.velocity_y, 1800.0)
+    let _ = scroll.push_wheel(10.0, 1150i64)
+    assert approx(scroll.velocity_y, 2700.0)
+    let _ = scroll.push_wheel(10.0, 1200i64)
+    assert approx(scroll.velocity_y, wf.app.state.SMOOTH_SCROLL_MAX_VELOCITY)
+    // Fuera de la ventana de reset arranca de cero con el nuevo impulso.
+    let _ = scroll.push_wheel(-10.0, 1500i64)
+    assert approx(scroll.velocity_y, -wf.app.state.SMOOTH_SCROLL_IMPULSE)
+
+    let animated = wf.app.state.SmoothScrollState.new()
+    let generation2 = match animated.push_wheel(100.0, 0i64) {
+        .Some(v) => v,
+        .None => 0u64
+    }
+    assert generation2 == 1u64
+    let moved = animated.advance(generation2, 0.016)
+    match moved {
+        .Some(distance) => assert approx(distance, 900.0 * 0.016),
+        .None => assert false,
+    }
+    assert animated.velocity_y < 900.0
+    assert animated.running
+    // Una generacion vieja ya no avanza.
+    assert animated.advance(generation2 + 1u64, 0.016).is_none()
+    // Por debajo de la velocidad de parada se termina.
+    animated.velocity_y = 10.0
+    assert animated.advance(generation2, 0.016).is_none()
+    assert !animated.running
+    assert approx(animated.velocity_y, 0.0)
+    assert animated.generation == generation2 + 1u64
+    // Un delta cero no arranca animacion.
+    let idle = wf.app.state.SmoothScrollState.new()
+    assert idle.push_wheel(0.0, 0i64).is_none()
+    assert !idle.running
+}
+
+test "smooth scroll input: lines animate, battery saver jumps and pixels stop" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-state-scroll")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        isolate(std.r#test.TempDir.path(tmp))
+        let state = wf.app.state.new()
+        state.message_scroll = wf.app.state.ScrollHandle { offset_y: -100.0, max_offset_y: 500.0 }
+
+        let started = wf.app.state.handle_smooth_scroll_input(
+            mut state,
+            wf.app.state.ScrollSurface.Messages,
+            wf.app.state.ScrollInput.Lines { y: 10.0 },
+            1000i64,
+        )
+        assert started.generation.is_some()
+        assert started.running
+        let gen = match started.generation { .Some(v) => v, .None => 0u64 }
+        let tick = wf.app.state.smooth_scroll_tick(mut state, wf.app.state.ScrollSurface.Messages, gen, 0.016)
+        assert tick.changed
+        assert tick.running
+        assert tick.offset_y > -100.0 && tick.offset_y <= 0.0
+        assert state.message_scroll.offset_y == tick.offset_y
+
+        // Touchpad (Pixels) detiene la animacion en curso.
+        let stopped = wf.app.state.handle_smooth_scroll_input(
+            mut state,
+            wf.app.state.ScrollSurface.Messages,
+            wf.app.state.ScrollInput.Pixels { x: 0.0, y: 20.0 },
+            1016i64,
+        )
+        assert !stopped.changed
+        assert !state.message_smooth_scroll.running
+        assert !wf.app.state.smooth_scroll_tick(mut state, wf.app.state.ScrollSurface.Messages, gen, 0.016).running
+
+        // Battery saver mueve de un paso con clamp.
+        state.battery_saver = true
+        state.ui_scale = 1.0
+        state.chat_scroll = wf.app.state.ScrollHandle { offset_y: -400.0, max_offset_y: 500.0 }
+        let jumped = wf.app.state.handle_smooth_scroll_input(
+            mut state,
+            wf.app.state.ScrollSurface.ChatList,
+            wf.app.state.ScrollInput.Lines { y: -10.0 },
+            2000i64,
+        )
+        assert jumped.changed
+        assert approx(jumped.offset_y, -500.0)
+        assert jumped.generation.is_none()
+        let clamped = wf.app.state.handle_smooth_scroll_input(
+            mut state,
+            wf.app.state.ScrollSurface.ChatList,
+            wf.app.state.ScrollInput.Lines { y: -10.0 },
+            2010i64,
+        )
+        assert !clamped.changed
+        assert approx(clamped.offset_y, -500.0)
+
+        // Sin maximo, el primer cuadro detiene la animacion.
+        state.battery_saver = false
+        state.search_scroll = wf.app.state.ScrollHandle { offset_y: 0.0, max_offset_y: 0.0 }
+        let empty = wf.app.state.handle_smooth_scroll_input(
+            mut state,
+            wf.app.state.ScrollSurface.Search,
+            wf.app.state.ScrollInput.Lines { y: 6.0 },
+            3000i64,
+        )
+        let search_gen = match empty.generation { .Some(v) => v, .None => 0u64 }
+        let empty_tick = wf.app.state.smooth_scroll_tick(mut state, wf.app.state.ScrollSurface.Search, search_gen, 0.016)
+        assert !empty_tick.changed
+        assert !state.search_smooth_scroll.running
+        wf.app.state.stop_smooth_scroll(mut state, wf.app.state.ScrollSurface.Messages)
+        assert !state.message_smooth_scroll.running
+    }
+}
+
+test "mark_read deduplicates, expires, restores unread and retries" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-state-markread")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        isolate(std.r#test.TempDir.path(tmp))
+        let state = wf.app.state.new()
+        state.store.set_chats([chat("c1", "Ana", 3u32)])
+        state.store.select_chat("c1")
+        state.store.set_messages("c1", [
+            msg("m1", "c1", true, "hola"),
+            msg("m2", "c1", false, "respuesta"),
+            msg("m3", "c1", true, "ok"),
+        ])
+
+        let effects = wf.app.state.mark_read(mut state, 1000i64)
+        assert effects.len() == 1u64
+        assert state.nav.last_mark_read_id == Option<str>.Some("m2")
+        match state.store.chat_by_id("c1") {
+            .Some(c) => assert c.unread_count == 0u32,
+            .None => assert false,
+        }
+        let pending = wf.app.rpc.PendingRequest.MarkRead { chat_id: "c1", previous_unread: 3u32 }
+        assert wf.app.state.has_inflight(state, pending)
+        match effects[0] {
+            .Request { pending: p, request: r } => {
+                assert wf.app.navigation.pending_matches(p, wf.app.rpc.PendingRequest.MarkRead { chat_id: "c1", previous_unread: 0u32 })
+                match r {
+                    wf.protocol.RpcRequest_Request.MarkRead(req) => {
+                        assert req.chat_id == "c1"
+                        assert req.through_message_id == "m2"
+                    }
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        // Mientras el recibo esta en vuelo no se manda otro.
+        assert wf.app.state.mark_read(mut state, 1001i64).is_empty()
+
+        // Vence a los 60 s (Write): limpia el ultimo id y arma el reintento.
+        let expired_effects = wf.app.state.expire_stalled_requests(mut state, 1000i64 + 60_000i64)
+        assert expired_effects.is_empty()
+        assert state.nav.last_mark_read_id.is_none()
+        assert state.nav.mark_read_retry_at == Option<i64>.Some(61_000i64 + 10_000i64)
+        assert !wf.app.state.has_inflight(state, pending)
+        assert wf.app.state.mark_read(mut state, 61_001i64).is_empty()
+        let retry = wf.app.state.mark_read(mut state, 71_000i64)
+        assert retry.len() == 1u64
+    }
+}
+
+test "expire_stalled_requests rolls back state, expires toast and typing" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-state-expire")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        isolate(std.r#test.TempDir.path(tmp))
+        let state = wf.app.state.new()
+        state.store.set_chats([chat("c1", "Ana", 0u32)])
+        state.store.select_chat("c1")
+        state.store.set_messages("c1", [msg("m1", "c1", false, "hola")])
+
+        // ChatInfo en vuelo: vence a los 30 s y marca error.
+        state.nav.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(
+            wf.app.chat_info.ChatInfoState.new("c1")
+        )
+        let _ = wf.app.state.track_request(mut state, wf.app.rpc.PendingRequest.ChatInfo { chat_id: "c1" }, 1000i64)
+        let _ = wf.app.state.expire_stalled_requests(mut state, 1000i64 + 30_000i64)
+        match state.nav.chat_info.clone() {
+            .Some(info) => {
+                assert !info.loading
+                assert info.error == Option<str>.Some("Loading chat info timed out. Try again.")
+            }
+            .None => assert false
+        }
+        // El toast de error se borra solo a los 8 s sin cambios.
+        state.nav.toast_error = Option<str>.Some("algo fallo".clone())
+        let _ = wf.app.state.expire_stalled_requests(mut state, 50_000i64)
+        assert state.nav.toast_error.is_some()
+        let _ = wf.app.state.expire_stalled_requests(mut state, 58_000i64)
+        assert state.nav.toast_error.is_none()
+
+        // SetChatPin sin respuesta: revierte el pin local y avisa.
+        let _ = state.store.set_chat_pinned("c1", true)
+        let _ = wf.app.state.track_request(
+            mut state,
+            wf.app.rpc.PendingRequest.SetChatPin { chat_id: "c1", previous_pinned: false },
+            32_000i64,
+        )
+        let _ = wf.app.state.expire_stalled_requests(mut state, 32_000i64 + 60_000i64)
+        match state.store.chat_by_id("c1") {
+            .Some(c) => assert !c.pinned,
+            .None => assert false,
+        }
+        assert state.nav.toast_error == Option<str>.Some("Pinning the chat timed out. Try again.")
+
+        // Mensaje borrado sin respuesta: vuelve al store.
+        let _ = state.store.delete_message("c1", "m1")
+        state.pending_message_deletes.insert(
+            wf.app.navigation.pair_key("c1", "m1"),
+            msg("m1", "c1", false, "hola"),
+        )
+        let _ = wf.app.state.track_request(
+            mut state,
+            wf.app.rpc.PendingRequest.DeleteMessage { chat_id: "c1", message_id: "m1" },
+            92_000i64,
+        )
+        let _ = wf.app.state.expire_stalled_requests(mut state, 92_000i64 + 60_000i64)
+        assert state.store.message_by_id("c1", "m1").is_some()
+
+        // SendText sin respuesta restaura el borrador.
+        let _ = wf.app.state.track_request(
+            mut state,
+            wf.app.rpc.PendingRequest.SendText {
+                chat_id: "c1"
+                draft_text: "texto perdido"
+                reply_to_message_id: Option<str>.Some("m1")
+                mentions: [("Ana", "1@s.whatsapp.net")]
+                draft_id: Option<i64>.None
+            },
+            152_000i64,
+        )
+        let _ = wf.app.state.expire_stalled_requests(mut state, 152_000i64 + 60_000i64)
+        match state.nav.chat_drafts.lookup_str("c1") {
+            .Some(draft) => {
+                assert draft.text == "texto perdido"
+                assert draft.reply_to_message_id == Option<str>.Some("m1")
+                assert draft.mentions.len() == 1u64
+            }
+            .None => assert false,
+        }
+        assert state.nav.toast_error == Option<str>.Some("Sending timed out. Your draft was restored; try again.")
+
+        // Indicadores de escribiendo vencidos se limpian.
+        let indicators: Map<str, wf.app.text.TypingIndicator> = Map.new()
+        indicators.insert("ana", wf.app.text.TypingIndicator {
+            sender_name: "Ana"
+            recording: false
+            expires_at_ms: 200_000i64
+        })
+        state.typing_indicators.insert("c1", indicators)
+        let _ = wf.app.state.expire_stalled_requests(mut state, 300_000i64)
+        assert !state.typing_indicators.contains_str("c1")
+    }
+}
+
+test "status helpers, typing, signal_typing, font size, bubble width and active theme" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-state-misc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        isolate(std.r#test.TempDir.path(tmp))
+        let state = wf.app.state.new()
+
+        let status_chat = wf.protocol.Chat { id: "status@broadcast", transport_jid: "status@broadcast" }
+        assert wf.app.state.is_status_chat(state, status_chat)
+        assert wf.app.state.is_status_chat_id(state, "status@broadcast")
+        assert !wf.app.state.is_status_chat_id(state, "c1")
+        let group = wf.protocol.StatusGroup {
+            sender_id: "ana"
+            sender_name: "Ana"
+            messages: [msg("s1", "status@broadcast", false, "estado")]
+        }
+        state.store.set_statuses([group])
+        assert wf.app.state.is_status_message(state, "s1")
+        assert !wf.app.state.is_status_message(state, "nope")
+
+        // Nombre de participante resuelto por directorio o chat directo.
+        let members: Vec<wf.protocol.ChatParticipant> = []
+        members.push(wf.protocol.ChatParticipant {
+            participant_id: "1@s.whatsapp.net"
+            phone_number: "123"
+            display_name: "Ana Pérez"
+        })
+        state.mention_directories.insert("g1", members)
+        assert wf.app.state.participant_display_name(state, "g1", "1@s.whatsapp.net") == Option<str>.Some("Ana Pérez")
+        state.store.set_chats([wf.protocol.Chat { id: "555@s.whatsapp.net", title: "Luis" }])
+        assert wf.app.state.participant_display_name(state, "g1", "555@s.whatsapp.net") == Option<str>.Some("Luis")
+        assert wf.app.state.participant_display_name(state, "g1", "@").is_none()
+
+        let typing: Map<str, wf.app.text.TypingIndicator> = Map.new()
+        typing.insert("1@s.whatsapp.net", wf.app.text.TypingIndicator {
+            sender_name: "ignored"
+            recording: false
+            expires_at_ms: 5000i64
+        })
+        state.typing_indicators.insert("g1", typing)
+        match wf.app.state.typing_label(state, "g1", true, 1000i64) {
+            .Some(label) => assert label == "Ana Pérez is typing…",
+            .None => assert false,
+        }
+        assert wf.app.state.typing_label(state, "g1", true, 5000i64).is_none()
+
+        // signal_typing: solo conectado, re-señaliza a los 8 s, y apaga.
+        state.store.select_chat("g1")
+        state.store.set_connection_state(wf.protocol.ConnectionState.Connected)
+        let sent = wf.app.state.signal_typing(mut state, true, 1000i64)
+        assert sent.len() == 1u64
+        assert state.typing_signal == Option<(str, i64)>.Some(("g1", 1000i64))
+        assert wf.app.state.signal_typing(mut state, true, 2000i64).is_empty()
+        assert wf.app.state.signal_typing(mut state, true, 9000i64).len() == 1u64
+        let stopped = wf.app.state.signal_typing(mut state, false, 9010i64)
+        assert stopped.len() == 1u64
+        assert state.typing_signal.is_none()
+        state.store.set_connection_state(wf.protocol.ConnectionState.Offline)
+        assert wf.app.state.signal_typing(mut state, true, 10_000i64).is_empty()
+
+        // Medidas: tamano base por escala y tope de burbuja.
+        state.settings.message_font_scale = 1.2
+        assert approx(wf.app.state.message_font_size(state), wf.app.theme.BASE_UI_FONT_SIZE * 1.2)
+        assert approx(wf.app.state.bubble_max_width(state), 560.0)
+        state.settings.bubble_width = 0.6
+        state.message_wrap_width = 536.0
+        assert approx(wf.app.state.bubble_max_width(state), 536.0 * 0.6)
+        state.message_wrap_width = 100.0
+        assert approx(wf.app.state.bubble_max_width(state), 320.0)
+
+        // Tema activo: custom tiene prioridad y un id desconocido cae a whatsapp-dark.
+        let custom = wf.core.theme.default_theme()
+        custom.id = "mio".clone()
+        state.custom_themes.push(custom)
+        state.theme_id = "mio".clone()
+        assert wf.app.state.active_theme(state).id == "mio"
+        state.theme_id = "no-existe".clone()
+        assert wf.app.state.active_theme(state).id == "whatsapp-dark"
+    }
+}
+
+test "requests return effects, flags and shutdown saves drafts" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-state-requests")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        isolate(dir.clone())
+        let state = wf.app.state.new()
+        assert wf.app.state.load_sync_status(mut state, 1000i64).len() == 1u64
+        assert wf.app.state.has_inflight(state, wf.app.rpc.PendingRequest.SyncStatus)
+        assert wf.app.state.request_older_history(mut state, "c1", 1000i64).len() == 1u64
+        assert wf.app.state.load_history_coverage(mut state, "c1", 1000i64).len() == 1u64
+        assert wf.app.state.load_history_overview(mut state, 1000i64).len() == 1u64
+        assert wf.app.state.load_integrity_status(mut state, 1000i64).len() == 1u64
+        assert state.integrity_checking
+        assert wf.app.state.repair_local_cache(mut state, 1000i64).len() == 1u64
+        assert wf.app.state.load_storage_usage(mut state, 1000i64).len() == 1u64
+        assert wf.app.state.clear_media_cache(mut state, 1000i64).len() == 1u64
+        assert state.storage_clearing
+        assert wf.app.state.clear_media_cache(mut state, 1000i64).is_empty()
+
+        state.store.set_connection_state(wf.protocol.ConnectionState.Offline)
+        assert wf.app.state.request_reconnect(mut state, 1000i64).len() == 1u64
+        match state.store.connection_state {
+            .Connecting => (),
+            _ => assert false
+        }
+        assert wf.app.state.request_reconnect(mut state, 1000i64).is_empty()
+
+        state.nav.chat_drafts.insert("c1", wf.app.navigation.ChatDraft { text: "borrador" })
+        state.nav.drafts_dirty = true
+        let effects = wf.app.state.shutdown(mut state, 2000i64)
+        assert effects.len() == 2u64
+        assert !state.nav.drafts_dirty
+        let file = wf.model.join_path(dir.clone(), "drafts.json")
+        assert std.sys.Fs.exists(file.clone())?
+        assert std.sys.Fs.read_text(file)?.contains("borrador")
+    }
+}
+
+test "sync_shell updates nav rail and tab strip" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-state-shell")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        isolate(std.r#test.TempDir.path(tmp))
+        let state = wf.app.state.new()
+        state.store.set_chats([
+            chat("c1", "Ana", 2u32),
+            chat("c2", "Luis", 3u32),
+            wf.protocol.Chat { id: "status@broadcast", unread_count: 7u32 },
+        ])
+        state.store.select_chat("c1")
+        state.nav.recent_chat_ids = ["c2".clone(), "c1".clone()]
+        wf.app.state.sync_shell(mut state, 0u64)
+        assert state.nav_rail.unread == 5u32
+        assert state.nav_rail.sidebar_open
+        assert state.tab_strip.tabs.len() == 2u64
+        assert state.tab_strip.active_chat_id == "c1"
+        state.nav.sidebar_hidden = true
+        state.nav.screen = wf.app.navigation.Screen.Pairing
+        wf.app.state.sync_shell(mut state, 100u64)
+        assert !state.nav_rail.sidebar_open
+        assert state.nav_rail.link == wf.app.navrail.LinkState.Pairing
+    }
+}

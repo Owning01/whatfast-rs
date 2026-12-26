@@ -1,0 +1,934 @@
+namespace wf.app.tokens
+
+// Los tokens de diseno de la interfaz: la escala, las longitudes, los colores
+// y las sombras.
+//
+// Port 1:1 de `crates/whatfast-ui/src/tokens.rs`. El oraculo pinta con CSS
+// (`tauri/src/styles.css`) y escribe el tema como propiedades CSS; este
+// modulo es el puente de esos valores a la interfaz. Los colores se guardan
+// como [[Rgba]] con los canales normalizados 0..1 (los mismos valores que
+// `parse_color` del oraculo) y se pueden convertir a `ui.Color` con
+// [[Rgba.to_ui]].
+//
+// Los valores de los temas (los treinta tokens de cada tema) viven en
+// `wf.core.theme`: este modulo los resuelve, no los duplica.
+
+/// La escala de interfaz mas chica.
+pub const MIN_UI_SCALE: f32 = 1.0
+
+/// La escala de interfaz mas grande.
+pub const MAX_UI_SCALE: f32 = 1.5
+
+/// El paso de la escala de interfaz.
+pub const UI_SCALE_STEP: f32 = 0.1
+
+/// La escala de un perfil que nunca la cambio.
+pub const DEFAULT_UI_SCALE: f32 = 1.0
+
+/// El tamano de la fuente de interfaz, antes de la escala.
+pub const BASE_UI_FONT_SIZE: f32 = 16.0
+
+/// El tamano de la fuente monoespaciada, antes de la escala.
+pub const BASE_MONO_FONT_SIZE: f32 = 13.0
+
+/// La altura de la barra de titulo, antes de la escala.
+pub const TITLEBAR_HEIGHT: f32 = 38.0
+
+/// La altura del encabezado de un panel, antes de la escala.
+pub const HEADER_HEIGHT: f32 = 56.0
+
+/// La altura del cuadro de escritura, antes de la escala.
+pub const COMPOSER_HEIGHT: f32 = 60.0
+
+/// El ancho de la barra de navegacion, antes de la escala.
+pub const NAV_RAIL_WIDTH: f32 = 56.0
+
+/// El ancho de la lista de chats, antes de la escala.
+pub const CHAT_LIST_WIDTH: f32 = 300.0
+
+/// El ancho minimo de la lista de chats, antes de la escala.
+pub const CHAT_LIST_MIN_WIDTH: f32 = 260.0
+
+/// Normaliza una escala de interfaz.
+///
+/// port: `normalized_ui_scale` del origen: la escala se limita entre 1.0 y
+/// 1.5 y se redondea a un decimo. El origen filtraba los valores no finitos
+/// en `load_ui_scale`; aca el filtro esta en la normalizacion, asi el
+/// resultado nunca es NaN.
+pub fn normalized_ui_scale(scale: f32) -> f32 {
+    if std.f32.is_nan(scale) {
+        return DEFAULT_UI_SCALE
+    }
+    let clamped = std.f32.clamp(scale, MIN_UI_SCALE, MAX_UI_SCALE)
+    std.f32.round(clamped * 10.0) / 10.0
+}
+
+/// Los tamanos de las fuentes, despues de la escala.
+@derive(Copy)
+pub struct FontSizes {
+    /// El tamano de la fuente de interfaz.
+    pub font_size: f32
+    /// El tamano de la fuente monoespaciada.
+    pub mono_font_size: f32
+}
+
+/// Los tamanos de las fuentes para una escala de interfaz.
+///
+/// port: `apply_theme_scale` del origen multiplica los tamanos base por la
+/// escala: 16px para la interfaz y 13px para la monoespaciada.
+pub fn font_sizes(scale: f32) -> FontSizes {
+    FontSizes {
+        font_size: BASE_UI_FONT_SIZE * scale
+        mono_font_size: BASE_MONO_FONT_SIZE * scale
+    }
+}
+
+/// Los radios de un estilo visual, en pixeles sin escala.
+@derive(Copy)
+pub struct RadiusSpec {
+    /// El radio de los elementos chicos.
+    pub sm: f32
+    /// El radio de los elementos medianos.
+    pub md: f32
+    /// El radio de los elementos grandes.
+    pub lg: f32
+    /// El radio de las pildoras.
+    pub full: f32
+}
+
+/// Los radios del estilo moderno.
+///
+/// port: el `:root` de la hoja de estilos.
+pub const MODERN_RADII: RadiusSpec = RadiusSpec {
+    sm: 6.0
+    md: 8.0
+    lg: 12.0
+    full: 999.0
+}
+
+/// Los radios del estilo esqueuomorfo.
+///
+/// port: `html[data-theme-style="skeuomorphic"]` reemplaza los tres radios
+/// del `:root` por unos mas apretados. El radio de las pildoras no cambia.
+pub const SKEUOMORPHIC_RADII: RadiusSpec = RadiusSpec {
+    sm: 5.0
+    md: 7.0
+    lg: 9.0
+    full: 999.0
+}
+
+/// Los radios de un estilo visual.
+pub fn RadiusSpec.for_style(style: wf.core.theme.ThemeVisualStyle) -> RadiusSpec {
+    match style {
+        .Modern => MODERN_RADII
+        .Skeuomorphic => SKEUOMORPHIC_RADII
+    }
+}
+
+/// Los radios de un estilo visual (funcion libre equivalente).
+pub fn radius_spec_for_style(style: wf.core.theme.ThemeVisualStyle) -> RadiusSpec {
+    match style {
+        .Modern => MODERN_RADII
+        .Skeuomorphic => SKEUOMORPHIC_RADII
+    }
+}
+
+/// Los radios de la interfaz, en pixeles, despues de la escala.
+@derive(Copy)
+pub struct Radii {
+    /// El radio de los elementos chicos.
+    pub sm: f32
+    /// El radio de los elementos medianos.
+    pub md: f32
+    /// El radio de los elementos grandes.
+    pub lg: f32
+    /// El radio de las pildoras.
+    pub full: f32
+}
+
+/// Los radios de un estilo visual para una escala de interfaz.
+pub fn Radii.new(spec: RadiusSpec, scale: f32) -> Radii {
+    Radii {
+        sm: spec.sm * scale
+        md: spec.md * scale
+        lg: spec.lg * scale
+        // port: `--radius-full: 999px` es un literal en la hoja de estilos:
+        // la escala no lo toca.
+        full: spec.full
+    }
+}
+
+/// Las longitudes de la interfaz, en pixeles, despues de la escala.
+@derive(Copy)
+pub struct Metrics {
+    /// La escala por la que se multiplicaron las longitudes.
+    pub scale: f32
+    /// Los radios de la interfaz.
+    pub radii: Radii
+    /// La altura de la barra de titulo.
+    pub titlebar_height: f32
+    /// La altura del encabezado de un panel.
+    pub header_height: f32
+    /// La altura del cuadro de escritura.
+    pub composer_height: f32
+    /// El ancho de la barra de navegacion.
+    pub nav_rail_width: f32
+    /// El ancho de la lista de chats.
+    pub chat_list_width: f32
+    /// El ancho minimo de la lista de chats.
+    pub chat_list_min_width: f32
+}
+
+/// Las longitudes de la interfaz para una escala y un estilo visual.
+///
+/// La escala se normaliza primero, asi las longitudes son siempre las que la
+/// interfaz dibujaria con la escala guardada.
+pub fn Metrics.new(scale_in: f32, style: wf.core.theme.ThemeVisualStyle) -> Metrics {
+    let scale = normalized_ui_scale(scale_in)
+    Metrics {
+        scale: scale
+        radii: Radii.new(radius_spec_for_style(style), scale)
+        titlebar_height: TITLEBAR_HEIGHT * scale
+        header_height: HEADER_HEIGHT * scale
+        composer_height: COMPOSER_HEIGHT * scale
+        nav_rail_width: NAV_RAIL_WIDTH * scale
+        chat_list_width: CHAT_LIST_WIDTH * scale
+        chat_list_min_width: CHAT_LIST_MIN_WIDTH * scale
+    }
+}
+
+/// Un color RGBA con los canales en 0..1, como `gpui::Rgba`.
+@derive(Copy)
+pub struct Rgba {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+/// Un color RGBA a partir de tres enteros y un alfa.
+pub fn Rgba.srgb_u8(r: u8, g: u8, b: u8, a: f32) -> Rgba {
+    Rgba {
+        r: r.to_f32() / 255.0
+        g: g.to_f32() / 255.0
+        b: b.to_f32() / 255.0
+        a: a
+    }
+}
+
+/// El mismo color con el alfa multiplicado (`Rgba::opacity` de GPUI).
+pub fn Rgba.opacity(color: Rgba, factor: f32) -> Rgba {
+    Rgba { r: color.r, g: color.g, b: color.b, a: color.a * factor }
+}
+
+/// La conversion a `ui.Color` (sRGB en bytes y alfa 0..1) para dibujar.
+pub fn Rgba.to_ui(color: Rgba) -> ui.Color {
+    let r = clamp_u8(std.f32.round(color.r * 255.0).to_i32())
+    let g = clamp_u8(std.f32.round(color.g * 255.0).to_i32())
+    let b = clamp_u8(std.f32.round(color.b * 255.0).to_i32())
+    ui.Color.srgb(r, g, b, std.f32.clamp(color.a, 0.0, 1.0))
+}
+
+priv fn clamp_u8(value: i32) -> u8 {
+    if value < 0i32 {
+        0u8
+    } else if value > 255i32 {
+        255u8
+    } else {
+        value.to_u8()
+    }
+}
+
+/// Una sombra de un tema, en los valores de la hoja de estilos.
+@derive(Copy)
+pub struct ThemeShadow {
+    /// El desplazamiento horizontal de la sombra.
+    pub offset_x: f32
+    /// El desplazamiento vertical de la sombra.
+    pub offset_y: f32
+    /// El radio de difuminado de la sombra.
+    pub blur_radius: f32
+    /// El radio de propagacion de la sombra.
+    pub spread_radius: f32
+    /// El color de la sombra.
+    pub color: Rgba
+    /// Si la sombra se dibuja dentro de los limites del elemento.
+    pub inset: bool
+}
+
+priv fn parse_number_f32(raw: str) -> Option<f32> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Option<f32>.None
+    }
+    let parsed: Option<f64> = try { Option<f64>.Some(std.num.parse_f64(trimmed)?) } catch { _ => Option<f64>.None }
+    match parsed {
+        .Some(value) => {
+            let f = value.to_f32()
+            if std.f32.is_finite(f) {
+                Option<f32>.Some(f)
+            } else {
+                Option<f32>.None
+            }
+        }
+        .None => Option<f32>.None,
+    }
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return Option<u8>.Some(b - 48u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return Option<u8>.Some(10u8 + (b - 97u8))
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return Option<u8>.Some(10u8 + (b - 65u8))
+    }
+    Option<u8>.None
+}
+
+priv fn parse_hex_color(hex: str) -> Option<Rgba> {
+    let len = hex.len()
+    if len != 3u64 && len != 4u64 && len != 6u64 && len != 8u64 {
+        return Option<Rgba>.None
+    }
+    let digits: Vec<u8> = []
+    for i in 0..len {
+        match hex_digit(hex.byte(i)) {
+            .Some(d) => digits.push(d),
+            .None => return Option<Rgba>.None,
+        }
+    }
+    if len == 3u64 {
+        return Option<Rgba>.Some(Rgba {
+            r: (digits[0u64] * 17u8).to_f32() / 255.0
+            g: (digits[1u64] * 17u8).to_f32() / 255.0
+            b: (digits[2u64] * 17u8).to_f32() / 255.0
+            a: 1.0
+        })
+    }
+    if len == 4u64 {
+        return Option<Rgba>.Some(Rgba {
+            r: (digits[0u64] * 17u8).to_f32() / 255.0
+            g: (digits[1u64] * 17u8).to_f32() / 255.0
+            b: (digits[2u64] * 17u8).to_f32() / 255.0
+            a: (digits[3u64] * 17u8).to_f32() / 255.0
+        })
+    }
+    if len == 6u64 {
+        return Option<Rgba>.Some(Rgba {
+            r: (digits[0u64] * 16u8 + digits[1u64]).to_f32() / 255.0
+            g: (digits[2u64] * 16u8 + digits[3u64]).to_f32() / 255.0
+            b: (digits[4u64] * 16u8 + digits[5u64]).to_f32() / 255.0
+            a: 1.0
+        })
+    }
+    Option<Rgba>.Some(Rgba {
+        r: (digits[0u64] * 16u8 + digits[1u64]).to_f32() / 255.0
+        g: (digits[2u64] * 16u8 + digits[3u64]).to_f32() / 255.0
+        b: (digits[4u64] * 16u8 + digits[5u64]).to_f32() / 255.0
+        a: (digits[6u64] * 16u8 + digits[7u64]).to_f32() / 255.0
+    })
+}
+
+priv fn parse_channel(value: str) -> Option<f32> {
+    let v = value.trim()
+    if v.ends_with("%") {
+        let number = match parse_number_f32(v[0u64..v.len() - 1u64]) {
+            .Some(n) => n,
+            .None => return Option<f32>.None,
+        }
+        return Option<f32>.Some(std.f32.clamp(number / 100.0, 0.0, 1.0))
+    }
+    match parse_number_f32(v) {
+        .Some(number) => Option<f32>.Some(std.f32.clamp(number / 255.0, 0.0, 1.0)),
+        .None => Option<f32>.None,
+    }
+}
+
+priv fn parse_alpha(value: str) -> Option<f32> {
+    let v = value.trim()
+    if v.ends_with("%") {
+        let number = match parse_number_f32(v[0u64..v.len() - 1u64]) {
+            .Some(n) => n,
+            .None => return Option<f32>.None,
+        }
+        return Option<f32>.Some(std.f32.clamp(number / 100.0, 0.0, 1.0))
+    }
+    match parse_number_f32(v) {
+        .Some(number) => Option<f32>.Some(std.f32.clamp(number, 0.0, 1.0)),
+        .None => Option<f32>.None,
+    }
+}
+
+priv fn parse_function_color(value: str) -> Option<Rgba> {
+    let lowered = std.text.lower(value)
+    let body: str = ""
+    if lowered.starts_with("rgba(") {
+        body = lowered[5u64..lowered.len()].clone()
+    } else if lowered.starts_with("rgb(") {
+        body = lowered[4u64..lowered.len()].clone()
+    } else {
+        return Option<Rgba>.None
+    }
+    if !body.ends_with(")") {
+        return Option<Rgba>.None
+    }
+    body = body[0u64..body.len() - 1u64].clone()
+    let channels: Vec<str> = []
+    let alpha: Option<str> = Option<str>.None
+    if body.contains(",") {
+        let parts = body.split(",")
+        if parts.len() < 3u64 || parts.len() > 4u64 {
+            return Option<Rgba>.None
+        }
+        channels.push(parts[0u64].trim())
+        channels.push(parts[1u64].trim())
+        channels.push(parts[2u64].trim())
+        if parts.len() == 4u64 {
+            alpha = Option<str>.Some(parts[3u64].trim())
+        }
+    } else {
+        let left = body.clone()
+        if body.contains("/") {
+            let at = try { body.find("/")? } catch { _ => 0u64 }
+            left = body[0u64..at].clone()
+            alpha = Option<str>.Some(body[at + 1u64..body.len()].trim())
+        }
+        let parts = std.text.split_whitespace(left)
+        for p in parts {
+            channels.push(p.clone())
+        }
+    }
+    if channels.len() != 3u64 {
+        return Option<Rgba>.None
+    }
+    let r = match parse_channel(channels[0u64]) { .Some(v) => v, .None => return Option<Rgba>.None }
+    let g = match parse_channel(channels[1u64]) { .Some(v) => v, .None => return Option<Rgba>.None }
+    let b = match parse_channel(channels[2u64]) { .Some(v) => v, .None => return Option<Rgba>.None }
+    let a = match alpha {
+        .Some(text) => match parse_alpha(text) { .Some(v) => v, .None => return Option<Rgba>.None },
+        .None => 1.0,
+    }
+    Option<Rgba>.Some(Rgba { r: r, g: g, b: b, a: a })
+}
+
+/// Convierte un color CSS en un color RGB.
+///
+/// port: los tokens de un tema son las cadenas de las propiedades CSS. El
+/// oraculo dejaba que el navegador las parseara; esta funcion acepta todas
+/// las notaciones que usan los temas incluidos: `#rrggbb` y
+/// `rgba(r, g, b, a)`. Las formas hex cortas y los porcentajes tambien se
+/// aceptan, porque un tema importado puede traerlas.
+pub fn parse_color(value: str) -> Option<Rgba> {
+    let v = value.trim()
+    if v.starts_with("#") {
+        return parse_hex_color(v[1u64..v.len()])
+    }
+    parse_function_color(v)
+}
+
+priv fn parse_length(value: str) -> Option<f32> {
+    let v = value.trim()
+    let number = if v.ends_with("px") {
+        v[0u64..v.len() - 2u64].trim()
+    } else {
+        v
+    }
+    parse_number_f32(number)
+}
+
+priv fn is_css_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+priv fn first_space_at(text: str) -> u64 {
+    for i in 0..text.len() {
+        if is_css_space(text.byte(i)) {
+            return i
+        }
+    }
+    text.len()
+}
+
+/// Convierte el `box-shadow` de un tema en una sombra de la interfaz.
+///
+/// port: los tokens de sombra de los temas son los valores `box-shadow` de
+/// la hoja de estilos: un desplazamiento, un difuminado opcional, una
+/// propagacion opcional y un color.
+pub fn parse_shadow(value: str) -> Option<ThemeShadow> {
+    let rest = value.trim()
+    let inset = false
+    if rest.starts_with("inset") {
+        inset = true
+        rest = rest[5u64..rest.len()].trim_start()
+    }
+    let lengths: Vec<f32> = []
+    while lengths.len() < 4u64 && !rest.is_empty() {
+        let end = first_space_at(rest)
+        let token = rest[0u64..end]
+        match parse_length(token) {
+            .Some(length) => {
+                lengths.push(length)
+                rest = rest[end..rest.len()].trim_start()
+            }
+            .None => break,
+        }
+    }
+    if lengths.len() < 2u64 {
+        return Option<ThemeShadow>.None
+    }
+    let color = match parse_color(rest) {
+        .Some(c) => c,
+        .None => return Option<ThemeShadow>.None,
+    }
+    let blur = if lengths.len() >= 3u64 { lengths[2u64] } else { 0.0 }
+    let spread = if lengths.len() >= 4u64 { lengths[3u64] } else { 0.0 }
+    Option<ThemeShadow>.Some(ThemeShadow {
+        offset_x: lengths[0u64]
+        offset_y: lengths[1u64]
+        blur_radius: blur
+        spread_radius: spread
+        color: color
+        inset: inset
+    })
+}
+
+/// Los colores y las sombras de un tema, ya convertidos.
+///
+/// Los treinta campos son los treinta tokens del tema, en el orden de
+/// `wf.core.theme.THEME_TOKENS`.
+@derive(Copy)
+pub struct ThemeColors {
+    /// El fondo de la aplicacion.
+    pub bg_app: Rgba
+    /// El fondo de los paneles.
+    pub bg_panel: Rgba
+    /// El fondo de las superficies sobre los paneles.
+    pub bg_elevated: Rgba
+    /// El fondo de un elemento con el puntero encima.
+    pub bg_hover: Rgba
+    /// El fondo de un elemento activo.
+    pub bg_active: Rgba
+    /// El fondo de los campos de entrada.
+    pub bg_input: Rgba
+    /// El fondo de los overlays.
+    pub bg_overlay: Rgba
+    /// El color de los bordes.
+    pub border: Rgba
+    /// El color de los bordes fuertes.
+    pub border_strong: Rgba
+    /// El color del anillo de foco.
+    pub border_focus: Rgba
+    /// El color del texto.
+    pub fg: Rgba
+    /// El color del texto secundario.
+    pub fg_muted: Rgba
+    /// El color del texto terciario.
+    pub fg_subtle: Rgba
+    /// El color del texto sobre un fondo invertido.
+    pub fg_inverted: Rgba
+    /// El color del acento.
+    pub accent: Rgba
+    /// El color del acento con el puntero encima.
+    pub accent_hover: Rgba
+    /// El color del texto sobre el acento.
+    pub accent_fg: Rgba
+    /// El color suave del acento.
+    pub accent_soft: Rgba
+    /// El fondo de las burbujas entrantes.
+    pub bubble_in_bg: Rgba
+    /// El color del texto de las burbujas entrantes.
+    pub bubble_in_fg: Rgba
+    /// El fondo de las burbujas salientes.
+    pub bubble_out_bg: Rgba
+    /// El color del texto de las burbujas salientes.
+    pub bubble_out_fg: Rgba
+    /// El color de la barra de un mensaje citado.
+    pub quote_bar: Rgba
+    /// El color del exito.
+    pub success: Rgba
+    /// El color de la advertencia.
+    pub warning: Rgba
+    /// El color del peligro.
+    pub danger: Rgba
+    /// El color de la informacion.
+    pub info: Rgba
+    /// La sombra mas chica.
+    pub shadow_sm: ThemeShadow
+    /// La sombra mediana.
+    pub shadow_md: ThemeShadow
+    /// La sombra mas grande.
+    pub shadow_lg: ThemeShadow
+}
+
+priv fn resolve_color(theme: wf.core.theme.Theme, fallback: wf.core.theme.Theme, token: wf.core.theme.ThemeToken) -> Rgba {
+    match parse_color(theme.tokens.get(token)) {
+        .Some(color) => color,
+        .None => match parse_color(fallback.tokens.get(token)) {
+            .Some(color) => color,
+            .None => Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+        },
+    }
+}
+
+priv fn resolve_shadow(theme: wf.core.theme.Theme, fallback: wf.core.theme.Theme, token: wf.core.theme.ThemeToken) -> ThemeShadow {
+    match parse_shadow(theme.tokens.get(token)) {
+        .Some(shadow) => shadow,
+        .None => match parse_shadow(fallback.tokens.get(token)) {
+            .Some(shadow) => shadow,
+            .None => ThemeShadow {
+                offset_x: 0.0
+                offset_y: 0.0
+                blur_radius: 0.0
+                spread_radius: 0.0
+                color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+                inset: false
+            },
+        },
+    }
+}
+
+/// Los colores de un tema.
+///
+/// Un token que no es un color que el conversor entienda cae al valor del
+/// mismo token del tema por defecto: el oraculo le dejaba el valor invalido
+/// al navegador, que descartaba la declaracion.
+pub fn ThemeColors.resolve(theme: wf.core.theme.Theme) -> ThemeColors {
+    let fallback = wf.core.theme.default_theme()
+    ThemeColors {
+        bg_app: resolve_color(theme, fallback, wf.core.theme.ThemeToken.BgApp)
+        bg_panel: resolve_color(theme, fallback, wf.core.theme.ThemeToken.BgPanel)
+        bg_elevated: resolve_color(theme, fallback, wf.core.theme.ThemeToken.BgElevated)
+        bg_hover: resolve_color(theme, fallback, wf.core.theme.ThemeToken.BgHover)
+        bg_active: resolve_color(theme, fallback, wf.core.theme.ThemeToken.BgActive)
+        bg_input: resolve_color(theme, fallback, wf.core.theme.ThemeToken.BgInput)
+        bg_overlay: resolve_color(theme, fallback, wf.core.theme.ThemeToken.BgOverlay)
+        border: resolve_color(theme, fallback, wf.core.theme.ThemeToken.Border)
+        border_strong: resolve_color(theme, fallback, wf.core.theme.ThemeToken.BorderStrong)
+        border_focus: resolve_color(theme, fallback, wf.core.theme.ThemeToken.BorderFocus)
+        fg: resolve_color(theme, fallback, wf.core.theme.ThemeToken.Fg)
+        fg_muted: resolve_color(theme, fallback, wf.core.theme.ThemeToken.FgMuted)
+        fg_subtle: resolve_color(theme, fallback, wf.core.theme.ThemeToken.FgSubtle)
+        fg_inverted: resolve_color(theme, fallback, wf.core.theme.ThemeToken.FgInverted)
+        accent: resolve_color(theme, fallback, wf.core.theme.ThemeToken.Accent)
+        accent_hover: resolve_color(theme, fallback, wf.core.theme.ThemeToken.AccentHover)
+        accent_fg: resolve_color(theme, fallback, wf.core.theme.ThemeToken.AccentFg)
+        accent_soft: resolve_color(theme, fallback, wf.core.theme.ThemeToken.AccentSoft)
+        bubble_in_bg: resolve_color(theme, fallback, wf.core.theme.ThemeToken.BubbleInBg)
+        bubble_in_fg: resolve_color(theme, fallback, wf.core.theme.ThemeToken.BubbleInFg)
+        bubble_out_bg: resolve_color(theme, fallback, wf.core.theme.ThemeToken.BubbleOutBg)
+        bubble_out_fg: resolve_color(theme, fallback, wf.core.theme.ThemeToken.BubbleOutFg)
+        quote_bar: resolve_color(theme, fallback, wf.core.theme.ThemeToken.QuoteBar)
+        success: resolve_color(theme, fallback, wf.core.theme.ThemeToken.Success)
+        warning: resolve_color(theme, fallback, wf.core.theme.ThemeToken.Warning)
+        danger: resolve_color(theme, fallback, wf.core.theme.ThemeToken.Danger)
+        info: resolve_color(theme, fallback, wf.core.theme.ThemeToken.Info)
+        shadow_sm: resolve_shadow(theme, fallback, wf.core.theme.ThemeToken.ShadowSm)
+        shadow_md: resolve_shadow(theme, fallback, wf.core.theme.ThemeToken.ShadowMd)
+        shadow_lg: resolve_shadow(theme, fallback, wf.core.theme.ThemeToken.ShadowLg)
+    }
+}
+
+/// Escribe los colores del tema sobre los colores de `gpui_component` y los
+/// devuelve como un mapa de nombre a color.
+///
+/// El oraculo mutaba `gpui_component::theme::ThemeColor` (un global de GPUI)
+/// con `apply_to`. En Blood el tema de la ventana es propio (`wf.app.theme`),
+/// asi que la misma correspondencia se devuelve como mapa ordenado: cada
+/// clave es el nombre del campo de `ThemeColor` y cada valor es el `Rgba`
+/// asignado. Los campos que Whatfast no tiene como token conservan su valor
+/// de `gpui_component` (no aparecen en el mapa).
+pub fn ThemeColors.apply_to(colors: ThemeColors) -> Map<str, Rgba> {
+    let out: Map<str, Rgba> = Map.new()
+    out.insert("background", colors.bg_app)
+    out.insert("foreground", colors.fg)
+    out.insert("muted_foreground", colors.fg_muted)
+    out.insert("muted", colors.bg_hover)
+    out.insert("accent", colors.accent)
+    out.insert("accent_foreground", colors.accent_fg)
+    out.insert("border", colors.border)
+    out.insert("ring", colors.border_focus)
+    out.insert("input", colors.bg_input)
+    out.insert("caret", colors.accent)
+    out.insert("drag_border", colors.accent)
+    out.insert("drop_target", colors.accent_soft)
+    out.insert("selection", colors.accent_soft)
+    out.insert("progress_bar", colors.accent)
+    out.insert("link", colors.info)
+    out.insert("link_hover", colors.info)
+    out.insert("link_active", colors.info)
+    out.insert("overlay", colors.bg_overlay)
+    out.insert("popover", colors.bg_elevated)
+    out.insert("popover_foreground", colors.fg)
+    out.insert("group_box", colors.bg_elevated)
+    out.insert("group_box_foreground", colors.fg)
+    out.insert("accordion", colors.bg_elevated)
+    out.insert("accordion_hover", colors.bg_hover)
+    out.insert("description_list_label", colors.bg_elevated)
+    out.insert("description_list_label_foreground", colors.fg)
+    out.insert("skeleton", colors.bg_elevated)
+    out.insert("tiles", colors.bg_elevated)
+    out.insert("primary", colors.accent)
+    out.insert("primary_foreground", colors.accent_fg)
+    out.insert("primary_hover", colors.accent_hover)
+    out.insert("primary_active", colors.accent_hover)
+    out.insert("secondary", colors.bg_elevated)
+    out.insert("secondary_foreground", colors.fg)
+    out.insert("secondary_hover", colors.bg_hover)
+    out.insert("secondary_active", colors.bg_active)
+    out.insert("button", colors.bg_elevated)
+    out.insert("button_foreground", colors.fg)
+    out.insert("button_hover", colors.bg_hover)
+    out.insert("button_active", colors.bg_active)
+    out.insert("button_primary", colors.accent)
+    out.insert("button_primary_foreground", colors.accent_fg)
+    out.insert("button_primary_hover", colors.accent_hover)
+    out.insert("button_primary_active", colors.accent_hover)
+    out.insert("button_secondary", colors.bg_elevated)
+    out.insert("button_secondary_foreground", colors.fg)
+    out.insert("button_secondary_hover", colors.bg_hover)
+    out.insert("button_secondary_active", colors.bg_active)
+    out.insert("button_danger", colors.danger)
+    out.insert("button_danger_foreground", colors.fg)
+    out.insert("button_danger_hover", colors.danger)
+    out.insert("button_danger_active", colors.danger)
+    out.insert("button_success", colors.success)
+    out.insert("button_success_foreground", colors.fg)
+    out.insert("button_success_hover", colors.success)
+    out.insert("button_success_active", colors.success)
+    out.insert("button_warning", colors.warning)
+    out.insert("button_warning_foreground", colors.fg)
+    out.insert("button_warning_hover", colors.warning)
+    out.insert("button_warning_active", colors.warning)
+    out.insert("button_info", colors.info)
+    out.insert("button_info_foreground", colors.fg)
+    out.insert("button_info_hover", colors.info)
+    out.insert("button_info_active", colors.info)
+    out.insert("success", colors.success)
+    out.insert("success_foreground", colors.fg)
+    out.insert("success_hover", colors.success)
+    out.insert("success_active", colors.success)
+    out.insert("warning", colors.warning)
+    out.insert("warning_foreground", colors.fg)
+    out.insert("warning_hover", colors.warning)
+    out.insert("warning_active", colors.warning)
+    out.insert("danger", colors.danger)
+    out.insert("danger_foreground", colors.fg)
+    out.insert("danger_hover", colors.danger)
+    out.insert("danger_active", colors.danger)
+    out.insert("info", colors.info)
+    out.insert("info_foreground", colors.fg)
+    out.insert("info_hover", colors.info)
+    out.insert("info_active", colors.info)
+    out.insert("sidebar", colors.bg_panel)
+    out.insert("sidebar_foreground", colors.fg)
+    out.insert("sidebar_border", colors.border)
+    out.insert("sidebar_accent", colors.accent)
+    out.insert("sidebar_accent_foreground", colors.accent_fg)
+    out.insert("sidebar_primary", colors.accent)
+    out.insert("sidebar_primary_foreground", colors.accent_fg)
+    out.insert("title_bar", colors.bg_panel)
+    out.insert("title_bar_border", colors.border)
+    out.insert("status_bar", colors.bg_panel)
+    out.insert("status_bar_border", colors.border)
+    out.insert("window_border", colors.border_strong)
+    out.insert("list", colors.bg_panel)
+    out.insert("list_even", colors.bg_panel)
+    out.insert("list_head", colors.bg_elevated)
+    out.insert("list_hover", colors.bg_hover)
+    out.insert("list_active", colors.bg_active)
+    out.insert("list_active_border", colors.border_strong)
+    out.insert("tab", colors.bg_panel)
+    out.insert("tab_active", colors.bg_elevated)
+    out.insert("tab_foreground", colors.fg)
+    out.insert("tab_active_foreground", colors.fg)
+    out.insert("tab_bar", colors.bg_panel)
+    out.insert("tab_bar_segmented", colors.bg_elevated)
+    out.insert("table", colors.bg_panel)
+    out.insert("table_even", colors.bg_panel)
+    out.insert("table_head", colors.bg_elevated)
+    out.insert("table_head_foreground", colors.fg)
+    out.insert("table_hover", colors.bg_hover)
+    out.insert("table_active", colors.bg_active)
+    out.insert("table_active_border", colors.border_strong)
+    out.insert("table_row_border", colors.border)
+    out.insert("switch", colors.bg_active)
+    out.insert("switch_thumb", colors.fg)
+    out.insert("slider_bar", colors.bg_elevated)
+    out.insert("slider_thumb", colors.accent)
+    // El carril de la barra no se pinta: el pulgar solo, o una franja opaca
+    // sobre la lista, se ve como un borde sucio. El tema de gpui_component
+    // usa un carril transparente por la misma razon.
+    out.insert("scrollbar", colors.bg_panel.opacity(0.0))
+    out.insert("scrollbar_thumb", colors.fg_subtle)
+    out.insert("scrollbar_thumb_hover", colors.fg_muted)
+    out
+}
+
+/// El tema que usa la aplicacion para una apariencia.
+///
+/// La app viste la paleta de WhatsApp: los colores salen de las capturas de
+/// WhatsApp Desktop. El catalogo del core conserva los temas del cliente web;
+/// esto es solo la eleccion de la app.
+pub fn app_theme(appearance: wf.core.theme.ThemeAppearance) -> wf.core.theme.Theme {
+    let id = match appearance {
+        .Dark => "whatsapp-dark"
+        .Light => "whatsapp-light"
+    }
+    match wf.core.theme.find_builtin_theme(id) {
+        .Some(theme) => theme,
+        .None => wf.core.theme.default_theme(),
+    }
+}
+
+/// El tema de un id: uno incluido, uno propio o la paleta oscura.
+///
+/// port: `availableThemes()` del origen: el catalogo del core mas los temas
+/// del perfil. Un id que no esta (un archivo de una version nueva, un tema
+/// borrado) cae a la paleta de la app en vez de dejar la ventana sin colores.
+pub fn theme_by_id(id: str, custom: [wf.core.theme.Theme]) -> wf.core.theme.Theme {
+    if !id.is_empty() {
+        for i in 0..custom.len() {
+            if custom[i].id == id {
+                return custom[i].clone()
+            }
+        }
+        match wf.core.theme.find_builtin_theme(id) {
+            .Some(theme) => return theme,
+            .None => (),
+        }
+    }
+    app_theme(wf.core.theme.ThemeAppearance.Dark)
+}
+
+/// El color de un token de un tema, para las vistas previas de ajustes.
+pub fn token_color(theme: wf.core.theme.Theme, token: wf.core.theme.ThemeToken) -> Rgba {
+    match parse_color(theme.tokens.get(token)) {
+        .Some(color) => color,
+        .None => Rgba { r: 128.0 / 255.0, g: 128.0 / 255.0, b: 128.0 / 255.0, a: 1.0 },
+    }
+}
+
+/// Los colores de las burbujas de los mensajes.
+///
+/// El tema de gpui_component no tiene colores para las burbujas, asi que se
+/// usan los de Whatfast: los recibidos van sobre el gris de la referencia y
+/// los enviados sobre su verde.
+pub fn bubble_colors(theme: wf.core.theme.Theme) -> (Rgba, Rgba) {
+    let colors = ThemeColors.resolve(theme)
+    (colors.bubble_in_bg, colors.bubble_out_bg)
+}
+
+/// Los colores del texto sobre las burbujas: recibidos y enviados.
+pub fn bubble_text_colors(theme: wf.core.theme.Theme) -> (Rgba, Rgba) {
+    let colors = ThemeColors.resolve(theme)
+    (colors.bubble_in_fg, colors.bubble_out_fg)
+}
+
+/// El resultado de aplicar un tema completo a la ventana.
+@derive(Copy)
+pub struct AppliedTheme {
+    pub mode_dark: bool
+    pub colors: ThemeColors
+    pub metrics: Metrics
+    pub fonts: FontSizes
+    /// Radio chico de la interfaz (`global.radius`).
+    pub radius: f32
+    /// Radio grande de la interfaz (`global.radius_lg`).
+    pub radius_lg: f32
+    pub font_size: f32
+    pub mono_font_size: f32
+    /// Las barras de desplazamiento quedan siempre a la vista.
+    pub scrollbar_show_always: bool
+}
+
+/// Aplica un tema de Whatfast sobre el tema de la aplicacion.
+///
+/// El oraculo llama a `gpui_component::Theme::change`, resuelve los colores,
+/// calcula las metricas y las fuentes y escribe el global de GPUI. En Blood
+/// los valores derivados se devuelven juntos en [[AppliedTheme]].
+pub fn apply_theme(theme: wf.core.theme.Theme, scale: f32) -> AppliedTheme {
+    let colors = ThemeColors.resolve(theme)
+    let metrics = Metrics.new(scale, theme.visual_style)
+    let fonts = font_sizes(metrics.scale)
+    AppliedTheme {
+        mode_dark: match theme.appearance {
+            .Dark => true
+            .Light => false
+        }
+        colors: colors
+        metrics: metrics
+        fonts: fonts
+        // port: la hoja usa el radio chico para los elementos generales y el
+        // grande para los dialogos y los paneles.
+        radius: metrics.radii.sm
+        radius_lg: metrics.radii.lg
+        font_size: fonts.font_size
+        mono_font_size: fonts.mono_font_size
+        scrollbar_show_always: true
+    }
+}
+
+/// El resultado de los ajustes de accesibilidad de alto contraste.
+@derive(Copy)
+pub struct AccessibilityColors {
+    /// Si los ajustes se aplicaron (solo con `high_contrast`).
+    pub applied: bool
+    pub muted_foreground: Rgba
+    pub border: Rgba
+    pub ring: Rgba
+}
+
+/// Aplica los ajustes de alto contraste sobre los colores del tema activo.
+///
+/// El oraculo lee `global.colors.foreground` y pisa tres colores. Aca se
+/// recibe ese `foreground` y se devuelven los tres valores derivados.
+pub fn apply_accessibility_colors(high_contrast: bool, dark: bool, foreground: Rgba) -> AccessibilityColors {
+    if !high_contrast {
+        return AccessibilityColors {
+            applied: false
+            muted_foreground: foreground
+            border: foreground
+            ring: foreground
+        }
+    }
+    let border_factor = if dark { 0.45 } else { 0.55 }
+    let ring = if dark {
+        Rgba.srgb_u8(0x38u8, 0xbdu8, 0xf8u8, 1.0)
+    } else {
+        Rgba.srgb_u8(0x00u8, 0x52u8, 0xccu8, 1.0)
+    }
+    AccessibilityColors {
+        applied: true
+        muted_foreground: foreground.opacity(0.92)
+        border: foreground.opacity(border_factor)
+        ring: ring
+    }
+}
+
+/// El resultado de aplicar una escala a las fuentes.
+@derive(Copy)
+pub struct ThemeFontScale {
+    pub fonts: FontSizes
+    /// El `rem` de la ventana: sigue al tamano de fuente de interfaz.
+    pub rem: f32
+    pub scale: f32
+}
+
+/// Aplica una escala de interfaz a las fuentes de la aplicacion.
+///
+/// port: `apply_theme_scale` del origen: el tamano base (16px) y el
+/// monoespaciado (13px) se multiplican por la escala, y el rem de la ventana
+/// sigue al tamano de fuente. Los radios tambien cambian con la escala, asi
+/// que un cambio de escala debe ir seguido de [[apply_theme]].
+pub fn apply_theme_scale(scale: f32) -> ThemeFontScale {
+    let normalized = normalized_ui_scale(scale)
+    let fonts = font_sizes(normalized)
+    ThemeFontScale {
+        fonts: fonts
+        rem: fonts.font_size
+        scale: normalized
+    }
+}

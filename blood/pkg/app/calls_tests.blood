@@ -1,0 +1,952 @@
+namespace wf.app.calls_tests
+
+// Tests de wf.app.calls: CallVideo y CallState, etiquetas del overlay,
+// marcado/contestado/rechazo/colgar, silencio, camara, audio (captura y
+// reproduccion PCM), video (bomba, camara, decodificadores, cuadros),
+// respuestas/errores/timeouts, eventos CallOffer/CallUpdate/CallEnded/
+// CallAudioOut/CallVideoOut y smoke render de la tarjeta, la barra y el panel.
+
+
+priv fn catalog() -> wf.i18n.Catalog {
+    wf.i18n.Catalog.fallback()
+}
+
+priv fn store_with_chat(chat_id: str, title: str, transport: str, group: bool) -> wf.model.Store {
+    let store = wf.model.Store.new()
+    store.upsert_chat(wf.protocol.Chat {
+        id: chat_id.clone()
+        title: title.clone()
+        avatar_path: "C:/avatars/${chat_id}.jpg"
+        kind: if group { .Group } else { .Direct }
+        transport_jid: transport.clone()
+    })
+    store
+}
+
+priv fn enqueued(actions: Vec<wf.app.calls.CallAction>) -> Vec<(wf.app.rpc.PendingRequest, wf.protocol.RpcRequest_Request)> {
+    let out: Vec<(wf.app.rpc.PendingRequest, wf.protocol.RpcRequest_Request)> = []
+    for i in 0..actions.len() {
+        match actions[i].clone() {
+            .EnqueueRequest { pending, request } => out.push((pending, request)),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn count_kind(actions: Vec<wf.app.calls.CallAction>, tag: str) -> u64 {
+    let n = 0u64
+    for i in 0..actions.len() {
+        let name = match actions[i].clone() {
+            .EnqueueRequest { .. } => "enqueue",
+            .NotifyIncomingCall { .. } => "notify",
+            .OpenCallAudio { .. } => "open_audio",
+            .SetCallCaptureMuted { .. } => "capture_muted",
+            .CloseCallAudio => "close_audio",
+            .FlushCallPlayback => "flush",
+            .PlayCallAudio { .. } => "play_audio",
+            .OpenCallCamera => "open_camera",
+            .CloseCallCamera => "close_camera",
+            .OpenLocalCallDecoder => "open_local_decoder",
+            .CloseLocalCallDecoder => "close_local_decoder",
+            .OpenCallDecoder => "open_decoder",
+            .CloseCallDecoder => "close_decoder",
+            .PushLocalCallDecoder { .. } => "push_local_decoder",
+            .PushCallDecoder { .. } => "push_decoder",
+            .StartCallVideoPump { .. } => "start_pump",
+            .StopCallVideoPump { .. } => "stop_pump",
+            .Redraw => "redraw",
+        }
+        if name == tag {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn offer(call_id: str, chat_id: str, video: bool) -> wf.protocol.CallOffer {
+    wf.protocol.CallOffer { call_id: call_id.clone(), chat_id: chat_id.clone(), video: video }
+}
+
+priv fn update(mut state: wf.app.calls.CallsState, store: wf.model.Store, msg: wf.app.calls.CallMsg) -> Vec<wf.app.calls.CallAction> {
+    wf.app.calls.update(mut state, store.clone(), msg.clone())
+}
+
+test "calls: CallVideo defaults, reset and CallState.placed" {
+    let video = wf.app.calls.CallVideo.default()
+    assert !video.on
+    assert !video.camera_on
+    assert video.remote is .None
+    assert video.local is .None
+    assert video.error is .None
+    let image = ui.ImageId.none()
+    video.on = true
+    video.camera_on = true
+    video.remote = Option.Some(image.clone())
+    video.local = Option.Some(image.clone())
+    video.error = Option.Some("fallo".clone())
+    video.reset()
+    assert !video.on
+    assert !video.camera_on
+    assert video.remote is .None
+    assert video.local is .None
+    assert video.error is .None
+
+    let call = wf.app.calls.CallState.default()
+    assert call.call_id == ""
+    assert call.phase == ""
+    assert !call.incoming
+    assert !call.video
+    call.phase = "placing".clone()
+    let placed = call.placed("srv-1".clone())
+    assert placed.call_id == "srv-1"
+    assert placed.phase == "dialing"
+    // Un segundo aviso no pisa el id ya asignado.
+    let again = placed.placed("srv-2".clone())
+    assert again.call_id == "srv-1"
+    assert again.phase == "dialing"
+    let other = wf.app.calls.CallState.default()
+    other.call_id = "old".clone()
+    other.phase = "placing".clone()
+    let kept = other.placed("new".clone())
+    assert kept.call_id == "old"
+}
+
+test "calls: labels, contact and overlay helpers" {
+    let cat = catalog()
+    assert wf.app.calls.TEXT_CALLING == "Calling."
+    assert wf.app.calls.TEXT_RINGING == "Ringing."
+    assert wf.app.calls.TEXT_INCOMING_CALL == "Incoming call"
+    assert wf.app.calls.TEXT_CONNECTING == "Connecting."
+    assert wf.app.calls.TEXT_IN_CALL == "In call"
+    assert wf.app.calls.TEXT_INCOMING_CALL_NOTIFICATION == "Incoming WhatsApp call"
+    assert wf.app.calls.TEXT_INCOMING_CALL_BODY == "Open Whatfast to answer."
+    assert wf.app.calls.TEXT_MIC_FAILED == "The microphone could not open for the call."
+    assert wf.app.calls.TEXT_SPEAKER_FAILED == "The speaker could not open for the call."
+    assert wf.app.calls.TEXT_CAMERA_FAILED == "The camera could not open."
+    assert wf.app.calls.TEXT_CAMERA_STOPPED == "The camera stopped."
+    assert wf.app.calls.TEXT_FFMPEG_NEEDED == "Video calls need ffmpeg, which is not installed."
+    assert wf.app.calls.TEXT_CALL_CONNECT_FAILED == "The call could not connect."
+    assert wf.app.calls.TEXT_VIDEO_START_FAILED == "The video could not start."
+    assert wf.app.calls.TEXT_SOMETHING_WRONG == "Something went wrong. Try again."
+    assert wf.app.calls.TEXT_BACKEND_TIMEOUT == "Backend request timed out. Try again."
+
+    assert wf.app.calls.phase_label("placing", cat.clone()) == "Calling."
+    assert wf.app.calls.phase_label("dialing", cat.clone()) == "Calling."
+    assert wf.app.calls.phase_label("ringing", cat.clone()) == "Ringing."
+    assert wf.app.calls.phase_label("incoming", cat.clone()) == "Incoming call"
+    assert wf.app.calls.phase_label("connecting", cat.clone()) == "Connecting."
+    assert wf.app.calls.phase_label("active", cat.clone()) == "In call"
+    assert wf.app.calls.phase_label("weird", cat.clone()) == "weird"
+    assert wf.app.calls.call_kind_label(true, cat.clone()) == "Video call"
+    assert wf.app.calls.call_kind_label(false, cat.clone()) == "Voice call"
+    assert wf.app.calls.TEXT_ANSWER == "Answer"
+    assert wf.app.calls.TEXT_DECLINE == "Decline"
+    assert wf.app.calls.TEXT_MUTE == "Mute"
+    assert wf.app.calls.TEXT_UNMUTE == "Unmute"
+    assert wf.app.calls.TEXT_CAMERA_ON == "Camera on"
+    assert wf.app.calls.TEXT_CAMERA_OFF == "Camera off"
+    assert wf.app.calls.TEXT_HANG_UP == "Hang up"
+    assert wf.app.calls.TEXT_WAITING_FOR_VIDEO == "Waiting for video"
+
+    let call = wf.app.calls.CallState.default()
+    call.chat_id = "c1".clone()
+    call.incoming = true
+    call.phase = "incoming".clone()
+    assert wf.app.calls.is_incoming_ringing(call.clone())
+    call.phase = "active".clone()
+    assert !wf.app.calls.is_incoming_ringing(call.clone())
+    call.video = true
+    call.phase = "connecting".clone()
+    assert wf.app.calls.show_camera_button(call.clone())
+    call.phase = "active".clone()
+    assert wf.app.calls.show_camera_button(call.clone())
+    call.phase = "placing".clone()
+    assert !wf.app.calls.show_camera_button(call.clone())
+    call.video = false
+    call.phase = "active".clone()
+    assert !wf.app.calls.show_camera_button(call.clone())
+
+    assert wf.app.calls.mute_label(call.clone(), cat.clone()) == "Mute"
+    call.muted = true
+    assert wf.app.calls.mute_label(call.clone(), cat.clone()) == "Unmute"
+    let video = wf.app.calls.CallVideo.default()
+    assert wf.app.calls.camera_label(video.clone(), cat.clone()) == "Camera on"
+    video.camera_on = true
+    assert wf.app.calls.camera_label(video, cat.clone()) == "Camera off"
+
+    let store = store_with_chat("c1", "  Ana  ", "jid", true)
+    let contact = wf.app.calls.call_contact(store.clone(), call.clone(), cat.clone())
+    match contact.name.clone() {
+        .Some(name) => assert name == "Ana",
+        .None => assert false,
+    }
+    assert contact.avatar == "C:/avatars/c1.jpg"
+    assert contact.group
+    let missing = wf.app.calls.call_contact(wf.model.Store.new(), call.clone(), cat.clone())
+    assert missing.name is .None
+    assert missing.avatar == ""
+    assert !missing.group
+}
+
+test "calls: place, accept, reject and hangup transitions" {
+    let store = store_with_chat("c1", "Ana", "jid-ana", false)
+    // Marcar usa el transport jid y deja la llamada en placing.
+    let state = wf.app.calls.CallsState.new()
+    let place = update(mut state, store.clone(), wf.app.calls.CallMsg.CallPlace { chat_id: "c1".clone(), video: true })
+    let reqs = enqueued(place)
+    assert reqs.len() == 1u64
+    match reqs[0].0.clone() {
+        .CallPlace => (),
+        _ => assert false,
+    }
+    match reqs[0].1.clone() {
+        .CallPlace(req) => {
+            assert req.chat_id == "jid-ana"
+            assert req.video
+        },
+        _ => assert false,
+    }
+    match state.call.clone() {
+        .Some(call) => {
+            assert call.call_id == ""
+            assert call.chat_id == "c1"
+            assert call.phase == "placing"
+            assert !call.incoming
+            assert !call.muted
+            assert call.video
+        },
+        .None => assert false,
+    }
+    // Una llamada a la vez.
+    let second = update(mut state, store.clone(), wf.app.calls.CallMsg.CallPlace { chat_id: "c1".clone(), video: false })
+    assert enqueued(second).len() == 0u64
+    // Sin ffmpeg el video se degrada a voz.
+    let no_ff = wf.app.calls.CallsState.new()
+    no_ff.ffmpeg_available = false
+    let voice = update(mut no_ff, store.clone(), wf.app.calls.CallMsg.CallPlace { chat_id: "c1".clone(), video: true })
+    let voice_reqs = enqueued(voice)
+    match voice_reqs[0].1.clone() {
+        .CallPlace(req) => assert !req.video,
+        _ => assert false,
+    }
+    match no_ff.call.clone() {
+        .Some(call) => assert !call.video,
+        .None => assert false,
+    }
+    // Sin transport jid se usa el id local.
+    let plain = wf.app.calls.CallsState.new()
+    let no_transport = store_with_chat("c2", "Beto", "", false)
+    let plain_actions = update(mut plain, no_transport, wf.app.calls.CallMsg.CallPlace { chat_id: "c2".clone(), video: false })
+    let plain_reqs = enqueued(plain_actions)
+    match plain_reqs[0].1.clone() {
+        .CallPlace(req) => assert req.chat_id == "c2",
+        _ => assert false,
+    }
+
+    // Aceptar una oferta entrante con video.
+    let incoming = wf.app.calls.CallsState.new()
+    let _ = update(mut incoming, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-1", "c1", true) })
+    let accepted = update(mut incoming, store.clone(), wf.app.calls.CallMsg.Accept)
+    let acc_reqs = enqueued(accepted)
+    assert acc_reqs.len() == 1u64
+    match acc_reqs[0].0.clone() {
+        .CallAccept => (),
+        _ => assert false,
+    }
+    match acc_reqs[0].1.clone() {
+        .CallAccept(req) => {
+            assert req.call_id == "call-1"
+            assert req.video
+        },
+        _ => assert false,
+    }
+    match incoming.call.clone() {
+        .Some(call) => {
+            assert call.phase == "connecting"
+            assert call.video
+        },
+        .None => assert false,
+    }
+    // Aceptar sin ffmpeg contesta solo voz.
+    let acc_no_ff = wf.app.calls.CallsState.new()
+    let _ = update(mut acc_no_ff, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-2", "c1", true) })
+    acc_no_ff.ffmpeg_available = false
+    let acc_voice = update(mut acc_no_ff, store.clone(), wf.app.calls.CallMsg.Accept)
+    let acc_voice_reqs = enqueued(acc_voice)
+    match acc_voice_reqs[0].1.clone() {
+        .CallAccept(req) => assert !req.video,
+        _ => assert false,
+    }
+    match acc_no_ff.call.clone() {
+        .Some(call) => assert !call.video,
+        .None => assert false,
+    }
+    // Aceptar/rechazar/colgar/silenciar sin llamada no hace nada.
+    let idle = wf.app.calls.CallsState.new()
+    for msg in [
+        wf.app.calls.CallMsg.Accept,
+        wf.app.calls.CallMsg.Reject,
+        wf.app.calls.CallMsg.Hangup,
+        wf.app.calls.CallMsg.ToggleMute,
+        wf.app.calls.CallMsg.ToggleCamera,
+    ] {
+        let out = update(mut idle, store.clone(), msg)
+        assert out.len() == 0u64
+    }
+
+    // Rechazar una entrante corta el video abierto y avisa al backend.
+    let rejecting = wf.app.calls.CallsState.new()
+    let _ = update(mut rejecting, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-3", "c1", true) })
+    let _ = update(mut rejecting, store.clone(), wf.app.calls.CallMsg.Accept)
+    let mut_actions: Vec<wf.app.calls.CallAction> = []
+    wf.app.calls.start_call_video(mut rejecting, "call-3".clone(), mut mut_actions)
+    assert rejecting.call_video.on
+    let rejected = update(mut rejecting, store.clone(), wf.app.calls.CallMsg.Reject)
+    let rej_reqs = enqueued(rejected.clone())
+    assert rej_reqs.len() == 1u64
+    match rej_reqs[0].1.clone() {
+        .CallReject(req) => assert req.call_id == "call-3",
+        _ => assert false,
+    }
+    assert rejecting.call is .None
+    assert !rejecting.call_video.on
+    assert rejecting.call_video_id is .None
+    assert count_kind(rejected, "stop_pump") == 1u64
+
+    // Colgar una llamada sin id no manda pedido; con id si.
+    let placing = wf.app.calls.CallsState.new()
+    let _ = update(mut placing, store.clone(), wf.app.calls.CallMsg.CallPlace { chat_id: "c1".clone(), video: false })
+    let hung_empty = update(mut placing, store.clone(), wf.app.calls.CallMsg.Hangup)
+    assert enqueued(hung_empty).len() == 0u64
+    assert placing.call is .None
+    let placed = wf.app.calls.CallsState.new()
+    let _ = update(mut placed, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-4", "c1", false) })
+    let hung = update(mut placed, store.clone(), wf.app.calls.CallMsg.Hangup)
+    let hang_reqs = enqueued(hung)
+    assert hang_reqs.len() == 1u64
+    match hang_reqs[0].1.clone() {
+        .CallHangup(req) => assert req.call_id == "call-4",
+        _ => assert false,
+    }
+    assert placed.call is .None
+}
+
+test "calls: toggle mute updates the live call and the capture" {
+    let store = store_with_chat("c1", "Ana", "jid", false)
+    let state = wf.app.calls.CallsState.new()
+    let _ = update(mut state, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-1", "c1", false) })
+    state.call_capture_open = true
+    let muted = update(mut state, store.clone(), wf.app.calls.CallMsg.ToggleMute)
+    let reqs = enqueued(muted.clone())
+    assert reqs.len() == 1u64
+    match reqs[0].1.clone() {
+        .CallMute(req) => {
+            assert req.call_id == "call-1"
+            assert req.muted
+        },
+        _ => assert false,
+    }
+    assert count_kind(muted, "capture_muted") == 1u64
+    match state.call.clone() {
+        .Some(call) => assert call.muted,
+        .None => assert false,
+    }
+    assert state.call_capture_muted
+    let unmuted = update(mut state, store.clone(), wf.app.calls.CallMsg.ToggleMute)
+    let reqs2 = enqueued(unmuted)
+    match reqs2[0].1.clone() {
+        .CallMute(req) => assert !req.muted,
+        _ => assert false,
+    }
+    match state.call.clone() {
+        .Some(call) => assert !call.muted,
+        .None => assert false,
+    }
+    assert !state.call_capture_muted
+    // La tecla de silencio de la tarjeta entrante no habla con el backend.
+    let pre = wf.app.calls.CallsState.new()
+    let _ = update(mut pre, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-2", "c1", false) })
+    let local_mute = update(mut pre, store.clone(), wf.app.calls.CallMsg.ToggleMuteIncoming)
+    assert enqueued(local_mute).len() == 0u64
+    match pre.call.clone() {
+        .Some(call) => assert call.muted,
+        .None => assert false,
+    }
+}
+
+test "calls: toggle camera opens and closes the camera and honors availability" {
+    let store = store_with_chat("c1", "Ana", "jid", false)
+    // Llamada de voz: no hay boton de camara.
+    let voice = wf.app.calls.CallsState.new()
+    let _ = update(mut voice, store.clone(), wf.app.calls.CallMsg.CallPlace { chat_id: "c1".clone(), video: false })
+    let no_cam = update(mut voice, store.clone(), wf.app.calls.CallMsg.ToggleCamera)
+    assert no_cam.len() == 0u64
+    assert !voice.call_video.camera_on
+
+    // Con video: prender abre la camara, apagar la suelta y limpia la vista local.
+    let state = wf.app.calls.CallsState.new()
+    let _ = update(mut state, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-1", "c1", true) })
+    let _ = update(mut state, store.clone(), wf.app.calls.CallMsg.Accept)
+    state.call_camera_open = false
+    state.call_video.camera_on = false
+    let on = update(mut state, store.clone(), wf.app.calls.CallMsg.ToggleCamera)
+    assert count_kind(on, "open_camera") == 1u64
+    assert state.call_video.camera_on
+    assert state.call_camera_open
+    state.call_video.local = Option.Some(ui.ImageId.none())
+    state.local_decoder_open = true
+    let off = update(mut state, store.clone(), wf.app.calls.CallMsg.ToggleCamera)
+    assert count_kind(off.clone(), "close_camera") == 1u64
+    assert count_kind(off, "close_local_decoder") == 1u64
+    assert !state.call_video.camera_on
+    assert !state.call_camera_open
+    assert !state.local_decoder_open
+    assert state.call_video.local is .None
+
+    // Camara no disponible: queda el error y no se abre.
+    let no_camera = wf.app.calls.CallsState.new()
+    let _ = update(mut no_camera, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-2", "c1", true) })
+    let _ = update(mut no_camera, store.clone(), wf.app.calls.CallMsg.Accept)
+    no_camera.camera_available = false
+    let failed = update(mut no_camera, store.clone(), wf.app.calls.CallMsg.ToggleCamera)
+    assert count_kind(failed, "open_camera") == 0u64
+    assert no_camera.call_camera_open == false
+    assert no_camera.call_video.camera_on
+    assert no_camera.call_video.error == Option.Some(wf.app.calls.TEXT_CAMERA_FAILED.clone())
+}
+test "calls: audio capture, PCM pump and playback" {
+    let store = store_with_chat("c1", "Ana", "jid", false)
+    // Sin microfono no se abre nada y queda el aviso.
+    let no_mic = wf.app.calls.CallsState.new()
+    no_mic.microphone_available = false
+    let mic_failed = update(mut no_mic, store.clone(), wf.app.calls.CallMsg.StartCallAudio { call_id: "call-1".clone() })
+    assert mic_failed.len() == 0u64
+    assert no_mic.toast_error == Option.Some(wf.app.calls.TEXT_MIC_FAILED.clone())
+    assert !no_mic.call_capture_open
+    assert !no_mic.call_playback_open
+
+    // Sin parlante tampoco: el microfono no queda abierto a medias.
+    let no_speaker = wf.app.calls.CallsState.new()
+    no_speaker.speaker_available = false
+    let speaker_failed = update(mut no_speaker, store.clone(), wf.app.calls.CallMsg.StartCallAudio { call_id: "call-1".clone() })
+    assert speaker_failed.len() == 0u64
+    assert no_speaker.toast_error == Option.Some(wf.app.calls.TEXT_SPEAKER_FAILED.clone())
+    assert !no_speaker.call_capture_open
+    assert !no_speaker.call_playback_open
+
+    // Captura y reproduccion abiertas; el silencio de la llamada arranca la captura muda.
+    let state = wf.app.calls.CallsState.new()
+    let _ = update(mut state, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-1", "c1", false) })
+    let _ = update(mut state, store.clone(), wf.app.calls.CallMsg.ToggleMuteIncoming)
+    let started = update(mut state, store.clone(), wf.app.calls.CallMsg.StartCallAudio { call_id: "call-1".clone() })
+    assert count_kind(started.clone(), "open_audio") == 1u64
+    for i in 0..started.len() {
+        match started[i].clone() {
+            .OpenCallAudio { call_id, muted } => {
+                assert call_id == "call-1"
+                assert muted
+            },
+            _ => (),
+        }
+    }
+    assert state.call_audio_id == Option.Some("call-1".clone())
+    assert state.call_capture_open
+    assert state.call_playback_open
+    assert state.call_capture_muted
+    let dup = update(mut state, store.clone(), wf.app.calls.CallMsg.StartCallAudio { call_id: "call-1".clone() })
+    assert dup.len() == 0u64
+
+    // Un paso de la bomba convierte muestras i16 a PCM little-endian.
+    let frame: Vec<i16> = [1i16, -2i16]
+    let frames: Vec<Vec<i16>> = [frame]
+    let pumped = update(mut state, store.clone(), wf.app.calls.CallMsg.PumpCallAudio { frames: frames.clone() })
+    let reqs = enqueued(pumped)
+    assert reqs.len() == 1u64
+    match reqs[0].0.clone() {
+        .CallAudio => (),
+        _ => assert false,
+    }
+    match reqs[0].1.clone() {
+        .CallAudio(req) => {
+            assert req.call_id == "call-1"
+            assert req.pcm.len() == 4u64
+            assert req.pcm[0] == 1u8
+            assert req.pcm[1] == 0u8
+            assert req.pcm[2] == 254u8
+            assert req.pcm[3] == 255u8
+        },
+        _ => assert false,
+    }
+    // Reproducir lo que llega del otro lado: bytes LE -> i16.
+    let pcm_in: Vec<u8> = [1u8, 0u8, 254u8, 255u8]
+    let out = update(mut state, store.clone(), wf.app.calls.CallMsg.CallAudioOut {
+        audio: wf.protocol.CallAudio { call_id: "call-1".clone(), pcm: pcm_in }
+    })
+    assert count_kind(out.clone(), "play_audio") == 1u64
+    for i in 0..out.len() {
+        match out[i].clone() {
+            .PlayCallAudio { call_id, pcm } => {
+                assert call_id == "call-1"
+                assert pcm.len() == 2u64
+                assert pcm[0] == 1i16
+                assert pcm[1] == -2i16
+            },
+            _ => (),
+        }
+    }
+    let wrong_pcm: Vec<u8> = [1u8, 0u8]
+    let wrong = update(mut state, store.clone(), wf.app.calls.CallMsg.CallAudioOut {
+        audio: wf.protocol.CallAudio { call_id: "other".clone(), pcm: wrong_pcm }
+    })
+    assert wrong.len() == 0u64
+
+    // Cortar el audio limpia las banderas y avisa flush/cierre una sola vez.
+    let stopped = update(mut state, store.clone(), wf.app.calls.CallMsg.StopCallAudio)
+    assert count_kind(stopped.clone(), "flush") == 1u64
+    assert count_kind(stopped, "close_audio") == 1u64
+    assert state.call_audio_id is .None
+    assert !state.call_capture_open
+    assert !state.call_playback_open
+    assert !state.call_capture_muted
+    let stopped_again = update(mut state, store.clone(), wf.app.calls.CallMsg.StopCallAudio)
+    assert stopped_again.len() == 0u64
+    let after_stop = update(mut state, store.clone(), wf.app.calls.CallMsg.PumpCallAudio { frames: frames.clone() })
+    assert after_stop.len() == 0u64
+    let late = update(mut state, store.clone(), wf.app.calls.CallMsg.CallAudioOut {
+        audio: wf.protocol.CallAudio { call_id: "call-1".clone(), pcm: [1u8, 0u8] }
+    })
+    assert late.len() == 0u64
+
+    // El silencio no sigue a la llamada siguiente: una nueva captura arranca desmuteada.
+    let fresh = wf.app.calls.CallsState.new()
+    let _ = update(mut fresh, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-9", "c1", false) })
+    let fresh_start = update(mut fresh, store.clone(), wf.app.calls.CallMsg.StartCallAudio { call_id: "call-9".clone() })
+    for i in 0..fresh_start.len() {
+        match fresh_start[i].clone() {
+            .OpenCallAudio { muted, .. } => assert !muted,
+            _ => (),
+        }
+    }
+    assert !fresh.call_capture_muted
+}
+test "calls: video pump, camera, decoders and frames" {
+    let store = store_with_chat("c1", "Ana", "jid", false)
+    let state = wf.app.calls.CallsState.new()
+    let _ = update(mut state, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-1", "c1", true) })
+    let _ = update(mut state, store.clone(), wf.app.calls.CallMsg.Accept)
+    let actions: Vec<wf.app.calls.CallAction> = []
+    wf.app.calls.start_call_video(mut state, "call-1".clone(), mut actions)
+    assert state.call_video_id == Option.Some("call-1".clone())
+    assert state.call_video.on
+    assert state.call_video.camera_on
+    assert state.call_camera_open
+    assert state.local_decoder_open
+    assert state.local_decoder_alive
+    assert state.call_video_generation == 1u64
+    assert count_kind(actions.clone(), "open_camera") == 1u64
+    assert count_kind(actions.clone(), "open_local_decoder") == 1u64
+    assert count_kind(actions, "start_pump") == 1u64
+
+    // La bomba ya abierta no se vuelve a lanzar para la misma llamada.
+    let again: Vec<wf.app.calls.CallAction> = []
+    wf.app.calls.start_call_video(mut state, "call-1".clone(), mut again)
+    assert again.len() == 0u64
+    assert state.call_video_generation == 1u64
+
+    // Los trozos de camara salen al decoder local y al puente.
+    let chunk1: Vec<u8> = [1u8, 2u8]
+    let chunk2: Vec<u8> = [3u8, 4u8]
+    let _ = update(mut state, store.clone(), wf.app.calls.CallMsg.CameraChunk { data: chunk1.clone() })
+    let _ = update(mut state, store.clone(), wf.app.calls.CallMsg.CameraChunk { data: chunk2.clone() })
+    let pumped = update(mut state, store.clone(), wf.app.calls.CallMsg.PumpCallVideo)
+    assert count_kind(pumped.clone(), "push_local_decoder") == 2u64
+    let vid_reqs = enqueued(pumped)
+    assert vid_reqs.len() == 2u64
+    match vid_reqs[0].1.clone() {
+        .CallVideo(req) => {
+            assert req.call_id == "call-1"
+            assert req.data.len() == 2u64
+            assert req.data[0] == 1u8
+            assert req.data[1] == 2u8
+        },
+        _ => assert false,
+    }
+    match vid_reqs[1].1.clone() {
+        .CallVideo(req) => assert req.data[0] == 3u8,
+        _ => assert false,
+    }
+    assert state.camera_chunks.len() == 0u64
+
+    // Cuadro local: se pinta en la vista chica y redibuja.
+    let _ = update(mut state, store.clone(), wf.app.calls.CallMsg.LocalCallFrame { image: ui.ImageId.none() })
+    let painted = update(mut state, store.clone(), wf.app.calls.CallMsg.PumpCallVideo)
+    assert count_kind(painted, "redraw") == 1u64
+    assert state.call_video.local is .Some
+
+    // Keyframe remoto abre el decoder y le pasa el acceso unitario.
+    let au: Vec<u8> = [9u8, 8u8]
+    let keyframe = update(mut state, store.clone(), wf.app.calls.CallMsg.CallVideoOut {
+        video: wf.protocol.CallVideo { call_id: "call-1".clone(), au: au.clone(), keyframe: true }
+    })
+    assert count_kind(keyframe.clone(), "open_decoder") == 1u64
+    assert count_kind(keyframe.clone(), "push_decoder") == 1u64
+    assert state.call_decoder_open
+    assert state.call_decoder_alive
+    let next_au: Vec<u8> = [7u8]
+    let non_key = update(mut state, store.clone(), wf.app.calls.CallMsg.CallVideoOut {
+        video: wf.protocol.CallVideo { call_id: "call-1".clone(), au: next_au, keyframe: false }
+    })
+    assert count_kind(non_key.clone(), "open_decoder") == 0u64
+    assert count_kind(non_key, "push_decoder") == 1u64
+    let _ = update(mut state, store.clone(), wf.app.calls.CallMsg.RemoteCallFrame { image: ui.ImageId.none() })
+    let remote = update(mut state, store.clone(), wf.app.calls.CallMsg.PumpCallVideo)
+    assert count_kind(remote, "redraw") == 1u64
+    assert state.call_video.remote is .Some
+
+    // Un decoder muerto se cierra; el local se reabre en el paso siguiente.
+    let _ = update(mut state, store.clone(), wf.app.calls.CallMsg.CallDecoderDied)
+    let dead_remote = update(mut state, store.clone(), wf.app.calls.CallMsg.PumpCallVideo)
+    assert count_kind(dead_remote, "close_decoder") == 1u64
+    assert !state.call_decoder_open
+    let _ = update(mut state, store.clone(), wf.app.calls.CallMsg.LocalDecoderDied)
+    let dead_local = update(mut state, store.clone(), wf.app.calls.CallMsg.PumpCallVideo)
+    assert count_kind(dead_local, "close_local_decoder") == 1u64
+    assert !state.local_decoder_open
+    let reopen = update(mut state, store.clone(), wf.app.calls.CallMsg.PumpCallVideo)
+    assert count_kind(reopen, "open_local_decoder") == 1u64
+    assert state.local_decoder_open
+    assert state.local_decoder_alive
+
+    // Cortar el video cierra todo, limpia CallVideo y avisa la generacion.
+    let gen_before = state.call_video_generation
+    let stop_actions: Vec<wf.app.calls.CallAction> = []
+    wf.app.calls.stop_call_video(mut state, mut stop_actions)
+    assert state.call_video_id is .None
+    assert state.call_video_generation == gen_before + 1u64
+    assert !state.call_video.on
+    assert !state.call_video.camera_on
+    assert state.call_video.remote is .None
+    assert state.call_video.local is .None
+    assert state.call_video.error is .None
+    assert !state.call_camera_open
+    assert !state.local_decoder_open
+    assert !state.call_decoder_open
+    assert count_kind(stop_actions.clone(), "close_camera") == 1u64
+    assert count_kind(stop_actions.clone(), "close_local_decoder") == 1u64
+    assert count_kind(stop_actions.clone(), "stop_pump") == 1u64
+
+    // Sin ffmpeg el video se apaga y avisa; no arranca bomba.
+    let no_ff = wf.app.calls.CallsState.new()
+    let _ = update(mut no_ff, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-2", "c1", true) })
+    let _ = update(mut no_ff, store.clone(), wf.app.calls.CallMsg.Accept)
+    no_ff.ffmpeg_available = false
+    let ff_actions: Vec<wf.app.calls.CallAction> = []
+    wf.app.calls.start_call_video(mut no_ff, "call-2".clone(), mut ff_actions)
+    assert ff_actions.len() == 0u64
+    assert !no_ff.call_video.on
+    assert no_ff.call_video.error == Option.Some(wf.app.calls.TEXT_FFMPEG_NEEDED.clone())
+    match no_ff.call.clone() {
+        .Some(call) => assert !call.video,
+        .None => assert false,
+    }
+
+    // Camara no disponible: el panel queda encendido con el error y la bomba corre.
+    let no_cam = wf.app.calls.CallsState.new()
+    let _ = update(mut no_cam, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-3", "c1", true) })
+    let _ = update(mut no_cam, store.clone(), wf.app.calls.CallMsg.Accept)
+    no_cam.camera_available = false
+    let cam_actions: Vec<wf.app.calls.CallAction> = []
+    wf.app.calls.start_call_video(mut no_cam, "call-3".clone(), mut cam_actions)
+    assert no_cam.call_video.on
+    assert !no_cam.call_video.camera_on
+    assert no_cam.call_video.error == Option.Some(wf.app.calls.TEXT_CAMERA_FAILED.clone())
+    assert !no_cam.call_camera_open
+    assert count_kind(cam_actions.clone(), "open_camera") == 0u64
+    assert count_kind(cam_actions, "start_pump") == 1u64
+
+    // Falla y fin de la camara en pleno paso de la bomba.
+    let fail_cam = wf.app.calls.CallsState.new()
+    let _ = update(mut fail_cam, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-4", "c1", true) })
+    let _ = update(mut fail_cam, store.clone(), wf.app.calls.CallMsg.Accept)
+    let boot: Vec<wf.app.calls.CallAction> = []
+    wf.app.calls.start_call_video(mut fail_cam, "call-4".clone(), mut boot)
+    let _ = update(mut fail_cam, store.clone(), wf.app.calls.CallMsg.CameraFailed)
+    let failed_pump = update(mut fail_cam, store.clone(), wf.app.calls.CallMsg.PumpCallVideo)
+    assert count_kind(failed_pump, "close_camera") == 1u64
+    assert !fail_cam.call_video.camera_on
+    assert fail_cam.call_video.error == Option.Some(wf.app.calls.TEXT_CAMERA_FAILED.clone())
+    assert !fail_cam.call_camera_open
+
+    let ended_cam = wf.app.calls.CallsState.new()
+    let _ = update(mut ended_cam, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-5", "c1", true) })
+    let _ = update(mut ended_cam, store.clone(), wf.app.calls.CallMsg.Accept)
+    let boot2: Vec<wf.app.calls.CallAction> = []
+    wf.app.calls.start_call_video(mut ended_cam, "call-5".clone(), mut boot2)
+    let _ = update(mut ended_cam, store.clone(), wf.app.calls.CallMsg.CameraEnded)
+    let ended_pump = update(mut ended_cam, store.clone(), wf.app.calls.CallMsg.PumpCallVideo)
+    assert count_kind(ended_pump, "close_camera") == 1u64
+    assert !ended_cam.call_video.camera_on
+    assert ended_cam.call_video.error == Option.Some(wf.app.calls.TEXT_CAMERA_STOPPED.clone())
+
+    // Cuadros remotos de una llamada de voz o sin decoder se ignoran o fallan.
+    let voice = wf.app.calls.CallsState.new()
+    let _ = update(mut voice, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-6", "c1", false) })
+    let ignored = update(mut voice, store.clone(), wf.app.calls.CallMsg.CallVideoOut {
+        video: wf.protocol.CallVideo { call_id: "call-6".clone(), au: au.clone(), keyframe: true }
+    })
+    assert ignored.len() == 0u64
+    assert !voice.call_decoder_open
+    let no_decoder = wf.app.calls.CallsState.new()
+    let _ = update(mut no_decoder, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-7", "c1", true) })
+    no_decoder.call_decoder_available = false
+    let no_dec = update(mut no_decoder, store.clone(), wf.app.calls.CallMsg.CallVideoOut {
+        video: wf.protocol.CallVideo { call_id: "call-7".clone(), au: au.clone(), keyframe: true }
+    })
+    assert no_dec.len() == 0u64
+    assert no_decoder.call_video.error == Option.Some(wf.app.calls.TEXT_VIDEO_START_FAILED.clone())
+    assert !no_decoder.call_decoder_open
+}
+test "calls: responses, updates, ended, errors and timeouts" {
+    let store = store_with_chat("c1", "Ana", "jid", false)
+    // Oferta entrante: crea la llamada y notifica salvo DND.
+    let state = wf.app.calls.CallsState.new()
+    let offered = update(mut state, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-1", "c1", true) })
+    assert count_kind(offered.clone(), "notify") == 1u64
+    assert count_kind(offered, "redraw") == 1u64
+    match state.call.clone() {
+        .Some(call) => {
+            assert call.call_id == "call-1"
+            assert call.chat_id == "c1"
+            assert call.phase == "incoming"
+            assert call.incoming
+            assert call.video
+            assert !call.muted
+        },
+        .None => assert false,
+    }
+    // Una segunda oferta no pisa la llamada viva.
+    let second_offer = update(mut state, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-2", "c1", false) })
+    assert second_offer.len() == 0u64
+    match state.call.clone() {
+        .Some(call) => assert call.call_id == "call-1",
+        .None => assert false,
+    }
+    let dnd = wf.app.calls.CallsState.new()
+    dnd.do_not_disturb = true
+    let quiet = update(mut dnd, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-9", "c1", false) })
+    assert count_kind(quiet.clone(), "notify") == 0u64
+    assert count_kind(quiet, "redraw") == 1u64
+    assert dnd.call is .Some
+
+    // Un update de otra llamada se ignora; el propio mueve la fase.
+    let wrong_update = update(mut state, store.clone(), wf.app.calls.CallMsg.CallUpdate {
+        update: wf.protocol.CallUpdate { call_id: "other".clone(), phase: "active".clone(), detail: "", muted: false }
+    })
+    assert wrong_update.len() == 0u64
+    let ringing = update(mut state, store.clone(), wf.app.calls.CallMsg.CallUpdate {
+        update: wf.protocol.CallUpdate { call_id: "call-1".clone(), phase: "ringing".clone(), detail: "", muted: false }
+    })
+    assert count_kind(ringing.clone(), "open_audio") == 0u64
+    assert count_kind(ringing.clone(), "open_camera") == 0u64
+    assert count_kind(ringing, "redraw") == 1u64
+    match state.call.clone() {
+        .Some(call) => assert call.phase == "ringing",
+        .None => assert false,
+    }
+    // La fase active abre audio y video.
+    let active = update(mut state, store.clone(), wf.app.calls.CallMsg.CallUpdate {
+        update: wf.protocol.CallUpdate { call_id: "call-1".clone(), phase: "active".clone(), detail: "", muted: false }
+    })
+    assert count_kind(active.clone(), "open_audio") == 1u64
+    assert count_kind(active.clone(), "open_camera") == 1u64
+    assert count_kind(active.clone(), "open_local_decoder") == 1u64
+    assert count_kind(active.clone(), "start_pump") == 1u64
+    assert count_kind(active, "redraw") == 1u64
+    assert state.call_audio_id == Option.Some("call-1".clone())
+    assert state.call_video.on
+    assert state.call_video_id == Option.Some("call-1".clone())
+
+    // La fase failed cierra la llamada, la media y explica el motivo.
+    let failed = update(mut state, store.clone(), wf.app.calls.CallMsg.CallUpdate {
+        update: wf.protocol.CallUpdate { call_id: "call-1".clone(), phase: "failed".clone(), detail: "", muted: false }
+    })
+    assert state.call is .None
+    assert state.call_audio_id is .None
+    assert state.call_video_id is .None
+    assert !state.call_capture_open
+    assert !state.call_playback_open
+    assert !state.call_video.on
+    assert state.toast_error == Option.Some(wf.app.calls.TEXT_CALL_CONNECT_FAILED.clone())
+    assert count_kind(failed.clone(), "flush") == 1u64
+    assert count_kind(failed.clone(), "close_audio") == 1u64
+    assert count_kind(failed.clone(), "close_camera") == 1u64
+    assert count_kind(failed.clone(), "stop_pump") == 1u64
+    assert count_kind(failed, "redraw") == 1u64
+
+    // CallEnded de la llamada propia corta todo; uno viejo no toca nada.
+    let live = wf.app.calls.CallsState.new()
+    let _ = update(mut live, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-3", "c1", true) })
+    let _ = update(mut live, store.clone(), wf.app.calls.CallMsg.CallUpdate {
+        update: wf.protocol.CallUpdate { call_id: "call-3".clone(), phase: "active".clone(), detail: "", muted: false }
+    })
+    assert live.call is .Some
+    assert live.call_audio_id == Option.Some("call-3".clone())
+    let ended = update(mut live, store.clone(), wf.app.calls.CallMsg.CallEnded {
+        ended: wf.protocol.CallEnded { call_id: "call-3".clone(), reason: "bye".clone() }
+    })
+    assert live.call is .None
+    assert live.call_audio_id is .None
+    assert live.call_video_id is .None
+    assert !live.call_video.on
+    assert live.toast_error is .None
+    assert count_kind(ended.clone(), "flush") == 1u64
+    assert count_kind(ended.clone(), "close_audio") == 1u64
+    assert count_kind(ended.clone(), "close_camera") == 1u64
+    assert count_kind(ended.clone(), "stop_pump") == 1u64
+    assert count_kind(ended, "redraw") == 1u64
+    let stale_state = wf.app.calls.CallsState.new()
+    let _ = update(mut stale_state, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-4", "c1", false) })
+    let stale = update(mut stale_state, store.clone(), wf.app.calls.CallMsg.CallEnded {
+        ended: wf.protocol.CallEnded { call_id: "old".clone(), reason: "" }
+    })
+    assert stale.len() == 0u64
+    match stale_state.call.clone() {
+        .Some(call) => assert call.call_id == "call-4",
+        .None => assert false,
+    }
+
+    // CallPlace exitoso asigna id y pasa a dialing; si ya colgaron, cuelga del backend.
+    let placing = wf.app.calls.CallsState.new()
+    let _ = update(mut placing, store.clone(), wf.app.calls.CallMsg.CallPlace { chat_id: "c1".clone(), video: false })
+    let placed = update(mut placing, store.clone(), wf.app.calls.CallMsg.CallPlaceSucceeded { call_id: "srv-1".clone() })
+    assert placed.len() == 0u64
+    match placing.call.clone() {
+        .Some(call) => {
+            assert call.call_id == "srv-1"
+            assert call.phase == "dialing"
+        },
+        .None => assert false,
+    }
+    let gone = wf.app.calls.CallsState.new()
+    let late = update(mut gone, store.clone(), wf.app.calls.CallMsg.CallPlaceSucceeded { call_id: "srv-2".clone() })
+    let late_reqs = enqueued(late)
+    assert late_reqs.len() == 1u64
+    match late_reqs[0].0.clone() {
+        .CallHangup => (),
+        _ => assert false,
+    }
+    match late_reqs[0].1.clone() {
+        .CallHangup(req) => assert req.call_id == "srv-2",
+        _ => assert false,
+    }
+    // CallAccept exitoso deja la fase en connecting.
+    let accepting = wf.app.calls.CallsState.new()
+    let _ = update(mut accepting, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-5", "c1", false) })
+    let accepted = update(mut accepting, store.clone(), wf.app.calls.CallMsg.CallAcceptSucceeded)
+    assert accepted.len() == 0u64
+    match accepting.call.clone() {
+        .Some(call) => assert call.phase == "connecting",
+        .None => assert false,
+    }
+
+    // Error de CallPlace/CallAccept limpia la llamada y avisa; el de mute avisa sin cerrar.
+    let err_state = wf.app.calls.CallsState.new()
+    let _ = update(mut err_state, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-6", "c1", true) })
+    let _ = update(mut err_state, store.clone(), wf.app.calls.CallMsg.CallUpdate {
+        update: wf.protocol.CallUpdate { call_id: "call-6".clone(), phase: "active".clone(), detail: "", muted: false }
+    })
+    let place_err = update(mut err_state, store.clone(), wf.app.calls.CallMsg.Error {
+        pending: wf.app.rpc.PendingRequest.CallPlace
+        retryable: false
+    })
+    assert err_state.call is .None
+    assert err_state.toast_error == Option.Some(wf.app.calls.TEXT_SOMETHING_WRONG.clone())
+    assert enqueued(place_err.clone()).len() == 0u64
+    assert count_kind(place_err, "close_audio") == 1u64
+    assert !err_state.call_capture_open
+    assert !err_state.call_video.on
+    let audio_state = wf.app.calls.CallsState.new()
+    let _ = update(mut audio_state, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-7", "c1", true) })
+    let _ = update(mut audio_state, store.clone(), wf.app.calls.CallMsg.CallUpdate {
+        update: wf.protocol.CallUpdate { call_id: "call-7".clone(), phase: "active".clone(), detail: "", muted: false }
+    })
+    let frame_loss = update(mut audio_state, store.clone(), wf.app.calls.CallMsg.Error {
+        pending: wf.app.rpc.PendingRequest.CallAudio
+        retryable: true
+    })
+    assert frame_loss.len() == 0u64
+    assert audio_state.toast_error is .None
+    let video_loss = update(mut audio_state, store.clone(), wf.app.calls.CallMsg.Error {
+        pending: wf.app.rpc.PendingRequest.CallVideo
+        retryable: true
+    })
+    assert video_loss.len() == 0u64
+    assert audio_state.toast_error is .None
+    let mute_err = update(mut audio_state, store.clone(), wf.app.calls.CallMsg.Error {
+        pending: wf.app.rpc.PendingRequest.CallMute
+        retryable: false
+    })
+    assert enqueued(mute_err).len() == 0u64
+    assert audio_state.toast_error == Option.Some(wf.app.calls.TEXT_SOMETHING_WRONG.clone())
+    assert audio_state.call is .Some
+
+    // Timeout generico de llamada avisa sin destruir la llamada.
+    let timed = update(mut audio_state, store.clone(), wf.app.calls.CallMsg.Timeout {
+        pending: wf.app.rpc.PendingRequest.CallPlace
+    })
+    assert timed.len() == 0u64
+    assert audio_state.toast_error == Option.Some(wf.app.calls.TEXT_BACKEND_TIMEOUT.clone())
+    assert audio_state.call is .Some
+}
+
+test "calls: render call card, bar and video panel" {
+    let cat = catalog()
+    let store = store_with_chat("c1", "Ana", "jid", true)
+    let state = wf.app.calls.CallsState.new()
+    let _ = update(mut state, store.clone(), wf.app.calls.CallMsg.CallOffer { offer: offer("call-1", "c1", true) })
+    let call = match state.call.clone() {
+        .Some(value) => value,
+        .None => {
+            assert false
+            wf.app.calls.CallState.default()
+        },
+    }
+    let avatar = ui.ImageId.none()
+    let v1 = ui.View.new<wf.app.calls.CallMsg>(512u64, 1200.0, 800.0)
+    wf.app.calls.render_call_card(mut v1, store.clone(), call.clone(), avatar.clone(), 320.0, 1.0, cat.clone())
+    assert v1.node_count() > 10u64
+
+    let v2 = ui.View.new<wf.app.calls.CallMsg>(512u64, 1200.0, 800.0)
+    wf.app.calls.render_call_bar(mut v2, store.clone(), call.clone(), wf.app.calls.CallVideo.default(), avatar.clone(), 1.0, cat.clone())
+    assert v2.node_count() > 8u64
+
+    let mut_active = call.clone()
+    mut_active.phase = "active".clone()
+    mut_active.incoming = false
+    mut_active.muted = true
+    let video = wf.app.calls.CallVideo.default()
+    video.camera_on = true
+    let v3 = ui.View.new<wf.app.calls.CallMsg>(512u64, 1200.0, 800.0)
+    wf.app.calls.render_call_bar(mut v3, store.clone(), mut_active.clone(), video, avatar.clone(), 1.0, cat.clone())
+    assert v3.node_count() > 8u64
+
+    let v4 = ui.View.new<wf.app.calls.CallMsg>(512u64, 1200.0, 800.0)
+    wf.app.calls.render_call_video(mut v4, "call-video", wf.app.calls.CallVideo.default(), 1.0, cat.clone())
+    assert v4.node_count() > 3u64
+
+    let with_error = wf.app.calls.CallVideo.default()
+    with_error.error = Option.Some(wf.app.calls.TEXT_CAMERA_FAILED.clone())
+    let v5 = ui.View.new<wf.app.calls.CallMsg>(512u64, 1200.0, 800.0)
+    wf.app.calls.render_call_video(mut v5, "call-video-error", with_error, 1.0, cat.clone())
+    assert v5.node_count() > 3u64
+
+    // Sin chat, la tarjeta cae al texto "Incoming call" sin romper.
+    let ghost = wf.app.calls.CallState.default()
+    ghost.chat_id = "nope".clone()
+    ghost.phase = "incoming".clone()
+    ghost.incoming = true
+    let v6 = ui.View.new<wf.app.calls.CallMsg>(512u64, 1200.0, 800.0)
+    wf.app.calls.render_call_card(mut v6, wf.model.Store.new(), ghost, avatar, 320.0, 1.0, cat)
+    assert v6.node_count() > 10u64
+}

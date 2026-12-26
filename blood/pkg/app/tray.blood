@@ -1,0 +1,460 @@
+namespace wf.app.tray
+
+// El icono de Whatfast en la bandeja del sistema.
+//
+// Port 1:1 de `crates/whatfast-ui/src/tray.rs`. Cerrar la ventana no cierra la
+// aplicacion: la ventana se esconde y el icono queda en la bandeja, asi el
+// sidecar conserva la sesion del telefono y los mensajes siguen llegando. El
+// menu del icono trae la ventana de vuelta o sale de verdad.
+//
+// La parte de Win32 (CreateWindowExW, Shell_NotifyIconW) y la de D-Bus
+// (zbus) no existen en `ui` 0.0.23: aca viven el estado, el menu, las
+// etiquetas y los efectos de plataforma ([[TrayEffect]], [[BadgeEffect]],
+// [[AutostartEffect]]). Se listan como omitidas la FFI de Win32 y la conexion
+// D-Bus reales.
+
+/// El identificador del icono dentro del perfil del shell.
+pub const ICON_ID: u32 = 1u32
+
+/// `WM_APP` de Win32.
+pub const WM_APP: u32 = 0x8000u32
+
+/// El mensaje que el icono manda a su ventana (`WM_APP + 1`).
+pub const WM_TRAY: u32 = WM_APP + 1u32
+
+/// Los comandos del menu del icono.
+pub const CMD_OPEN: u32 = 1u32
+pub const CMD_QUIT: u32 = 2u32
+
+/// Los nombres de la ventana oculta de la bandeja.
+pub const TRAY_WINDOW_CLASS: str = "WhatfastTrayWindow"
+pub const TRAY_WINDOW_NAME: str = "Whatfast tray"
+pub const TRAY_THREAD_NAME: str = "whatfast-tray"
+pub const TRAY_TOOLTIP: str = "Whatfast"
+
+/// Cuanto espera `install` la respuesta del hilo de la bandeja.
+pub const INSTALL_TIMEOUT_MS: u64 = 2_000u64
+
+/// Las etiquetas del menu, en el idioma del perfil.
+pub const LABEL_OPEN_KEY: str = "Open Whatfast"
+pub const LABEL_QUIT_KEY: str = "Quit"
+
+/// Propiedades del StatusNotifierItem de Linux.
+pub const SNI_CATEGORY: str = "Communications"
+pub const SNI_ID: str = "whatfast"
+pub const SNI_TITLE: str = "Whatfast"
+pub const SNI_STATUS: str = "Active"
+pub const SNI_ICON_NAME: str = "whatfast"
+pub const SNI_MENU_PATH: str = "/MenuBar"
+pub const SNI_ITEM_PATH: str = "/StatusNotifierItem"
+pub const SNI_ITEM_IS_MENU: bool = false
+pub const SNI_WATCHER_BUS: str = "org.kde.StatusNotifierWatcher"
+pub const SNI_WATCHER_PATH: str = "/StatusNotifierWatcher"
+pub const SNI_WATCHER_METHOD: str = "RegisterStatusNotifierItem"
+
+/// La version y el estado del menu D-Bus (`com.canonical.dbusmenu`).
+pub const DBUS_MENU_VERSION: u32 = 3u32
+pub const DBUS_MENU_STATUS: str = "normal"
+pub const DBUS_MENU_ROOT_PROP: str = "children-display"
+pub const DBUS_MENU_ROOT_VALUE: str = "submenu"
+pub const DBUS_MENU_OPEN_ID: i32 = 1i32
+pub const DBUS_MENU_QUIT_ID: i32 = 2i32
+pub const DBUS_MENU_CLICKED: str = "clicked"
+
+/// El nodo del registro de Windows donde vive el inicio automatico.
+pub const AUTOSTART_REG_KEY: str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+pub const AUTOSTART_REG_VALUE: str = "Whatfast"
+pub const AUTOSTART_REG_TYPE: str = "REG_SZ"
+pub const AUTOSTART_DESKTOP_NAME: str = "whatfast.desktop"
+pub const AUTOSTART_DESKTOP_DIR: str = ".config/autostart"
+
+/// Los argumentos fijos del aviso de no leidos de Linux.
+pub const BADGE_DBUS_PROGRAM: str = "dbus-send"
+pub const BADGE_DBUS_PATH: str = "/com/whatfast/launcher"
+pub const BADGE_DBUS_METHOD: str = "com.canonical.Unity.LauncherEntry.Update"
+pub const BADGE_DBUS_APP: str = "string:application://whatfast.desktop"
+
+/// La plataforma de la bandeja.
+@derive(Copy, Eq)
+pub enum TrayPlatform {
+    Windows
+    Linux
+    Other
+}
+
+/// Las etiquetas del menu resueltas con el catalogo de i18n.
+@derive(Eq)
+pub struct Labels {
+    pub open: str
+    pub quit: str
+}
+
+/// Las etiquetas del menu de la bandeja en el idioma del perfil.
+pub fn labels(catalog: wf.i18n.Catalog) -> Labels {
+    Labels {
+        open: catalog.t(LABEL_OPEN_KEY)
+        quit: catalog.t(LABEL_QUIT_KEY)
+    }
+}
+
+/// Los comandos del menu del icono.
+@derive(Copy, Eq)
+pub enum TrayCommand {
+    Open
+    Quit
+}
+
+/// El id numerico de un comando del menu (`CMD_OPEN` / `CMD_QUIT`).
+pub fn command_id(command: TrayCommand) -> u32 {
+    match command {
+        .Open => CMD_OPEN
+        .Quit => CMD_QUIT
+    }
+}
+
+/// Una fila del menu del icono.
+@derive(Eq)
+pub struct TrayMenuItem {
+    pub id: u32
+    pub command: TrayCommand
+    pub label: str
+}
+
+/// El menu del icono: abrir la ventana o salir.
+pub fn menu_items(labels_in: Labels) -> Vec<TrayMenuItem> {
+    let items: Vec<TrayMenuItem> = []
+    items.push(TrayMenuItem { id: CMD_OPEN, command: TrayCommand.Open, label: labels_in.open.clone() })
+    items.push(TrayMenuItem { id: CMD_QUIT, command: TrayCommand.Quit, label: labels_in.quit.clone() })
+    items
+}
+
+/// Un efecto de plataforma que el shell de la bandeja debe ejecutar.
+pub enum TrayEffect {
+    /// Lanza el hilo de la bandeja (`whatfast-tray`).
+    SpawnTrayThread { thread_name: str }
+    /// Crea la ventana oculta duena del icono.
+    CreateTrayWindow { class_name: str, window_name: str }
+    /// Pone el icono en la bandeja con su tooltip.
+    AddTrayIcon { icon_id: u32, tooltip: str }
+    /// Saca el icono de la bandeja.
+    RemoveTrayIcon { icon_id: u32 }
+    /// Muestra, restaura y trae al frente la ventana principal.
+    ShowMain
+    /// Esconde la ventana principal sin cerrarla (Windows).
+    HideMain
+    /// Minimiza la ventana principal (Linux).
+    MinimizeMain
+    /// Abre el menu contextual del icono.
+    ShowMenu { open_label: str, quit_label: str }
+    /// Cierra la ventana de la bandeja.
+    CloseTrayWindow
+    /// Pide cerrar la ventana principal para salir de verdad.
+    PostCloseMain
+    /// Guarda los borradores pendientes (`save_drafts_now`).
+    SaveDrafts
+    /// Sale del bucle de la aplicacion (Linux: `cx.update(|cx| cx.quit())`).
+    QuitApp
+    /// Sale del bucle de mensajes con codigo.
+    QuitMainLoop { code: i32 }
+}
+
+/// Los eventos que recibe la bandeja.
+@derive(Copy, Eq)
+pub enum TrayEvent {
+    /// Un clic en el icono (Union: `WM_LBUTTONUP`, SNI `activate`).
+    Open
+    /// Doble clic en el icono (`WM_LBUTTONDBLCLK`).
+    DoubleClick
+    /// Clic derecho: abre el menu (`WM_RBUTTONUP`).
+    RightClick
+    /// Se eligio abrir en el menu (`CMD_OPEN` / id 1 de D-Bus).
+    CommandOpen
+    /// Se eligio salir en el menu (`CMD_QUIT` / id 2 de D-Bus).
+    CommandQuit
+    /// Llego un clic del menu D-Bus por id.
+    MenuClick { id: i32 }
+    /// La ventana oculta fue destruida (`WM_DESTROY`).
+    Destroyed
+}
+
+/// El estado de la bandeja.
+pub struct Tray {
+    pub platform: TrayPlatform
+    pub installed: bool
+    pub icon_present: bool
+    pub quitting: bool
+    pub window_hidden: bool
+    pub labels: Labels
+}
+
+/// El resultado de instalar la bandeja: el estado y los efectos pedidos.
+pub struct TrayInstall {
+    pub tray: Tray
+    pub installed: bool
+    pub effects: Vec<TrayEffect>
+}
+
+/// Instala la bandeja: etiquetas, hilo, ventana oculta e icono.
+///
+/// `accepted` dice si el shell tomo el icono; `main_window` si hay ventana
+/// principal que mostrar. Si el shell no lo toma (o no hay ventana), el
+/// resultado queda sin instalar y la app cierra como siempre.
+pub fn install(platform: TrayPlatform, catalog: wf.i18n.Catalog, accepted: bool, main_window: bool) -> TrayInstall {
+    let tray = Tray {
+        platform: platform
+        installed: false
+        icon_present: false
+        quitting: false
+        window_hidden: false
+        labels: labels(catalog)
+    }
+    let effects: Vec<TrayEffect> = []
+    if !accepted || !main_window {
+        return TrayInstall { tray: tray, installed: false, effects: effects }
+    }
+    tray.installed = true
+    tray.icon_present = true
+    effects.push(TrayEffect.SpawnTrayThread { thread_name: TRAY_THREAD_NAME.clone() })
+    effects.push(TrayEffect.CreateTrayWindow {
+        class_name: TRAY_WINDOW_CLASS.clone()
+        window_name: TRAY_WINDOW_NAME.clone()
+    })
+    effects.push(TrayEffect.AddTrayIcon { icon_id: ICON_ID, tooltip: TRAY_TOOLTIP.clone() })
+    TrayInstall { tray: tray, installed: true, effects: effects }
+}
+
+/// El nombre del servicio D-Bus del icono para un proceso.
+pub fn sni_service_name(pid: u32) -> str {
+    "org.kde.StatusNotifierItem-${pid}-1"
+}
+
+/// Los ids y etiquetas del menu D-Bus (`get_layout`).
+pub fn dbus_menu_layout(labels_in: Labels) -> Vec<TrayMenuItem> {
+    menu_items(labels_in)
+}
+
+/// Aplica un evento a la bandeja y devuelve los efectos de plataforma.
+pub fn Tray.on_event(mut tray: Tray, event: TrayEvent) -> Vec<TrayEffect> {
+    let effects: Vec<TrayEffect> = []
+    match event {
+        .Open => {
+            tray.window_hidden = false
+            effects.push(TrayEffect.ShowMain)
+        }
+        .DoubleClick => {
+            tray.window_hidden = false
+            effects.push(TrayEffect.ShowMain)
+        }
+        .RightClick => {
+            if tray.installed {
+                effects.push(TrayEffect.ShowMenu {
+                    open_label: tray.labels.open.clone()
+                    quit_label: tray.labels.quit.clone()
+                })
+            }
+        }
+        .CommandOpen => {
+            tray.window_hidden = false
+            effects.push(TrayEffect.ShowMain)
+        }
+        .CommandQuit => {
+            apply_quit(mut tray, mut effects)
+        }
+        .MenuClick { id } => {
+            if id == DBUS_MENU_OPEN_ID {
+                tray.window_hidden = false
+                effects.push(TrayEffect.ShowMain)
+            } else if id == DBUS_MENU_QUIT_ID {
+                apply_quit(mut tray, mut effects)
+            }
+        }
+        .Destroyed => {
+            tray.icon_present = false
+            effects.push(TrayEffect.RemoveTrayIcon { icon_id: ICON_ID })
+            effects.push(TrayEffect.QuitMainLoop { code: 0i32 })
+        }
+    }
+    effects
+}
+
+priv fn apply_quit(mut tray: Tray, mut effects: Vec<TrayEffect>) {
+    tray.quitting = true
+    match tray.platform {
+        .Windows => {
+            tray.icon_present = false
+            effects.push(TrayEffect.RemoveTrayIcon { icon_id: ICON_ID })
+            effects.push(TrayEffect.PostCloseMain)
+        }
+        .Linux => {
+            effects.push(TrayEffect.SaveDrafts)
+            effects.push(TrayEffect.QuitApp)
+        }
+        .Other => {
+            effects.push(TrayEffect.SaveDrafts)
+        }
+    }
+}
+
+/// Que hacer cuando se pide cerrar la ventana principal.
+///
+/// Devuelve si el cierre se permite y los efectos. Si el usuario pidio salir
+/// del menu, se permita el cierre y se guardan los borradores; si no, en
+/// Windows la ventana se esconde y en Linux se minimiza.
+pub fn Tray.window_should_close(mut tray: Tray) -> (bool, Vec<TrayEffect>) {
+    let effects: Vec<TrayEffect> = []
+    if tray.quitting {
+        effects.push(TrayEffect.SaveDrafts)
+        return (true, effects)
+    }
+    if !tray.installed {
+        return (true, effects)
+    }
+    match tray.platform {
+        .Windows => {
+            tray.window_hidden = true
+            effects.push(TrayEffect.HideMain)
+            (false, effects)
+        }
+        .Linux => {
+            tray.window_hidden = true
+            effects.push(TrayEffect.MinimizeMain)
+            (false, effects)
+        }
+        .Other => (true, effects),
+    }
+}
+
+/// El menu contextual que abriria un clic derecho, cuando hay etiquetas.
+pub fn Tray.menu(tray: Tray) -> Option<Vec<TrayMenuItem>> {
+    if !tray.installed {
+        return Option<Vec<TrayMenuItem>>.None
+    }
+    if tray.labels.open.is_empty() && tray.labels.quit.is_empty() {
+        return Option<Vec<TrayMenuItem>>.None
+    }
+    Option<Vec<TrayMenuItem>>.Some(menu_items(tray.labels))
+}
+
+/// Al soltar la bandeja: saca el icono y cierra la ventana oculta.
+pub fn Tray.drop_effects(mut tray: Tray) -> Vec<TrayEffect> {
+    let effects: Vec<TrayEffect> = []
+    if tray.installed || tray.icon_present {
+        tray.icon_present = false
+        tray.installed = false
+        effects.push(TrayEffect.RemoveTrayIcon { icon_id: ICON_ID })
+        effects.push(TrayEffect.CloseTrayWindow)
+    }
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Inicio automatico
+// ---------------------------------------------------------------------------
+
+/// Los argumentos de `reg` para poner o sacar Whatfast del arranque de Windows.
+pub fn autostart_reg_args(enabled: bool, exe_str: str) -> Vec<str> {
+    let args: Vec<str> = []
+    if enabled {
+        args.push("add".clone())
+        args.push(AUTOSTART_REG_KEY.clone())
+        args.push("/v".clone())
+        args.push(AUTOSTART_REG_VALUE.clone())
+        args.push("/t".clone())
+        args.push(AUTOSTART_REG_TYPE.clone())
+        args.push("/d".clone())
+        args.push("\"${exe_str}\"")
+        args.push("/f".clone())
+    } else {
+        args.push("delete".clone())
+        args.push(AUTOSTART_REG_KEY.clone())
+        args.push("/v".clone())
+        args.push(AUTOSTART_REG_VALUE.clone())
+        args.push("/f".clone())
+    }
+    args
+}
+
+/// El contenido del `.desktop` de inicio automatico de Linux.
+pub fn autostart_desktop_content(exe: str) -> str {
+    "[Desktop Entry]\nType=Application\nName=Whatfast\nExec=${exe}\nX-GNOME-Autostart-enabled=true\n"
+}
+
+/// La ruta del `.desktop` de inicio automatico: `$HOME/.config/autostart/whatfast.desktop`.
+pub fn autostart_desktop_path(home: str) -> str {
+    let dir = wf.model.join_path(home, AUTOSTART_DESKTOP_DIR)
+    wf.model.join_path(dir, AUTOSTART_DESKTOP_NAME)
+}
+
+/// Un efecto del inicio automatico.
+pub enum AutostartEffect {
+    None
+    RunCommand { program: str, args: Vec<str> }
+    WriteFile { path: str, content: str }
+    RemoveFile { path: str }
+}
+
+/// Enciende o apaga el inicio automatico de Whatfast al iniciar sesion.
+pub fn autostart_effect(platform: TrayPlatform, enabled: bool, exe: str, home: Option<str>) -> AutostartEffect {
+    match platform {
+        .Windows => {
+            if exe.is_empty() {
+                return AutostartEffect.None
+            }
+            AutostartEffect.RunCommand {
+                program: "reg".clone()
+                args: autostart_reg_args(enabled, exe)
+            }
+        }
+        .Linux => {
+            match home {
+                .Some(home_dir) => {
+                    let path = autostart_desktop_path(home_dir)
+                    if enabled {
+                        AutostartEffect.WriteFile { path: path, content: autostart_desktop_content(exe) }
+                    } else {
+                        AutostartEffect.RemoveFile { path: path }
+                    }
+                }
+                .None => AutostartEffect.None,
+            }
+        }
+        .Other => AutostartEffect.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contador de no leidos en la barra de tareas / dock
+// ---------------------------------------------------------------------------
+
+/// Un efecto de actualizacion del contador de no leidos.
+@derive(Eq)
+pub enum BadgeEffect {
+    None
+    Spawn { program: str, args: Vec<str> }
+}
+
+/// Los argumentos de `dbus-send` del LauncherEntry de Linux.
+pub fn unread_badge_args(count: u32) -> Vec<str> {
+    let visible = if count > 0u32 { "true" } else { "false" }
+    let args: Vec<str> = []
+    args.push("--session".clone())
+    args.push("--type=signal".clone())
+    args.push(BADGE_DBUS_PATH.clone())
+    args.push(BADGE_DBUS_METHOD.clone())
+    args.push(BADGE_DBUS_APP.clone())
+    args.push("dict:string:variant:count,int64:${count},count-visible,boolean:$visible")
+    args
+}
+
+/// Actualiza el contador de no leidos en la barra de tareas o el dock donde
+/// se pueda. En Linux manda la senal de `LauncherEntry`; en el resto no hace
+/// nada (en Windows no habia implementacion en el oraculo).
+pub fn update_unread_badge(platform: TrayPlatform, count: u32) -> BadgeEffect {
+    match platform {
+        .Linux => BadgeEffect.Spawn {
+            program: BADGE_DBUS_PROGRAM.clone()
+            args: unread_badge_args(count)
+        }
+        _ => BadgeEffect.None,
+    }
+}

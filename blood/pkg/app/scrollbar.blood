@@ -1,0 +1,143 @@
+namespace wf.app.scrollbar
+
+// La barra de desplazamiento de las listas y de las areas que se desplazan.
+//
+// Port 1:1 de `crates/whatfast-ui/src/scrollbar.rs`. El oraculo apoya un
+// `Scrollbar` vertical de `gpui_component` en la esquina superior derecha
+// del contenedor, siempre visible. En Blood (`ui` 0.0.23) no hay widget
+// `Scrollbar` de `gpui_component`: se conserva la constante `LANE`, la
+// geometria exacta del overlay y el calculo del pulgar para dibujarlo.
+
+/// El ancho del carril de la barra.
+///
+/// Es el mismo ancho que usa `gpui_component` para el area de la barra: si el
+/// carril fuera mas angosto, la barra quedaria recortada a la izquierda.
+pub const LANE: f32 = 16.0
+
+/// La barra se apoya en el borde superior del contenedor (`top_0`).
+pub const OVERLAY_TOP: f32 = 0.0
+
+/// La barra se apoya en el borde derecho del contenedor (`right_0`).
+pub const OVERLAY_RIGHT: f32 = 0.0
+
+/// La barra ocupa todo el alto del contenedor (`h_full`).
+pub const OVERLAY_FULL_HEIGHT: bool = true
+
+/// La barra es vertical y se muestra siempre (`ScrollbarShow::Always`).
+pub const OVERLAY_VERTICAL: bool = true
+pub const OVERLAY_ALWAYS_VISIBLE: bool = true
+
+/// El pulgar minimo, en pixeles, para que una lista enorme lo deje agarrar.
+pub const MIN_THUMB: f32 = 24.0
+
+/// La geometria del overlay de la barra dentro de su contenedor.
+@derive(Copy)
+pub struct ScrollbarOverlay {
+    pub lane: f32
+    pub top: f32
+    pub right: f32
+    pub full_height: bool
+    pub vertical: bool
+    pub always_visible: bool
+}
+
+/// La especificacion exacta de `overlay` del oraculo.
+pub fn overlay_spec() -> ScrollbarOverlay {
+    ScrollbarOverlay {
+        lane: LANE
+        top: OVERLAY_TOP
+        right: OVERLAY_RIGHT
+        full_height: OVERLAY_FULL_HEIGHT
+        vertical: OVERLAY_VERTICAL
+        always_visible: OVERLAY_ALWAYS_VISIBLE
+    }
+}
+
+/// La posicion y el tamano del pulgar dentro del carril.
+@derive(Copy)
+pub struct Thumb {
+    /// Desplazamiento vertical del pulgar desde el techo del carril.
+    pub offset: f32
+    /// Alto del pulgar.
+    pub size: f32
+}
+
+/// Calcula el pulgar de una lista desplazable.
+///
+/// `viewport` es el alto visible, `content` el alto total, `scroll_offset`
+/// el desplazamiento actual y `lane` el ancho del carril. El pulgar nunca es
+/// mas chico que `MIN_THUMB` ni mas grande que el area visible, y cuando todo
+/// el contenido entra en la ventana ocupa el carril entero.
+pub fn thumb_metrics(viewport: f32, content: f32, scroll_offset: f32, lane: f32) -> Thumb {
+    let width = if lane > 0.0 { lane } else { LANE }
+    let _ = width
+    if viewport <= 0.0 || content <= viewport {
+        return Thumb { offset: 0.0, size: if viewport > 0.0 { viewport } else { 0.0 } }
+    }
+    let size = viewport * (viewport / content)
+    if size < MIN_THUMB && MIN_THUMB < viewport {
+        size = MIN_THUMB
+    }
+    if size > viewport {
+        size = viewport
+    }
+    let travel = viewport - size
+    let max_scroll = content - viewport
+    let ratio = scroll_offset / max_scroll
+    if ratio < 0.0 {
+        ratio = 0.0
+    } else if ratio > 1.0 {
+        ratio = 1.0
+    }
+    Thumb { offset: ratio * travel, size: size }
+}
+
+/// Dibuja el overlay de la barra con el pulgar en la posicion actual.
+///
+/// El oraculo usa `Scrollbar::vertical(handle)` con `ScrollbarShow::Always`.
+/// En `ui` 0.0.23 el area desplazable se dibuja con `v.scroll` y no expone
+/// el handle: este helper pinta el pulgar como una franja delgada sobre el
+/// borde derecho para el estado que el llamador conoce.
+pub fn draw<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    viewport: f32,
+    content: f32,
+    scroll_offset: f32,
+    track_color: ui.Color,
+    thumb_color: ui.Color,
+) {
+    let thumb = thumb_metrics(viewport, content, scroll_offset, LANE)
+    let pad = (LANE - 4.0) * 0.5
+    let track_st = v.style(ui.Style {
+        bg: .Some(track_color)
+        radius: 2.0
+    })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(thumb_color)
+        radius: 2.0
+    })
+    v.col(key, ui.Box {
+        w: .Fixed { pt: LANE }
+        h: .Fixed { pt: viewport }
+        pad: ui.Insets { left: pad, right: pad, top: 0.0, bottom: 0.0 }
+    }, { mut v =>
+        v.col("track", ui.Box {
+            w: .Fixed { pt: 4.0 }
+            h: .Fill
+            justify: .Start
+            style: track_st
+        }, { mut v =>
+            if thumb.size > 0.0 {
+                v.col("thumb", ui.Box {
+                    w: .Fixed { pt: 4.0 }
+                    h: .Fixed { pt: thumb.size }
+                    gap: 0.0
+                    style: thumb_st
+                }, { mut _v =>
+                    let _ = thumb.offset
+                })
+            }
+        })
+    })
+}

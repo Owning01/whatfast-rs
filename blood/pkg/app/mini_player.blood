@@ -1,0 +1,358 @@
+namespace wf.app.mini_player
+
+// La barra flotante del mini reproductor, arriba de todo, cuando suena un
+// audio o un video en otra conversacion.
+//
+// Port 1:1 de `crates/whatfast-ui/src/mini_player.rs`. El oraculo devolvia un
+// `Stateful<Div>` de GPUI; aca la resolucion del modelo (que medio suena,
+// progreso, titulo, velocidad siguiente) es pura y `draw` pinta la misma
+// barra sobre `ui.View<Msg>`.
+
+/// De donde sale el estado actual del mini reproductor.
+@derive(Copy, Eq)
+pub enum MiniIcon {
+    Bell
+    Eye
+}
+
+/// El modelo ya resuelto que pinta la barra.
+@derive(Eq)
+pub struct MiniPlayerModel {
+    pub chat_id: str
+    pub is_voice: bool
+    pub paused: bool
+    pub speed: f32
+    pub progress: f32
+    pub has_progress: bool
+    pub title: str
+}
+
+/// El chat de un video: el prefijo `chat:` se quita si esta; si no, la clave
+/// entera es el chat (`strip_prefix("chat:").or(Some(key.0))`).
+pub fn video_chat_id(key_chat: str) -> str {
+    if key_chat.starts_with("chat:") {
+        return key_chat[5u64..key_chat.len()].clone()
+    }
+    key_chat.clone()
+}
+
+/// La velocidad que sigue al tocar el chip: 1.5x, 2.0x y de vuelta a 1.0x.
+pub fn next_speed(speed: f32) -> f32 {
+    if speed < 1.25 {
+        1.5
+    } else if speed < 1.75 {
+        2.0
+    } else {
+        1.0
+    }
+}
+
+/// El texto del chip de velocidad: `1.0x`, `1.5x`, `2.0x`.
+pub fn speed_label(speed: f32) -> str {
+    "${std.text.fmt_f32_fixed(speed, 1u64)}x"
+}
+
+/// El icono del medio: campana para audio, ojo para video.
+pub fn icon_for(is_voice: bool) -> MiniIcon {
+    if is_voice { MiniIcon.Bell } else { MiniIcon.Eye }
+}
+
+/// El titulo de la barra: `Voz: <chat>` o `Video: <chat>`.
+pub fn title_label(model: MiniPlayerModel, catalog: wf.i18n.Catalog) -> str {
+    let media = if model.is_voice { catalog.t("Voice note") } else { catalog.t("Video") }
+    "$media: ${model.title}"
+}
+
+/// Resuelve el mini reproductor: primero el audio en otro chat, si no el
+/// video en otro chat; si ninguno aplica no hay barra (`None`).
+///
+/// `voice` y `video` son los estados de `wf.app.audio.VoiceState` y
+/// `wf.app.video.VideoPlayback`; `chats` es la lista del store de donde sale
+/// el titulo.
+pub fn resolve(
+    selected_chat_id: Option<str>,
+    voice: wf.app.audio.VoiceState,
+    video: wf.app.video.VideoPlayback,
+    chats: [wf.protocol.Chat],
+    now_ms: u64,
+) -> Option<MiniPlayerModel> {
+    let found = false
+    let chat_id = ""
+    let is_voice = false
+    let paused = false
+    let speed = 1.0
+    match voice.key {
+        .Some((voice_chat, _message)) => {
+            let selected = match selected_chat_id {
+                .Some(id) => id,
+                .None => "",
+            }
+            let is_selected = match selected_chat_id {
+                .Some(id) => id == voice_chat,
+                .None => false,
+            }
+            let _ = selected
+            if !is_selected {
+                found = true
+                chat_id = voice_chat.clone()
+                is_voice = true
+                paused = voice.paused
+                speed = voice.speed
+            }
+        }
+        .None => (),
+    }
+    if !found {
+        match video.key {
+            .Some((key_chat, _message)) => {
+                let v_chat = video_chat_id(key_chat)
+                let is_selected = match selected_chat_id {
+                    .Some(id) => id == v_chat,
+                    .None => false,
+                }
+                if !is_selected {
+                    found = true
+                    chat_id = v_chat
+                    is_voice = false
+                    paused = !video.playing
+                    speed = 1.0
+                }
+            }
+            .None => (),
+        }
+    }
+    if !found {
+        return Option<MiniPlayerModel>.None
+    }
+    let progress = if is_voice && voice.duration > 0.0 {
+        std.f32.clamp(voice.position_at(now_ms) / voice.duration, 0.0, 1.0)
+    } else if !is_voice && video.duration > 0.0 {
+        std.f32.clamp(video.position / video.duration, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let has_progress = (is_voice && voice.duration > 0.0) || (!is_voice && video.duration > 0.0)
+    let title = chat_id.clone()
+    for i in 0..chats.len() {
+        if chats[i].id == chat_id {
+            title = chats[i].title.clone()
+            break
+        }
+    }
+    Option<MiniPlayerModel>.Some(MiniPlayerModel {
+        chat_id: chat_id
+        is_voice: is_voice
+        paused: paused
+        speed: speed
+        progress: progress
+        has_progress: has_progress
+        title: title
+    })
+}
+
+/// Un efecto que el reproductor pide a la ventana.
+pub enum MiniPlayerEffect {
+    /// El titulo llevo a la conversacion: seleccionarla y cargarla.
+    SelectChat { chat_id: str }
+    /// Cargar la conversacion elegida (`load_selected_chat`).
+    LoadSelectedChat { chat_id: str }
+    /// Cambiar la velocidad del audio (chip de la nota).
+    VoiceSpeed { speed: f32 }
+    /// Cambiar la velocidad del video.
+    VideoSpeed { speed: f32 }
+    /// Reanudar el audio desde su posicion.
+    VoiceResume { position: f32, speed: f32, session: u64, path: str }
+    /// Pausar el audio.
+    VoicePause
+    /// Detener el audio y soltar la clave.
+    VoiceStop
+    /// Reanudar el video.
+    VideoResume
+    /// Pausar el video.
+    VideoPause
+    /// Detener el video (`stop_video`).
+    VideoStop
+}
+
+/// Las acciones de la barra.
+pub enum Msg {
+    SelectChat { chat_id: str }
+    CycleSpeed { is_voice: bool, speed: f32 }
+    TogglePlay { is_voice: bool }
+    Stop { is_voice: bool }
+}
+
+/// El estado que el mini reproductor modifica al recibir una accion.
+pub struct MiniPlayerState {
+    pub selected_chat_id: Option<str>
+    pub voice: wf.app.audio.VoiceState
+    pub video: wf.app.video.VideoPlayback
+}
+
+pub fn MiniPlayerState.new() -> MiniPlayerState {
+    MiniPlayerState {
+        selected_chat_id: Option<str>.None
+        voice: wf.app.audio.VoiceState.default()
+        video: wf.app.video.VideoPlayback.default()
+    }
+}
+
+/// Aplica una accion de la barra al estado y devuelve los efectos pedidos.
+pub fn apply(mut state: MiniPlayerState, move msg: Msg, now_ms: u64) -> Vec<MiniPlayerEffect> {
+    let effects: Vec<MiniPlayerEffect> = []
+    match move msg {
+        .SelectChat { chat_id } => {
+            state.selected_chat_id = Option<str>.Some(chat_id.clone())
+            effects.push(MiniPlayerEffect.SelectChat { chat_id: chat_id.clone() })
+            effects.push(MiniPlayerEffect.LoadSelectedChat { chat_id: chat_id.clone() })
+        }
+        .CycleSpeed { is_voice, speed } => {
+            if is_voice {
+                state.voice.speed = speed
+                effects.push(MiniPlayerEffect.VoiceSpeed { speed: speed })
+            } else {
+                effects.push(MiniPlayerEffect.VideoSpeed { speed: speed })
+            }
+        }
+        .TogglePlay { is_voice } => {
+            if is_voice {
+                if state.voice.paused {
+                    state.voice.resume(now_ms)
+                    let at = state.voice.position_at(now_ms)
+                    let speed = state.voice.speed
+                    let session = state.voice.session
+                    let path = state.voice.path.clone()
+                    effects.push(MiniPlayerEffect.VoiceResume {
+                        position: at
+                        speed: speed
+                        session: session
+                        path: path
+                    })
+                } else {
+                    state.voice.pause(now_ms)
+                    effects.push(MiniPlayerEffect.VoicePause)
+                }
+            } else {
+                if !state.video.playing {
+                    state.video.playing = true
+                    effects.push(MiniPlayerEffect.VideoResume)
+                } else {
+                    state.video.playing = false
+                    effects.push(MiniPlayerEffect.VideoPause)
+                }
+            }
+        }
+        .Stop { is_voice } => {
+            if is_voice {
+                state.voice.clear(now_ms)
+                effects.push(MiniPlayerEffect.VoiceStop)
+            } else {
+                state.video.stop()
+                effects.push(MiniPlayerEffect.VideoStop)
+            }
+        }
+    }
+    effects
+}
+
+/// Dibuja la barra flotante. `bar_width` es el ancho disponible para la
+/// linea de progreso: `ui` 0.0.23 no tiene `relative(progress)`, asi que la
+/// barra se calcula contra ese ancho.
+pub fn draw(
+    model: MiniPlayerModel,
+    catalog: wf.i18n.Catalog,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    bar_width: f32,
+    mut v: ui.View<Msg>,
+) {
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_elevated) })
+    let row_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        pad: ui.Insets.xy(12.0 * scale, 6.0 * scale)
+    })
+    let title_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg))
+    let icon_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.bg_app))
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pal.bg_app)
+        hover_bg: .Some(pal.bg_hover)
+        radius: 6.0 * scale
+        pad: ui.Insets.xy(8.0 * scale, 2.0 * scale)
+    })
+    let pill_text_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg))
+    let track_st = v.style(ui.Style { bg: .Some(pal.border) })
+    let fill_st = v.style(ui.Style { bg: .Some(pal.accent) })
+    let border_st = v.style(ui.Style { bg: .Some(pal.border) })
+    let title_text = title_label(model, catalog)
+    let speed_text = speed_label(model.speed)
+    let toggle_text = if model.paused { "▶" } else { "⏸" }
+    let icon_text = match icon_for(model.is_voice) {
+        .Bell => "🔔",
+        .Eye => "👁",
+    }
+    let usable = if bar_width > 0.0 { bar_width } else { 0.0 }
+    let fill_width = usable * std.f32.clamp(model.progress, 0.0, 1.0)
+    let chat_id = model.chat_id.clone()
+    let is_voice = model.is_voice
+    let speed_next = next_speed(model.speed)
+    let _ = icon_st
+
+    v.col("floating-mini-player", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 0.0
+        style: root_st
+    }, { mut v =>
+        v.row("mini-player-bar", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0 * scale
+            align: .Center
+            style: row_st
+        }, { mut v =>
+            v.text("mini-player-icon", icon_text, v.style(wf.app.theme.text_style(13.0 * scale, pal.fg)))
+            let tst = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg))
+            v.row("mini-player-title", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                style: v.style(ui.Style { hover_bg: .Some(pal.bg_hover), radius: 4.0 * scale })
+            }, { mut v =>
+                v.on_click(Msg.SelectChat { chat_id: chat_id.clone() })
+                v.text("title", title_text, tst)
+            })
+            v.row("mini-player-speed", ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
+                v.on_click(Msg.CycleSpeed { is_voice: is_voice, speed: speed_next })
+                v.text("speed", speed_text, pill_text_st)
+            }
+            v.row("mini-player-toggle", ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
+                v.on_click(Msg.TogglePlay { is_voice: is_voice })
+                v.text("toggle", toggle_text, pill_text_st)
+            }
+            v.row("mini-player-stop", ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
+                v.on_click(Msg.Stop { is_voice: is_voice })
+                v.text("stop", "✕", pill_text_st)
+            }
+        })
+        if model.has_progress {
+            v.row("mini-player-progress", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: 2.0 * scale }
+                style: track_st
+            }, { mut v =>
+                if fill_width > 0.0 {
+                    v.rect("fill", ui.Box {
+                        w: .Fixed { pt: fill_width }
+                        h: .Fixed { pt: 2.0 * scale }
+                        style: fill_st
+                    })
+                }
+            })
+        }
+        v.rect("mini-player-border", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 1.0 }
+            style: border_st
+        })
+    })
+}

@@ -1,0 +1,1089 @@
+namespace wf.app.app_impl_tests
+
+// Tests de wf.app.app_impl: constantes, cola inercial, visor, borradores,
+// busqueda, notificaciones, nombres de archivo, acciones y render raiz.
+
+priv fn approx(a: f32, b: f32) -> bool {
+    let diff = a - b
+    if diff < 0.0 {
+        diff = -diff
+    }
+    diff < 0.0001
+}
+
+priv fn draft(text: str) -> wf.app.app_impl.ChatDraft {
+    let d = wf.app.app_impl.ChatDraft.default()
+    d.text = text.clone()
+    d
+}
+
+priv fn plain_message(content: wf.protocol.Message_Content) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: "m1".clone()
+        chat_id: "c1".clone()
+        content: Option<wf.protocol.Message_Content>.Some(content.clone())
+    }
+}
+
+priv fn viewer_item(id: str, caption: str) -> wf.app.app_impl.ViewerItem {
+    wf.app.app_impl.ViewerItem {
+        message_id: id.clone()
+        path: "p/${id}.jpg"
+        caption: caption.clone()
+        sticker: false
+        width: 100u32
+        height: 200u32
+        from_me: false
+        sender_name: "Ana".clone()
+        sender_avatar: "".clone()
+        timestamp_ms: 10i64
+    }
+}
+
+test "app_impl: constants match the oracle values" {
+    assert wf.app.app_impl.DARK_GREEN == 0x075e54u32
+    assert wf.app.app_impl.PANEL == 0xf7faf9u32
+    assert wf.app.app_impl.EMOJI_COLUMNS == 9u64
+    assert wf.app.app_impl.AVATAR_REFRESH == std.time.seconds(900i64)
+    assert wf.app.app_impl.AVATAR_HOLD == std.time.millis(450i64)
+    assert wf.app.app_impl.MARK_READ_RETRY == std.time.seconds(10i64)
+    assert wf.app.app_impl.MAX_TEXT_BYTES == 65_536u64
+    assert wf.app.app_impl.MAX_CAPTION_BYTES == 4_096u64
+    assert wf.app.app_impl.MAX_IMAGE_BYTES == 32u64 * 1024u64 * 1024u64
+    assert wf.app.app_impl.MIN_UI_SCALE == 1.0
+    assert wf.app.app_impl.MAX_UI_SCALE == 1.5
+    assert wf.app.app_impl.UI_SCALE_STEP == 0.1
+    assert wf.app.app_impl.MAX_RECENT_CHATS == 10u64
+    assert wf.app.app_impl.DEFAULT_SIDEBAR_WIDTH == 384.0
+    assert wf.app.app_impl.MIN_SIDEBAR_WIDTH == 260.0
+    assert wf.app.app_impl.MAX_SIDEBAR_WIDTH == 560.0
+    assert wf.app.app_impl.SMOOTH_SCROLL_INPUT_RESET == std.time.millis(180i64)
+    assert wf.app.app_impl.SMOOTH_SCROLL_FRAME == std.time.millis(16i64)
+    assert wf.app.app_impl.SMOOTH_SCROLL_IMPULSE == 900.0
+    assert wf.app.app_impl.SMOOTH_SCROLL_MAX_VELOCITY == 3_600.0
+    assert wf.app.app_impl.SMOOTH_SCROLL_FRICTION == 10.0
+    assert wf.app.app_impl.SMOOTH_SCROLL_STOP_VELOCITY == 18.0
+    assert wf.app.app_impl.MAX_MENTION_ROWS == 8u64
+    assert wf.app.app_impl.NEWSLETTER_PAGE_SIZE == 25i32
+    assert wf.app.app_impl.STATUS_REFRESH == std.time.seconds(45i64)
+    assert wf.app.app_impl.LINK_OPEN_RETRY == std.time.seconds(10i64)
+    assert wf.app.app_impl.LINK_CHECK == std.time.seconds(1i64)
+    assert wf.app.app_impl.MUTE_UNTIL_INDEFINITE == 253_402_300_799_000i64
+    assert wf.app.app_impl.TYPING_INDICATOR_TTL == std.time.seconds(10i64)
+    assert wf.app.app_impl.TYPING_RESIGNAL == std.time.seconds(8i64)
+    assert wf.app.app_impl.COMPOSER_MIN_ROWS == 1u64
+    assert wf.app.app_impl.COMPOSER_MAX_ROWS == 6u64
+    assert wf.app.app_impl.AUTH_PROBE_ATTEMPTS == 8u8
+    assert wf.app.app_impl.AUTH_PROBE_DELAY == std.time.millis(200i64)
+    assert wf.app.app_impl.AUDIO_PREFETCH_PER_CHAT == 25u64
+    assert wf.app.app_impl.NOTIFICATION_MAX_AGE_MS == 60_000i64
+    assert wf.app.app_impl.NOTIFICATION_BODY_MAX_CHARS == 180u64
+    assert wf.app.app_impl.ACCENT_SWATCHES.len() == 10u64
+    assert wf.app.app_impl.ACCENT_SWATCHES[0u64] == 0x25d366u32
+    assert wf.app.app_impl.ACCENT_SWATCHES[1u64] == 0x00a884u32
+    assert wf.app.app_impl.ACCENT_SWATCHES[2u64] == 0x0a84ffu32
+    assert wf.app.app_impl.ACCENT_SWATCHES[3u64] == 0x7c4dffu32
+    assert wf.app.app_impl.ACCENT_SWATCHES[4u64] == 0xe91e63u32
+    assert wf.app.app_impl.ACCENT_SWATCHES[5u64] == 0xff5722u32
+    assert wf.app.app_impl.ACCENT_SWATCHES[6u64] == 0xf59e0bu32
+    assert wf.app.app_impl.ACCENT_SWATCHES[7u64] == 0x10b981u32
+    assert wf.app.app_impl.ACCENT_SWATCHES[8u64] == 0x06b6d4u32
+    assert wf.app.app_impl.ACCENT_SWATCHES[9u64] == 0x64748bu32
+}
+
+test "app_impl: smooth scroll accumulates, clamps, decays and stops" {
+    let s = wf.app.app_impl.SmoothScrollState.new()
+    assert s.velocity_y == 0.0
+    assert s.last_input_ms is .None
+    assert !s.running
+    assert wf.app.app_impl.SmoothScrollState.push_wheel(mut s, 0.0, 100u64) is .None
+    // Primer impulso: arranca con generacion 1.
+    let g1 = wf.app.app_impl.SmoothScrollState.push_wheel(mut s, 5.0, 100u64) ?? 0u64
+    assert g1 == 1u64
+    assert s.running
+    assert s.velocity_y == 900.0
+    // Mismo gesto dentro de 180 ms: suma sin nueva generacion.
+    assert wf.app.app_impl.SmoothScrollState.push_wheel(mut s, 5.0, 200u64) is .None
+    assert s.velocity_y == 1800.0
+    // Muchos impulsos seguidos no pasan de la velocidad maxima.
+    let i = 0u64
+    while i < 10u64 {
+        let _ = wf.app.app_impl.SmoothScrollState.push_wheel(mut s, 5.0, 210u64 + i)
+        i += 1u64
+    }
+    assert s.velocity_y == 3600.0
+    // Cambiar de direccion reinicia la velocidad antes de sumar.
+    let _ = wf.app.app_impl.SmoothScrollState.push_wheel(mut s, -5.0, 300u64)
+    assert s.velocity_y == -900.0
+    // Tras mas de 180 ms sin ruedas, otro impulso vuelve a empezar de cero.
+    let _ = wf.app.app_impl.SmoothScrollState.push_wheel(mut s, 5.0, 1000u64)
+    assert s.velocity_y == 900.0
+
+    // advance: generacion equivocada no produce nada.
+    assert wf.app.app_impl.SmoothScrollState.advance(mut s, 99u64, 0.016) is .None
+    let distance = wf.app.app_impl.SmoothScrollState.advance(mut s, 1u64, 0.016) ?? 0.0
+    assert approx(distance, 900.0 * 0.016)
+    assert approx(s.velocity_y, 900.0 * std.f32.exp(-10.0 * 0.016))
+    // finish detiene y sube la generacion; el siguiente advance es None.
+    wf.app.app_impl.SmoothScrollState.finish(mut s)
+    assert !s.running
+    assert s.velocity_y == 0.0
+    assert s.generation == 2u64
+    assert wf.app.app_impl.SmoothScrollState.advance(mut s, 2u64, 0.016) is .None
+
+    // Bajo la velocidad de corte, advance termina la cola.
+    let slow = wf.app.app_impl.SmoothScrollState.new()
+    slow.running = true
+    slow.generation = 7u64
+    slow.velocity_y = 10.0
+    assert wf.app.app_impl.SmoothScrollState.advance(mut slow, 7u64, 0.016) is .None
+    assert !slow.running
+    assert slow.generation == 8u64
+}
+
+test "app_impl: focus zones, viewer and selections behave like the oracle" {
+    assert wf.app.app_impl.MediaEditorTarget.default() == wf.app.app_impl.MediaEditorTarget.Chat
+    assert wf.app.app_impl.FocusZone.default() == wf.app.app_impl.FocusZone.Composer
+    assert wf.app.app_impl.FocusZone.next(wf.app.app_impl.FocusZone.Composer, true) == wf.app.app_impl.FocusZone.NavRail
+    assert wf.app.app_impl.FocusZone.next(wf.app.app_impl.FocusZone.NavRail, false) == wf.app.app_impl.FocusZone.Composer
+    assert wf.app.app_impl.FocusZone.next(wf.app.app_impl.FocusZone.ChatList, false) == wf.app.app_impl.FocusZone.NavRail
+
+    // ImageViewer.
+    let gallery: Vec<wf.app.app_impl.ViewerItem> = []
+    gallery.push(viewer_item("a".clone(), "uno".clone()))
+    gallery.push(viewer_item("b".clone(), "dos".clone()))
+    let viewer = wf.app.app_impl.ImageViewer {
+        chat_id: "c1".clone()
+        message_id: "a".clone()
+        path: "p/a.jpg".clone()
+        caption: "uno".clone()
+        sticker: false
+        width: 100u32
+        height: 200u32
+        gallery: gallery
+        index: 0u64
+        zoom: 1.0
+        album_ids: []
+    }
+    assert wf.app.app_impl.ImageViewer.has_previous(viewer) == false
+    assert wf.app.app_impl.ImageViewer.has_next(viewer)
+    match wf.app.app_impl.ImageViewer.current(viewer) {
+        .Some(cur) => assert cur.message_id == "a",
+        .None => assert false,
+    }
+    wf.app.app_impl.ImageViewer.show(mut viewer, 1u64)
+    assert viewer.index == 1u64
+    assert viewer.message_id == "b"
+    assert viewer.path == "p/b.jpg"
+    assert viewer.caption == "dos"
+    assert viewer.zoom == 1.0
+    assert wf.app.app_impl.ImageViewer.has_previous(viewer)
+    assert wf.app.app_impl.ImageViewer.has_next(viewer) == false
+    wf.app.app_impl.ImageViewer.show(mut viewer, 9u64)
+    assert viewer.index == 1u64
+    // Show resetea el zoom.
+    viewer.zoom = 2.5
+    wf.app.app_impl.ImageViewer.show(mut viewer, 0u64)
+    assert viewer.zoom == 1.0
+
+    // MessageSelection.toggle marca y desmarca.
+    let sel = wf.app.app_impl.MessageSelection.new("c1".clone())
+    wf.app.app_impl.MessageSelection.toggle(mut sel, "m1".clone())
+    assert sel.ids.contains_str("m1")
+    wf.app.app_impl.MessageSelection.toggle(mut sel, "m2".clone())
+    assert sel.ids.len() == 2u64
+    wf.app.app_impl.MessageSelection.toggle(mut sel, "m1".clone())
+    assert !sel.ids.contains_str("m1")
+    assert sel.ids.len() == 1u64
+
+    // Confirmaciones y single.
+    let single = wf.app.app_impl.ConfirmDeleteMessage.single("m9".clone(), true)
+    assert single.message_ids.len() == 1u64
+    assert single.message_ids[0u64] == "m9"
+    assert single.delete_for_everyone
+    assert wf.app.app_impl.ConfirmChatAction {
+        chat_id: "c1".clone()
+        title: "Ana".clone()
+        delete: false
+    }.delete == false
+}
+
+test "app_impl: recording elapsed subtracts pauses and note_target drops discarded" {
+    let rec = wf.app.app_impl.RecordingState.new("c1".clone(), 1000u64)
+    assert approx(wf.app.app_impl.RecordingState.elapsed_seconds(rec, 3000u64), 2.0)
+    rec.paused_total_ms = 200u64
+    assert approx(wf.app.app_impl.RecordingState.elapsed_seconds(rec, 3000u64), 1.8)
+    rec.paused_at_ms = Option<u64>.Some(2500u64)
+    assert approx(wf.app.app_impl.RecordingState.elapsed_seconds(rec, 3000u64), 1.3)
+    // Saturating: un reloj anterior al inicio da 0.
+    assert approx(wf.app.app_impl.RecordingState.elapsed_seconds(rec, 500u64), 0.0)
+    rec.paused_at_ms = Option<u64>.None
+    rec.discarded = true
+    assert wf.app.app_impl.note_target(Option<wf.app.app_impl.RecordingState>.Some(rec)) is .None
+    let live = wf.app.app_impl.RecordingState.new("c2".clone(), 0u64)
+    match wf.app.app_impl.note_target(Option<wf.app.app_impl.RecordingState>.Some(live)) {
+        .Some(id) => assert id == "c2",
+        .None => assert false,
+    }
+    assert wf.app.app_impl.note_target(Option<wf.app.app_impl.RecordingState>.None) is .None
+}
+
+test "app_impl: chat drafts, switcher, search rows and targets" {
+    let empty = wf.app.app_impl.ChatDraft.default()
+    assert wf.app.app_impl.ChatDraft.is_empty(empty)
+    let with_text = draft("hola".clone())
+    assert !wf.app.app_impl.ChatDraft.is_empty(with_text)
+    let with_reply = wf.app.app_impl.ChatDraft.default()
+    with_reply.reply_to_message_id = Option<str>.Some("m1".clone())
+    assert !wf.app.app_impl.ChatDraft.is_empty(with_reply)
+    let editing = wf.app.app_impl.ChatDraft.default()
+    editing.editing_message_id = Option<str>.Some("m2".clone())
+    assert !wf.app.app_impl.ChatDraft.is_empty(editing)
+    let with_mention = wf.app.app_impl.ChatDraft.default()
+    with_mention.mentions.push(wf.app.app_impl.MentionEntry { display_name: "Ana".clone(), jid: "a@s".clone() })
+    assert !wf.app.app_impl.ChatDraft.is_empty(with_mention)
+    // Las rutas de adjuntos no cuentan para is_empty.
+    let pending = wf.app.app_impl.ChatDraft.default()
+    pending.pending_attachment_paths.push("C:/x.jpg".clone())
+    assert wf.app.app_impl.ChatDraft.is_empty(pending)
+
+    // ComposerLinkPreview.visible.
+    let link = wf.app.app_impl.ComposerLinkPreview.default()
+    assert !wf.app.app_impl.ComposerLinkPreview.visible(link)
+    link.url = "https://example.com".clone()
+    assert !wf.app.app_impl.ComposerLinkPreview.visible(link)
+    link.title = "Ejemplo".clone()
+    assert wf.app.app_impl.ComposerLinkPreview.visible(link)
+    link.title = ""
+    link.description = "Desc".clone()
+    assert wf.app.app_impl.ComposerLinkPreview.visible(link)
+
+    // ChatSwitcher.
+    let one: Vec<str> = []
+    one.push("a".clone())
+    assert wf.app.app_impl.ChatSwitcher.new(one.clone(), false, true) is .None
+    assert wf.app.app_impl.ChatSwitcher.new(one.clone(), false, false) is .Some(_)
+    let two: Vec<str> = []
+    two.push("a".clone())
+    two.push("b".clone())
+    two.push("c".clone())
+    let sw = wf.app.app_impl.ChatSwitcher.new(two.clone(), false, true) ?? wf.app.app_impl.ChatSwitcher { chat_ids: two.clone(), highlighted: 0u64 }
+    assert sw.highlighted == 1u64
+    match wf.app.app_impl.ChatSwitcher.selected_chat_id(sw.clone()) {
+        .Some(id) => assert id == "b",
+        .None => assert false,
+    }
+    let rev = wf.app.app_impl.ChatSwitcher.new(two.clone(), true, false) ?? sw.clone()
+    assert rev.highlighted == 2u64
+    match wf.app.app_impl.ChatSwitcher.new(two.clone(), false, false) {
+        .Some(_) => (),
+        .None => assert false,
+    }
+    let first = wf.app.app_impl.ChatSwitcher.new(two.clone(), false, false) ?? sw.clone()
+    assert first.highlighted == 0u64
+    wf.app.app_impl.ChatSwitcher.cycle(mut first, true)
+    assert first.highlighted == 2u64
+    wf.app.app_impl.ChatSwitcher.cycle(mut first, false)
+    assert first.highlighted == 0u64
+    wf.app.app_impl.ChatSwitcher.cycle(mut first, false)
+    assert first.highlighted == 1u64
+
+    // SearchResults.
+    let cat = wf.i18n.Catalog.fallback()
+    let results = wf.app.app_impl.SearchResults.new()
+    results.contacts.push(wf.protocol.ContactSearchResult {
+        contact_jid: "c1@s.whatsapp.net".clone()
+        display_name: "Ana".clone()
+    })
+    results.contacts.push(wf.protocol.ContactSearchResult {
+        contact_jid: "c2@s.whatsapp.net".clone()
+        display_name: "Beto".clone()
+    })
+    let g = wf.protocol.Chat { id: "g1@g.us".clone(), title: "Grupo".clone() }
+    results.groups.push(g.clone())
+    let m1 = wf.protocol.MessageSearchResult {
+        chat_id: "g1@g.us".clone()
+        message_id: "m1".clone()
+        chat: Option<wf.protocol.Chat>.Some(g.clone())
+    }
+    let m2 = wf.protocol.MessageSearchResult {
+        chat_id: "c1@s.whatsapp.net".clone()
+        message_id: "m2".clone()
+        chat: Option<wf.protocol.Chat>.None
+    }
+    results.messages.push(m1)
+    results.messages.push(m2)
+    assert wf.app.app_impl.SearchResults.len(results) == 5u64
+    match wf.app.app_impl.SearchResults.target(results.clone(), 0u64) {
+        .Some(.Contact { contact_jid }) => assert contact_jid == "c1@s.whatsapp.net",
+        _ => assert false,
+    }
+    match wf.app.app_impl.SearchResults.target(results.clone(), 2u64) {
+        .Some(.Group { chat }) => assert chat.id == "g1@g.us",
+        _ => assert false,
+    }
+    match wf.app.app_impl.SearchResults.target(results.clone(), 3u64) {
+        .Some(.Message { chat, chat_id, message_id }) => {
+            assert chat is .Some(_)
+            assert chat_id == "g1@g.us"
+            assert message_id == "m1"
+        },
+        _ => assert false,
+    }
+    assert wf.app.app_impl.SearchResults.target(results.clone(), 5u64) is .None
+    let rows = wf.app.app_impl.SearchResults.rows(results.clone(), cat)
+    assert rows.len() == 8u64
+    match rows[0u64] {
+        .Header { title } => assert title == "Contacts",
+        _ => assert false,
+    }
+    match rows[1u64] {
+        .Contact { result_index, source_index } => {
+            assert result_index == 0u64
+            assert source_index == 0u64
+        },
+        _ => assert false,
+    }
+    match rows[3u64] {
+        .Header { title } => assert title == "Chats",
+        _ => assert false,
+    }
+    match rows[4u64] {
+        .Group { result_index, source_index } => {
+            assert result_index == 2u64
+            assert source_index == 0u64
+        },
+        _ => assert false,
+    }
+    match rows[5u64] {
+        .Header { title } => assert title == "Messages",
+        _ => assert false,
+    }
+    match rows[7u64] {
+        .Message { result_index, source_index } => {
+            assert result_index == 4u64
+            assert source_index == 1u64
+        },
+        _ => assert false,
+    }
+    assert wf.app.app_impl.SearchResults.row_index_for_result(results.clone(), 0u64) is .Some(1u64)
+    assert wf.app.app_impl.SearchResults.row_index_for_result(results.clone(), 1u64) is .Some(2u64)
+    assert wf.app.app_impl.SearchResults.row_index_for_result(results.clone(), 2u64) is .Some(4u64)
+    assert wf.app.app_impl.SearchResults.row_index_for_result(results.clone(), 3u64) is .Some(6u64)
+    assert wf.app.app_impl.SearchResults.row_index_for_result(results.clone(), 4u64) is .Some(7u64)
+    assert wf.app.app_impl.SearchResults.row_index_for_result(results.clone(), 5u64) is .None
+    let none = wf.app.app_impl.SearchResults.new()
+    assert wf.app.app_impl.SearchResults.rows(none.clone(), cat).is_empty()
+    assert wf.app.app_impl.SearchResults.row_index_for_result(none, 0u64) is .None
+}
+
+test "app_impl: phone, participant jid, recent history and draft remap" {
+    match wf.app.app_impl.phone_of_chat("5491122334455@s.whatsapp.net") {
+        .Some(phone) => assert phone == "5491122334455",
+        .None => assert false,
+    }
+    match wf.app.app_impl.phone_of_chat("5491122334455:12@s.whatsapp.net") {
+        .Some(phone) => assert phone == "5491122334455",
+        .None => assert false,
+    }
+    match wf.app.app_impl.phone_of_chat("15550001111@c.us") {
+        .Some(phone) => assert phone == "15550001111",
+        .None => assert false,
+    }
+    assert wf.app.app_impl.phone_of_chat("1234@g.us") is .None
+    assert wf.app.app_impl.phone_of_chat("sinarroba") is .None
+    assert wf.app.app_impl.phone_of_chat("@s.whatsapp.net") is .None
+
+    assert wf.app.app_impl.participant_contact_jid("12345@lid", "54 9 11 2233") == "549112233@s.whatsapp.net"
+    assert wf.app.app_impl.participant_contact_jid("12345@lid", "12 345") == "12345@lid"
+    assert wf.app.app_impl.participant_contact_jid("12345@lid", "") == "12345@lid"
+    assert wf.app.app_impl.participant_contact_jid("12345@s.whatsapp.net", "999") == "12345@s.whatsapp.net"
+
+    let hist: Vec<str> = []
+    for i in 0..12u64 {
+        hist.push("c${i}".clone())
+    }
+    let rec = wf.app.app_impl.record_recent_chat(hist, "c5".clone())
+    assert rec.len() == 10u64
+    assert rec[0u64] == "c5"
+    assert rec[1u64] == "c0"
+    assert rec[9u64] == "c9"
+    let fresh = wf.app.app_impl.record_recent_chat(Vec.new<str>(), "nuevo".clone())
+    assert fresh.len() == 1u64
+    assert fresh[0u64] == "nuevo"
+
+    let old_hist: Vec<str> = ["c0".clone(), "old".clone(), "new".clone(), "old".clone(), "c1".clone()]
+    let remapped = wf.app.app_impl.remap_recent_chat_ids(old_hist, "old", "new")
+    assert remapped.len() == 3u64
+    assert remapped[0u64] == "c0"
+    assert remapped[1u64] == "new"
+    assert remapped[2u64] == "c1"
+
+    // remap_chat_draft.
+    let drafts: Map<str, wf.app.app_impl.ChatDraft> = Map.new()
+    let old_d = draft("viejo".clone())
+    old_d.reply_to_message_id = Option<str>.Some("m1".clone())
+    drafts.insert("old".clone(), old_d)
+    let other = draft("otro".clone())
+    drafts.insert("other".clone(), other)
+    let selected = wf.app.app_impl.remap_chat_draft(drafts.clone(), "old", "new", true)
+    match selected.lookup("new") {
+        .Some(d) => assert d.text == "viejo",
+        .None => assert false,
+    }
+    assert selected.lookup("old") is .None
+    match selected.lookup("other") {
+        .Some(d) => assert d.text == "otro",
+        .None => assert false,
+    }
+    let existing: Map<str, wf.app.app_impl.ChatDraft> = Map.new()
+    existing.insert("old".clone(), draft("viejo".clone()))
+    existing.insert("new".clone(), draft("existente".clone()))
+    let kept_new = wf.app.app_impl.remap_chat_draft(existing, "old", "new", false)
+    match kept_new.lookup("new") {
+        .Some(d) => assert d.text == "existente",
+        .None => assert false,
+    }
+    assert kept_new.lookup("old") is .None
+    let only_old: Map<str, wf.app.app_impl.ChatDraft> = Map.new()
+    only_old.insert("old".clone(), draft("viejo".clone()))
+    let moved = wf.app.app_impl.remap_chat_draft(only_old, "old", "new", false)
+    match moved.lookup("new") {
+        .Some(d) => assert d.text == "viejo",
+        .None => assert false,
+    }
+    // Un id que no esta no cambia nada.
+    let untouched = wf.app.app_impl.remap_chat_draft(drafts.clone(), "missing", "x", true)
+    assert untouched.lookup("old") is .Some(_)
+    assert untouched.lookup("other") is .Some(_)
+}
+
+test "app_impl: event sequence and auto download decisions" {
+    match wf.app.app_impl.observe_event_sequence(0u64, 0u64) {
+        .Invalid => (),
+        _ => assert false,
+    }
+    match wf.app.app_impl.observe_event_sequence(0u64, 1u64) {
+        .Accept => (),
+        _ => assert false,
+    }
+    match wf.app.app_impl.observe_event_sequence(5u64, 5u64) {
+        .Stale => (),
+        _ => assert false,
+    }
+    match wf.app.app_impl.observe_event_sequence(5u64, 3u64) {
+        .Stale => (),
+        _ => assert false,
+    }
+    match wf.app.app_impl.observe_event_sequence(5u64, 6u64) {
+        .Accept => (),
+        _ => assert false,
+    }
+    match wf.app.app_impl.observe_event_sequence(5u64, 8u64) {
+        .Gap { last, received } => {
+            assert last == 5u64
+            assert received == 8u64
+        },
+        _ => assert false,
+    }
+
+    let image = wf.protocol.ImageContent {
+        downloadable: true
+        file_size: 100u64
+        caption: "foto".clone()
+    }
+    let img_msg = plain_message(wf.protocol.Message_Content.Image(image))
+    assert wf.app.app_impl.auto_download_target(img_msg.clone(), 0u64) == wf.app.app_impl.AutoDownload.Image
+    assert wf.app.app_impl.auto_download_target(img_msg.clone(), 100u64) == wf.app.app_impl.AutoDownload.Image
+    assert wf.app.app_impl.auto_download_target(img_msg.clone(), 99u64) == wf.app.app_impl.AutoDownload.None
+    let my_img = plain_message(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {
+        downloadable: true
+        file_size: 10u64
+    }))
+    my_img.from_me = true
+    assert wf.app.app_impl.auto_download_target(my_img, 0u64) == wf.app.app_impl.AutoDownload.None
+    let revoked = plain_message(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {
+        downloadable: true
+        file_size: 10u64
+    }))
+    revoked.revoked = true
+    assert wf.app.app_impl.auto_download_target(revoked, 0u64) == wf.app.app_impl.AutoDownload.None
+    let not_dl = plain_message(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {
+        downloadable: false
+        file_size: 10u64
+    }))
+    assert wf.app.app_impl.auto_download_target(not_dl, 0u64) == wf.app.app_impl.AutoDownload.None
+
+    let attachment = wf.protocol.AttachmentContent {
+        downloadable: true
+        file_size: 4096u64
+        file_name: "doc.pdf".clone()
+    }
+    let att_msg = plain_message(wf.protocol.Message_Content.Attachment(attachment))
+    assert wf.app.app_impl.auto_download_target(att_msg.clone(), 0u64) == wf.app.app_impl.AutoDownload.Attachment
+    assert wf.app.app_impl.auto_download_target(att_msg.clone(), 4096u64) == wf.app.app_impl.AutoDownload.Attachment
+    assert wf.app.app_impl.auto_download_target(att_msg, 4095u64) == wf.app.app_impl.AutoDownload.None
+    let zero_size = plain_message(wf.protocol.Message_Content.Attachment(wf.protocol.AttachmentContent {
+        downloadable: true
+        file_size: 0u64
+    }))
+    assert wf.app.app_impl.auto_download_target(zero_size, 0u64) == wf.app.app_impl.AutoDownload.None
+    let text_msg = plain_message(wf.protocol.Message_Content.Text(wf.protocol.TextContent { text: "hola".clone() }))
+    assert wf.app.app_impl.auto_download_target(text_msg, 0u64) == wf.app.app_impl.AutoDownload.None
+}
+
+test "app_impl: enqueue_download puts foreground first without duplicates" {
+    let q: Vec<(str, str)> = []
+    let q1 = wf.app.app_impl.enqueue_download(q, ("c1".clone(), "m1".clone()), false)
+    assert q1.len() == 1u64
+    let q2 = wf.app.app_impl.enqueue_download(q1, ("c1".clone(), "m2".clone()), false)
+    assert q2.len() == 2u64
+    assert q2[0u64].1 == "m1"
+    assert q2[1u64].1 == "m2"
+    // Repetir al fondo no duplica.
+    let q3 = wf.app.app_impl.enqueue_download(q2, ("c1".clone(), "m1".clone()), false)
+    assert q3.len() == 2u64
+    assert q3[0u64].1 == "m1"
+    // Al frente se adelanta y no duplica.
+    let q4 = wf.app.app_impl.enqueue_download(q3, ("c1".clone(), "m2".clone()), true)
+    assert q4.len() == 2u64
+    assert q4[0u64].1 == "m2"
+    assert q4[1u64].1 == "m1"
+    let q5 = wf.app.app_impl.enqueue_download(q4, ("c2".clone(), "m3".clone()), true)
+    assert q5.len() == 3u64
+    assert q5[0u64].0 == "c2"
+    assert q5[1u64].1 == "m2"
+    assert q5[2u64].1 == "m1"
+}
+
+test "app_impl: notification title and body follow the oracle policy" {
+    let cat = wf.i18n.Catalog.fallback()
+    let chat = wf.protocol.Chat {
+        id: "c1".clone()
+        title: "Ana".clone()
+        phone_number: "5491122334455".clone()
+    }
+    let msg = plain_message(wf.protocol.Message_Content.Text(wf.protocol.TextContent { text: "hola".clone() }))
+    assert wf.app.app_impl.notification_title(chat.clone(), msg.clone(), cat) == "Ana"
+    let no_title = wf.protocol.Chat { id: "c1".clone(), title: "".clone(), phone_number: "5491122334455".clone() }
+    let with_sender = wf.protocol.Message { sender_name: "Beto".clone(), ..wf.protocol.Message {} }
+    assert wf.app.app_impl.notification_title(no_title.clone(), with_sender, cat) == "Beto"
+    let blank_msg = wf.protocol.Message {}
+    assert wf.app.app_impl.notification_title(no_title.clone(), blank_msg.clone(), cat) == wf.core.phone.format("5491122334455".clone())
+    let no_phone = wf.protocol.Chat { id: "c1".clone(), title: "".clone(), phone_number: "".clone() }
+    assert wf.app.app_impl.notification_title(no_phone, blank_msg, cat) == "New WhatsApp message"
+
+    assert wf.app.app_impl.notification_body(msg.clone(), false, cat) == "New message"
+    assert wf.app.app_impl.notification_body(msg.clone(), true, cat) == "hola"
+    let revoked = plain_message(wf.protocol.Message_Content.Text(wf.protocol.TextContent { text: "x".clone() }))
+    revoked.revoked = true
+    assert wf.app.app_impl.notification_body(revoked, true, cat) == "This message was deleted"
+
+    let img = plain_message(wf.protocol.Message_Content.Image(wf.protocol.ImageContent { caption: "".clone(), sticker: false }))
+    assert wf.app.app_impl.notification_body(img, true, cat) == "Photo"
+    let sticker = plain_message(wf.protocol.Message_Content.Image(wf.protocol.ImageContent { caption: "".clone(), sticker: true }))
+    assert wf.app.app_impl.notification_body(sticker, true, cat) == "Sticker"
+    let captioned = plain_message(wf.protocol.Message_Content.Image(wf.protocol.ImageContent { caption: "mira".clone() }))
+    assert wf.app.app_impl.notification_body(captioned, true, cat) == "mira"
+
+    let att = plain_message(wf.protocol.Message_Content.Attachment(wf.protocol.AttachmentContent { caption: "".clone(), file_name: "doc.pdf".clone(), kind: "".clone() }))
+    assert wf.app.app_impl.notification_body(att, true, cat) == "doc.pdf"
+    let att_kind = plain_message(wf.protocol.Message_Content.Attachment(wf.protocol.AttachmentContent { caption: "".clone(), file_name: "".clone(), kind: "document".clone() }))
+    assert wf.app.app_impl.notification_body(att_kind, true, cat) == "document"
+    let att_none = plain_message(wf.protocol.Message_Content.Attachment(wf.protocol.AttachmentContent { caption: "".clone(), file_name: "".clone(), kind: "".clone() }))
+    assert wf.app.app_impl.notification_body(att_none, true, cat) == "Attachment"
+
+    let one_contact = plain_message(wf.protocol.Message_Content.Contacts(wf.protocol.ContactsContent {
+        contacts: [wf.protocol.ContactContent { display_name: "Ana".clone() }]
+    }))
+    assert wf.app.app_impl.notification_body(one_contact, true, cat) == "Ana"
+    let unnamed_contact = plain_message(wf.protocol.Message_Content.Contacts(wf.protocol.ContactsContent {
+        contacts: [wf.protocol.ContactContent { display_name: "".clone() }]
+    }))
+    assert wf.app.app_impl.notification_body(unnamed_contact, true, cat) == "Contact"
+    let three = plain_message(wf.protocol.Message_Content.Contacts(wf.protocol.ContactsContent {
+        contacts: [
+            wf.protocol.ContactContent { display_name: "A".clone() },
+            wf.protocol.ContactContent { display_name: "B".clone() },
+            wf.protocol.ContactContent { display_name: "C".clone() },
+        ]
+    }))
+    assert wf.app.app_impl.notification_body(three, true, cat) == "3 contacts"
+
+    let bot_empty = plain_message(wf.protocol.Message_Content.Bot(wf.protocol.BotContent { text: "  ".clone() }))
+    assert wf.app.app_impl.notification_body(bot_empty, true, cat) == "Bot answer"
+    let bot_text = plain_message(wf.protocol.Message_Content.Bot(wf.protocol.BotContent { text: "respuesta".clone() }))
+    assert wf.app.app_impl.notification_body(bot_text, true, cat) == "respuesta"
+
+    let loc_name = plain_message(wf.protocol.Message_Content.Location(wf.protocol.LocationContent { name: "Plaza".clone(), address: "Calle 1".clone() }))
+    assert wf.app.app_impl.notification_body(loc_name, true, cat) == "Plaza"
+    let loc_addr = plain_message(wf.protocol.Message_Content.Location(wf.protocol.LocationContent { name: "".clone(), address: "Calle 1".clone() }))
+    assert wf.app.app_impl.notification_body(loc_addr, true, cat) == "Calle 1"
+    let loc_none = plain_message(wf.protocol.Message_Content.Location(wf.protocol.LocationContent { name: "".clone(), address: "".clone() }))
+    assert wf.app.app_impl.notification_body(loc_none, true, cat) == "Location"
+
+    let view_once = plain_message(wf.protocol.Message_Content.Unsupported(wf.protocol.UnsupportedContent {
+        type_name: "view_once".clone()
+        fallback_text: "x".clone()
+    }))
+    assert wf.app.app_impl.notification_body(view_once, true, cat) == "One-time message"
+    let unsupported_fallback = plain_message(wf.protocol.Message_Content.Unsupported(wf.protocol.UnsupportedContent {
+        type_name: "album".clone()
+        fallback_text: "album".clone()
+    }))
+    assert wf.app.app_impl.notification_body(unsupported_fallback, true, cat) == "album"
+    let unsupported_type = plain_message(wf.protocol.Message_Content.Unsupported(wf.protocol.UnsupportedContent {
+        type_name: "poll_x".clone()
+        fallback_text: "".clone()
+    }))
+    assert wf.app.app_impl.notification_body(unsupported_type, true, cat) == "poll_x"
+    let unsupported_none = plain_message(wf.protocol.Message_Content.Unsupported(wf.protocol.UnsupportedContent {
+        type_name: "".clone()
+        fallback_text: "".clone()
+    }))
+    assert wf.app.app_impl.notification_body(unsupported_none, true, cat) == "Message"
+
+    let inter = plain_message(wf.protocol.Message_Content.Interactive(wf.protocol.InteractiveContent { text: "boton".clone() }))
+    assert wf.app.app_impl.notification_body(inter, true, cat) == "boton"
+    let inter_none = plain_message(wf.protocol.Message_Content.Interactive(wf.protocol.InteractiveContent { text: "".clone() }))
+    assert wf.app.app_impl.notification_body(inter_none, true, cat) == "Message"
+    let poll = plain_message(wf.protocol.Message_Content.Poll(wf.protocol.PollContent {}))
+    assert wf.app.app_impl.notification_body(poll, true, cat) == "Message"
+    let no_content = wf.protocol.Message {}
+    assert wf.app.app_impl.notification_body(no_content, true, cat) == "Message"
+
+    // Corte a 180 caracteres: 179 + puntos suspensivos.
+    let long = ""
+    for _ in 0..200u64 {
+        long.push("a")
+    }
+    let long_msg = plain_message(wf.protocol.Message_Content.Text(wf.protocol.TextContent { text: long }))
+    let cut = wf.app.app_impl.notification_body(long_msg, true, cat)
+    assert std.text.char_count(cut.clone()) == 180u64
+    assert cut.ends_with("…")
+    let exact = ""
+    for _ in 0..180u64 {
+        exact.push("b")
+    }
+    let exact_msg = plain_message(wf.protocol.Message_Content.Text(wf.protocol.TextContent { text: exact }))
+    assert std.text.char_count(wf.app.app_impl.notification_body(exact_msg, true, cat)) == 180u64
+}
+
+test "app_impl: colors, sanitize_file_name, reserve and source extension" {
+    assert wf.app.app_impl.shade_color(0x25d366u32, 1.0) == "#25d366"
+    assert wf.app.app_impl.shade_color(0xffffffu32, 0.5) == "#808080"
+    assert wf.app.app_impl.shade_color(0x000000u32, 0.5) == "#000000"
+    assert wf.app.app_impl.rgba_color(0x25d366u32, 0.25) == "rgba(37, 211, 102, 0.25)"
+    assert wf.app.app_impl.rgba_color(0x000000u32, 1.0) == "rgba(0, 0, 0, 1)"
+    assert wf.app.app_impl.accent_foreground(0x25d366u32) == "#000000"
+    assert wf.app.app_impl.accent_foreground(0x000000u32) == "#ffffff"
+    assert wf.app.app_impl.accent_foreground(0x808080u32) == "#ffffff"
+
+    assert wf.app.app_impl.sanitize_file_name("  foto.jpg  ") == "foto.jpg"
+    assert wf.app.app_impl.sanitize_file_name("a/b\\c:d*e?f\"g<h>i|j") == "a_b_c_d_e_f_g_h_i_j"
+    assert wf.app.app_impl.sanitize_file_name("....") == ""
+    assert wf.app.app_impl.sanitize_file_name("   ") == ""
+    assert wf.app.app_impl.sanitize_file_name("carpeta/archivo. ") == "carpeta_archivo"
+    assert wf.app.app_impl.sanitize_file_name("a\nb") == "a_b"
+    let with_nul = "a${std.text.from_scalar(0u32)}b"
+    assert wf.app.app_impl.sanitize_file_name(with_nul) == "a_b"
+    assert wf.app.app_impl.sanitize_file_name("CON") == "_CON"
+    assert wf.app.app_impl.sanitize_file_name("con.txt") == "_con.txt"
+    assert wf.app.app_impl.sanitize_file_name("NUL") == "_NUL"
+    assert wf.app.app_impl.sanitize_file_name("COM1.log") == "_COM1.log"
+    assert wf.app.app_impl.sanitize_file_name("LPT9") == "_LPT9"
+    assert wf.app.app_impl.sanitize_file_name("COM0") == "COM0"
+    assert wf.app.app_impl.sanitize_file_name("aux") == "_aux"
+    assert wf.app.app_impl.sanitize_file_name("normal") == "normal"
+
+    assert wf.app.app_impl.reserve_destination_name("foto", ".jpg", 1u64) == "foto.jpg"
+    assert wf.app.app_impl.reserve_destination_name("foto", ".jpg", 2u64) == "foto (2).jpg"
+    assert wf.app.app_impl.reserve_destination_name("foto", ".jpg", 10u64) == "foto (10).jpg"
+    let none: [str; 0] = []
+    assert wf.app.app_impl.reserve_destination("C:/tmp", "foto", ".jpg", none) == wf.model.join_path("C:/tmp", "foto.jpg")
+    let taken: [str; 2] = [
+        wf.model.join_path("C:/tmp", "foto.jpg")
+        wf.model.join_path("C:/tmp", "foto (2).jpg")
+    ]
+    assert wf.app.app_impl.reserve_destination("C:/tmp", "foto", ".jpg", taken) == wf.model.join_path("C:/tmp", "foto (3).jpg")
+
+    assert wf.app.app_impl.with_source_extension("foto.jpg", "/x/a.webp") == "foto.webp"
+    assert wf.app.app_impl.with_source_extension("dir/foto.png", "a.tar.gz") == "foto.gz"
+    assert wf.app.app_impl.with_source_extension("foto", "sin_extension") == "foto"
+    assert wf.app.app_impl.with_source_extension("foto.jpg", "/x/.hidden") == "foto.jpg"
+    assert wf.app.app_impl.with_source_extension("foto.jpg", "/x/a.") == "foto.jpg"
+    assert wf.app.app_impl.with_source_extension(".pic", "a.webp") == ".pic.webp"
+    assert wf.app.app_impl.with_source_extension("", "a.png") == "photo.png"
+    assert wf.app.app_impl.with_source_extension("foto.tar.gz", "a.jpeg") == "foto.tar.jpeg"
+}
+
+test "app_impl: failed requests, attachment requests and scale wrapper" {
+    let cat = wf.i18n.Catalog.fallback()
+    let ok = wf.app.app_impl.FatalState.new()
+    assert !ok.fatal
+    assert ok.error is .None
+    let unchanged = wf.app.app_impl.report_failed_request(ok, false, cat)
+    assert !unchanged.fatal
+    assert unchanged.error is .None
+    let failed = wf.app.app_impl.report_failed_request(wf.app.app_impl.FatalState.new(), true, cat)
+    assert failed.fatal
+    match failed.error {
+        .Some(message) => assert message == "Whatfast lost the connection with its backend. Restart Whatfast.",
+        .None => assert false,
+    }
+
+    let req = Option<(str, str)>.Some(("c1".clone(), "m1".clone()))
+    assert wf.app.app_impl.forget_attachment_request(req.clone(), ("c1".clone(), "m2".clone())) is .Some(_)
+    assert wf.app.app_impl.forget_attachment_request(req, ("c1".clone(), "m1".clone())) is .None
+    assert wf.app.app_impl.forget_attachment_request(Option<(str, str)>.None, ("c1".clone(), "m1".clone())) is .None
+
+    let scale = wf.app.app_impl.apply_theme_scale(1.25)
+    assert approx(scale.scale, 1.3)
+    assert approx(scale.rem, 16.0 * 1.3)
+    let fallback = wf.app.app_impl.apply_theme_scale(9.0)
+    assert fallback.scale == 1.5
+}
+
+test "app_impl: actions update WhatfastState and emit the expected effects" {
+    provide { std.sys.Clock.Test, std.sys.Process.Test } {
+        let cat = wf.i18n.Catalog.fallback()
+        let state = wf.app.app_impl.WhatfastState.new()
+        assert state.sidebar_view == wf.app.navrail.SidebarView.Chats
+        assert !state.locked
+        assert state.ui_scale == 1.0
+        assert state.active_focus_zone == wf.app.app_impl.FocusZone.Composer
+        assert !state.command_palette.open
+        assert !state.dev_stats_open
+
+        // ToggleStates alterna entre States y Chats.
+        let eff = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ToggleStates, cat)
+        assert state.sidebar_view == wf.app.navrail.SidebarView.States
+        assert eff.len() == 1u64
+        match eff[0u64] {
+            .SidebarView { view } => assert view == wf.app.navrail.SidebarView.States,
+            _ => assert false,
+        }
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ToggleStates, cat)
+        assert state.sidebar_view == wf.app.navrail.SidebarView.Chats
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ToggleChannels, cat)
+        assert state.sidebar_view == wf.app.navrail.SidebarView.Channels
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ToggleAgents, cat)
+        assert state.sidebar_view == wf.app.navrail.SidebarView.Agents
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ToggleArchived, cat)
+        assert state.sidebar_view == wf.app.navrail.SidebarView.Archived
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.OpenSettingsAction, cat)
+        assert state.sidebar_view == wf.app.navrail.SidebarView.Settings
+        state.sidebar_hidden = true
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.OpenSettingsAction, cat)
+        assert !state.sidebar_hidden
+
+        // FocusSearch.
+        let f = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.FocusSearch, cat)
+        assert state.search_open
+        match f[0u64] {
+            .FocusSearch => (),
+            _ => assert false,
+        }
+
+        // DevStats y CommandPalette.
+        let d1 = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.OpenDevStats, cat)
+        assert state.dev_stats_open
+        match d1[0u64] {
+            .DevStatsOpened => (),
+            _ => assert false,
+        }
+        let d2 = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.OpenDevStats, cat)
+        assert !state.dev_stats_open
+        match d2[0u64] {
+            .DevStatsClosed => (),
+            _ => assert false,
+        }
+        let p = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.OpenCommandPalette, cat)
+        assert state.command_palette.open
+        match p[0u64] {
+            .CommandPaletteOpened => (),
+            _ => assert false,
+        }
+
+        // ToggleShortcutsHelp.
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ToggleShortcutsHelp, cat)
+        assert state.show_shortcuts_help
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ToggleShortcutsHelp, cat)
+        assert !state.show_shortcuts_help
+
+        // Lock.
+        state.pin_buffer = "1234".clone()
+        state.lock_error = Option<str>.Some("bad".clone())
+        let lock = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.LockAppAction, cat)
+        assert state.locked
+        assert state.pin_buffer.is_empty()
+        assert state.lock_error is .None
+        match lock[0u64] {
+            .Locked => (),
+            _ => assert false,
+        }
+
+        // Foco y F6.
+        state.active_focus_zone = wf.app.app_impl.FocusZone.ChatList
+        let fz = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.CyclePaneFocus, cat)
+        assert state.active_focus_zone == wf.app.app_impl.FocusZone.MessageList
+        match fz[0u64] {
+            .FocusZone { zone } => assert zone == wf.app.app_impl.FocusZone.MessageList,
+            _ => assert false,
+        }
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.CyclePaneFocusReverse, cat)
+        assert state.active_focus_zone == wf.app.app_impl.FocusZone.ChatList
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.FocusComposerAction, cat)
+        assert state.active_focus_zone == wf.app.app_impl.FocusZone.Composer
+
+        // Zoom.
+        let zin = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ZoomInAction, cat)
+        assert approx(state.ui_scale, 1.1)
+        match zin[0u64] {
+            .ApplyThemeScale { scale } => assert approx(scale, 1.1),
+            _ => assert false,
+        }
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ZoomInAction, cat)
+        assert approx(state.ui_scale, 1.2)
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ZoomOutAction, cat)
+        assert approx(state.ui_scale, 1.1)
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ZoomResetAction, cat)
+        assert state.ui_scale == 1.0
+        // No baja de 1.0 ni sube de 1.5.
+        let i = 0u64
+        while i < 12u64 {
+            let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ZoomInAction, cat)
+            i += 1u64
+        }
+        assert state.ui_scale == 1.5
+        let j = 0u64
+        while j < 12u64 {
+            let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ZoomOutAction, cat)
+            j += 1u64
+        }
+        assert state.ui_scale == 1.0
+
+        // Scroll y paginacion.
+        let sb = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ScrollToBottomAction, cat)
+        assert !state.messages_scrolled_up
+        match sb[0u64] {
+            .ScrollToBottom => (),
+            _ => assert false,
+        }
+        let st = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.ScrollToTopAction, cat)
+        assert state.messages_scrolled_up
+        match st[0u64] {
+            .ScrollToTop => (),
+            _ => assert false,
+        }
+        match wf.app.app_impl.update(mut state, wf.app.app_impl.Action.PageUpMessages, cat)[0u64] {
+            .PageUp => (),
+            _ => assert false,
+        }
+        match wf.app.app_impl.update(mut state, wf.app.app_impl.Action.PageDownMessages, cat)[0u64] {
+            .PageDown => (),
+            _ => assert false,
+        }
+
+        // OpenQuickAsk usa el chat seleccionado.
+        state.store.selected_chat_id = Option<str>.Some("c1".clone())
+        let qa = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.OpenQuickAsk, cat)
+        match state.quick_ask.chat_id {
+            .Some(id) => assert id == "c1",
+            .None => assert false,
+        }
+        match qa[0u64] {
+            .OpenQuickAsk { chat_id } => assert chat_id == "c1",
+            _ => assert false,
+        }
+
+        // Escape cierra primero el overlay de mas arriba.
+        state.pin_dialog = Option<wf.app.app_impl.PinDialog>.Some(wf.app.app_impl.PinDialog {
+            mode: wf.app.app_impl.PinDialogMode.Enable
+            pin: "".clone()
+            repeat: "".clone()
+            error: Option<str>.None
+        })
+        state.quick_ask.chat_id = Option<str>.None
+        state.command_palette.open = false
+        state.search_open = false
+        state.dev_stats_open = true
+        let esc = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.EscapeAction, cat)
+        assert state.pin_dialog is .None
+        assert state.dev_stats_open
+        assert esc.len() == 1u64
+        match esc[0u64] {
+            .EscapeClosed => (),
+            _ => assert false,
+        }
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.EscapeAction, cat)
+        assert !state.dev_stats_open
+        // Sin nada abierto, Escape no emite efecto.
+        let none_esc = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.EscapeAction, cat)
+        assert none_esc.is_empty()
+        // Cierra search y selecciones.
+        state.search_open = true
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.EscapeAction, cat)
+        assert !state.search_open
+        state.selection = Option<wf.app.app_impl.ChatSelection>.Some(wf.app.app_impl.ChatSelection.new())
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.EscapeAction, cat)
+        assert state.selection is .None
+        state.message_selection = Option<wf.app.app_impl.MessageSelection>.Some(wf.app.app_impl.MessageSelection.new("c1".clone()))
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.EscapeAction, cat)
+        assert state.message_selection is .None
+        wf.app.app_impl.WhatfastState.close(move state)
+    }
+}
+
+test "app_impl: chat cycling actions walk the recent list and the store" {
+    provide { std.sys.Clock.Test, std.sys.Process.Test } {
+        let cat = wf.i18n.Catalog.fallback()
+        let state = wf.app.app_impl.WhatfastState.new()
+        // Sin historial, CycleRecentChat no hace nada.
+        let empty = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.CycleRecentChat, cat)
+        assert empty.is_empty()
+        // Recent chats: a, b, c.
+        state.recent_chat_ids.push("a".clone())
+        state.recent_chat_ids.push("b".clone())
+        state.recent_chat_ids.push("c".clone())
+        // Sin chat seleccionado arranca por el primero.
+        let e1 = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.CycleRecentChat, cat)
+        match state.store.selected_chat_id {
+            .Some(id) => assert id == "a",
+            .None => assert false,
+        }
+        match e1[0u64] {
+            .SelectChat { chat_id } => assert chat_id == "a",
+            _ => assert false,
+        }
+        // Con el primero seleccionado, el siguiente es el segundo.
+        let e2 = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.CycleRecentChat, cat)
+        match state.store.selected_chat_id {
+            .Some(id) => assert id == "b",
+            .None => assert false,
+        }
+        match e2[0u64] {
+            .SelectChat { chat_id } => assert chat_id == "b",
+            _ => assert false,
+        }
+        // En reversa va al ultimo.
+        let e3 = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.CycleRecentChatReverse, cat)
+        match state.store.selected_chat_id {
+            .Some(id) => assert id == "c",
+            .None => assert false,
+        }
+        match e3[0u64] {
+            .SelectChat { chat_id } => assert chat_id == "c",
+            _ => assert false,
+        }
+
+        // SelectNextChat / Previous con la lista del store.
+        state.store.chats.push(wf.protocol.Chat { id: "x".clone(), title: "X".clone() })
+        state.store.chats.push(wf.protocol.Chat { id: "y".clone(), title: "Y".clone() })
+        state.store.chats.push(wf.protocol.Chat { id: "z".clone(), title: "Z".clone() })
+        state.store.selected_chat_id = Option<str>.Some("x".clone())
+        let n1 = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.SelectNextChat, cat)
+        match state.store.selected_chat_id {
+            .Some(id) => assert id == "y",
+            .None => assert false,
+        }
+        match n1[0u64] {
+            .SelectChat { chat_id } => assert chat_id == "y",
+            _ => assert false,
+        }
+        let n2 = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.SelectNextChat, cat)
+        match state.store.selected_chat_id {
+            .Some(id) => assert id == "z",
+            .None => assert false,
+        }
+        let _ = n2
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.SelectNextChat, cat)
+        match state.store.selected_chat_id {
+            .Some(id) => assert id == "x",
+            .None => assert false,
+        }
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.SelectPreviousChat, cat)
+        match state.store.selected_chat_id {
+            .Some(id) => assert id == "z",
+            .None => assert false,
+        }
+        // Sin seleccion, Previous va al ultimo y Next al primero.
+        state.store.selected_chat_id = Option<str>.None
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.SelectPreviousChat, cat)
+        match state.store.selected_chat_id {
+            .Some(id) => assert id == "z",
+            .None => assert false,
+        }
+        state.store.selected_chat_id = Option<str>.None
+        let _ = wf.app.app_impl.update(mut state, wf.app.app_impl.Action.SelectNextChat, cat)
+        match state.store.selected_chat_id {
+            .Some(id) => assert id == "x",
+            .None => assert false,
+        }
+        wf.app.app_impl.WhatfastState.close(move state)
+    }
+}
+
+test "app_impl: reaction details pick the matching emoji" {
+    let reactions: Vec<wf.protocol.Reaction> = []
+    reactions.push(wf.protocol.Reaction {
+        emoji: "👍".clone()
+        sender_id: "a@s.whatsapp.net".clone()
+        sender_name: "Ana".clone()
+    })
+    reactions.push(wf.protocol.Reaction {
+        emoji: "❤".clone()
+        sender_id: "b@s.whatsapp.net".clone()
+        sender_name: "Beto".clone()
+    })
+    let message = wf.protocol.Message {
+        id: "m7".clone()
+        reactions: reactions
+    }
+    match wf.app.app_impl.ReactionDetails.new("c1".clone(), message.clone(), "👍".clone()) {
+        .Some(details) => {
+            assert details.chat_id == "c1"
+            assert details.message_id == "m7"
+            assert details.emoji == "👍"
+            assert details.reactions.len() == 1u64
+            assert details.reactions[0u64].sender_name == "Ana"
+        },
+        .None => assert false,
+    }
+    assert wf.app.app_impl.ReactionDetails.new("c1".clone(), message, "🔥".clone()) is .None
+}
+
+test "app_impl: draw renders the root shell and reacts to open state" {
+    provide { std.sys.Clock.Test, std.sys.Process.Test } {
+        let cat = wf.i18n.Catalog.fallback()
+        let pal = wf.app.theme.palette_for_id("whatsapp-dark")
+        let state = wf.app.app_impl.WhatfastState.new()
+        state.store.chats.push(wf.protocol.Chat { id: "c1".clone(), title: "Ana".clone() })
+        state.store.chats.push(wf.protocol.Chat { id: "c2".clone(), title: "Beto".clone() })
+        state.store.selected_chat_id = Option<str>.Some("c1".clone())
+        let v = ui.View.new<wf.app.app_impl.Msg>(512u64, 1180.0, 760.0)
+        wf.app.app_impl.draw(state, cat.clone(), pal.clone(), 1.0, mut v)
+        let base_nodes = v.node_count()
+        assert base_nodes > 8u64
+
+        // Con overlays abiertos agrega nodos.
+        state.dev_stats_open = true
+        state.show_shortcuts_help = true
+        state.command_palette.open = true
+        state.locked = true
+        state.search_open = true
+        state.search_query = "hola".clone()
+        let v2 = ui.View.new<wf.app.app_impl.Msg>(512u64, 1180.0, 760.0)
+        wf.app.app_impl.draw(state, cat.clone(), pal.clone(), 1.0, mut v2)
+        assert v2.node_count() > base_nodes
+
+        // Sidebar oculta y store vacio siguen dibujando.
+        let empty = wf.app.app_impl.WhatfastState.new()
+        empty.sidebar_hidden = true
+        let v3 = ui.View.new<wf.app.app_impl.Msg>(512u64, 1180.0, 760.0)
+        wf.app.app_impl.draw(empty, cat, pal, 1.25, mut v3)
+        assert v3.node_count() > 6u64
+        wf.app.app_impl.WhatfastState.close(move state)
+        wf.app.app_impl.WhatfastState.close(move empty)
+    }
+}

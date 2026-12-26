@@ -1,0 +1,4144 @@
+// Lo que llega del sidecar: las respuestas, los eventos y los avisos del
+// sistema (port 1:1 de crates/whatfast-ui/src/app/rpc_events.rs).
+//
+// El modulo es un reductor puro: cada respuesta, evento, aviso o cambio de
+// sonido muta el estado (Store, NavigationState, ComposerState, Settings y el
+// estado propio de eventos) y devuelve la lista de efectos que el host debe
+// ejecutar (RPC, notificaciones, sonidos, guardado, temporizadores, colas de
+// descarga). Lo que dependia de GPUI, del proceso sidecar o del selector de
+// archivos nativo queda como efecto o como funcion pura separada; ver el
+// reporte.
+namespace wf.app.rpc_events
+
+/// How old a message can be and still be announced.
+pub const NOTIFICATION_MAX_AGE_MS: i64 = 60_000i64
+
+/// How many times the account state is asked again before the pairing screen.
+pub const AUTH_PROBE_ATTEMPTS: u8 = 8u8
+
+/// The delay between two probes of the account state.
+pub const AUTH_PROBE_DELAY_MS: i64 = 200i64
+
+/// How often an avatar that the account does not have is asked again.
+pub const AVATAR_REFRESH_MS: i64 = 15i64 * 60i64 * 1_000i64
+
+/// How long a typing indicator lives without an update.
+pub const TYPING_INDICATOR_TTL_MS: i64 = 10_000i64
+
+/// How long a read confirmation waits after a failure before trying again.
+pub const MARK_READ_RETRY_MS: i64 = 10_000i64
+
+/// Retry delay of a repaired reaction probe (wf.app.rpc.REACTION_REPAIR_RETRY).
+pub const REACTION_REPAIR_RETRY_MS: i64 = 601_000i64
+
+/// How many media downloads may be in flight at once.
+pub const MAX_PENDING_MEDIA: u64 = 4u64
+
+/// How many audio downloads may be in flight at once.
+pub const MAX_PENDING_AUDIO: u64 = 2u64
+
+/// How many audios of a conversation are prefetched on open.
+pub const AUDIO_PREFETCH_PER_CHAT: u64 = 25u64
+
+/// Texts of the oracle, kept verbatim as translation keys.
+pub const TEXT_BACKEND_STOPPED: str = "Backend stopped. Restart Whatfast to reconnect."
+pub const TEXT_BACKEND_GAP: str = "Backend event gap ({last} → {received}); refreshing local state"
+pub const TEXT_INVALID_ENVELOPE: str = "Ignored an invalid backend envelope"
+pub const TEXT_EMPTY_RESPONSE: str = "Backend returned an empty response"
+pub const TEXT_SEARCH_FAILED: str = "The search failed. Try again."
+pub const TEXT_MESSAGE_NOT_FOUND: str = "The message could not be found."
+pub const TEXT_AGENT_NO_ANSWER: str = "The agent did not answer. Try again."
+pub const TEXT_ZAP_SEND_FAILED: str = "The Zap could not be sent. Try again."
+pub const TEXT_STICKER_UNAVAILABLE: str = "That sticker is no longer available"
+pub const TEXT_STICKER_SEND_FAILED: str = "The sticker could not be sent. Try again."
+pub const TEXT_CHAT_INFO_FAILED: str = "The chat information could not be loaded. Try again."
+pub const TEXT_COULD_NOT_LOAD_STICKER_RETRY: str = "Couldn't load sticker · Click to retry"
+pub const TEXT_COULD_NOT_LOAD_PHOTO_RETRY: str = "Couldn't load photo · Click to retry"
+pub const TEXT_PHOTO_UNAVAILABLE: str = "Photo is no longer available"
+pub const TEXT_SOUND_DOWNLOAD_FAILED: str = "The sound could not be downloaded. Try again."
+pub const TEXT_STICKER_NO_SOUND: str = "That sticker has no sound"
+pub const TEXT_GROUP_CREATE_FAILED: str = "The group could not be created"
+pub const TEXT_PIN_FAILED: str = "The chat could not be pinned. Try again."
+pub const TEXT_ARCHIVE_FAILED: str = "The chat could not be archived. Try again."
+pub const TEXT_MUTE_FAILED: str = "The chat could not be muted. Try again."
+pub const TEXT_BLOCK_FAILED: str = "The chat could not be blocked. Try again."
+pub const TEXT_CLEAR_FAILED: str = "The chat could not be cleared. Try again."
+pub const TEXT_DELETE_FAILED: str = "The chat could not be deleted. Try again."
+pub const TEXT_MESSAGE_DELETE_FAILED: str = "The message could not be deleted. Try again."
+pub const TEXT_VOTE_FAILED: str = "The vote could not be sent. Try again."
+pub const TEXT_EDIT_FAILED: str = "The message could not be edited. Try again."
+pub const TEXT_OLD_MESSAGES_FAILED: str = "The old messages could not be loaded. Try again."
+pub const TEXT_RECONNECT_FAILED: str = "Reconnect failed"
+pub const TEXT_CONNECT_FAILED: str = "WhatsApp could not connect. Try again."
+pub const TEXT_CANNOT_LOAD_FILE_RETRY: str = "Couldn't download the file · Click to retry"
+pub const TEXT_FILE_UNAVAILABLE: str = "That file is no longer available"
+pub const TEXT_LOGOUT_STOPPED: str = "Logout stopped because the local account data could not be cleared. Restart Whatfast."
+pub const TEXT_START_FAILED: str = "Whatfast could not start. Restart Whatfast."
+pub const TEXT_SOMETHING_WRONG: str = "Something went wrong. Try again."
+pub const TEXT_VERSION_MISMATCH: str = "Whatfast and its backend are different versions. Restart Whatfast."
+pub const TEXT_JOIN_PENDING_APPROVAL: str = "The group is waiting for an admin to approve the entry"
+pub const TEXT_BACKEND_STOPPED_TOAST: str = "The local backend was asked to stop"
+pub const TEXT_NOT_LINKED: str = "WhatsApp is not linked on this device"
+pub const TEXT_LOGGED_OUT_CLEARING: str = "Logged out; securely clearing the local account data…"
+pub const TEXT_IMPORTING_HISTORY: str = "Importing older history… {chats} chats · {messages} messages"
+pub const TEXT_NOTHING_TO_CLEAR: str = "There was nothing to clear."
+pub const TEXT_CACHE_CLEARED_FILES: str = "The media cache was cleared. {files} files deleted."
+pub const TEXT_CACHE_CLEARED_SIZE: str = "The media cache was cleared. {size} freed."
+pub const TEXT_CALL_FAILED: str = "The call could not connect."
+pub const TEXT_CALL_VIDEO_FAILED: str = "The video could not start."
+pub const TEXT_INCOMING_CALL: str = "Incoming WhatsApp call"
+pub const TEXT_INCOMING_CALL_BODY: str = "Open Whatfast to answer."
+pub const TEXT_WHATSFAST: str = "Whatfast"
+pub const TEXT_TEST_NOTIFICATION: str = "This is a test notification"
+pub const TEXT_CHOOSE_SOUND: str = "Choose a sound"
+pub const TEXT_PICKER_FAILED: str = "The file selector could not be opened: {error}"
+pub const TEXT_NEW_WHATSAPP_MESSAGE: str = "New WhatsApp message"
+pub const TEXT_NEW_MESSAGE: str = "New message"
+pub const TEXT_MESSAGE: str = "Message"
+pub const TEXT_DELETED_MESSAGE: str = "This message was deleted"
+pub const TEXT_STICKER: str = "Sticker"
+pub const TEXT_PHOTO: str = "Photo"
+pub const TEXT_ATTACHMENT: str = "Attachment"
+pub const TEXT_CONTACT: str = "Contact"
+pub const TEXT_CONTACTS_COUNT: str = "{count} contacts"
+pub const TEXT_BOT_ANSWER: str = "Bot answer"
+pub const TEXT_LOCATION: str = "Location"
+pub const TEXT_ONE_TIME_MESSAGE: str = "One-time message"
+pub const TEXT_DRAFT_NOT_SENT: str = "The draft could not be sent: {error}"
+pub const TEXT_DRAFT_SENT: str = "The draft was sent."
+pub const TEXT_TASK_NOT_SAVED: str = "The task could not be saved: {error}"
+pub const TEXT_TASK_SAVED: str = "The task is saved."
+pub const TEXT_TASK_NOT_PAUSED: str = "The task could not be paused: {error}"
+pub const TEXT_TASK_PAUSED: str = "The task is paused."
+pub const TEXT_TASK_RUNS_AGAIN: str = "The task runs again."
+pub const TEXT_TASK_REMOVED: str = "The task is removed."
+pub const TEXT_TASK_GONE: str = "That task is not in the profile anymore."
+pub const TEXT_TRY_AGAIN: str = "Try again."
+pub const TEXT_COULD_NOT_RESTART: str = "Could not restart the local backend: {error}"
+pub const TEXT_AUTOMATIONS_READ_FAILED: str = "The automations could not be read: {error}"
+pub const TEXT_TASK_NOT_REMOVED: str = "The task could not be removed: {error}"
+pub const DESKTOP_VERSION: str = "0.2.32"
+
+/// The observation of an event sequence number against the last one seen.
+@derive(Copy, Eq)
+pub enum SequenceObservation {
+    Accept,
+    Gap { last: u64, received: u64 },
+    Invalid,
+    Stale,
+}
+
+/// Observe the sequence number of an event.
+pub fn observe_event_sequence(last: u64, received: u64) -> SequenceObservation {
+    if received == 0u64 {
+        return SequenceObservation.Invalid
+    }
+    if received <= last {
+        return SequenceObservation.Stale
+    }
+    if last != 0u64 && received > std.u64.saturating_add(last, 1u64) {
+        return SequenceObservation.Gap { last: last, received: received }
+    }
+    SequenceObservation.Accept
+}
+
+/// One typing indicator with its expiry.
+pub struct TypingIndicator {
+    pub sender_name: str = ""
+    pub recording: bool = false
+    pub expires_at_ms: i64 = 0i64,
+}
+
+/// The newest chat timestamp that has to be caught up when the chat opens.
+pub struct PendingChatSync {
+    pub chat_id: str = ""
+    pub timestamp_ms: i64 = 0i64
+}
+
+/// One image save waiting for the download to finish.
+pub struct PendingImageSave {
+    pub suggested_name: str = ""
+    pub directory: str = ""
+    pub batch_id: i64 = 0i64
+}
+
+/// The picture open in the viewer (for the quick reactions of the viewer).
+pub struct ImageViewerRef {
+    pub chat_id: str = ""
+    pub message_id: str = ""
+}
+
+/// One call the desktop is party to (port of model::CallState).
+pub struct CallState {
+    pub call_id: str = ""
+    pub chat_id: str = ""
+    pub phase: str = ""
+    pub muted: bool = false,
+    pub incoming: bool = true,
+    pub video: bool = false
+}
+
+/// Records the id that the backend gave to the call being placed.
+pub fn CallState.placed(call: CallState, call_id: str) -> CallState {
+    let out = call.clone()
+    if out.call_id.is_empty() {
+        out.call_id = call_id.clone()
+        if out.phase == "placing" {
+            out.phase = "dialing".clone()
+        }
+    }
+    out
+}
+
+/// Whether the media of a fresh message should be downloaded.
+@derive(Copy, Eq)
+pub enum AutoDownload {
+    None,
+    Image,
+    Attachment
+}
+
+/// Decides whether the media of a fresh message is small enough.
+pub fn auto_download_target(message: wf.protocol.Message, max_bytes: u64) -> AutoDownload {
+    if message.from_me || message.revoked {
+        return AutoDownload.None
+    }
+    match message.content.clone() {
+        .Some(.Image(image)) => {
+            if image.downloadable && (max_bytes == 0u64 || image.file_size <= max_bytes) {
+                return AutoDownload.Image
+            }
+        },
+        .Some(.Attachment(attachment)) => {
+            if attachment.downloadable && attachment.file_size > 0u64 && (max_bytes == 0u64 || attachment.file_size <= max_bytes) {
+                return AutoDownload.Attachment
+            }
+        },
+        _ => ()
+    }
+    AutoDownload.None
+}
+
+/// What the reducer asks the host to do.
+pub enum RpcEffect {
+    Request {
+        pending: wf.app.rpc.PendingRequest,
+        request: wf.protocol.RpcRequest_Request
+    }
+    Navigation {
+        action: wf.app.navigation.NavigationAction
+    }
+    Notify {
+        title: str,
+        body: str
+    }
+    PlaySound {
+        choice: wf.app.sounds.Choice
+    }
+    SaveSettings {
+        settings: wf.model.Settings
+    }
+    SaveDrafts
+    SaveFavorites {
+        favorites: Set<str>
+    }
+    SaveStarred {
+        starred: Map<str, Set<str>>
+    }
+    SyncShell
+    Redraw
+    ClearComposer
+    StopVideo
+    DiscardVoiceRecording
+    InvalidateMessageHeights
+    ScheduleAuthProbe {
+        delay_ms: i64
+    }
+    ScheduleReactionRepairRetry {
+        chat_id: str,
+        delay_ms: i64
+    }
+    RetryReaction {
+        chat_id: str,
+        message_id: str,
+        emoji: str,
+        client_reaction_id: str,
+        attempt: u8,
+        delay_ms: i64
+    }
+    ScheduleAvatarRefresh {
+        key: str,
+        chat_id: str,
+        participant_id: str,
+        delay_ms: i64
+    }
+    PickSoundFile {
+        event: wf.app.sounds.SoundEvent
+    }
+    PickChatSoundFile {
+        chat_id: str,
+        event: wf.app.sounds.SoundEvent
+    }
+    QueueChatAudios {
+        chat_id: str,
+        limit: u64
+    }
+    QueueBotPictures {
+        chat_id: str
+    }
+    PumpImageQueue
+    DownloadStatusMedia
+    EnqueueMessageImage {
+        chat_id: str,
+        message_id: str,
+        front: bool
+    }
+    EnqueueMessageAttachment {
+        chat_id: str,
+        message_id: str,
+        front: bool
+    }
+    OpenFileWithSystem {
+        path: str
+    }
+    ToggleVoiceNote {
+        chat_id: str,
+        message_id: str,
+        path: str
+    }
+    SaveFileToDownloads {
+        chat_id: str,
+        message_id: str,
+        path: str
+    }
+    StartVideo {
+        chat_id: str,
+        message_id: str,
+        path: str,
+        seek_seconds: f32
+    }
+    PlayStickerSound {
+        chat_id: str,
+        message_id: str,
+        path: str
+    }
+    FinishImageSave {
+        key: str,
+        batch_id: i64,
+        ok: bool
+    }
+    CopyImageForBatch {
+        key: str,
+        source: str,
+        suggested_name: str,
+        directory: str,
+        batch_id: i64
+    }
+    ReturnFailedImage {
+        path: str
+    }
+    ReturnFailedFile {
+        path: str,
+        kind: wf.protocol.AttachmentKind
+    }
+    FinishZapSent {
+        chat_id: str,
+        message_id: str
+    }
+    ClearZapCaption
+    AgentsSendResponse {
+        draft_id: Option<i64>,
+        chat_id: str,
+        draft_text: str,
+        sent: bool
+    }
+    AutomationsError {
+        pending: wf.app.rpc.PendingRequest,
+        message: str
+    }
+    AutomationsPut {
+        response: wf.protocol.SchedulePutResponse
+    }
+    AutomationsPause {
+        response: wf.protocol.SchedulePauseResponse
+    }
+    AutomationsRemove {
+        response: wf.protocol.ScheduleRemoveResponse
+    }
+    AutomationsLoad
+    StopCallAudio
+    StopCallVideo
+    StartCallAudio {
+        call_id: str
+    }
+    StartCallVideo {
+        call_id: str
+    }
+    PlayCallAudio {
+        call_id: str,
+        pcm: Vec<i16>
+    }
+    CallVideoFrame {
+        call_id: str,
+        au: Vec<u8>,
+        keyframe: bool
+    }
+    KillStrayBackends
+    RestartBackend
+}
+
+/// The state of the event reducer. It owns the shared store and embeds the
+/// navigation and composer states so every oracle field has one home.
+pub struct RpcEventsState {
+    pub store: wf.model.Store = wf.model.Store.new()
+    pub nav: wf.app.navigation.NavigationState = wf.app.navigation.NavigationState.new()
+    pub composer: wf.app.composer.ComposerState = wf.app.composer.ComposerState.new()
+    pub overlays: wf.app.overlays.OverlaysState = wf.app.overlays.OverlaysState.new()
+    pub agents_panel: wf.app.agents_panel.AgentsPanel = wf.app.agents_panel.AgentsPanel.new()
+    pub automations_panel: wf.app.automations_panel.AutomationsPanel = wf.app.automations_panel.AutomationsPanel.new()
+    pub catalog: wf.i18n.Catalog = wf.i18n.Catalog.fallback()
+    pub settings: wf.model.Settings = wf.model.Settings.default()
+    pub sounds: wf.app.sounds.Sounds = wf.app.sounds.Sounds.new()
+
+    // Secuencia, arranque y cuenta.
+    pub last_event_sequence: u64 = 0u64
+    pub auth_probe: u8 = 0u8
+    pub account_ready: bool = false
+    pub sync_active: bool = false
+    pub sync_complete: bool = false
+    pub sync_chats: u64 = 0u64
+    pub sync_messages: u64 = 0u64
+    pub sync_complete_reloaded: bool = false
+    pub backend_restarting: bool = false
+    pub do_not_disturb: bool = false
+    pub confirming_logout: bool = false
+    pub connection_detail: str = ""
+    pub qr_code: Option<str> = Option<str>.None
+    pub qr_expires_at_ms: i64 = 0i64
+    pub statuses_chat_id: str = ""
+
+    // Estado de dominio que el Store minimo de Blood no guarda.
+    pub sync_status: Option<wf.protocol.SyncStatus> = Option<wf.protocol.SyncStatus>.None
+    pub history_overview: Option<wf.protocol.HistoryOverview> = Option<wf.protocol.HistoryOverview>.None
+    pub integrity_status: Option<wf.protocol.IntegrityStatus> = Option<wf.protocol.IntegrityStatus>.None
+    pub history_coverage: Map<str, wf.protocol.HistoryCoverage> = Map.new()
+    pub sticker_packs: Vec<wf.protocol.StickerPack> = []
+    pub integrity_checking: bool = false
+    pub storage_usage: Option<wf.protocol.StorageUsageResponse> = Option<wf.protocol.StorageUsageResponse>.None
+    pub storage_clearing: bool = false
+
+    // Escritura, descargas y errores de media.
+    pub typing_indicators: Map<str, Map<str, TypingIndicator>> = Map.new()
+    pub avatar_attempted: Set<str> = Set.new()
+    pub avatar_retries: Map<str, u8> = Map.new()
+    pub participant_avatar_attempted: Set<str> = Set.new()
+    pub image_download_attempted: Set<str> = Set.new()
+    pub image_download_queue: Vec<(str, str)> = []
+    pub image_failures: Map<str, str> = Map.new()
+    pub audio_download_queue: Vec<(str, str)> = []
+    pub attachment_download_attempted: Set<str> = Set.new()
+    pub attachment_download_queue: Vec<(str, str)> = []
+    pub attachment_failures: Map<str, str> = Map.new()
+    pub attachment_open_requested: Option<str> = Option<str>.None
+    pub attachment_save_requested: Option<str> = Option<str>.None
+    pub attachment_play_requested: Option<str> = Option<str>.None
+    pub video_waiting: bool = false
+    pub video_error: Option<str> = Option<str>.None
+    pub video_path: str = ""
+    pub video_seek_pending: Option<(str, f32)> = Option<(str, f32)>.None
+    pub video_seek_generation: u64 = 0u64
+    pub video_position: f32 = 0.0f32
+    pub bot_pictures: Map<str, str> = Map.new()
+    pub bot_picture_requested: Set<str> = Set.new()
+    pub bot_picture_failures: Set<str> = Set.new()
+    pub bot_picture_queue: Vec<(str, str)> = []
+    pub pending_image_saves: Map<str, PendingImageSave> = Map.new()
+
+    // Telefono, Llamadas y visor.
+    pub call: Option<CallState> = Option<CallState>.None
+    pub call_audio_id: Option<str> = Option<str>.None
+    pub call_video_id: Option<str> = Option<str>.None
+    pub call_video_decoder_open: bool = false
+    pub participant_avatars: Map<str, str> = Map.new()
+    pub image_viewer: Option<ImageViewerRef> = Option<ImageViewerRef>.None
+    pub pending_chat_sync: Option<PendingChatSync> = Option<PendingChatSync>.None
+    pub zap_composer: Option<wf.app.zaps.ZapComposerState> = Option<wf.app.zaps.ZapComposerState>.None
+    pub zap_flash_serial: u64 = 0u64
+}
+
+pub fn RpcEventsState.new() -> RpcEventsState {
+    let state = RpcEventsState {}
+    state
+}
+
+/// The current instant the reducer uses (tests set nav.now_ms).
+pub fn now_ms(state: RpcEventsState) -> i64 {
+    state.nav.now_ms
+}
+
+/// Sets the instant the reducer uses for ages, retries and typing expiry.
+pub fn set_now_ms(mut state: RpcEventsState, value: i64) {
+    state.nav.now_ms = value
+}
+
+/// Key for a (chat_id, message_id) pair, matching navigation.
+pub fn pair_key(a: str, b: str) -> str {
+    wf.app.navigation.pair_key(a, b)
+}
+
+priv fn duration_ms(duration: std.time.Duration) -> i64 {
+    duration.ns / 1_000_000i64
+}
+
+priv fn composer_sync_from_store(mut state: RpcEventsState) {
+    state.composer.store = state.store.clone()
+}
+
+priv fn composer_sync_to_store(mut state: RpcEventsState) {
+    state.store = state.composer.store.clone()
+}
+
+/// True when the connection state is Connected.
+pub fn is_connected(state: RpcEventsState) -> bool {
+    match state.store.connection_state {
+        .Connected => true,
+        _ => false
+    }
+}
+
+/// Whether a published status group conversation is not a chat.
+pub fn is_status_chat_id(state: RpcEventsState, chat_id: str) -> bool {
+    chat_id == "status@broadcast" || (!state.statuses_chat_id.is_empty() && chat_id == state.statuses_chat_id)
+}
+
+/// Whether a message id belongs to the statuses of the profile.
+pub fn is_status_message(state: RpcEventsState, message_id: str) -> bool {
+    for i in 0..state.store.statuses.len() {
+        let group = state.store.statuses[i].clone()
+        for j in 0..group.messages.len() {
+            if group.messages[j].id == message_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The global lookup of a message by id, across the selected thread and all
+/// cached conversations.
+pub fn message_in_store(state: RpcEventsState, message_id: str) -> Option<wf.protocol.Message> {
+    match state.store.selected_chat_id.clone() {
+        .Some(chat_id) => {
+            match state.store.message_by_id(chat_id.clone(), message_id.clone()) {
+                .Some(message) => return Option<wf.protocol.Message>.Some(message),
+                .None => ()
+            }
+        },
+        .None => ()
+    }
+    for i in 0..state.store.chats.len() {
+        let chat_id = state.store.chats[i].id.clone()
+        match state.store.message_by_id(chat_id, message_id.clone()) {
+            .Some(message) => return Option<wf.protocol.Message>.Some(message),
+            .None => ()
+        }
+    }
+    Option<wf.protocol.Message>.None
+}
+
+priv fn last_message_timestamp(state: RpcEventsState, chat_id: str) -> i64 {
+    let list = state.store.messages_for(chat_id)
+    if list.is_empty() {
+        return 0i64
+    }
+    list[list.len() - 1u64].timestamp_ms
+}
+
+priv fn chat_has_draft(state: RpcEventsState, chat_id: str) -> bool {
+    state.composer.chat_drafts.lookup_str(chat_id.clone()).is_some()
+}
+
+/// Applies the changes of one message's content pointers back to the store.
+pub fn set_message_image_paths(mut store: wf.model.Store, chat_id: str, message_id: str, image_path: str, thumbnail_path: str) -> bool {
+    match store.message_by_id(chat_id.clone(), message_id.clone()) {
+        .Some(message) => {
+            match message.content.clone() {
+                .Some(.Image(image)) => {
+                    let updated_image = image.clone()
+                    updated_image.local_path = image_path.clone()
+                    updated_image.thumbnail_path = thumbnail_path.clone()
+                    let updated = message.clone()
+                    updated.content = Option.Some(wf.protocol.Message_Content.Image(updated_image))
+                    store.upsert_message(updated)
+                    true
+                },
+                _ => false
+            }
+        },
+        .None => false
+    }
+}
+
+/// Replaces the local path of one attachment in the store.
+pub fn set_message_attachment_path(mut store: wf.model.Store, chat_id: str, message_id: str, local_path: str) -> bool {
+    match store.message_by_id(chat_id.clone(), message_id.clone()) {
+        .Some(message) => {
+            match message.content.clone() {
+                .Some(.Attachment(attachment)) => {
+                    let updated_attachment = attachment.clone()
+                    updated_attachment.local_path = local_path.clone()
+                    let updated = message.clone()
+                    updated.content = Option.Some(wf.protocol.Message_Content.Attachment(updated_attachment))
+                    store.upsert_message(updated)
+                    true
+                },
+                _ => false
+            }
+        },
+        .None => false
+    }
+}
+
+/// Replaces the local path of the sound of a sound sticker.
+pub fn set_message_audio_sticker_path(mut store: wf.model.Store, chat_id: str, message_id: str, local_path: str) -> bool {
+    match store.message_by_id(chat_id.clone(), message_id.clone()) {
+        .Some(message) => {
+            match message.content.clone() {
+                .Some(.Image(image)) => {
+                    let updated_image = image.clone()
+                    updated_image.audio_local_path = local_path.clone()
+                    let updated = message.clone()
+                    updated.content = Option.Some(wf.protocol.Message_Content.Image(updated_image))
+                    store.upsert_message(updated)
+                    true
+                },
+                _ => false
+            }
+        },
+        .None => false
+    }
+}
+
+priv fn chat_is_status(state: RpcEventsState, chat: wf.protocol.Chat) -> bool {
+    wf.app.navigation.is_status_chat(chat.clone()) || is_status_chat_id(state, chat.id.clone())
+}
+
+pub fn message_is_audio(state: RpcEventsState, message_id: str) -> bool {
+    match message_in_store(state, message_id.clone()) {
+        .Some(message) => match message.content.clone() {
+            .Some(.Attachment(attachment)) => attachment.kind == "audio",
+            _ => false
+        },
+        .None => false
+    }
+}
+
+/// How many media downloads are in flight.
+pub fn pending_media_count(state: RpcEventsState) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..state.nav.pending.len() {
+        if state.nav.pending[i].is_media() {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// How many audio downloads are in flight.
+pub fn pending_audio_downloads(state: RpcEventsState) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..state.nav.pending.len() {
+        match state.nav.pending[i].clone() {
+            .MessageAttachment { message_id, .. } => {
+                if message_is_audio(state, message_id) {
+                    count += 1u64
+                }
+            },
+            _ => ()
+        }
+    }
+    count
+}
+
+/// Whether a Logout is still in flight.
+pub fn logout_pending(state: RpcEventsState) -> bool {
+    for i in 0..state.nav.pending.len() {
+        match state.nav.pending[i].clone() {
+            .Logout => return true,
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Pushes a pending request and asks the host to send it.
+pub fn emit_request(mut state: RpcEventsState, pending: wf.app.rpc.PendingRequest, request: wf.protocol.RpcRequest_Request, effects: Vec<RpcEffect>) -> Vec<RpcEffect> {
+    wf.app.navigation.push_pending(mut state.nav, pending.clone())
+    let out = effects.clone()
+    out.push(RpcEffect.Request { pending: pending.clone(), request: request.clone() })
+    out
+}
+
+priv fn push_contents(mut target: Vec<RpcEffect>, source: Vec<RpcEffect>) {
+    for i in 0..source.len() {
+        target.push(source[i].clone())
+    }
+}
+
+/// Converts the actions of the navigation reducer into RPC effects, playing
+/// the sound actions with the current settings.
+pub fn map_nav_effects(mut state: RpcEventsState, actions: Vec<wf.app.navigation.NavigationAction>, effects: Vec<RpcEffect>) -> Vec<RpcEffect> {
+    let out = effects.clone()
+    for i in 0..actions.len() {
+        match actions[i].clone() {
+            .Request { pending, request } => out.push(RpcEffect.Request { pending: pending, request: request }),
+            .PlaySentSound => {
+                let more = play_sent_sound(mut state)
+                push_contents(mut out, more)
+            },
+            .PlayDeletedSound => {
+                let more = play_deleted_sound(mut state)
+                push_contents(mut out, more)
+            },
+            .SaveFavorites { favorites } => out.push(RpcEffect.SaveFavorites { favorites: favorites }),
+            .SaveStarred { starred } => out.push(RpcEffect.SaveStarred { starred: starred }),
+            .SyncShell => out.push(RpcEffect.SyncShell),
+            .ClearComposer => out.push(RpcEffect.ClearComposer),
+            .StopVideo => out.push(RpcEffect.StopVideo),
+            .DiscardVoiceRecording => out.push(RpcEffect.DiscardVoiceRecording),
+            .InvalidateMessageHeights => out.push(RpcEffect.InvalidateMessageHeights),
+            .QueueChatAudios { chat_id, limit } => {
+                let more = queue_chat_audios(mut state, chat_id.clone(), limit)
+                push_contents(mut out, more)
+            },
+            .QueueBotPictures { chat_id } => {
+                queue_bot_pictures(mut state, chat_id.clone())
+            },
+            .PumpImageQueue => {
+                let more = pump_image_download_queue(mut state)
+                push_contents(mut out, more)
+            },
+            other => out.push(RpcEffect.Navigation { action: other })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Notificaciones y sonidos
+// ---------------------------------------------------------------------------
+
+/// The title of the toast: the chat, the sender or the phone number.
+pub fn notification_title(catalog: wf.i18n.Catalog, chat: wf.protocol.Chat, message: wf.protocol.Message) -> str {
+    if !chat.title.is_empty() {
+        return chat.title.clone()
+    }
+    if !message.sender_name.is_empty() {
+        return message.sender_name.clone()
+    }
+    if !chat.phone_number.is_empty() {
+        return wf.core.phone.format(chat.phone_number.clone())
+    }
+    catalog.t(TEXT_NEW_WHATSAPP_MESSAGE)
+}
+
+/// The body of the toast: the text of the message or the kind of content,
+/// cut at 180 characters.
+pub fn notification_body(catalog: wf.i18n.Catalog, message: wf.protocol.Message, show_preview: bool) -> str {
+    if !show_preview {
+        return catalog.t(TEXT_NEW_MESSAGE)
+    }
+    let body = catalog.t(TEXT_MESSAGE)
+    if message.revoked {
+        body = catalog.t(TEXT_DELETED_MESSAGE)
+    } else {
+        match message.content.clone() {
+            .Some(.Text(text)) => body = text.text.clone(),
+            .Some(.Image(image)) => {
+                if !image.caption.is_empty() {
+                    body = image.caption.clone()
+                } else if image.sticker {
+                    body = catalog.t(TEXT_STICKER)
+                } else {
+                    body = catalog.t(TEXT_PHOTO)
+                }
+            },
+            .Some(.Attachment(attachment)) => {
+                if !attachment.caption.is_empty() {
+                    return attachment.caption.clone()
+                }
+                if !attachment.file_name.is_empty() {
+                    return attachment.file_name.clone()
+                }
+                if !attachment.kind.is_empty() {
+                    return attachment.kind.clone()
+                }
+                body = catalog.t(TEXT_ATTACHMENT)
+            },
+            .Some(.Contacts(contacts)) => {
+                if contacts.contacts.len() == 1u64 {
+                    let first = contacts.contacts[0u64].clone()
+                    if !first.display_name.is_empty() {
+                        body = first.display_name.clone()
+                    } else {
+                        body = catalog.t(TEXT_CONTACT)
+                    }
+                } else {
+                    body = catalog.t_args(TEXT_CONTACTS_COUNT, [("count", std.text.show(contacts.contacts.len()))])
+                }
+            },
+            .Some(.Bot(bot)) => {
+                if bot.text.trim().is_empty() {
+                    body = catalog.t(TEXT_BOT_ANSWER)
+                } else {
+                    body = bot.text.clone()
+                }
+            },
+            .Some(.Location(location)) => {
+                if !location.name.is_empty() {
+                    body = location.name.clone()
+                } else if !location.address.is_empty() {
+                    body = location.address.clone()
+                } else {
+                    body = catalog.t(TEXT_LOCATION)
+                }
+            },
+            .Some(.Unsupported(unsupported)) => {
+                if unsupported.type_name == "view_once" {
+                    body = catalog.t(TEXT_ONE_TIME_MESSAGE)
+                } else if !unsupported.fallback_text.is_empty() {
+                    body = unsupported.fallback_text.clone()
+                } else if !unsupported.type_name.is_empty() {
+                    body = unsupported.type_name.clone()
+                } else {
+                    body = catalog.t(TEXT_MESSAGE)
+                }
+            },
+            .Some(.Interactive(interactive)) => {
+                if !interactive.text.is_empty() {
+                    body = interactive.text.clone()
+                } else {
+                    body = catalog.t(TEXT_MESSAGE)
+                }
+            },
+            .Some(.Poll(_)) => body = catalog.t(TEXT_MESSAGE),
+            _ => ()
+        }
+    }
+    // Cut at 180 chars: 179 + ellipsis.
+    let count: u64 = 0u64
+    for _ in body.chars() {
+        count += 1u64
+    }
+    if count > 180u64 {
+        let cut: str = ""
+        let kept: u64 = 0u64
+        for ch in body.chars() {
+            if kept >= 179u64 {
+                break
+            }
+            cut.push_char(ch)
+            kept += 1u64
+        }
+        cut.push("…")
+        return cut
+    }
+    body
+}
+
+priv fn notify_sound_choice(state: RpcEventsState, chat_id: str) -> wf.app.sounds.Choice {
+    match state.settings.chat_sound(chat_id.clone()) {
+        .Some(text) => match wf.app.sounds.Choice.parse(text) {
+            .Some(choice) => choice,
+            .None => wf.app.sounds.Choice.from_setting(state.settings.sound_notification.clone(), wf.app.sounds.Builtin.Bell)
+        },
+        .None => wf.app.sounds.Choice.from_setting(state.settings.sound_notification.clone(), wf.app.sounds.Builtin.Bell)
+    }
+}
+
+priv fn received_sound_choice(state: RpcEventsState, chat_id: str) -> wf.app.sounds.Choice {
+    match state.settings.chat_sound(chat_id.clone()) {
+        .Some(text) => match wf.app.sounds.Choice.parse(text) {
+            .Some(choice) => choice,
+            .None => wf.app.sounds.Choice.from_setting(state.settings.sound_received.clone(), wf.app.sounds.Builtin.Pop)
+        },
+        .None => wf.app.sounds.Choice.from_setting(state.settings.sound_received.clone(), wf.app.sounds.Builtin.Pop)
+    }
+}
+
+priv fn enqueue_sound(mut state: RpcEventsState, choice: wf.app.sounds.Choice, effects: Vec<RpcEffect>) -> Vec<RpcEffect> {
+    let out = effects.clone()
+    match choice.clone() {
+        .None => (),
+        wf.app.sounds.Choice.Builtin(_) => {
+            wf.app.sounds.Sounds.play(mut state.sounds, choice.clone())
+            out.push(RpcEffect.PlaySound { choice: choice.clone() })
+        },
+        wf.app.sounds.Choice.File(_) => {
+            wf.app.sounds.Sounds.play(mut state.sounds, choice.clone())
+            out.push(RpcEffect.PlaySound { choice: choice.clone() })
+        }
+    }
+    out
+}
+
+/// Whether a list of effects contains a notification (the caller uses it to
+/// decide whether the received sound still has to play).
+pub fn effects_have_notify(effects: [RpcEffect]) -> bool {
+    for i in 0..effects.len() {
+        match effects[i].clone() {
+            .Notify { .. } => return true,
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Leaves a toast of the system when a message arrives in the background.
+pub fn notify_message(mut state: RpcEventsState, message: wf.protocol.Message, is_new: bool, window_active: bool) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    if !is_new || !state.settings.notifications_enabled || !state.sync_complete || message.from_me || message.revoked {
+        return effects
+    }
+    if std.i64.saturating_sub(state.nav.now_ms, message.timestamp_ms) > NOTIFICATION_MAX_AGE_MS {
+        return effects
+    }
+    let chat = match state.store.chat_by_id(message.chat_id.clone()) {
+        .Some(chat) => chat,
+        .None => return effects
+    }
+    if chat_is_status(state, chat.clone()) {
+        return effects
+    }
+    let chat_in_front = match state.store.selected_chat_id.clone() {
+        .Some(id) => id == message.chat_id,
+        .None => false
+    }
+    if state.do_not_disturb || chat.muted || (window_active && chat_in_front) {
+        return effects
+    }
+    let title = notification_title(state.catalog.clone(), chat.clone(), message.clone())
+    let body = notification_body(state.catalog.clone(), message.clone(), state.settings.notification_previews)
+    effects.push(RpcEffect.Notify { title: title, body: body })
+    if state.settings.sounds_enabled {
+        let choice = notify_sound_choice(state, chat.id.clone())
+        return enqueue_sound(mut state, choice, effects)
+    }
+    effects
+}
+
+/// Shows a test toast with the sound the profile chose for notices.
+pub fn test_notification(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    effects.push(RpcEffect.Notify {
+        title: state.catalog.t(TEXT_WHATSFAST),
+        body: state.catalog.t(TEXT_TEST_NOTIFICATION)
+    })
+    if state.settings.sounds_enabled {
+        let choice = wf.app.sounds.Choice.from_setting(state.settings.sound_notification.clone(), wf.app.sounds.Builtin.Bell)
+        return enqueue_sound(mut state, choice, effects)
+    }
+    effects
+}
+
+/// Plays the sound of a message that arrives, if the profile asks for it.
+pub fn play_received_sound(mut state: RpcEventsState, message: wf.protocol.Message, is_new: bool) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    let chat = match state.store.chat_by_id(message.chat_id.clone()) {
+        .Some(chat) => chat,
+        .None => return effects
+    }
+    if chat_is_status(state, chat.clone()) {
+        return effects
+    }
+    let incoming = wf.app.sounds.Incoming {
+        enabled: state.settings.sounds_enabled
+        ready: state.sync_complete
+        from_me: message.from_me
+        revoked: message.revoked
+        is_new: is_new
+        age_ms: std.i64.saturating_sub(state.nav.now_ms, message.timestamp_ms)
+        muted: chat.muted
+        do_not_disturb: state.do_not_disturb
+    }
+    if !incoming.plays(NOTIFICATION_MAX_AGE_MS) {
+        return effects
+    }
+    let choice = received_sound_choice(state, chat.id.clone())
+    enqueue_sound(mut state, choice, effects)
+}
+
+/// Plays the sound of a message that this window just sent.
+pub fn play_sent_sound(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    if !state.settings.sounds_enabled {
+        return effects
+    }
+    let choice = wf.app.sounds.Choice.from_setting(state.settings.sound_sent.clone(), wf.app.sounds.Builtin.Ping)
+    enqueue_sound(mut state, choice, effects)
+}
+
+/// El golpe del tacho cuando un mensaje se elimina.
+pub fn play_deleted_sound(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    if !state.settings.sounds_enabled {
+        return effects
+    }
+    let choice = wf.app.sounds.Choice.Builtin(wf.app.sounds.Builtin.Trash)
+    enqueue_sound(mut state, choice, effects)
+}
+
+/// Whether the app plays sounds.
+pub fn set_sounds_enabled(mut state: RpcEventsState, enabled: bool) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    if state.settings.sounds_enabled == enabled {
+        return effects
+    }
+    state.settings.sounds_enabled = enabled
+    if enabled {
+        let choice = wf.app.sounds.Choice.from_setting(state.settings.sound_received.clone(), wf.app.sounds.Builtin.Pop)
+        effects = enqueue_sound(mut state, choice, effects)
+    }
+    effects.push(RpcEffect.SaveSettings { settings: state.settings.clone() })
+    effects.push(RpcEffect.Redraw)
+    effects
+}
+
+/// Picks the sound of one event and plays it once.
+pub fn set_sound(mut state: RpcEventsState, event: wf.app.sounds.SoundEvent, value: str) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    match event {
+        .Received => state.settings.sound_received = value.clone(),
+        .Sent => state.settings.sound_sent = value.clone(),
+        .Notification => state.settings.sound_notification = value.clone()
+    }
+    let stored = match event {
+        .Received => state.settings.sound_received.clone(),
+        .Sent => state.settings.sound_sent.clone(),
+        .Notification => state.settings.sound_notification.clone()
+    }
+    let fallback = match event {
+        .Received => wf.app.sounds.Builtin.Pop,
+        .Sent => wf.app.sounds.Builtin.Ping,
+        .Notification => wf.app.sounds.Builtin.Bell
+    }
+    if state.settings.sounds_enabled {
+        let choice = wf.app.sounds.Choice.from_setting(stored, fallback)
+        effects = enqueue_sound(mut state, choice, effects)
+    }
+    effects.push(RpcEffect.SaveSettings { settings: state.settings.clone() })
+    effects.push(RpcEffect.Redraw)
+    effects
+}
+
+/// Asks for a sound file of the system and uses it for one event.
+///
+/// Pure model: `chosen` is the path the native picker returned; `None`
+/// requests the picker (effect PickSoundFile) as the oracle does before
+/// awaiting the dialog.
+pub fn choose_sound_file(mut state: RpcEventsState, event: wf.app.sounds.SoundEvent, chosen: Option<str>) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    match chosen.clone() {
+        .Some(path) => {
+            let picked = path.clone()
+            let value = wf.app.sounds.Choice.encode(wf.app.sounds.Choice.File(picked))
+            return set_sound(mut state, event, value)
+        },
+        .None => effects.push(RpcEffect.PickSoundFile { event: event })
+    }
+    effects
+}
+
+/// Reports that the native picker could not be opened.
+pub fn file_picker_failed(mut state: RpcEventsState, error: str) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    let text = state.catalog.t_args(TEXT_PICKER_FAILED, [("error", error.clone())])
+    state.nav.toast_error = Option.Some(text)
+    effects.push(RpcEffect.Redraw)
+    effects
+}
+
+/// Picks the sound of the messages that arrive in one conversation.
+pub fn set_chat_sound(mut state: RpcEventsState, chat_id: str, value: Option<str>) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    state.settings.set_chat_sound(chat_id.clone(), value)
+    state.nav.chat_sound_menu = Option<wf.app.sidebar.ChatSoundMenu>.None
+    if state.settings.sounds_enabled {
+        let choice = received_sound_choice(state, chat_id.clone())
+        effects = enqueue_sound(mut state, choice, effects)
+    }
+    effects.push(RpcEffect.SaveSettings { settings: state.settings.clone() })
+    effects.push(RpcEffect.Redraw)
+    effects
+}
+
+/// Asks for a sound file of the system and uses it for one conversation.
+pub fn choose_chat_sound_file(mut state: RpcEventsState, chat_id: str, chosen: Option<str>) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    match chosen.clone() {
+        .Some(path) => {
+            let picked = path.clone()
+            let value = wf.app.sounds.Choice.encode(wf.app.sounds.Choice.File(picked))
+            return set_chat_sound(mut state, chat_id, Option.Some(value))
+        },
+        .None => effects.push(RpcEffect.PickChatSoundFile { chat_id: chat_id.clone(), event: wf.app.sounds.SoundEvent.Received })
+    }
+    effects
+}
+// ---------------------------------------------------------------------------
+// Helpers de estado de dominio que el Store minimo de Blood no guarda
+// ---------------------------------------------------------------------------
+
+priv fn option_str_eq(value: Option<str>, expected: str) -> bool {
+    match value {
+        .Some(actual) => actual == expected,
+        .None => false
+    }
+}
+
+priv fn selected_is(state: RpcEventsState, chat_id: str) -> bool {
+    option_str_eq(state.store.selected_chat_id.clone(), chat_id.clone())
+}
+
+/// Marks the initial import as done: sounds and toasts wake up.
+pub fn mark_sync_ready(mut state: RpcEventsState) {
+    state.sync_active = false
+    state.sync_complete = true
+    state.nav.sync_active = false
+    state.nav.sync_ready = true
+}
+
+/// Accumulates the chunks of SyncProgress exactly like Store::apply_sync_progress.
+pub fn apply_sync_progress(mut state: RpcEventsState, chats: u64, messages: u64, complete: bool) {
+    state.sync_chats = std.u64.saturating_add(state.sync_chats, chats)
+    state.sync_messages = std.u64.saturating_add(state.sync_messages, messages)
+    if complete {
+        mark_sync_ready(mut state)
+    } else if !state.sync_complete {
+        state.sync_active = true
+        state.nav.sync_active = true
+    }
+}
+
+/// Keeps a SyncStatus when its revision is not older; marks the sync ready on
+/// a complete phase.
+pub fn apply_sync_status(mut state: RpcEventsState, status: wf.protocol.SyncStatus) -> bool {
+    match state.sync_status.clone() {
+        .Some(current) => {
+            if status.revision < current.revision {
+                return false
+            }
+        },
+        .None => ()
+    }
+    if status.phase is .Complete {
+        mark_sync_ready(mut state)
+    }
+    state.sync_status = Option<wf.protocol.SyncStatus>.Some(status.clone())
+    true
+}
+
+pub fn set_history_coverage(mut state: RpcEventsState, coverage: wf.protocol.HistoryCoverage) -> bool {
+    let chat_id = coverage.chat_id.clone()
+    if chat_id.is_empty() {
+        return false
+    }
+    match state.history_coverage.lookup_str(chat_id.clone()) {
+        .Some(current) => {
+            if coverage.revision < current.revision {
+                return false
+            }
+        },
+        .None => ()
+    }
+    let _ = state.history_coverage.insert(chat_id, coverage.clone())
+    true
+}
+
+pub fn set_history_overview(mut state: RpcEventsState, overview: wf.protocol.HistoryOverview) {
+    state.history_overview = Option<wf.protocol.HistoryOverview>.Some(overview.clone())
+}
+
+pub fn set_integrity_status(mut state: RpcEventsState, status: wf.protocol.IntegrityStatus) {
+    state.integrity_status = Option<wf.protocol.IntegrityStatus>.Some(status.clone())
+}
+
+/// Forgets every avatar path this session knew (media cache cleared).
+pub fn forget_avatars(mut state: RpcEventsState) {
+    for i in 0..state.store.chats.len() {
+        let chat = state.store.chats[i].clone()
+        chat.avatar_path = ""
+        state.store.chats[i] = chat
+    }
+    state.participant_avatars = Map.new()
+    let keys = state.store.messages_by_chat.keys()
+    for k in 0..keys.len() {
+        let key = keys[k].clone()
+        match state.store.messages_by_chat.lookup_str(key.clone()) {
+            .Some(list) => {
+                let updated: Vec<wf.protocol.Message> = []
+                for j in 0..list.len() {
+                    let message = list[j].clone()
+                    message.sender_avatar_path = ""
+                    updated.push(message)
+                }
+                let _ = state.store.messages_by_chat.insert(key, updated)
+            },
+            .None => ()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Descargas, colas y auto-descarga
+// ---------------------------------------------------------------------------
+
+priv fn pair_in(queue: Vec<(str, str)>, item: (str, str), front: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if front {
+        out.push(item.clone())
+    }
+    for i in 0..queue.len() {
+        out.push(queue[i].clone())
+    }
+    if !front {
+        out.push(item.clone())
+    }
+    out
+}
+
+pub fn enqueue_message_image(
+    mut state: RpcEventsState,
+    chat_id: str,
+    message_id: str,
+    front: bool,
+) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    if state.image_download_attempted.contains_str(key.clone()) {
+        return effects
+    }
+    if pending_media_count(state.clone()) >= MAX_PENDING_MEDIA {
+        state.image_download_queue = pair_in(state.image_download_queue.clone(), (chat_id.clone(), message_id.clone()), front)
+        return effects
+    }
+    let more = emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.MessageImage {
+            chat_id: chat_id.clone()
+            message_id: message_id.clone()
+        },
+        wf.protocol.RpcRequest_Request.GetMessageImage(wf.protocol.GetMessageImageRequest {
+            chat_id: chat_id.clone()
+            message_id: message_id.clone()
+        }),
+        effects,
+    )
+    let _ = state.image_download_attempted.insert(key)
+    more
+}
+
+pub fn load_message_image(mut state: RpcEventsState, chat_id: str, message_id: str) -> Vec<RpcEffect> {
+    enqueue_message_image(mut state, chat_id, message_id, true)
+}
+
+pub fn enqueue_message_attachment(
+    mut state: RpcEventsState,
+    chat_id: str,
+    message_id: str,
+    front: bool,
+) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    if state.attachment_download_attempted.contains_str(key.clone()) {
+        return effects
+    }
+    if message_is_audio(state.clone(), message_id.clone()) {
+        state.audio_download_queue = pair_in(state.audio_download_queue.clone(), (chat_id.clone(), message_id.clone()), true)
+        return pump_image_download_queue(mut state)
+    }
+    if pending_media_count(state.clone()) >= MAX_PENDING_MEDIA {
+        state.attachment_download_queue = pair_in(state.attachment_download_queue.clone(), (chat_id.clone(), message_id.clone()), front)
+        return effects
+    }
+    let more = emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.MessageAttachment {
+            chat_id: chat_id.clone()
+            message_id: message_id.clone()
+        },
+        wf.protocol.RpcRequest_Request.GetMessageAttachment(wf.protocol.GetMessageAttachmentRequest {
+            chat_id: chat_id.clone()
+            message_id: message_id.clone()
+        }),
+        effects,
+    )
+    let _ = state.attachment_download_attempted.insert(key)
+    more
+}
+
+pub fn load_message_attachment(mut state: RpcEventsState, chat_id: str, message_id: str) -> Vec<RpcEffect> {
+    enqueue_message_attachment(mut state, chat_id, message_id, true)
+}
+
+pub fn pump_image_download_queue(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    // Audios: hasta dos en vuelo, comparten el tope de cuatro con el resto.
+    let keep_audio = true
+    while keep_audio && pending_media_count(state.clone()) < MAX_PENDING_MEDIA && pending_audio_downloads(state.clone()) < MAX_PENDING_AUDIO {
+        if state.audio_download_queue.len() == 0u64 {
+            break
+        }
+        let item = state.audio_download_queue[0u64].clone()
+        let _ = try { state.audio_download_queue.remove(0u64)?; true } catch { _ => false }
+        let chat_id = item.0.clone()
+        let message_id = item.1.clone()
+        let key = pair_key(chat_id.clone(), message_id.clone())
+        if state.attachment_download_attempted.contains_str(key.clone()) {
+            continue
+        }
+        let more = emit_request(
+            mut state,
+            wf.app.rpc.PendingRequest.MessageAttachment {
+                chat_id: chat_id.clone()
+                message_id: message_id.clone()
+            },
+            wf.protocol.RpcRequest_Request.GetMessageAttachment(wf.protocol.GetMessageAttachmentRequest {
+                chat_id: chat_id.clone()
+                message_id: message_id.clone()
+            }),
+            effects.clone(),
+        )
+        effects = more
+        let _ = state.attachment_download_attempted.insert(key)
+    }
+    while pending_media_count(state.clone()) < MAX_PENDING_MEDIA {
+        if state.image_download_queue.len() == 0u64 {
+            break
+        }
+        let item = state.image_download_queue[0u64].clone()
+        let _ = try { state.image_download_queue.remove(0u64)?; true } catch { _ => false }
+        let chat_id = item.0.clone()
+        let message_id = item.1.clone()
+        let key = pair_key(chat_id.clone(), message_id.clone())
+        if state.image_download_attempted.contains_str(key.clone()) {
+            continue
+        }
+        let more = emit_request(
+            mut state,
+            wf.app.rpc.PendingRequest.MessageImage {
+                chat_id: chat_id.clone()
+                message_id: message_id.clone()
+            },
+            wf.protocol.RpcRequest_Request.GetMessageImage(wf.protocol.GetMessageImageRequest {
+                chat_id: chat_id.clone()
+                message_id: message_id.clone()
+            }),
+            effects.clone(),
+        )
+        effects = more
+        let _ = state.image_download_attempted.insert(key)
+    }
+    while pending_media_count(state.clone()) < MAX_PENDING_MEDIA {
+        if state.bot_picture_queue.len() == 0u64 {
+            break
+        }
+        let item = state.bot_picture_queue[0u64].clone()
+        let _ = try { state.bot_picture_queue.remove(0u64)?; true } catch { _ => false }
+        let message_id = item.0.clone()
+        let url = item.1.clone()
+        if state.bot_pictures.lookup_str(url.clone()).is_some()
+            || state.bot_picture_requested.contains_str(url.clone())
+            || state.bot_picture_failures.contains_str(url.clone()) {
+            continue
+        }
+        let more = emit_request(
+            mut state,
+            wf.app.rpc.PendingRequest.BotPicture {
+                message_id: message_id.clone()
+                url: url.clone()
+            },
+            wf.protocol.RpcRequest_Request.GetBotPicture(wf.protocol.GetBotPictureRequest {
+                message_id: message_id.clone()
+                url: url.clone()
+            }),
+            effects.clone(),
+        )
+        effects = more
+        let _ = state.bot_picture_requested.insert(url)
+    }
+    while pending_media_count(state.clone()) < MAX_PENDING_MEDIA {
+        if state.attachment_download_queue.len() == 0u64 {
+            break
+        }
+        let item = state.attachment_download_queue[0u64].clone()
+        let _ = try { state.attachment_download_queue.remove(0u64)?; true } catch { _ => false }
+        let chat_id = item.0.clone()
+        let message_id = item.1.clone()
+        let key = pair_key(chat_id.clone(), message_id.clone())
+        if state.attachment_download_attempted.contains_str(key.clone()) {
+            continue
+        }
+        let more = emit_request(
+            mut state,
+            wf.app.rpc.PendingRequest.MessageAttachment {
+                chat_id: chat_id.clone()
+                message_id: message_id.clone()
+            },
+            wf.protocol.RpcRequest_Request.GetMessageAttachment(wf.protocol.GetMessageAttachmentRequest {
+                chat_id: chat_id.clone()
+                message_id: message_id.clone()
+            }),
+            effects.clone(),
+        )
+        effects = more
+        let _ = state.attachment_download_attempted.insert(key)
+    }
+    effects
+}
+
+/// Pide las fotos de las respuestas de bots que el chat abierto no tenga.
+pub fn queue_bot_pictures(mut state: RpcEventsState, chat_id: str) {
+    let messages = state.store.messages_for(chat_id.clone())
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if message.chat_id != chat_id || message.revoked {
+            continue
+        }
+        match message.content.clone() {
+            .Some(.Bot(bot)) => {
+                for j in 0..bot.pictures.len() {
+                    let url = bot.pictures[j].url.clone()
+                    if state.bot_pictures.lookup_str(url.clone()).is_some()
+                        || state.bot_picture_requested.contains_str(url.clone())
+                        || state.bot_picture_failures.contains_str(url.clone()) {
+                        continue
+                    }
+                    state.bot_picture_queue.push((message.id.clone(), url))
+                }
+            },
+            _ => ()
+        }
+    }
+}
+
+/// Los audios del chat que todavia no estan en el disco, del mas nuevo al mas
+/// viejo y con un tope.
+pub fn queue_chat_audios(mut state: RpcEventsState, chat_id: str, limit: u64) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    let messages = state.store.messages_for(chat_id.clone())
+    let pending: Vec<(str, str)> = []
+    let idx: u64 = messages.len()
+    while idx > 0u64 {
+        if pending.len() >= limit {
+            break
+        }
+        idx = idx - 1u64
+        let message = messages[idx].clone()
+        if message.chat_id != chat_id {
+            continue
+        }
+        match message.content.clone() {
+            .Some(.Attachment(attachment)) => {
+                // media_exists necesita Fs: en el reductor puro un audio se
+                // considera ausente mientras su local_path este vacio.
+                if attachment.kind == "audio" && attachment.local_path.is_empty() {
+                    pending.push((message.chat_id.clone(), message.id.clone()))
+                }
+            },
+            _ => ()
+        }
+    }
+    for i in 0..pending.len() {
+        let more = enqueue_message_attachment(
+            mut state,
+            pending[i].0.clone(),
+            pending[i].1.clone(),
+            false,
+        )
+        push_contents(mut effects, more)
+    }
+    effects
+}
+
+/// Pide la foto o el video de cada estado que falte (galeria encendida).
+pub fn download_status_media(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    let groups = state.store.statuses.clone()
+    for g in 0..groups.len() {
+        let group = groups[g].clone()
+        for m in 0..group.messages.len() {
+            let message = group.messages[m].clone()
+            match message.content.clone() {
+                .Some(.Image(image)) => {
+                    if image.local_path.is_empty() {
+                        let more = load_message_image(mut state, message.chat_id.clone(), message.id.clone())
+                        push_contents(mut effects, more)
+                    }
+                },
+                .Some(.Attachment(attachment)) => {
+                    if wf.app.attachments.is_video(attachment.clone()) && attachment.local_path.is_empty() {
+                        let more = load_message_attachment(mut state, message.chat_id.clone(), message.id.clone())
+                        push_contents(mut effects, more)
+                    }
+                },
+                _ => ()
+            }
+        }
+    }
+    effects
+}
+
+/// Auto-descarga la media de un mensaje nuevo si el perfil lo permite.
+pub fn auto_download_message_media(mut state: RpcEventsState, message: wf.protocol.Message) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    if !state.sync_complete
+        || is_status_message(state.clone(), message.id.clone())
+        || is_status_chat_id(state.clone(), message.chat_id.clone()) {
+        return effects
+    }
+    match message.content.clone() {
+        .Some(.Bot(_)) => {
+            queue_bot_pictures(mut state, message.chat_id.clone())
+            return pump_image_download_queue(mut state)
+        },
+        _ => ()
+    }
+    let max_bytes: u64 = state.settings.auto_download_max_mb.to_u64() * 1024u64 * 1024u64
+    match auto_download_target(message.clone(), max_bytes) {
+        .Image => {
+            match message.content.clone() {
+                .Some(.Image(image)) => {
+                    if wf.app.helpers.image_needs_download(image) {
+                        return enqueue_message_image(mut state, message.chat_id.clone(), message.id.clone(), false)
+                    }
+                },
+                _ => ()
+            }
+        },
+        .Attachment => {
+            match message.content.clone() {
+                .Some(.Attachment(attachment)) => {
+                    // media_exists depende de Fs; se aproxima por local_path.
+                    if attachment.local_path.is_empty() {
+                        return enqueue_message_attachment(mut state, message.chat_id.clone(), message.id.clone(), false)
+                    }
+                },
+                _ => ()
+            }
+        },
+        .None => ()
+    }
+    effects
+}
+
+/// Pide la foto de perfil de un participante si falta y hay lugar.
+pub fn load_participant_avatar(mut state: RpcEventsState, participant_id: str) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    if participant_id.is_empty()
+        || state.participant_avatar_attempted.contains_str(participant_id.clone())
+        || pending_media_count(state.clone()) >= MAX_PENDING_MEDIA {
+        return effects
+    }
+    let _ = state.participant_avatar_attempted.insert(participant_id.clone())
+    return emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.ParticipantAvatar { participant_id: participant_id.clone() },
+        wf.protocol.RpcRequest_Request.GetParticipantAvatar(wf.protocol.GetParticipantAvatarRequest {
+            participant_id: participant_id.clone()
+        }),
+        effects,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Wrappers de navegacion (devuelven efectos)
+// ---------------------------------------------------------------------------
+
+pub fn load_chats_effects(mut state: RpcEventsState, cursor: str) -> Vec<RpcEffect> {
+    let actions: Vec<wf.app.navigation.NavigationAction> = []
+    wf.app.navigation.load_chats(mut state.nav, cursor, mut actions)
+    map_nav_effects(mut state, actions, [])
+}
+
+pub fn load_selected_chat_effects(mut state: RpcEventsState, chat_id: str) -> Vec<RpcEffect> {
+    let actions: Vec<wf.app.navigation.NavigationAction> = []
+    state.pending_chat_sync = Option<PendingChatSync>.None
+    state.nav.pending_chat_sync_ts = Option<i64>.None
+    wf.app.navigation.load_selected_chat(mut state.nav, mut state.store, chat_id, mut actions)
+    map_nav_effects(mut state, actions, [])
+}
+
+pub fn open_chat_effects(mut state: RpcEventsState, chat_id: str) -> Vec<RpcEffect> {
+    let actions: Vec<wf.app.navigation.NavigationAction> = []
+    state.pending_chat_sync = Option<PendingChatSync>.None
+    state.nav.pending_chat_sync_ts = Option<i64>.None
+    wf.app.navigation.open_chat(mut state.nav, mut state.store, chat_id, mut actions)
+    map_nav_effects(mut state, actions, [])
+}
+
+pub fn refresh_latest_effects(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let actions: Vec<wf.app.navigation.NavigationAction> = []
+    wf.app.navigation.refresh_latest(mut state.nav, mut state.store, mut actions)
+    map_nav_effects(mut state, actions, [])
+}
+
+pub fn load_newer_messages_effects(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let actions: Vec<wf.app.navigation.NavigationAction> = []
+    wf.app.navigation.load_newer_messages(mut state.nav, state.store.clone(), mut actions)
+    map_nav_effects(mut state, actions, [])
+}
+
+pub fn load_pinned_messages_effects(mut state: RpcEventsState, chat_id: str) -> Vec<RpcEffect> {
+    let actions: Vec<wf.app.navigation.NavigationAction> = []
+    wf.app.navigation.load_pinned_messages(mut state.nav, chat_id, mut actions)
+    map_nav_effects(mut state, actions, [])
+}
+
+pub fn mark_read_effects(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let actions: Vec<wf.app.navigation.NavigationAction> = []
+    wf.app.navigation.mark_read(mut state.nav, mut state.store, mut actions)
+    map_nav_effects(mut state, actions, [])
+}
+
+/// Pide la reparacion de reacciones recientes si la cuenta esta conectada.
+pub fn repair_recent_reactions(mut state: RpcEventsState, chat_id: str) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    if !is_connected(state.clone()) || state.nav.reaction_repair_attempted.contains_str(chat_id.clone()) {
+        return effects
+    }
+    let _ = state.nav.reaction_repair_attempted.insert(chat_id.clone())
+    return emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.RepairRecentReactions { chat_id: chat_id.clone() },
+        wf.protocol.RpcRequest_Request.RepairRecentReactions(wf.protocol.RepairRecentReactionsRequest {
+            chat_id: chat_id.clone()
+        }),
+        effects,
+    )
+}
+
+/// Arma el reintento de la reparacion de reacciones (601 s).
+pub fn schedule_reaction_repair_retry(mut state: RpcEventsState, chat_id: str) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    state.nav.reaction_repair_retry_at = Option<i64>.Some(now_ms(state.clone()) + REACTION_REPAIR_RETRY_MS)
+    effects.push(RpcEffect.ScheduleReactionRepairRetry {
+        chat_id: chat_id.clone()
+        delay_ms: REACTION_REPAIR_RETRY_MS
+    })
+    effects
+}
+
+/// El timer de reparacion vencio: suelta el intento y reintenta si sigue abierto.
+pub fn fire_reaction_repair_retry(mut state: RpcEventsState, chat_id: str) -> Vec<RpcEffect> {
+    let _ = state.nav.reaction_repair_attempted.remove(chat_id.clone())
+    if selected_is(state.clone(), chat_id.clone()) {
+        return repair_recent_reactions(mut state, chat_id)
+    }
+    []
+}
+
+pub fn apply_chat_cleared(mut state: RpcEventsState, chat_id: str, chat: Option<wf.protocol.Chat>) {
+    let was_selected = selected_is(state.clone(), chat_id.clone())
+    wf.app.navigation.apply_chat_cleared(mut state.nav, mut state.store, chat_id.clone(), chat)
+    if was_selected {
+        state.image_viewer = Option<ImageViewerRef>.None
+        state.nav.image_viewer_open = false
+        state.pending_chat_sync = Option<PendingChatSync>.None
+        state.nav.pending_chat_sync_ts = Option<i64>.None
+    }
+}
+
+pub fn apply_chat_deleted_effects(mut state: RpcEventsState, chat_id: str) -> Vec<RpcEffect> {
+    let actions: Vec<wf.app.navigation.NavigationAction> = []
+    let was_selected = selected_is(state.clone(), chat_id.clone())
+    drafts_sync_to_nav(mut state)
+    wf.app.navigation.apply_chat_deleted(mut state.nav, mut state.store, chat_id.clone(), mut actions)
+    drafts_sync_from_nav(mut state)
+    wf.app.composer.remove_chat_draft(mut state.composer, chat_id.clone())
+    drafts_sync_to_nav(mut state)
+    state.nav.drafts_dirty = true
+    if was_selected {
+        state.image_viewer = Option<ImageViewerRef>.None
+        state.nav.image_viewer_open = false
+        state.pending_chat_sync = Option<PendingChatSync>.None
+        state.nav.pending_chat_sync_ts = Option<i64>.None
+    }
+    let _ = state.typing_indicators.remove(chat_id)
+    map_nav_effects(mut state, actions, [])
+}
+
+/// Atrapa el chat abierto si ChatUpserted avanzo mas alla de lo cargado.
+pub fn flush_pending_chat_sync_effects(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    let pending = match state.pending_chat_sync.clone() {
+        .Some(value) => value,
+        .None => return effects
+    }
+    state.pending_chat_sync = Option<PendingChatSync>.None
+    state.nav.pending_chat_sync_ts = Option<i64>.None
+    let chat_id = pending.chat_id.clone()
+    if !selected_is(state.clone(), chat_id.clone()) {
+        return effects
+    }
+    for i in 0..state.nav.pending.len() {
+        match state.nav.pending[i].clone() {
+            .OpenMessageWindow { chat_id: c, .. } => {
+                if c == chat_id {
+                    return effects
+                }
+            },
+            .Messages { chat_id: c, .. } => {
+                if c == chat_id {
+                    return effects
+                }
+            },
+            .MessagesAfter { chat_id: c, .. } => {
+                if c == chat_id {
+                    return effects
+                }
+            },
+            _ => ()
+        }
+    }
+    let messages = state.store.messages_for(chat_id.clone())
+    if messages.len() == 0u64 {
+        return load_selected_chat_effects(mut state, chat_id)
+    }
+    state.nav.newer_activity = true
+    if state.nav.has_newer_messages {
+        if !state.nav.messages_scrolled_up {
+            return load_newer_messages_effects(mut state)
+        }
+        return effects
+    }
+    load_newer_messages_effects(mut state)
+}
+
+// ---------------------------------------------------------------------------
+// Emparejamiento, arranque, reconexion y auth probe
+// ---------------------------------------------------------------------------
+
+pub fn begin_pairing_effects(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    state.auth_probe = 0u8
+    state.account_ready = false
+    state.nav.account_ready = false
+    if state.nav.screen is .Pairing && has_pending_request(state.clone(), wf.app.rpc.PendingRequest.Pairing) {
+        return effects
+    }
+    state.store.clear_account_state()
+    state.composer.store = state.store.clone()
+    state.nav.pending = []
+    state.nav.screen = wf.app.navigation.Screen.Pairing
+    state.store.connection_state = wf.protocol.ConnectionState.Pairing
+    state.nav.message_generation = state.nav.message_generation + 1u64
+    state.nav.pending_prepend_anchor = Option<wf.app.navigation.PendingPrependAnchor>.None
+    state.sync_complete_reloaded = false
+    state.last_event_sequence = 0u64
+    state.confirming_logout = false
+    state.overlays.confirm_logout_open = false
+    state.avatar_attempted = Set.new()
+    state.avatar_retries = Map.new()
+    state.participant_avatar_attempted = Set.new()
+    state.image_download_attempted = Set.new()
+    state.image_download_queue = []
+    state.image_failures = Map.new()
+    state.nav.reaction_repair_attempted = Set.new()
+    state.composer.latest_reaction_intents = Map.new()
+    state.composer.poll_vote_generations = Map.new()
+    state.composer.pending_poll_votes = Map.new()
+    state.nav.pending_message_deletes = Map.new()
+    state.nav.pin_generations = Map.new()
+    state.attachment_download_attempted = Set.new()
+    state.attachment_download_queue = []
+    state.audio_download_queue = []
+    state.attachment_failures = Map.new()
+    state.attachment_open_requested = Option<str>.None
+    state.attachment_save_requested = Option<str>.None
+    state.attachment_play_requested = Option<str>.None
+    state.video_waiting = false
+    state.video_error = Option<str>.None
+    state.video_path = ""
+    state.integrity_checking = false
+    state.storage_clearing = false
+    state.composer.sticker_library_loading = false
+    state.nav.newsletters_loading = false
+    state.nav.selected_newsletter = Option<str>.None
+    state.nav.emoji_target = Option<str>.None
+    state.composer.emoji_target = Option<wf.app.composer.EmojiTarget>.None
+    state.composer.reaction_details = Option<wf.app.composer.ReactionDetails>.None
+    state.nav.reaction_details = Option<str>.None
+    state.image_viewer = Option<ImageViewerRef>.None
+    state.nav.image_viewer_open = false
+    state.nav.replying_to_message_id = Option<str>.None
+    state.composer.chat_drafts = Map.new()
+    state.nav.chat_drafts = Map.new()
+    state.nav.recent_chat_ids = []
+    state.nav.chat_switcher = Option<wf.app.sidebar.ChatSwitcher>.None
+    state.nav.chat_info = Option<wf.app.chat_info.ChatInfoState>.None
+    state.nav.chat_filter = wf.model.ChatFilter.All
+    state.nav.drafts_dirty = true
+    state.composer.drafts_dirty = true
+    state.pending_chat_sync = Option<PendingChatSync>.None
+    state.nav.pending_chat_sync_ts = Option<i64>.None
+    state.typing_indicators = Map.new()
+    state.sync_complete = false
+    state.sync_active = false
+    state.sync_chats = 0u64
+    state.sync_messages = 0u64
+    state.nav.sync_active = false
+    state.nav.sync_ready = false
+    state.statuses_chat_id = ""
+    state.sync_status = Option<wf.protocol.SyncStatus>.None
+    state.history_overview = Option<wf.protocol.HistoryOverview>.None
+    state.history_coverage = Map.new()
+    state.integrity_status = Option<wf.protocol.IntegrityStatus>.None
+    state.storage_usage = Option<wf.protocol.StorageUsageResponse>.None
+    state.call = Option<CallState>.None
+    state.call_audio_id = Option<str>.None
+    state.call_video_id = Option<str>.None
+    state.call_video_decoder_open = false
+    state.pending_image_saves = Map.new()
+    state.bot_pictures = Map.new()
+    state.bot_picture_requested = Set.new()
+    state.bot_picture_failures = Set.new()
+    state.bot_picture_queue = []
+    effects.push(RpcEffect.DiscardVoiceRecording)
+    effects.push(RpcEffect.SaveDrafts)
+    let more = emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.Pairing,
+        wf.protocol.RpcRequest_Request.StartPairing(wf.protocol.StartPairingRequest {}),
+        effects,
+    )
+    more
+}
+
+pub fn request_pairing_effects(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    if has_pending_request(state.clone(), wf.app.rpc.PendingRequest.Pairing) {
+        return effects
+    }
+    return emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.Pairing,
+        wf.protocol.RpcRequest_Request.StartPairing(wf.protocol.StartPairingRequest {}),
+        effects,
+    )
+}
+
+pub fn load_sync_status_effects(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.SyncStatus,
+        wf.protocol.RpcRequest_Request.GetSyncStatus(wf.protocol.GetSyncStatusRequest {}),
+        [],
+    )
+}
+
+pub fn request_reconnect_effects(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    match state.store.connection_state.clone() {
+        .Connected => return effects,
+        .Connecting => return effects,
+        _ => ()
+    }
+    state.store.connection_state = wf.protocol.ConnectionState.Connecting
+    state.connection_detail = ""
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.Reconnect,
+        wf.protocol.RpcRequest_Request.Reconnect(wf.protocol.ReconnectRequest {}),
+        effects,
+    )
+}
+
+pub fn schedule_auth_probe_effects(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let _ = state
+    let effects: Vec<RpcEffect> = []
+    effects.push(RpcEffect.ScheduleAuthProbe { delay_ms: AUTH_PROBE_DELAY_MS })
+    effects
+}
+
+pub fn fire_auth_probe_effects(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    if state.account_ready
+        || state.nav.screen is .Pairing
+        || state.nav.screen is .Fatal {
+        return effects
+    }
+    if has_pending_request(state.clone(), wf.app.rpc.PendingRequest.Auth) {
+        return effects
+    }
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.Auth,
+        wf.protocol.RpcRequest_Request.GetAuthState(wf.protocol.GetAuthStateRequest {}),
+        effects,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Reacciones, visor y zap
+// ---------------------------------------------------------------------------
+
+priv fn send_reaction_from_composer(
+    mut state: RpcEventsState,
+    chat_id: str,
+    message_id: str,
+    emoji: str,
+    client_reaction_id: str,
+    attempt: u8,
+) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    let actions = wf.app.composer.send_reaction_request(
+        mut state.composer,
+        chat_id.clone(),
+        message_id.clone(),
+        emoji.clone(),
+        client_reaction_id.clone(),
+        attempt,
+    )
+    for i in 0..actions.len() {
+        match actions[i].clone() {
+            .SendReaction { request, pending } => {
+                let pr = wf.app.rpc.PendingRequest.SendReaction {
+                    chat_id: pending.chat_id.clone()
+                    message_id: pending.message_id.clone()
+                    emoji: pending.emoji.clone()
+                    client_reaction_id: pending.client_reaction_id.clone()
+                    attempt: pending.attempt
+                }
+                wf.app.navigation.push_pending(mut state.nav, pr.clone())
+                effects.push(RpcEffect.Request {
+                    pending: pr
+                    request: wf.protocol.RpcRequest_Request.SendReaction(request)
+                })
+            },
+            _ => ()
+        }
+    }
+    effects
+}
+
+/// El timer de una reaccion fallida vencio: reintenta si el intento sigue vigente.
+pub fn fire_reaction_retry(
+    mut state: RpcEventsState,
+    chat_id: str,
+    message_id: str,
+    emoji: str,
+    client_reaction_id: str,
+    attempt: u8,
+) -> Vec<RpcEffect> {
+    if !wf.app.composer.reaction_intent_is_current(state.composer.clone(), chat_id.clone(), message_id.clone(), client_reaction_id.clone()) {
+        return []
+    }
+    send_reaction_from_composer(mut state, chat_id, message_id, emoji, client_reaction_id, attempt)
+}
+
+/// Reacciona con un emoji rapido a la foto abierta en el visor.
+pub fn react_to_viewed_image_effects(mut state: RpcEventsState, emoji: str) -> Vec<RpcEffect> {
+    let viewer = match state.image_viewer.clone() {
+        .Some(value) => value,
+        .None => return []
+    };
+    let client_reaction_id = wf.app.composer.new_client_id(mut state.composer)
+    let effects = send_reaction_from_composer(
+        mut state,
+        viewer.chat_id.clone(),
+        viewer.message_id.clone(),
+        emoji,
+        client_reaction_id,
+        0u8,
+    )
+    state.nav.viewer_reactions_open = false
+    effects
+}
+
+/// Un Zap enviado llega al hilo: se cierra el modal y suena el envio.
+pub fn finish_zap_sent_effects(mut state: RpcEventsState, message: wf.protocol.Message) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    let selected = selected_is(state.clone(), message.chat_id.clone())
+    let chat_id = message.chat_id.clone()
+    let message_id = message.id.clone()
+    state.store.upsert_message(message)
+    if selected {
+        state.nav.scroll_to_bottom_generation = Option<u64>.Some(state.nav.message_generation)
+    }
+    let more = play_sent_sound(mut state)
+    push_contents(mut effects, more)
+    state.zap_flash_serial = std.u64.wrapping_add(state.zap_flash_serial, 1u64)
+    state.zap_composer = Option<wf.app.zaps.ZapComposerState>.None
+    effects.push(RpcEffect.ClearZapCaption)
+    effects.push(RpcEffect.FinishZapSent { chat_id: chat_id, message_id: message_id })
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Merge de chats y avatares
+// ---------------------------------------------------------------------------
+
+pub fn remap_recent_chat_ids(history: Vec<str>, old_id: str, new_id: str) -> Vec<str> {
+    let mapped: Vec<str> = []
+    for i in 0..history.len() {
+        if history[i] == old_id {
+            mapped.push(new_id.clone())
+        } else {
+            mapped.push(history[i].clone())
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let kept: Vec<str> = []
+    for i in 0..mapped.len() {
+        if !seen.contains_str(mapped[i].clone()) {
+            let _ = seen.insert(mapped[i].clone())
+            kept.push(mapped[i].clone())
+        }
+    }
+    if kept.len() > wf.app.navigation.MAX_RECENT_CHATS {
+        let cut: Vec<str> = []
+        for i in 0..wf.app.navigation.MAX_RECENT_CHATS {
+            cut.push(kept[i].clone())
+        }
+        return cut
+    }
+    kept
+}
+
+priv fn remap_nav_drafts(mut nav: wf.app.navigation.NavigationState, old_id: str, new_id: str, old_was_selected: bool) {
+    let old_draft = match nav.chat_drafts.remove(old_id.clone()) {
+        .Some(draft) => draft,
+        .None => return
+    }
+    if old_was_selected {
+        let _ = nav.chat_drafts.insert(new_id.clone(), old_draft)
+    } else {
+        if nav.chat_drafts.lookup_str(new_id.clone()).is_none() {
+            let _ = nav.chat_drafts.insert(new_id.clone(), old_draft)
+        }
+    }
+}
+
+/// El timer de refresco del avatar vencio: suelta el marcador para pedirlo otra vez.
+pub fn fire_avatar_refresh(mut state: RpcEventsState, chat_id: str, participant_id: str) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    if !participant_id.is_empty() {
+        let _ = state.participant_avatar_attempted.remove(participant_id)
+    } else {
+        let _ = state.avatar_attempted.remove(chat_id)
+    }
+    effects.push(RpcEffect.Redraw)
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Reinicio duro del backend
+// ---------------------------------------------------------------------------
+
+/// Deja el estado listo para matar y relanzar el sidecar; el host ejecuta los
+/// efectos RestartBackend/KillStrayBackends y luego llama a finish_hard_restart.
+pub fn hard_restart_backend_effects(mut state: RpcEventsState) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    if state.backend_restarting {
+        return effects
+    }
+    state.backend_restarting = true
+    state.overlays.backend_restarting = true
+    state.nav.fatal_error = Option<str>.None
+    state.nav.screen = wf.app.navigation.Screen.Starting
+    state.store.connection_state = wf.protocol.ConnectionState.Connecting
+    state.connection_detail = ""
+    state.last_event_sequence = 0u64
+    state.pending_chat_sync = Option<PendingChatSync>.None
+    state.nav.pending_chat_sync_ts = Option<i64>.None
+    state.avatar_attempted = Set.new()
+    state.participant_avatar_attempted = Set.new()
+    state.image_failures = Map.new()
+    effects.push(RpcEffect.KillStrayBackends)
+    effects.push(RpcEffect.RestartBackend)
+    effects.push(RpcEffect.Redraw)
+    effects
+}
+
+/// Termina el reinicio duro: pide Hello si el sidecar arranco o muestra el
+/// error fatal si no.
+pub fn finish_hard_restart_backend_effects(
+    mut state: RpcEventsState,
+    started: bool,
+    error: str,
+) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    state.backend_restarting = false
+    state.overlays.backend_restarting = false
+    if started {
+        return emit_request(
+            mut state,
+            wf.app.rpc.PendingRequest.Hello,
+            wf.protocol.RpcRequest_Request.Hello(wf.protocol.HelloRequest {
+                desktop_version: DESKTOP_VERSION
+                minimum_protocol_version: wf.app.rpc.PROTOCOL_VERSION
+                maximum_protocol_version: wf.app.rpc.PROTOCOL_VERSION
+            }),
+            effects,
+        )
+    }
+    state.nav.screen = wf.app.navigation.Screen.Fatal
+    state.nav.fatal_error = Option<str>.Some(state.catalog.t_args(
+        TEXT_COULD_NOT_RESTART,
+        [("error", error.clone())],
+    ))
+    effects.push(RpcEffect.Redraw)
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Puente, respuestas y errores
+// ---------------------------------------------------------------------------
+
+priv fn composer_to_nav_drafts(source: Map<str, wf.app.composer.ChatDraft>) -> Map<str, wf.app.navigation.ChatDraft> {
+    let out: Map<str, wf.app.navigation.ChatDraft> = Map.new()
+    let keys = source.keys()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        match source.lookup_str(key.clone()) {
+            .Some(draft) => {
+                let item = wf.app.navigation.ChatDraft {
+                    text: draft.text.clone()
+                    reply_to_message_id: draft.reply_to_message_id.clone()
+                    mentions: draft.mentions.clone()
+                    editing_message_id: draft.editing_message_id.clone()
+                    pending_attachment_paths: draft.pending_attachment_paths.clone()
+                }
+                let _ = out.insert(key, item)
+            },
+            .None => ()
+        }
+    }
+    out
+}
+
+priv fn nav_to_composer_drafts(source: Map<str, wf.app.navigation.ChatDraft>) -> Map<str, wf.app.composer.ChatDraft> {
+    let out: Map<str, wf.app.composer.ChatDraft> = Map.new()
+    let keys = source.keys()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        match source.lookup_str(key.clone()) {
+            .Some(draft) => {
+                let item = wf.app.composer.ChatDraft {
+                    text: draft.text.clone()
+                    reply_to_message_id: draft.reply_to_message_id.clone()
+                    mentions: draft.mentions.clone()
+                    editing_message_id: draft.editing_message_id.clone()
+                    pending_attachment_paths: draft.pending_attachment_paths.clone()
+                }
+                let _ = out.insert(key, item)
+            },
+            .None => ()
+        }
+    }
+    out
+}
+
+priv fn drafts_sync_to_nav(mut state: RpcEventsState) {
+    state.nav.chat_drafts = composer_to_nav_drafts(state.composer.chat_drafts.clone())
+    if state.composer.drafts_dirty {
+        state.nav.drafts_dirty = true
+    }
+}
+
+priv fn drafts_sync_from_nav(mut state: RpcEventsState) {
+    state.composer.chat_drafts = nav_to_composer_drafts(state.nav.chat_drafts.clone())
+    if state.nav.drafts_dirty {
+        state.composer.drafts_dirty = true
+    }
+}
+
+priv fn pending_same(a: wf.app.rpc.PendingRequest, b: wf.app.rpc.PendingRequest) -> bool {
+    if wf.app.navigation.pending_matches(a.clone(), b.clone()) {
+        return true
+    }
+    match (a, b) {
+        (.Hello, .Hello) => true,
+        (.Auth, .Auth) => true,
+        (.Pairing, .Pairing) => true,
+        (.SendSticker, .SendSticker) => true,
+        (.Logout, .Logout) => true,
+        (.CallPlace, .CallPlace) => true,
+        (.CallAccept, .CallAccept) => true,
+        (.CallReject, .CallReject) => true,
+        (.CallHangup, .CallHangup) => true,
+        (.CallMute, .CallMute) => true,
+        (.CallAudio, .CallAudio) => true,
+        (.CallVideo, .CallVideo) => true,
+        (.SyncStatus, .SyncStatus) => true,
+        (.HistoryOverview, .HistoryOverview) => true,
+        (.IntegrityStatus, .IntegrityStatus) => true,
+        (.RepairLocalCache, .RepairLocalCache) => true,
+        (.ClearMediaCache, .ClearMediaCache) => true,
+        (.Reconnect, .Reconnect) => true,
+        (.Stickers, .Stickers) => true,
+        (.CreateGroup, .CreateGroup) => true,
+        (.CreatePoll { chat_id: ca }, .CreatePoll { chat_id: cb }) => ca == cb,
+        (.VotePoll { chat_id: ca, poll_message_id: ma, generation: ga }, .VotePoll { chat_id: cb, poll_message_id: mb, generation: gb }) => ca == cb && ma == mb && ga == gb,
+        (.Shutdown, .Shutdown) => true,
+        (.Schedules, .Schedules) => true,
+        (.SchedulePut, .SchedulePut) => true,
+        (.SchedulePause { id: ia }, .SchedulePause { id: ib }) => ia == ib,
+        (.ScheduleRemove { id: ia }, .ScheduleRemove { id: ib }) => ia == ib,
+        (.Avatar { chat_id: ca }, .Avatar { chat_id: cb }) => ca == cb,
+        (.ParticipantAvatar { participant_id: pa }, .ParticipantAvatar { participant_id: pb }) => pa == pb,
+        (.SendImage { chat_id: ca, .. }, .SendImage { chat_id: cb, .. }) => ca == cb,
+        (.SendZap { chat_id: ca }, .SendZap { chat_id: cb }) => ca == cb,
+        (.InteractiveReply { chat_id: ca, message_id: ma, .. }, .InteractiveReply { chat_id: cb, message_id: mb, .. }) => ca == cb && ma == mb,
+        (.MessageImage { chat_id: ca, message_id: ma }, .MessageImage { chat_id: cb, message_id: mb }) => ca == cb && ma == mb,
+        (.BotPicture { message_id: ma, url: ua }, .BotPicture { message_id: mb, url: ub }) => ma == mb && ua == ub,
+        (.SendReaction { chat_id: ca, message_id: ma, client_reaction_id: ra, .. }, .SendReaction { chat_id: cb, message_id: mb, client_reaction_id: rb, .. }) => ca == cb && ma == mb && ra == rb,
+        (.AgentAsk { chat_id: ca }, .AgentAsk { chat_id: cb }) => ca == cb,
+        (.OlderHistory { chat_id: ca }, .OlderHistory { chat_id: cb }) => ca == cb,
+        (.SendAttachment { chat_id: ca, .. }, .SendAttachment { chat_id: cb, .. }) => ca == cb,
+        (.MessageAttachment { chat_id: ca, message_id: ma }, .MessageAttachment { chat_id: cb, message_id: mb }) => ca == cb && ma == mb,
+        (.MessageSound { chat_id: ca, message_id: ma }, .MessageSound { chat_id: cb, message_id: mb }) => ca == cb && ma == mb,
+        (.SendStickerFromLibrary { chat_id: ca, sticker_id: sa }, .SendStickerFromLibrary { chat_id: cb, sticker_id: sb }) => ca == cb && sa == sb,
+        (.EditMessage { chat_id: ca, message_id: ma, .. }, .EditMessage { chat_id: cb, message_id: mb, .. }) => ca == cb && ma == mb,
+        (.LinkPreview { url: ua }, .LinkPreview { url: ub }) => ua == ub,
+        _ => false
+    }
+}
+
+priv fn has_pending_request(state: RpcEventsState, pending: wf.app.rpc.PendingRequest) -> bool {
+    for i in 0..state.nav.pending.len() {
+        if pending_same(state.nav.pending[i].clone(), pending.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn remove_pending_request(mut state: RpcEventsState, pending: wf.app.rpc.PendingRequest) -> bool {
+    let kept: Vec<wf.app.rpc.PendingRequest> = []
+    let removed = false
+    for i in 0..state.nav.pending.len() {
+        let item = state.nav.pending[i].clone()
+        if !removed && pending_same(item.clone(), pending.clone()) {
+            removed = true
+        } else {
+            kept.push(item)
+        }
+    }
+    state.nav.pending = kept
+    removed
+}
+
+pub fn handle_bridge(mut state: RpcEventsState, incoming: wf.app.rpc.RpcIncoming, window_active: bool) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    match incoming {
+        .Response { pending, response } => {
+            let more = handle_response(mut state, pending, response, window_active)
+            push_contents(mut effects, more)
+        },
+        .Event(event) => {
+            let more = handle_event(mut state, event, window_active)
+            push_contents(mut effects, more)
+        },
+        .Exited(_) => {
+            if state.backend_restarting {
+                return effects
+            }
+            state.store.connection_state = wf.protocol.ConnectionState.Failed
+            let message = state.catalog.t(TEXT_BACKEND_STOPPED)
+            state.connection_detail = message.clone()
+            state.nav.toast_error = Option<str>.Some(message.clone())
+            if state.nav.screen is .Starting {
+                state.nav.screen = wf.app.navigation.Screen.Fatal
+                state.nav.fatal_error = Option<str>.Some(message.clone())
+            }
+        },
+        .Invalid => {
+            state.nav.toast_error = Option<str>.Some(state.catalog.t(TEXT_INVALID_ENVELOPE))
+        },
+        .Ignore => ()
+    }
+    effects.push(RpcEffect.SyncShell)
+    effects
+}
+
+pub fn handle_bridge_message(
+    mut state: RpcEventsState,
+    mut client: wf.app.rpc.RpcClient,
+    message: wf.protocol.BridgeMessage,
+    window_active: bool,
+) -> Vec<RpcEffect> {
+    let incoming = wf.app.rpc.RpcClient.handle_incoming(mut client, message)
+    handle_bridge(mut state, incoming, window_active)
+}
+
+priv fn mark_agent_draft(mut state: RpcEventsState, draft_id: i64, sent: bool) {
+    let drafts = state.agents_panel.state.drafts.clone()
+    let kept: Vec<wf.auto.Draft> = []
+    for i in 0..drafts.len() {
+        let row = drafts[i].clone()
+        if row.id == draft_id {
+            if !sent {
+                let failed = row.clone()
+                failed.state = wf.auto.DraftState.Failed
+                kept.push(failed)
+            }
+        } else {
+            kept.push(row)
+        }
+    }
+    state.agents_panel.state.drafts = kept
+}
+
+pub fn handle_response(
+    mut state: RpcEventsState,
+    pending: wf.app.rpc.PendingRequest,
+    response: wf.protocol.RpcResponse,
+    window_active: bool,
+) -> Vec<RpcEffect> {
+    let _ = remove_pending_request(mut state, pending.clone())
+    let effects: Vec<RpcEffect> = []
+    let result = match response.result.clone() {
+        .Some(value) => value,
+        .None => {
+            wf.app.navigation.toast_error(mut state.nav, state.catalog.t(TEXT_EMPTY_RESPONSE))
+            wf.protocol.RpcResponse_Result.Error(wf.protocol.RpcError {
+                code: "empty_response"
+                message: "the backend answered without a result"
+                retryable: true
+            })
+        }
+    }
+    let agent_send: Option<wf.app.agents_panel.PendingSend> = match pending.clone() {
+        .SendText { chat_id, draft_text, draft_id, .. } => wf.app.agents_panel.AgentsPanel.take_send(
+            mut state.agents_panel,
+            draft_id,
+            chat_id.clone(),
+            draft_text.clone(),
+        ),
+        _ => Option<wf.app.agents_panel.PendingSend>.None
+    }
+    match result.clone() {
+        .Error(_) => {
+            match agent_send.clone() {
+                .Some(send) => {
+                    let msg = state.catalog.t_args(
+                        TEXT_DRAFT_NOT_SENT,
+                        [("error", state.catalog.t(TEXT_TRY_AGAIN))],
+                    )
+                    wf.app.agents_panel.AgentsPanel.fail(mut state.agents_panel, msg)
+                    mark_agent_draft(mut state, send.draft_id, false)
+                    effects.push(RpcEffect.AgentsSendResponse {
+                        draft_id: Option<i64>.Some(send.draft_id)
+                        chat_id: send.chat_id.clone()
+                        draft_text: send.text.clone()
+                        sent: false
+                    })
+                    return effects
+                },
+                .None => ()
+            }
+        },
+        _ => {
+            match agent_send.clone() {
+                .Some(send) => {
+                    let msg = state.catalog.t(TEXT_DRAFT_SENT)
+                    wf.app.agents_panel.AgentsPanel.note(mut state.agents_panel, msg)
+                    mark_agent_draft(mut state, send.draft_id, true)
+                    effects.push(RpcEffect.AgentsSendResponse {
+                        draft_id: Option<i64>.Some(send.draft_id)
+                        chat_id: send.chat_id.clone()
+                        draft_text: send.text.clone()
+                        sent: true
+                    })
+                },
+                .None => ()
+            }
+        }
+    }
+    match result {
+        .Error(error) => handle_response_error(mut state, pending, error, effects),
+        other => handle_response_success(mut state, pending, response, other, effects, window_active)
+    }
+}
+
+priv fn handle_response_error(
+    mut state: RpcEventsState,
+    pending: wf.app.rpc.PendingRequest,
+    error: wf.protocol.RpcError,
+    effects: Vec<RpcEffect>,
+) -> Vec<RpcEffect> {
+    let out = effects.clone()
+    match pending.clone() {
+        .OpenContact => state.nav.pending_private_reply = Option<wf.app.navigation.PrivateReply>.None,
+        _ => ()
+    }
+    match pending.clone() {
+        .Search { generation, .. } => {
+            if generation == state.nav.search_generation {
+                state.nav.search_error = Option<str>.Some(state.catalog.t(TEXT_SEARCH_FAILED))
+            }
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .MessagesAround { chat_id, generation, .. } => {
+            if generation == state.nav.message_generation {
+                state.nav.search_target_message_id = Option<str>.None
+                state.nav.search_target_expires_at = Option<i64>.None
+                state.nav.pending_search_scroll_id = Option<str>.None
+                let more = load_selected_chat_effects(mut state, chat_id.clone())
+                push_contents(mut out, more)
+                wf.app.navigation.toast_error(mut state.nav, state.catalog.t(TEXT_MESSAGE_NOT_FOUND))
+                return out
+            }
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .MessagesAfter { .. } => state.nav.newer_load_failed = true,
+        _ => ()
+    }
+    match pending.clone() {
+        .AgentAsk { .. } => {
+            wf.app.composer.quick_ask_failed(mut state.composer, state.catalog.t(TEXT_AGENT_NO_ANSWER))
+            return out
+        },
+        _ => ()
+    }
+    let automation_key = match pending.clone() {
+        .Schedules => TEXT_AUTOMATIONS_READ_FAILED,
+        .SchedulePut => TEXT_TASK_NOT_SAVED,
+        .SchedulePause { .. } => TEXT_TASK_NOT_PAUSED,
+        .ScheduleRemove { .. } => TEXT_TASK_NOT_REMOVED,
+        _ => ""
+    }
+    if !automation_key.is_empty() {
+        let text = state.catalog.t_args(
+            automation_key,
+            [("error", state.catalog.t(TEXT_TRY_AGAIN))],
+        )
+        state.automations_panel.state.error = Option<str>.Some(text)
+        state.automations_panel.state.notice = Option<str>.None
+        state.automations_panel.state.saving = false
+        out.push(RpcEffect.AutomationsError { pending: pending.clone(), message: error.message.clone() })
+        return out
+    }
+    match pending.clone() {
+        .SendZap { .. } => {
+            match state.zap_composer.clone() {
+                .Some(zap) => {
+                    let updated = zap.clone()
+                    updated.pending = false
+                    updated.error = Option<str>.Some(state.catalog.t(TEXT_ZAP_SEND_FAILED))
+                    state.zap_composer = Option<wf.app.zaps.ZapComposerState>.Some(updated)
+                },
+                .None => ()
+            }
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .SendText { chat_id, draft_text, reply_to_message_id, mentions, .. } => {
+            composer_sync_from_store(mut state)
+            let _ = wf.app.composer.restore_failed_draft_pairs(
+                mut state.composer,
+                chat_id,
+                draft_text,
+                reply_to_message_id,
+                mentions,
+            )
+            drafts_sync_to_nav(mut state)
+        },
+        .SendImage { chat_id, draft_text, reply_to_message_id, image_path } => {
+            composer_sync_from_store(mut state)
+            let empty: Vec<wf.app.text.MentionEntry> = []
+            let _ = wf.app.composer.restore_failed_draft(
+                mut state.composer,
+                chat_id,
+                draft_text,
+                reply_to_message_id,
+                empty,
+            )
+            drafts_sync_to_nav(mut state)
+            out.push(RpcEffect.ReturnFailedImage { path: image_path })
+        },
+        .SendAttachment { chat_id, draft_text, reply_to_message_id, tray_file } => {
+            if !draft_text.is_empty() || reply_to_message_id.is_some() {
+                composer_sync_from_store(mut state)
+                let empty: Vec<wf.app.text.MentionEntry> = []
+                let _ = wf.app.composer.restore_failed_draft(
+                    mut state.composer,
+                    chat_id,
+                    draft_text,
+                    reply_to_message_id,
+                    empty,
+                )
+                drafts_sync_to_nav(mut state)
+            }
+            match tray_file {
+                .Some(item) => out.push(RpcEffect.ReturnFailedFile { path: item.0.clone(), kind: item.1.clone() }),
+                .None => ()
+            }
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .SendSticker | .SendStickerFromLibrary { .. } => {
+            let text = if error.code == "not_found" {
+                state.catalog.t(TEXT_STICKER_UNAVAILABLE)
+            } else {
+                state.catalog.t(TEXT_STICKER_SEND_FAILED)
+            }
+            state.nav.toast_error = Option<str>.Some(text)
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .RepairRecentReactions { chat_id } => {
+            if error.code == "not_found" {
+                return out
+            }
+            if error.retryable {
+                let more = schedule_reaction_repair_retry(mut state, chat_id.clone())
+                push_contents(mut out, more)
+                return out
+            }
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .SendReaction { chat_id, message_id, emoji, client_reaction_id, attempt } => {
+            match wf.app.rpc.reaction_retry(error.retryable, attempt) {
+                .Some(retry) => {
+                    out.push(RpcEffect.RetryReaction {
+                        chat_id: chat_id.clone()
+                        message_id: message_id.clone()
+                        emoji: emoji.clone()
+                        client_reaction_id: client_reaction_id.clone()
+                        attempt: retry.attempt
+                        delay_ms: duration_ms(retry.delay.clone())
+                    })
+                    return out
+                },
+                .None => {
+                    wf.app.composer.clear_reaction_intent_if_current(
+                        mut state.composer,
+                        chat_id.clone(),
+                        message_id.clone(),
+                        client_reaction_id.clone(),
+                    )
+                }
+            }
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .SetTyping => return out,
+        _ => ()
+    }
+    match pending.clone() {
+        .LinkPreview { url } => {
+            if state.composer.composer_link.url == url {
+                state.composer.composer_link.loading = false
+            }
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .ChatInfo { chat_id } => {
+            wf.app.navigation.chat_info_error(mut state.nav, chat_id.clone())
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .MentionDirectory { chat_id } => {
+            let _ = state.nav.mention_directory_pending.remove(chat_id.clone())
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .Avatar { chat_id } => {
+            let retries: u8 = match state.avatar_retries.lookup_str(chat_id.clone()) {
+                .Some(value) => value,
+                .None => 0u8
+            }
+            match wf.app.rpc.avatar_retry(error.retryable, retries) {
+                .Some(retry) => {
+                    let _ = state.avatar_retries.insert(chat_id.clone(), retry.attempt)
+                    out.push(RpcEffect.ScheduleAvatarRefresh {
+                        key: chat_id.clone()
+                        chat_id: chat_id.clone()
+                        participant_id: ""
+                        delay_ms: duration_ms(retry.delay.clone())
+                    })
+                },
+                .None => ()
+            }
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .ParticipantAvatar { participant_id } => {
+            let retry_key = "participant:${participant_id}"
+            let retries: u8 = match state.avatar_retries.lookup_str(retry_key.clone()) {
+                .Some(value) => value,
+                .None => 0u8
+            }
+            match wf.app.rpc.avatar_retry(error.retryable, retries) {
+                .Some(retry) => {
+                    let _ = state.avatar_retries.insert(retry_key.clone(), retry.attempt)
+                    out.push(RpcEffect.ScheduleAvatarRefresh {
+                        key: retry_key.clone()
+                        chat_id: ""
+                        participant_id: participant_id.clone()
+                        delay_ms: duration_ms(retry.delay.clone())
+                    })
+                },
+                .None => ()
+            }
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .BotPicture { url, .. } => {
+            let _ = state.bot_picture_requested.remove(url.clone())
+            if !error.retryable {
+                let _ = state.bot_picture_failures.insert(url.clone())
+            }
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .MessageImage { chat_id, message_id } => {
+            let sticker = match message_in_store(state.clone(), message_id.clone()) {
+                .Some(message) => match message.content.clone() {
+                    .Some(.Image(image)) => image.sticker,
+                    _ => false
+                },
+                .None => false
+            }
+            let label = if sticker && error.retryable {
+                state.catalog.t(TEXT_COULD_NOT_LOAD_STICKER_RETRY)
+            } else if sticker {
+                state.catalog.t(TEXT_STICKER_UNAVAILABLE)
+            } else if error.retryable {
+                state.catalog.t(TEXT_COULD_NOT_LOAD_PHOTO_RETRY)
+            } else {
+                state.catalog.t(TEXT_PHOTO_UNAVAILABLE)
+            }
+            let image_key = pair_key(chat_id.clone(), message_id.clone())
+            let _ = state.image_failures.insert(image_key.clone(), label.clone())
+            match state.pending_image_saves.remove(image_key.clone()) {
+                .Some(pending_save) => out.push(RpcEffect.FinishImageSave {
+                    key: image_key.clone()
+                    batch_id: pending_save.batch_id
+                    ok: false
+                }),
+                .None => ()
+            }
+            let more = pump_image_download_queue(mut state)
+            push_contents(mut out, more)
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .MessageSound { chat_id, message_id } => {
+            let key = wf.app.composer.pair_key(chat_id.clone(), message_id.clone())
+            let _ = state.composer.sticker_sound_wanted.remove(key.clone())
+            let text = if error.retryable {
+                state.catalog.t(TEXT_SOUND_DOWNLOAD_FAILED)
+            } else {
+                state.catalog.t(TEXT_STICKER_NO_SOUND)
+            }
+            state.nav.toast_error = Option<str>.Some(text)
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .MarkRead { chat_id, previous_unread } => {
+            if !selected_is(state.clone(), chat_id.clone()) {
+                state.store.restore_unread(chat_id.clone(), previous_unread)
+                state.nav.last_mark_read_id = Option<str>.None
+            } else if error.retryable {
+                state.nav.last_mark_read_id = Option<str>.None
+                state.nav.mark_read_retry_at = Option<i64>.Some(now_ms(state.clone()) + MARK_READ_RETRY_MS)
+            }
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .CreateGroup => {
+            match state.overlays.create_group.clone() {
+                .Some(group) => {
+                    let updated = group.clone()
+                    updated.pending = false
+                    state.overlays.create_group = Option<wf.app.overlays.CreateGroupState>.Some(updated)
+                },
+                .None => ()
+            }
+            wf.app.navigation.toast_error(mut state.nav, state.catalog.t(TEXT_GROUP_CREATE_FAILED))
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .SetChatPin { chat_id, previous_pinned } => {
+            let _ = state.store.set_chat_pinned(chat_id.clone(), previous_pinned)
+            wf.app.navigation.toast_error(mut state.nav, state.catalog.t(TEXT_PIN_FAILED))
+            return out
+        },
+        .SetChatArchive { chat_id, previous_archived } => {
+            let _ = state.store.set_chat_archived(chat_id.clone(), previous_archived)
+            wf.app.navigation.toast_error(mut state.nav, state.catalog.t(TEXT_ARCHIVE_FAILED))
+            return out
+        },
+        .SetChatMute { chat_id, previous_muted, previous_mute_until_ms } => {
+            let _ = state.store.set_chat_muted(chat_id.clone(), previous_muted, previous_mute_until_ms)
+            wf.app.navigation.toast_error(mut state.nav, state.catalog.t(TEXT_MUTE_FAILED))
+            return out
+        },
+        .SetChatBlock { chat_id, previous_blocked } => {
+            let _ = state.store.set_chat_blocked(chat_id.clone(), previous_blocked)
+            wf.app.navigation.toast_error(mut state.nav, state.catalog.t(TEXT_BLOCK_FAILED))
+            return out
+        },
+        .ClearChat { .. } => {
+            wf.app.navigation.toast_error(mut state.nav, state.catalog.t(TEXT_CLEAR_FAILED))
+            return out
+        },
+        .DeleteChat { .. } => {
+            wf.app.navigation.toast_error(mut state.nav, state.catalog.t(TEXT_DELETE_FAILED))
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .DeleteMessage { chat_id, message_id } => {
+            let key = pair_key(chat_id.clone(), message_id.clone())
+            match state.nav.pending_message_deletes.remove(key.clone()) {
+                .Some(previous) => state.store.upsert_message(previous),
+                .None => ()
+            }
+            wf.app.navigation.toast_error(mut state.nav, state.catalog.t(TEXT_MESSAGE_DELETE_FAILED))
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .VotePoll { chat_id, poll_message_id, generation } => {
+            composer_sync_from_store(mut state)
+            let _ = wf.app.composer.rollback_poll_vote(
+                mut state.composer,
+                chat_id.clone(),
+                poll_message_id.clone(),
+                generation,
+            )
+            composer_sync_to_store(mut state)
+            wf.app.navigation.toast_error(mut state.nav, state.catalog.t(TEXT_VOTE_FAILED))
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .EditMessage { chat_id, message_id, draft_text } => {
+            composer_sync_from_store(mut state)
+            let _ = wf.app.composer.restore_failed_edit(
+                mut state.composer,
+                chat_id.clone(),
+                message_id.clone(),
+                draft_text.clone(),
+            )
+            drafts_sync_to_nav(mut state)
+            wf.app.navigation.toast_error(mut state.nav, state.catalog.t(TEXT_EDIT_FAILED))
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .OlderHistory { chat_id } => {
+            let more = emit_request(
+                mut state,
+                wf.app.rpc.PendingRequest.HistoryCoverage { chat_id: chat_id.clone() },
+                wf.protocol.RpcRequest_Request.GetChatHistoryCoverage(wf.protocol.GetChatHistoryCoverageRequest {
+                    chat_id: chat_id.clone()
+                }),
+                out.clone(),
+            )
+            wf.app.navigation.toast_error(mut state.nav, state.catalog.t(TEXT_OLD_MESSAGES_FAILED))
+            return more
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .Reconnect => {
+            state.store.connection_state = wf.protocol.ConnectionState.Offline
+            state.connection_detail = state.catalog.t(TEXT_RECONNECT_FAILED)
+            wf.app.navigation.toast_error(mut state.nav, state.catalog.t(TEXT_CONNECT_FAILED))
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .IntegrityStatus | .RepairLocalCache => state.integrity_checking = false,
+        _ => ()
+    }
+    match pending.clone() {
+        .StorageUsage | .ClearMediaCache => state.storage_clearing = false,
+        _ => ()
+    }
+    match pending.clone() {
+        .Stickers => state.composer.sticker_library_loading = false,
+        _ => ()
+    }
+    match pending.clone() {
+        .LinkPreview { url } => {
+            if state.composer.composer_link.url == url {
+                state.composer.composer_link.loading = false
+            }
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .Newsletters => state.nav.newsletters_loading = false,
+        _ => ()
+    }
+    match pending.clone() {
+        .ChatMedia { chat_id, category } => {
+            match state.nav.chat_info.clone() {
+                .Some(info) => {
+                    if info.chat_id == chat_id && info.media_tab == category {
+                        let updated = info.clone()
+                        updated.media_loading = false
+                        state.nav.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(updated)
+                    }
+                },
+                .None => ()
+            }
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .MessageAttachment { chat_id, message_id } => {
+            let key = pair_key(chat_id.clone(), message_id.clone())
+            state.attachment_open_requested = Option<str>.None
+            let save_matches = match state.attachment_save_requested.clone() {
+                .Some(saved) => saved == key.clone(),
+                .None => false
+            }
+            if save_matches {
+                state.attachment_save_requested = Option<str>.None
+            }
+            let label = if error.retryable {
+                state.catalog.t(TEXT_CANNOT_LOAD_FILE_RETRY)
+            } else {
+                state.catalog.t(TEXT_FILE_UNAVAILABLE)
+            }
+            let _ = state.attachment_failures.insert(key.clone(), label.clone())
+            out.push(RpcEffect.InvalidateMessageHeights)
+            let play_matches = match state.attachment_play_requested.clone() {
+                .Some(playing) => playing == key.clone(),
+                .None => false
+            }
+            if play_matches {
+                state.attachment_play_requested = Option<str>.None
+                state.video_waiting = false
+                state.video_error = Option<str>.Some(label.clone())
+            }
+            let more = pump_image_download_queue(mut state)
+            push_contents(mut out, more)
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .CallPlace | .CallAccept => {
+            state.call = Option<CallState>.None
+            state.call_audio_id = Option<str>.None
+            state.call_video_id = Option<str>.None
+            state.call_video_decoder_open = false
+            out.push(RpcEffect.StopCallAudio)
+            out.push(RpcEffect.StopCallVideo)
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .CallAudio | .CallVideo => return out,
+        _ => ()
+    }
+    match pending.clone() {
+        .Logout => {
+            state.confirming_logout = false
+            state.overlays.confirm_logout_open = false
+            state.nav.screen = wf.app.navigation.Screen.Fatal
+            state.nav.fatal_error = Option<str>.Some(state.catalog.t(TEXT_LOGOUT_STOPPED))
+            return out
+        },
+        _ => ()
+    }
+    match pending.clone() {
+        .Messages { prepend: true, .. } => state.nav.pending_prepend_anchor = Option<wf.app.navigation.PendingPrependAnchor>.None,
+        _ => ()
+    }
+    match pending.clone() {
+        .Hello => {
+            state.nav.fatal_error = Option<str>.Some(state.catalog.t(TEXT_START_FAILED))
+            state.nav.screen = wf.app.navigation.Screen.Fatal
+        },
+        _ => state.nav.toast_error = Option<str>.Some(state.catalog.t(TEXT_SOMETHING_WRONG))
+    }
+    out
+}
+
+priv fn handle_response_success(
+    mut state: RpcEventsState,
+    pending: wf.app.rpc.PendingRequest,
+    response: wf.protocol.RpcResponse,
+    result: wf.protocol.RpcResponse_Result,
+    effects: Vec<RpcEffect>,
+    window_active: bool,
+) -> Vec<RpcEffect> {
+    let out = effects.clone()
+    match (pending.clone(), result.clone()) {
+        (.Hello, .Hello(hello)) => {
+            if hello.protocol_version != wf.app.rpc.PROTOCOL_VERSION {
+                state.nav.screen = wf.app.navigation.Screen.Fatal
+                state.nav.fatal_error = Option<str>.Some(state.catalog.t(TEXT_VERSION_MISMATCH))
+            } else {
+                out = emit_request(
+                    mut state,
+                    wf.app.rpc.PendingRequest.Auth,
+                    wf.protocol.RpcRequest_Request.GetAuthState(wf.protocol.GetAuthStateRequest {}),
+                    out,
+                )
+                let more = load_chats_effects(mut state, "")
+                push_contents(mut out, more)
+                let more = request_reconnect_effects(mut state)
+                push_contents(mut out, more)
+            }
+        },
+        (.Auth, .AuthState(auth)) => {
+            if auth.paired {
+                state.store.connection_state = auth.connection_state.clone()
+                state.composer.store = state.store.clone()
+                state.auth_probe = 0u8
+                state.account_ready = true
+                state.nav.account_ready = true
+                if !(state.nav.screen is .Chats) {
+                    state.nav.screen = wf.app.navigation.Screen.Syncing
+                    let more = load_chats_effects(mut state, "")
+                    push_contents(mut out, more)
+                }
+                let more = load_sync_status_effects(mut state)
+                push_contents(mut out, more)
+            } else if state.auth_probe < AUTH_PROBE_ATTEMPTS && !state.account_ready {
+                state.auth_probe = state.auth_probe + 1u8
+                let more = schedule_auth_probe_effects(mut state)
+                push_contents(mut out, more)
+            } else {
+                state.store.connection_state = auth.connection_state.clone()
+                state.composer.store = state.store.clone()
+                let more = request_pairing_effects(mut state)
+                push_contents(mut out, more)
+            }
+        },
+        (.Chats { cursor }, .ListChats(page)) => {
+            let newest_chat_id: Option<str> = if cursor.is_empty() && page.chats.len() > 0u64 {
+                Option<str>.Some(page.chats[0u64].id.clone())
+            } else {
+                Option<str>.None
+            }
+            let has_chats = page.chats.len() > 0u64
+            if has_chats && !state.sync_active {
+                mark_sync_ready(mut state)
+            }
+            drafts_sync_to_nav(mut state)
+            wf.app.navigation.replace_chat_page(
+                mut state.nav,
+                mut state.store,
+                cursor.clone(),
+                page.chats.clone(),
+                page.total_count,
+                page.next_cursor.clone(),
+            )
+            if has_chats || !cursor.is_empty() || state.account_ready || !(state.nav.screen is .Starting) {
+                state.nav.screen = wf.app.navigation.Screen.Chats
+            }
+            state.composer.store = state.store.clone()
+            match newest_chat_id {
+                .Some(chat_id) => {
+                    let more = repair_recent_reactions(mut state, chat_id.clone())
+                    push_contents(mut out, more)
+                },
+                .None => ()
+            }
+        },
+        (.Avatar { chat_id }, .GetChatAvatar(avatar)) if avatar.chat_id == chat_id => {
+            let missing = avatar.avatar_path.is_empty()
+            state.store.set_chat_avatar(chat_id.clone(), avatar.avatar_path.clone())
+            let _ = state.avatar_retries.remove(chat_id.clone())
+            if missing {
+                out.push(RpcEffect.ScheduleAvatarRefresh {
+                    key: chat_id.clone()
+                    chat_id: chat_id.clone()
+                    participant_id: ""
+                    delay_ms: AVATAR_REFRESH_MS
+                })
+            } else {
+                let _ = state.avatar_attempted.remove(chat_id.clone())
+            }
+        },
+        (.ParticipantAvatar { participant_id }, .GetParticipantAvatar(avatar)) if avatar.participant_id == participant_id => {
+            let retry_key = "participant:${participant_id}"
+            let _ = state.participant_avatars.insert(participant_id.clone(), avatar.avatar_path.clone())
+            let _ = state.avatar_retries.remove(retry_key.clone())
+            out.push(RpcEffect.ScheduleAvatarRefresh {
+                key: retry_key.clone()
+                chat_id: ""
+                participant_id: participant_id.clone()
+                delay_ms: AVATAR_REFRESH_MS
+            })
+        },
+        (.InteractiveReply { .. }, .SendInteractiveReply(sent)) => {
+            match sent.message.clone() {
+                .Some(message) => {
+                    state.store.upsert_message(message)
+                    state.composer.store = state.store.clone()
+                    state.nav.scroll_to_bottom_generation = Option<u64>.Some(state.nav.message_generation)
+                    let more = play_sent_sound(mut state)
+                    push_contents(mut out, more)
+                },
+                .None => ()
+            }
+        },
+        (.SendZap { .. }, .SendImage(sent)) => {
+            match sent.message.clone() {
+                .Some(message) => {
+                    let more = finish_zap_sent_effects(mut state, message)
+                    push_contents(mut out, more)
+                    state.composer.store = state.store.clone()
+                },
+                .None => ()
+            }
+        },
+        (.SendZap { .. }, .SendAttachment(sent)) => {
+            match sent.message.clone() {
+                .Some(message) => {
+                    let more = finish_zap_sent_effects(mut state, message)
+                    push_contents(mut out, more)
+                    state.composer.store = state.store.clone()
+                },
+                .None => ()
+            }
+        },
+        (.BotPicture { message_id: _, url }, .GetBotPicture(picture)) if picture.url == url => {
+            if !picture.local_path.is_empty() {
+                let _ = state.bot_pictures.insert(url.clone(), picture.local_path.clone())
+            }
+            let more = pump_image_download_queue(mut state)
+            push_contents(mut out, more)
+            out.push(RpcEffect.Redraw)
+        },
+        (.MessageImage { chat_id, message_id }, .GetMessageImage(image)) if image.chat_id == chat_id && image.message_id == message_id => {
+            let key = pair_key(chat_id.clone(), message_id.clone())
+            if image.image_path.is_empty() {
+                let sticker = match message_in_store(state.clone(), message_id.clone()) {
+                    .Some(message) => match message.content.clone() {
+                        .Some(.Image(content)) => content.sticker,
+                        _ => false
+                    },
+                    .None => false
+                }
+                let label = if sticker {
+                    state.catalog.t(TEXT_STICKER_UNAVAILABLE)
+                } else {
+                    state.catalog.t(TEXT_PHOTO_UNAVAILABLE)
+                }
+                let _ = state.image_failures.insert(key.clone(), label.clone())
+                match state.pending_image_saves.remove(key.clone()) {
+                    .Some(pending_save) => out.push(RpcEffect.FinishImageSave {
+                        key: key.clone()
+                        batch_id: pending_save.batch_id
+                        ok: false
+                    }),
+                    .None => ()
+                }
+            } else {
+                let _ = state.image_failures.remove(key.clone())
+                let image_path = image.image_path.clone()
+                let thumbnail_path = image.thumbnail_path.clone()
+                let _ = set_message_image_paths(
+                    mut state.store,
+                    chat_id.clone(),
+                    message_id.clone(),
+                    image_path.clone(),
+                    thumbnail_path.clone(),
+                )
+                state.composer.store = state.store.clone()
+                let more = pump_image_download_queue(mut state)
+                push_contents(mut out, more)
+                match state.pending_image_saves.remove(key.clone()) {
+                    .Some(pending_save) => {
+                        let source = if !image_path.is_empty() { image_path.clone() } else { thumbnail_path.clone() }
+                        if !source.is_empty() {
+                            out.push(RpcEffect.CopyImageForBatch {
+                                key: key.clone()
+                                source: source.clone()
+                                suggested_name: with_source_extension(pending_save.suggested_name.clone(), source.clone())
+                                directory: pending_save.directory.clone()
+                                batch_id: pending_save.batch_id
+                            })
+                        } else {
+                            out.push(RpcEffect.FinishImageSave {
+                                key: key.clone()
+                                batch_id: pending_save.batch_id
+                                ok: false
+                            })
+                        }
+                    },
+                    .None => ()
+                }
+            }
+        },
+        (.SendReaction { chat_id, message_id, client_reaction_id, .. }, .SendReaction(sent)) => {
+            match sent.reaction.clone() {
+                .Some(reaction) => {
+                    if reaction.chat_id == chat_id && reaction.message_id == message_id {
+                        composer_sync_from_store(mut state)
+                        let _ = state.store.apply_reaction(reaction.clone(), sent.removed)
+                        state.composer.store = state.store.clone()
+                        wf.app.composer.refresh_reaction_details(mut state.composer)
+                        state.store = state.composer.store.clone()
+                    }
+                },
+                .None => ()
+            }
+            wf.app.composer.clear_reaction_intent_if_current(
+                mut state.composer,
+                chat_id.clone(),
+                message_id.clone(),
+                client_reaction_id.clone(),
+            )
+        },
+        (.RepairRecentReactions { chat_id }, .RepairRecentReactions(repair)) if repair.chat_id == chat_id => {
+            let more = schedule_reaction_repair_retry(mut state, chat_id.clone())
+            push_contents(mut out, more)
+        },
+        (.Logout, .Logout(_)) => {
+            let more = begin_pairing_effects(mut state)
+            push_contents(mut out, more)
+        },
+        (.SyncStatus, .SyncStatus(status)) => {
+            match status.status.clone() {
+                .Some(value) => {
+                    let _ = apply_sync_status(mut state, value)
+                },
+                .None => ()
+            }
+        },
+        (.OlderHistory { chat_id: _ }, .RequestOlderHistory(response)) => {
+            match response.coverage.clone() {
+                .Some(coverage) => {
+                    let _ = set_history_coverage(mut state, coverage)
+                },
+                .None => ()
+            }
+        },
+        (.HistoryCoverage { chat_id: _ }, .GetChatHistoryCoverage(response)) => {
+            match response.coverage.clone() {
+                .Some(coverage) => {
+                    let _ = set_history_coverage(mut state, coverage)
+                },
+                .None => ()
+            }
+        },
+        (.HistoryOverview, .GetHistoryOverview(response)) => {
+            match response.overview.clone() {
+                .Some(overview) => set_history_overview(mut state, overview),
+                .None => ()
+            }
+        },
+        (.IntegrityStatus, .GetIntegrityStatus(response)) => {
+            state.integrity_checking = false
+            match response.status.clone() {
+                .Some(status) => set_integrity_status(mut state, status),
+                .None => ()
+            }
+        },
+        (.RepairLocalCache, .RepairLocalCache(response)) => {
+            state.integrity_checking = false
+            match response.status.clone() {
+                .Some(status) => set_integrity_status(mut state, status),
+                .None => ()
+            }
+            let more = load_chats_effects(mut state, "")
+            push_contents(mut out, more)
+            if state.store.selected_chat_id.is_some() {
+                let more = refresh_latest_effects(mut state)
+                push_contents(mut out, more)
+            }
+        },
+        (.StorageUsage, .StorageUsage(response)) => {
+            state.storage_usage = Option<wf.protocol.StorageUsageResponse>.Some(response.clone())
+        },
+        (.ClearMediaCache, .ClearMediaCache(response)) => {
+            let freed_bytes = response.freed_bytes
+            let deleted_files = response.deleted_files
+            state.storage_usage = response.usage.clone()
+            state.storage_clearing = false
+            forget_avatars(mut state)
+            state.avatar_attempted = Set.new()
+            state.participant_avatar_attempted = Set.new()
+            if state.store.selected_chat_id.is_some() {
+                let more = refresh_latest_effects(mut state)
+                push_contents(mut out, more)
+            }
+            let freed = wf.app.attachments.format_bytes(freed_bytes)
+            if deleted_files == 0u32 {
+                state.nav.toast_info = Option<str>.Some(state.catalog.t(TEXT_NOTHING_TO_CLEAR))
+            } else if freed.is_empty() {
+                state.nav.toast_info = Option<str>.Some(state.catalog.t_args(
+                    TEXT_CACHE_CLEARED_FILES,
+                    [("files", "${deleted_files}")],
+                ))
+            } else {
+                state.nav.toast_info = Option<str>.Some(state.catalog.t_args(
+                    TEXT_CACHE_CLEARED_SIZE,
+                    [("size", freed.clone())],
+                ))
+            }
+            state.composer.store = state.store.clone()
+        },
+        (.Reconnect, .Reconnect(reconnect)) => {
+            let connected = state.store.connection_state is .Connected
+            if !reconnect.started && !connected {
+                state.connection_detail = state.catalog.t(TEXT_NOT_LINKED)
+            }
+        },
+        (.MessageAttachment { chat_id, message_id }, .GetMessageAttachment(response)) if response.chat_id == chat_id && response.message_id == message_id => {
+            let key = pair_key(chat_id.clone(), message_id.clone())
+            if response.local_path.is_empty() {
+                state.attachment_open_requested = Option<str>.None
+                state.attachment_save_requested = Option<str>.None
+                let play_matches = match state.attachment_play_requested.clone() {
+                    .Some(playing) => playing == key.clone(),
+                    .None => false
+                }
+                if play_matches {
+                    state.attachment_play_requested = Option<str>.None
+                    state.video_waiting = false
+                    state.video_error = Option<str>.Some(state.catalog.t(TEXT_FILE_UNAVAILABLE))
+                }
+                let _ = state.attachment_failures.insert(key.clone(), state.catalog.t(TEXT_FILE_UNAVAILABLE))
+                out.push(RpcEffect.InvalidateMessageHeights)
+            } else {
+                let _ = state.attachment_failures.remove(key.clone())
+                let _ = set_message_attachment_path(
+                    mut state.store,
+                    chat_id.clone(),
+                    message_id.clone(),
+                    response.local_path.clone(),
+                )
+                state.composer.store = state.store.clone()
+                let play_matches = match state.attachment_play_requested.clone() {
+                    .Some(playing) => playing == key.clone(),
+                    .None => false
+                }
+                if play_matches {
+                    state.attachment_play_requested = Option<str>.None
+                    state.video_waiting = false
+                    state.video_error = Option<str>.None
+                    state.video_path = response.local_path.clone()
+                    let seek_seconds: f32 = 0.0f32
+                    match state.video_seek_pending.clone() {
+                        .Some(pending_seek) => {
+                            state.video_seek_pending = Option<(str, f32)>.None
+                            if pending_seek.0 == key && pending_seek.1 > 0.0f32 {
+                                state.video_seek_generation = std.u64.wrapping_add(state.video_seek_generation, 1u64)
+                                state.video_position = pending_seek.1
+                                seek_seconds = pending_seek.1
+                            }
+                        },
+                        .None => ()
+                    }
+                    out.push(RpcEffect.StartVideo {
+                        chat_id: chat_id.clone()
+                        message_id: message_id.clone()
+                        path: response.local_path.clone()
+                        seek_seconds: seek_seconds
+                    })
+                }
+                let open_matches = match state.attachment_open_requested.clone() {
+                    .Some(open_key) => open_key == key.clone(),
+                    .None => false
+                }
+                if open_matches {
+                    state.attachment_open_requested = Option<str>.None
+                    let voice = match message_in_store(state.clone(), message_id.clone()) {
+                        .Some(message) => match message.content.clone() {
+                            .Some(.Attachment(attachment)) => attachment.voice_note,
+                            _ => false
+                        },
+                        .None => false
+                    }
+                    if voice {
+                        out.push(RpcEffect.ToggleVoiceNote {
+                            chat_id: chat_id.clone()
+                            message_id: message_id.clone()
+                            path: response.local_path.clone()
+                        })
+                    } else {
+                        out.push(RpcEffect.OpenFileWithSystem { path: response.local_path.clone() })
+                    }
+                }
+                let save_matches = match state.attachment_save_requested.clone() {
+                    .Some(save_key) => save_key == key.clone(),
+                    .None => false
+                }
+                if save_matches {
+                    state.attachment_save_requested = Option<str>.None
+                    out.push(RpcEffect.SaveFileToDownloads {
+                        chat_id: chat_id.clone()
+                        message_id: message_id.clone()
+                        path: response.local_path.clone()
+                    })
+                }
+                let more = pump_image_download_queue(mut state)
+                push_contents(mut out, more)
+            }
+        },
+        (.MessageSound { chat_id, message_id }, .GetMessageSound(response)) if response.chat_id == chat_id && response.message_id == message_id => {
+            let key = wf.app.composer.pair_key(chat_id.clone(), message_id.clone())
+            if response.local_path.is_empty() {
+                let _ = state.composer.sticker_sound_wanted.remove(key.clone())
+                state.nav.toast_error = Option<str>.Some(state.catalog.t(TEXT_STICKER_NO_SOUND))
+            } else {
+                let _ = set_message_audio_sticker_path(
+                    mut state.store,
+                    chat_id.clone(),
+                    message_id.clone(),
+                    response.local_path.clone(),
+                )
+                state.composer.store = state.store.clone()
+                let wanted = state.composer.sticker_sound_wanted.remove(key.clone())
+                if wanted {
+                    out.push(RpcEffect.PlayStickerSound {
+                        chat_id: chat_id.clone()
+                        message_id: message_id.clone()
+                        path: response.local_path.clone()
+                    })
+                }
+            }
+        },
+        (.Stickers, .ListStickers(response)) => {
+            state.composer.sticker_library_loading = false
+            state.sticker_packs = response.packs.clone()
+        },
+        (.LinkPreview { url }, .GetLinkPreview(response)) => {
+            if state.composer.composer_link.url == url {
+                state.composer.composer_link.loading = false
+                match response.preview.clone() {
+                    .Some(card) => {
+                        if !card.title.trim().is_empty() || !card.description.trim().is_empty() {
+                            state.composer.composer_link.title = card.title.clone()
+                            state.composer.composer_link.description = card.description.clone()
+                        } else {
+                            state.composer.composer_link.title = ""
+                            state.composer.composer_link.description = ""
+                        }
+                    },
+                    .None => {
+                        state.composer.composer_link.title = ""
+                        state.composer.composer_link.description = ""
+                    }
+                }
+            }
+        },
+        (.VotePoll { chat_id, poll_message_id, generation }, .VotePoll(voted)) => {
+            composer_sync_from_store(mut state)
+            let _ = wf.app.composer.apply_poll_vote_response(
+                mut state.composer,
+                chat_id.clone(),
+                poll_message_id.clone(),
+                generation,
+                voted.message.clone(),
+            )
+            composer_sync_to_store(mut state)
+        },
+        (.Shutdown, .Shutdown(_)) => {
+            state.nav.toast_error = Option<str>.Some(state.catalog.t(TEXT_BACKEND_STOPPED_TOAST))
+        },
+        (.AgentAsk { .. }, .AgentAsk(answer)) => {
+            composer_sync_from_store(mut state)
+            match wf.app.composer.receive_agent_answer(mut state.composer, answer.text.clone()) {
+                .Some(chat_id_used) => {
+                    composer_sync_to_store(mut state)
+                    state.composer.drafts_dirty = true
+                    drafts_sync_to_nav(mut state)
+                },
+                .None => ()
+            }
+        },
+        (.Schedules, .ScheduleList(list)) => {
+            state.automations_panel.state.schedules = list.schedules.clone()
+            state.automations_panel.state.error = Option<str>.None
+        },
+        (.SchedulePut, .SchedulePut(response)) => {
+            state.automations_panel.state.saving = false
+            if !response.error.is_empty() {
+                let text = state.catalog.t_args(
+                    TEXT_TASK_NOT_SAVED,
+                    [("error", state.catalog.t(TEXT_TRY_AGAIN))],
+                )
+                state.automations_panel.state.error = Option<str>.Some(text)
+                state.automations_panel.state.notice = Option<str>.None
+            } else {
+                state.automations_panel.state.error = Option<str>.None
+                state.automations_panel.state.notice = Option<str>.Some(state.catalog.t(TEXT_TASK_SAVED))
+                state.automations_panel.state.form_open = false
+                state.automations_panel.state.saving = false
+                state.automations_panel.state.prompt = ""
+                out = emit_request(
+                    mut state,
+                    wf.app.rpc.PendingRequest.Schedules,
+                    wf.protocol.RpcRequest_Request.ScheduleList(wf.protocol.ScheduleListRequest {}),
+                    out,
+                )
+            }
+        },
+        (.SchedulePause { .. }, .SchedulePause(response)) => {
+            if !response.error.is_empty() {
+                let text = state.catalog.t_args(
+                    TEXT_TASK_NOT_PAUSED,
+                    [("error", state.catalog.t(TEXT_TRY_AGAIN))],
+                )
+                state.automations_panel.state.error = Option<str>.Some(text)
+                state.automations_panel.state.notice = Option<str>.None
+            } else {
+                let paused = match response.schedule.clone() {
+                    .Some(schedule) => schedule.paused,
+                    .None => false
+                }
+                let notice = if paused {
+                    state.catalog.t(TEXT_TASK_PAUSED)
+                } else {
+                    state.catalog.t(TEXT_TASK_RUNS_AGAIN)
+                }
+                state.automations_panel.state.notice = Option<str>.Some(notice)
+                state.automations_panel.state.error = Option<str>.None
+                out = emit_request(
+                    mut state,
+                    wf.app.rpc.PendingRequest.Schedules,
+                    wf.protocol.RpcRequest_Request.ScheduleList(wf.protocol.ScheduleListRequest {}),
+                    out,
+                )
+            }
+        },
+        (.ScheduleRemove { .. }, .ScheduleRemove(response)) => {
+            if response.removed {
+                state.automations_panel.state.notice = Option<str>.Some(state.catalog.t(TEXT_TASK_REMOVED))
+                state.automations_panel.state.error = Option<str>.None
+            } else {
+                state.automations_panel.state.error = Option<str>.Some(state.catalog.t(TEXT_TASK_GONE))
+                state.automations_panel.state.notice = Option<str>.None
+            }
+            out = emit_request(
+                mut state,
+                wf.app.rpc.PendingRequest.Schedules,
+                wf.protocol.RpcRequest_Request.ScheduleList(wf.protocol.ScheduleListRequest {}),
+                out,
+            )
+        },
+        (.CallPlace, .CallPlace(response)) => {
+            match state.call.clone() {
+                .Some(call) => {
+                    state.call = Option<CallState>.Some(wf.app.rpc_events.CallState.placed(call, response.call_id.clone()))
+                },
+                .None => {
+                    out = emit_request(
+                        mut state,
+                        wf.app.rpc.PendingRequest.CallHangup,
+                        wf.protocol.RpcRequest_Request.CallHangup(wf.protocol.CallHangupRequest {
+                            call_id: response.call_id.clone()
+                        }),
+                        out,
+                    )
+                }
+            }
+        },
+        (.CallAccept, .CallAccept(_)) => {
+            match state.call.clone() {
+                .Some(call) => {
+                    let updated = call.clone()
+                    updated.phase = "connecting"
+                    state.call = Option<CallState>.Some(updated)
+                },
+                .None => ()
+            }
+        },
+        (.CreateGroup, .CreateGroup(response)) => {
+            match state.overlays.create_group.clone() {
+                .Some(group) => {
+                    let updated = group.clone()
+                    updated.pending = false
+                    state.overlays.create_group = Option<wf.app.overlays.CreateGroupState>.Some(updated)
+                },
+                .None => ()
+            }
+            match response.chat.clone() {
+                .Some(chat) => {
+                    let chat_id = chat.id.clone()
+                    state.store.upsert_chat(chat)
+                    state.composer.store = state.store.clone()
+                    state.overlays.create_group = Option<wf.app.overlays.CreateGroupState>.None
+                    let more = open_chat_effects(mut state, chat_id.clone())
+                    push_contents(mut out, more)
+                },
+                .None => {
+                    state.nav.toast_error = Option<str>.Some(state.catalog.t(TEXT_GROUP_CREATE_FAILED))
+                    return out
+                }
+            }
+        },
+        (.Statuses, .ListStatuses(resp)) => {
+            state.statuses_chat_id = resp.chat_id.clone()
+            state.store.set_statuses(resp.groups.clone())
+            state.composer.store = state.store.clone()
+            let senders: Vec<str> = []
+            for i in 0..resp.groups.len() {
+                senders.push(resp.groups[i].sender_id.clone())
+            }
+            for i in 0..senders.len() {
+                let more = load_participant_avatar(mut state, senders[i].clone())
+                push_contents(mut out, more)
+            }
+            if state.settings.statuses_gallery {
+                let more = download_status_media(mut state)
+                push_contents(mut out, more)
+            }
+            out.push(RpcEffect.Redraw)
+        },
+        (.ClearChat { chat_id }, .ClearChat(response)) => {
+            apply_chat_cleared(mut state, chat_id.clone(), response.chat.clone())
+            state.composer.store = state.store.clone()
+        },
+        (.DeleteChat { chat_id }, .DeleteChat(response)) => {
+            let target = if response.chat_id.is_empty() { chat_id.clone() } else { response.chat_id.clone() }
+            let more = apply_chat_deleted_effects(mut state, target)
+            push_contents(mut out, more)
+            state.composer.store = state.store.clone()
+        },
+        _ => {
+            let actions: Vec<wf.app.navigation.NavigationAction> = []
+            drafts_sync_to_nav(mut state)
+            wf.app.navigation.apply_response(
+                mut state.nav,
+                mut state.store,
+                state.catalog.clone(),
+                pending.clone(),
+                response.clone(),
+                mut actions,
+            )
+            let more = map_nav_effects(mut state, actions, [])
+            push_contents(mut out, more)
+            drafts_sync_from_nav(mut state)
+            state.composer.mention_directories = state.nav.mention_directories.clone()
+            state.composer.mention_directory_pending = state.nav.mention_directory_pending.clone()
+            state.composer.store = state.store.clone()
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Eventos del backend
+// ---------------------------------------------------------------------------
+
+priv fn file_base(path: str) -> str {
+    let slash_a: u64 = try {
+        std.text.rfind(path.clone(), "/")?
+    } catch {
+        std.NotFound { .. } => 0u64
+    }
+    let slash_b: u64 = try {
+        std.text.rfind(path.clone(), "\\")?
+    } catch {
+        std.NotFound { .. } => 0u64
+    }
+    let slash = if slash_a > slash_b { slash_a } else { slash_b }
+    if slash > 0u64 {
+        return path[slash + 1u64..path.len].clone()
+    }
+    path.clone()
+}
+
+priv fn source_extension(source: str) -> Option<str> {
+    let base = file_base(source)
+    let dot: u64 = try {
+        std.text.rfind(base.clone(), ".")?
+    } catch {
+        std.NotFound { .. } => return Option<str>.None
+    }
+    if dot == 0u64 {
+        return Option<str>.None
+    }
+    let ext = base[dot + 1u64..base.len].clone()
+    if ext.is_empty() {
+        Option<str>.None
+    } else {
+        Option<str>.Some(ext)
+    }
+}
+
+priv fn with_source_extension(name: str, source: str) -> str {
+    let ext = match source_extension(source) {
+        .Some(value) => value,
+        .None => return name.clone()
+    }
+    let base = file_base(name)
+    let dot: u64 = try {
+        std.text.rfind(base.clone(), ".")?
+    } catch {
+        std.NotFound { .. } => base.len
+    }
+    let stem = if dot == 0u64 {
+        base.clone()
+    } else {
+        base[0u64..dot].clone()
+    }
+    let chosen_stem = if stem.is_empty() { "photo" } else { stem }
+    "${chosen_stem}.${ext}"
+}
+
+priv fn handle_message_upserted(
+    mut state: RpcEventsState,
+    message: wf.protocol.Message,
+    window_active: bool,
+    effects: Vec<RpcEffect>,
+) -> Vec<RpcEffect> {
+    let out = effects.clone()
+    let is_new = message_in_store(state.clone(), message.id.clone()).is_none()
+    let notify_effects = notify_message(mut state, message.clone(), is_new, window_active)
+    let notified = effects_have_notify(notify_effects.clone())
+    push_contents(mut out, notify_effects)
+    if !notified {
+        let more = play_received_sound(mut state, message.clone(), is_new)
+        push_contents(mut out, more)
+    }
+    if is_new {
+        let more = auto_download_message_media(mut state, message.clone())
+        push_contents(mut out, more)
+    }
+    let from_me = message.from_me
+    if !from_me {
+        match state.typing_indicators.lookup_str(message.chat_id.clone()) {
+            .Some(indicators) => {
+                let updated_map = indicators.clone()
+                let _ = updated_map.remove(message.sender_id.clone())
+                if updated_map.keys().len() == 0u64 {
+                    let _ = state.typing_indicators.remove(message.chat_id.clone())
+                } else {
+                    let _ = state.typing_indicators.insert(message.chat_id.clone(), updated_map)
+                }
+            },
+            .None => ()
+        }
+    }
+    let is_open_chat = selected_is(state.clone(), message.chat_id.clone())
+    match state.pending_chat_sync.clone() {
+        .Some(pending) => {
+            if pending.chat_id == message.chat_id && message.timestamp_ms >= pending.timestamp_ms {
+                state.pending_chat_sync = Option<PendingChatSync>.None
+                state.nav.pending_chat_sync_ts = Option<i64>.None
+            }
+        },
+        .None => ()
+    }
+    if state.nav.has_newer_messages && !message.revoked && is_open_chat {
+        state.nav.newer_activity = true
+    } else {
+        composer_sync_from_store(mut state)
+        let preserved = wf.app.composer.preserve_pending_poll_intent(state.composer.clone(), message.clone())
+        state.store.upsert_message(preserved)
+        state.composer.store = state.store.clone()
+        wf.app.composer.refresh_reaction_details(mut state.composer)
+        state.store = state.composer.store.clone()
+        if is_open_chat && is_new && !state.nav.messages_scrolled_up {
+            state.nav.scroll_to_bottom_generation = Option<u64>.Some(state.nav.message_generation)
+            if !from_me && window_active {
+                let more = mark_read_effects(mut state)
+                push_contents(mut out, more)
+            }
+        }
+    }
+    out
+}
+
+priv fn handle_connection_changed(
+    mut state: RpcEventsState,
+    connection: wf.protocol.ConnectionChanged,
+    effects: Vec<RpcEffect>,
+) -> Vec<RpcEffect> {
+    let out = effects.clone()
+    let next = connection.state.clone()
+    state.store.connection_state = next.clone()
+    state.composer.store = state.store.clone()
+    state.connection_detail = ""
+    match next {
+        .LoggedOut => {
+            if logout_pending(state.clone()) {
+                state.connection_detail = state.catalog.t(TEXT_LOGGED_OUT_CLEARING)
+            } else {
+                let more = begin_pairing_effects(mut state)
+                push_contents(mut out, more)
+            }
+        },
+        .Connected => {
+            let queued = state.composer.offline_outbox.clone()
+            for i in 0..queued.len() {
+                let item = queued[i].clone()
+                let encoded = wf.app.text.encode_mentions(item.text.clone(), item.mentions.clone())
+                let wire_text = encoded.0.clone()
+                let mentioned_jids = encoded.1.clone()
+                let pairs: Vec<(str, str)> = []
+                for j in 0..item.mentions.len() {
+                    pairs.push((item.mentions[j].display_name.clone(), item.mentions[j].jid.clone()))
+                }
+                let client_message_id = wf.app.composer.new_client_id(mut state.composer)
+                let reply_id = match item.reply_to_message_id.clone() {
+                    .Some(reply) => reply.clone(),
+                    .None => ""
+                }
+                let request = wf.protocol.SendTextRequest {
+                    client_message_id: client_message_id
+                    chat_id: item.chat_id.clone()
+                    text: wire_text.clone()
+                    reply_to_message_id: reply_id
+                    mentioned_jids: mentioned_jids.clone()
+                    reply_to_chat_id: item.reply_to_chat_id.clone()
+                }
+                let pending = wf.app.rpc.PendingRequest.SendText {
+                    chat_id: item.chat_id.clone()
+                    draft_text: item.text.clone()
+                    reply_to_message_id: item.reply_to_message_id.clone()
+                    mentions: pairs.clone()
+                    draft_id: Option<i64>.None
+                }
+                out = emit_request(mut state, pending, wf.protocol.RpcRequest_Request.SendText(request), out)
+            }
+            state.composer.offline_outbox = []
+            let screen_needs_auth = (state.nav.screen is .Pairing) || (state.nav.screen is .Starting)
+            if (screen_needs_auth || !state.account_ready)
+                && !has_pending_request(state.clone(), wf.app.rpc.PendingRequest.Auth) {
+                out = emit_request(
+                    mut state,
+                    wf.app.rpc.PendingRequest.Auth,
+                    wf.protocol.RpcRequest_Request.GetAuthState(wf.protocol.GetAuthStateRequest {}),
+                    out,
+                )
+            }
+            match state.store.selected_chat_id.clone() {
+                .Some(chat_id) => {
+                    let more = repair_recent_reactions(mut state, chat_id.clone())
+                    push_contents(mut out, more)
+                },
+                .None => ()
+            }
+            state.nav.mark_read_retry_at = Option<i64>.None
+            let more = mark_read_effects(mut state)
+            push_contents(mut out, more)
+        },
+        _ => ()
+    }
+    out
+}
+
+pub fn handle_event(
+    mut state: RpcEventsState,
+    event: wf.protocol.BackendEvent,
+    window_active: bool,
+) -> Vec<RpcEffect> {
+    let effects: Vec<RpcEffect> = []
+    match observe_event_sequence(state.last_event_sequence, event.sequence) {
+        .Invalid | .Stale => return effects,
+        .Gap { last, received } => {
+            let text = state.catalog.t_args(
+                TEXT_BACKEND_GAP,
+                [("last", "${last}"), ("received", "${received}")],
+            )
+            wf.app.navigation.toast_error(mut state.nav, text)
+            let more = load_chats_effects(mut state, "")
+            push_contents(mut effects, more)
+            if state.store.selected_chat_id.is_some() {
+                let more = refresh_latest_effects(mut state)
+                push_contents(mut effects, more)
+            }
+        },
+        .Accept => ()
+    }
+    state.last_event_sequence = event.sequence
+    let payload = match event.event.clone() {
+        .Some(value) => value,
+        .None => return effects
+    }
+    match payload {
+        .ConnectionChanged(connection) => {
+            let more = handle_connection_changed(mut state, connection, effects)
+            effects = more
+        },
+        .PairingQr(qr) => {
+            state.qr_code = Option<str>.Some(qr.code.clone())
+            state.qr_expires_at_ms = qr.expires_at_ms
+            state.nav.screen = wf.app.navigation.Screen.Pairing
+        },
+        .SyncProgress(sync) => {
+            apply_sync_progress(mut state, sync.chats_processed, sync.messages_processed, sync.complete)
+            if !(state.nav.screen is .Fatal) && (!(state.nav.screen is .Pairing) || state.account_ready) {
+                state.nav.screen = wf.app.navigation.Screen.Chats
+            }
+            if sync.complete {
+                state.connection_detail = ""
+                if !state.sync_complete_reloaded {
+                    state.sync_complete_reloaded = true
+                    let more = load_chats_effects(mut state, "")
+                    push_contents(mut effects, more)
+                }
+            } else {
+                let text = state.catalog.t_args(
+                    TEXT_IMPORTING_HISTORY,
+                    [
+                        ("chats", "${state.sync_chats}"),
+                        ("messages", "${state.sync_messages}"),
+                    ],
+                )
+                state.connection_detail = text
+                let more = load_chats_effects(mut state, "")
+                push_contents(mut effects, more)
+            }
+        },
+        .SyncStatusChanged(changed) => {
+            match changed.status.clone() {
+                .Some(status) => {
+                    let _ = apply_sync_status(mut state, status)
+                },
+                .None => ()
+            }
+        },
+        .HistoryCoverageChanged(changed) => {
+            match changed.coverage.clone() {
+                .Some(coverage) => {
+                    let _ = set_history_coverage(mut state, coverage)
+                },
+                .None => ()
+            }
+        },
+        .ChatUpserted(upsert) => {
+            match upsert.chat.clone() {
+                .Some(chat) => {
+                    if !chat_is_status(state.clone(), chat.clone()) {
+                        if selected_is(state.clone(), chat.id.clone()) && chat.last_message_timestamp_ms > 0i64 {
+                            let latest_loaded = last_message_timestamp(state.clone(), chat.id.clone())
+                            let empty_thread = state.store.messages_for(chat.id.clone()).len() == 0u64
+                            if empty_thread || chat.last_message_timestamp_ms > latest_loaded {
+                                state.pending_chat_sync = Option<PendingChatSync>.Some(PendingChatSync {
+                                    chat_id: chat.id.clone()
+                                    timestamp_ms: chat.last_message_timestamp_ms
+                                })
+                                state.nav.pending_chat_sync_ts = Option<i64>.Some(chat.last_message_timestamp_ms)
+                            }
+                        }
+                        state.store.upsert_chat(chat)
+                        state.composer.store = state.store.clone()
+                    }
+                },
+                .None => ()
+            }
+        },
+        .ChatDeleted(deleted) => {
+            let more = apply_chat_deleted_effects(mut state, deleted.chat_id.clone())
+            push_contents(mut effects, more)
+            state.composer.store = state.store.clone()
+        },
+        .ChatMerged(merge) => {
+            let old_id = merge.old_chat_id.clone()
+            let new_id = merge.new_chat_id.clone()
+            let old_was_selected = selected_is(state.clone(), old_id.clone())
+            let selected = state.store.merge_chat_id(old_id.clone(), new_id.clone())
+            state.composer.store = state.store.clone()
+            state.nav.recent_chat_ids = remap_recent_chat_ids(state.nav.recent_chat_ids.clone(), old_id.clone(), new_id.clone())
+            match state.nav.chat_switcher.clone() {
+                .Some(switcher) => {
+                    let updated = switcher.clone()
+                    updated.chat_ids = remap_recent_chat_ids(updated.chat_ids.clone(), old_id.clone(), new_id.clone())
+                    let count = updated.chat_ids.len()
+                    if count == 0u64 {
+                        updated.highlighted = 0u64
+                    } else if updated.highlighted >= count {
+                        updated.highlighted = count - 1u64
+                    }
+                    state.nav.chat_switcher = Option<wf.app.sidebar.ChatSwitcher>.Some(updated)
+                },
+                .None => ()
+            }
+            wf.app.composer.remap_chat_draft(mut state.composer, old_id.clone(), new_id.clone(), old_was_selected)
+            drafts_sync_to_nav(mut state)
+            let _ = state.avatar_attempted.remove(old_id.clone())
+            let _ = state.nav.reaction_repair_attempted.remove(old_id.clone())
+            let keys = state.composer.latest_reaction_intents.keys()
+            let prefix = "${old_id.len()}:${old_id}"
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if key.starts_with(prefix.clone()) {
+                    let _ = state.composer.latest_reaction_intents.remove(key.clone())
+                }
+            }
+            let more = load_chats_effects(mut state, "")
+            push_contents(mut effects, more)
+            if selected {
+                let more = load_selected_chat_effects(mut state, new_id.clone())
+                push_contents(mut effects, more)
+            }
+        },
+        .MessageUpserted(upsert) => {
+            match upsert.message.clone() {
+                .Some(message) => {
+                    let more = handle_message_upserted(mut state, message, window_active, effects)
+                    effects = more
+                },
+                .None => ()
+            }
+        },
+        .TypingChanged(update) => {
+            let sender_key = if update.sender_id.is_empty() {
+                update.sender_name.clone()
+            } else {
+                update.sender_id.clone()
+            }
+            if update.typing {
+                let indicators = match state.typing_indicators.lookup_str(update.chat_id.clone()) {
+                    .Some(value) => value.clone(),
+                    .None => Map.new()
+                }
+                let _ = indicators.insert(sender_key.clone(), TypingIndicator {
+                    sender_name: update.sender_name.clone()
+                    recording: update.recording
+                    expires_at_ms: now_ms(state.clone()) + TYPING_INDICATOR_TTL_MS
+                })
+                let _ = state.typing_indicators.insert(update.chat_id.clone(), indicators)
+            } else {
+                match state.typing_indicators.lookup_str(update.chat_id.clone()) {
+                    .Some(indicators) => {
+                        let updated = indicators.clone()
+                        let _ = updated.remove(sender_key.clone())
+                        if updated.keys().len() == 0u64 {
+                            let _ = state.typing_indicators.remove(update.chat_id.clone())
+                        } else {
+                            let _ = state.typing_indicators.insert(update.chat_id.clone(), updated)
+                        }
+                    },
+                    .None => ()
+                }
+            }
+        },
+        .ReceiptUpdated(receipt) => {
+            state.store.update_receipt(receipt)
+            state.composer.store = state.store.clone()
+        },
+        .ReactionUpdated(update) => {
+            match update.reaction.clone() {
+                .Some(reaction) => {
+                    composer_sync_from_store(mut state)
+                    let _ = state.store.apply_reaction(reaction.clone(), update.removed)
+                    state.composer.store = state.store.clone()
+                    wf.app.composer.refresh_reaction_details(mut state.composer)
+                    state.store = state.composer.store.clone()
+                },
+                .None => ()
+            }
+        },
+        .RecentReactionsRepaired(repair) => {
+            if selected_is(state.clone(), repair.chat_id.clone()) {
+                let more = refresh_latest_effects(mut state)
+                push_contents(mut effects, more)
+            }
+        },
+        .StickersChanged(_) => {
+            if state.nav.sticker_tray_open || state.composer.sticker_tray_open {
+                state.composer.sticker_refresh_pending = true
+            }
+        },
+        .PinnedMessagesChanged(changed) => {
+            if selected_is(state.clone(), changed.chat_id.clone()) {
+                let more = load_pinned_messages_effects(mut state, changed.chat_id.clone())
+                push_contents(mut effects, more)
+            }
+        },
+        .Problem(problem) => {
+            if problem.fatal {
+                state.nav.screen = wf.app.navigation.Screen.Fatal
+                state.nav.fatal_error = Option<str>.Some(problem.message.clone())
+            } else {
+                state.nav.toast_error = Option<str>.Some(problem.message.clone())
+            }
+        },
+        .CallOffer(offer) => {
+            if state.call.is_none() {
+                state.call = Option<CallState>.Some(CallState {
+                    call_id: offer.call_id.clone()
+                    chat_id: offer.chat_id.clone()
+                    phase: "incoming"
+                    muted: false
+                    incoming: true
+                    video: offer.video
+                })
+                state.call_video_decoder_open = false
+                if !state.do_not_disturb {
+                    effects.push(RpcEffect.Notify {
+                        title: state.catalog.t(TEXT_INCOMING_CALL)
+                        body: state.catalog.t(TEXT_INCOMING_CALL_BODY)
+                    })
+                }
+            }
+        },
+        .CallUpdate(update) => {
+            let ours = match state.call.clone() {
+                .Some(call) => call.call_id == update.call_id,
+                .None => false
+            }
+            if ours {
+                if update.phase == "failed" || update.phase == "ended" {
+                    state.call = Option<CallState>.None
+                    state.call_audio_id = Option<str>.None
+                    state.call_video_id = Option<str>.None
+                    state.call_video_decoder_open = false
+                    effects.push(RpcEffect.StopCallAudio)
+                    effects.push(RpcEffect.StopCallVideo)
+                    state.nav.toast_error = Option<str>.Some(state.catalog.t(TEXT_CALL_FAILED))
+                } else {
+                    let wants_video = false
+                    match state.call.clone() {
+                        .Some(call) => {
+                            wants_video = call.video
+                            let updated = call.clone()
+                            updated.phase = update.phase.clone()
+                            state.call = Option<CallState>.Some(updated)
+                        },
+                        .None => ()
+                    }
+                    if update.phase == "active" {
+                        let call_id = update.call_id.clone()
+                        let audio_running = match state.call_audio_id.clone() {
+                            .Some(active) => active == call_id,
+                            .None => false
+                        }
+                        if !audio_running {
+                            state.call_audio_id = Option<str>.Some(call_id.clone())
+                            effects.push(RpcEffect.StartCallAudio { call_id: call_id.clone() })
+                        }
+                        let video_running = match state.call_video_id.clone() {
+                            .Some(active) => active == call_id,
+                            .None => false
+                        }
+                        if wants_video && !video_running {
+                            state.call_video_id = Option<str>.Some(call_id.clone())
+                            state.call_video_decoder_open = false
+                            effects.push(RpcEffect.StartCallVideo { call_id: call_id.clone() })
+                        }
+                    }
+                }
+                effects.push(RpcEffect.Redraw)
+            }
+        },
+        .CallEnded(ended) => {
+            let ended_call = match state.call.clone() {
+                .Some(call) => call.call_id == ended.call_id,
+                .None => false
+            }
+            let ended_audio = match state.call_audio_id.clone() {
+                .Some(active) => active == ended.call_id,
+                .None => false
+            }
+            let ended_video = match state.call_video_id.clone() {
+                .Some(active) => active == ended.call_id,
+                .None => false
+            }
+            if ended_call {
+                state.call = Option<CallState>.None
+            }
+            if ended_call || ended_audio {
+                state.call_audio_id = Option<str>.None
+                effects.push(RpcEffect.StopCallAudio)
+            }
+            if ended_call || ended_video {
+                state.call_video_id = Option<str>.None
+                state.call_video_decoder_open = false
+                effects.push(RpcEffect.StopCallVideo)
+            }
+        },
+        .CallAudioOut(audio) => {
+            let belongs = match state.call.clone() {
+                .Some(call) => {
+                    if call.call_id != audio.call_id {
+                        false
+                    } else {
+                        match state.call_audio_id.clone() {
+                            .Some(active) => active == audio.call_id,
+                            .None => false
+                        }
+                    }
+                },
+                .None => false
+            }
+            if belongs {
+                let bytes = audio.pcm.clone()
+                let frame: Vec<i16> = []
+                let pairs = bytes.len() / 2u64
+                for i in 0..pairs {
+                    let at = i * 2u64
+                    let lo: u16 = bytes[at].to_u16()
+                    let hi: u16 = bytes[at + 1u64].to_u16()
+                    let raw: u16 = lo | (hi << 8u16)
+                    frame.push(raw.to_i16())
+                }
+                effects.push(RpcEffect.PlayCallAudio {
+                    call_id: audio.call_id.clone()
+                    pcm: frame
+                })
+            }
+        },
+        .CallVideoOut(video) => {
+            let belongs = match state.call.clone() {
+                .Some(call) => call.call_id == video.call_id && call.video,
+                .None => false
+            }
+            if !belongs {
+                return effects
+            }
+            if !state.call_video_decoder_open && video.keyframe {
+                state.call_video_decoder_open = true
+            }
+            if state.call_video_decoder_open {
+                effects.push(RpcEffect.CallVideoFrame {
+                    call_id: video.call_id.clone()
+                    au: video.au.clone()
+                    keyframe: video.keyframe
+                })
+            }
+        }
+    }
+    effects
+}
+
+

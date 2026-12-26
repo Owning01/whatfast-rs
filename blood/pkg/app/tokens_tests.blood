@@ -1,0 +1,289 @@
+namespace wf.app.tokens_tests
+
+// Tests de wf.app.tokens: constantes, normalizacion de escala, metricas,
+// parseo de colores y sombras, resolucion de temas y mapeo a la interfaz.
+
+priv fn approx(a: f32, b: f32) -> bool {
+    let diff = a - b
+    if diff < 0.0 { diff = -diff }
+    diff < 0.0001
+}
+
+priv fn rgba_near(a: wf.app.tokens.Rgba, b: wf.app.tokens.Rgba) -> bool {
+    approx(a.r, b.r) && approx(a.g, b.g) && approx(a.b, b.b) && approx(a.a, b.a)
+}
+
+priv fn color_of(mapped: Map<str, wf.app.tokens.Rgba>, key: str) -> wf.app.tokens.Rgba {
+    match mapped.lookup(key) {
+        .Some(v) => v
+        .None => wf.app.tokens.Rgba { r: 99.0, g: 99.0, b: 99.0, a: 99.0 }
+    }
+}
+
+test "tokens: design constants match the oracle" {
+    assert wf.app.tokens.MIN_UI_SCALE == 1.0
+    assert wf.app.tokens.MAX_UI_SCALE == 1.5
+    assert wf.app.tokens.UI_SCALE_STEP == 0.1
+    assert wf.app.tokens.DEFAULT_UI_SCALE == 1.0
+    assert wf.app.tokens.BASE_UI_FONT_SIZE == 16.0
+    assert wf.app.tokens.BASE_MONO_FONT_SIZE == 13.0
+    assert wf.app.tokens.TITLEBAR_HEIGHT == 38.0
+    assert wf.app.tokens.HEADER_HEIGHT == 56.0
+    assert wf.app.tokens.COMPOSER_HEIGHT == 60.0
+    assert wf.app.tokens.NAV_RAIL_WIDTH == 56.0
+    assert wf.app.tokens.CHAT_LIST_WIDTH == 300.0
+    assert wf.app.tokens.CHAT_LIST_MIN_WIDTH == 260.0
+}
+
+test "tokens: normalized_ui_scale clamps, rounds to tenths and handles NaN" {
+    assert wf.app.tokens.normalized_ui_scale(1.0) == 1.0
+    assert wf.app.tokens.normalized_ui_scale(1.5) == 1.5
+    assert approx(wf.app.tokens.normalized_ui_scale(0.4), 1.0)
+    assert approx(wf.app.tokens.normalized_ui_scale(-2.0), 1.0)
+    assert approx(wf.app.tokens.normalized_ui_scale(3.0), 1.5)
+    assert approx(wf.app.tokens.normalized_ui_scale(1.24), 1.2)
+    assert approx(wf.app.tokens.normalized_ui_scale(1.26), 1.3)
+    assert approx(wf.app.tokens.normalized_ui_scale(std.f32.NAN), 1.0)
+    assert approx(wf.app.tokens.normalized_ui_scale(std.f32.INFINITY), 1.5)
+}
+
+test "tokens: font sizes and radii scale like the oracle" {
+    let one = wf.app.tokens.font_sizes(1.0)
+    assert one.font_size == 16.0
+    assert one.mono_font_size == 13.0
+    let mid = wf.app.tokens.font_sizes(1.25)
+    assert mid.font_size == 20.0
+    assert approx(mid.mono_font_size, 16.25)
+
+    let modern = wf.app.tokens.RadiusSpec.for_style(wf.core.theme.ThemeVisualStyle.Modern)
+    assert modern.sm == 6.0
+    assert modern.md == 8.0
+    assert modern.lg == 12.0
+    assert modern.full == 999.0
+    let sk = wf.app.tokens.RadiusSpec.for_style(wf.core.theme.ThemeVisualStyle.Skeuomorphic)
+    assert sk.sm == 5.0
+    assert sk.md == 7.0
+    assert sk.lg == 9.0
+    assert sk.full == 999.0
+    let mod_const = wf.app.tokens.MODERN_RADII
+    assert mod_const.sm == 6.0
+    let sk_const = wf.app.tokens.SKEUOMORPHIC_RADII
+    assert sk_const.sm == 5.0
+
+    let radii = wf.app.tokens.Radii.new(modern, 1.5)
+    assert radii.sm == 9.0
+    assert radii.md == 12.0
+    assert radii.lg == 18.0
+    // El radio de las pildoras no se escala.
+    assert radii.full == 999.0
+    let radii_sk = wf.app.tokens.Radii.new(sk, 1.5)
+    assert radii_sk.sm == 7.5
+    assert radii_sk.md == 10.5
+    assert radii_sk.lg == 13.5
+    assert radii_sk.full == 999.0
+}
+
+test "tokens: metrics normalize the scale and multiply every length" {
+    let m = wf.app.tokens.Metrics.new(1.24, wf.core.theme.ThemeVisualStyle.Modern)
+    assert m.scale == 1.2
+    assert approx(m.radii.sm, 7.2)
+    assert approx(m.radii.md, 9.6)
+    assert approx(m.radii.lg, 14.4)
+    assert m.radii.full == 999.0
+    assert approx(m.titlebar_height, 45.6)
+    assert approx(m.header_height, 67.2)
+    assert approx(m.composer_height, 72.0)
+    assert approx(m.nav_rail_width, 67.2)
+    assert approx(m.chat_list_width, 360.0)
+    assert approx(m.chat_list_min_width, 312.0)
+
+    let clamped = wf.app.tokens.Metrics.new(9.0, wf.core.theme.ThemeVisualStyle.Skeuomorphic)
+    assert clamped.scale == 1.5
+    assert clamped.radii.sm == 7.5
+    assert clamped.titlebar_height == 57.0
+}
+
+test "tokens: parse_color accepts hex forms, rgb/rgba and percentages" {
+    let white = wf.app.tokens.parse_color("#fff") ?? wf.app.tokens.Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    assert rgba_near(white, wf.app.tokens.Rgba.srgb_u8(255u8, 255u8, 255u8, 1.0))
+    let four = wf.app.tokens.parse_color("#0000") ?? wf.app.tokens.Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    assert rgba_near(four, wf.app.tokens.Rgba.srgb_u8(0u8, 0u8, 0u8, 0.0))
+    let six = wf.app.tokens.parse_color(" #112233 ") ?? wf.app.tokens.Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    assert rgba_near(six, wf.app.tokens.Rgba.srgb_u8(0x11u8, 0x22u8, 0x33u8, 1.0))
+    let eight = wf.app.tokens.parse_color("#11223380") ?? wf.app.tokens.Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    assert rgba_near(eight, wf.app.tokens.Rgba.srgb_u8(0x11u8, 0x22u8, 0x33u8, 128.0 / 255.0))
+    assert wf.app.tokens.parse_color("#gggggg") is .None
+    assert wf.app.tokens.parse_color("#12345") is .None
+
+    let comma = wf.app.tokens.parse_color("rgba(255, 0, 128, 0.5)") ?? six
+    assert rgba_near(comma, wf.app.tokens.Rgba.srgb_u8(255u8, 0u8, 128u8, 0.5))
+    let rgb3 = wf.app.tokens.parse_color("rgb(0, 255, 0)") ?? six
+    assert rgba_near(rgb3, wf.app.tokens.Rgba.srgb_u8(0u8, 255u8, 0u8, 1.0))
+    let spaces = wf.app.tokens.parse_color("rgb(0 255 0)") ?? six
+    assert rgba_near(spaces, wf.app.tokens.Rgba.srgb_u8(0u8, 255u8, 0u8, 1.0))
+    let slash = wf.app.tokens.parse_color("rgb(0 255 0 / 50%)") ?? six
+    assert rgba_near(slash, wf.app.tokens.Rgba.srgb_u8(0u8, 255u8, 0u8, 0.5))
+    let pct = wf.app.tokens.parse_color("rgba(100%, 0%, 50%, 25%)") ?? six
+    assert approx(pct.r, 1.0)
+    assert approx(pct.g, 0.0)
+    assert approx(pct.b, 0.5)
+    assert approx(pct.a, 0.25)
+    let clamped = wf.app.tokens.parse_color("rgb(300, -5, 0)") ?? six
+    assert approx(clamped.r, 1.0)
+    assert approx(clamped.g, 0.0)
+    assert wf.app.tokens.parse_color("nope") is .None
+    assert wf.app.tokens.parse_color("rgba(1, 2)") is .None
+    assert wf.app.tokens.parse_color("rgb(1, 2, 3, 4, 5)") is .None
+    assert wf.app.tokens.parse_color("rgba(x, 0, 0, 1)") is .None
+}
+
+test "tokens: parse_shadow reads offsets, blur, spread, color and inset" {
+    let s = wf.app.tokens.parse_shadow("0px 2px 8px rgba(0, 0, 0, 0.5)") ?? wf.app.tokens.ThemeShadow {
+        offset_x: 99.0, offset_y: 0.0, blur_radius: 0.0, spread_radius: 0.0
+        color: wf.app.tokens.Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+        inset: true
+    }
+    assert s.offset_x == 0.0
+    assert s.offset_y == 2.0
+    assert s.blur_radius == 8.0
+    assert s.spread_radius == 0.0
+    assert !s.inset
+    assert rgba_near(s.color, wf.app.tokens.Rgba.srgb_u8(0u8, 0u8, 0u8, 0.5))
+
+    let inset = wf.app.tokens.parse_shadow("inset 0 1px 2px 3px #000000") ?? s
+    assert inset.inset
+    assert inset.offset_x == 0.0
+    assert inset.offset_y == 1.0
+    assert inset.blur_radius == 2.0
+    assert inset.spread_radius == 3.0
+    assert rgba_near(inset.color, wf.app.tokens.Rgba.srgb_u8(0u8, 0u8, 0u8, 1.0))
+
+    let minimal = wf.app.tokens.parse_shadow("1px 2px #ff0000") ?? s
+    assert minimal.offset_x == 1.0
+    assert minimal.offset_y == 2.0
+    assert minimal.blur_radius == 0.0
+    assert minimal.spread_radius == 0.0
+    assert wf.app.tokens.parse_shadow("nope") is .None
+    assert wf.app.tokens.parse_shadow("1px 2px") is .None
+}
+
+test "tokens: ThemeColors.resolve reads the theme and falls back on bad tokens" {
+    let dark = wf.app.tokens.app_theme(wf.core.theme.ThemeAppearance.Dark)
+    assert dark.id == "whatsapp-dark"
+    let light = wf.app.tokens.app_theme(wf.core.theme.ThemeAppearance.Light)
+    assert light.id == "whatsapp-light"
+
+    let colors = wf.app.tokens.ThemeColors.resolve(dark)
+    let bg = wf.app.tokens.parse_color(dark.tokens.bg_app) ?? wf.app.tokens.Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    assert rgba_near(colors.bg_app, bg)
+    let accent = wf.app.tokens.parse_color(dark.tokens.accent) ?? bg
+    assert rgba_near(colors.accent, accent)
+    let default_colors = wf.app.tokens.ThemeColors.resolve(wf.core.theme.default_theme())
+    let shadow = colors.shadow_md
+    assert shadow.color.a >= 0.0
+
+    // Un token invalido cae al valor del tema por defecto.
+    let broken = dark.clone()
+    broken.tokens.set(wf.core.theme.ThemeToken.BgApp, "bogus")
+    let resolved = wf.app.tokens.ThemeColors.resolve(broken)
+    assert rgba_near(resolved.bg_app, default_colors.bg_app)
+
+    // token_color usa 0x808080 cuando el valor no se entiende.
+    let token = wf.app.tokens.token_color(broken, wf.core.theme.ThemeToken.BgApp)
+    assert rgba_near(token, wf.app.tokens.Rgba.srgb_u8(128u8, 128u8, 128u8, 1.0))
+
+    let bubbles = wf.app.tokens.bubble_colors(dark)
+    assert rgba_near(bubbles.0, colors.bubble_in_bg)
+    assert rgba_near(bubbles.1, colors.bubble_out_bg)
+    let bubble_text = wf.app.tokens.bubble_text_colors(dark)
+    assert rgba_near(bubble_text.0, colors.bubble_in_fg)
+    assert rgba_near(bubble_text.1, colors.bubble_out_fg)
+}
+
+test "tokens: apply_to maps the theme onto the component theme names" {
+    let dark = wf.app.tokens.app_theme(wf.core.theme.ThemeAppearance.Dark)
+    let colors = wf.app.tokens.ThemeColors.resolve(dark)
+    let mapped = colors.apply_to()
+    assert mapped.len() > 100u64
+    assert rgba_near(color_of(mapped, "background"), colors.bg_app)
+    assert rgba_near(color_of(mapped, "foreground"), colors.fg)
+    assert rgba_near(color_of(mapped, "muted_foreground"), colors.fg_muted)
+    assert rgba_near(color_of(mapped, "primary"), colors.accent)
+    assert rgba_near(color_of(mapped, "primary_foreground"), colors.accent_fg)
+    assert rgba_near(color_of(mapped, "primary_hover"), colors.accent_hover)
+    assert rgba_near(color_of(mapped, "secondary"), colors.bg_elevated)
+    assert rgba_near(color_of(mapped, "ring"), colors.border_focus)
+    assert rgba_near(color_of(mapped, "sidebar"), colors.bg_panel)
+    assert rgba_near(color_of(mapped, "window_border"), colors.border_strong)
+    assert rgba_near(color_of(mapped, "list_hover"), colors.bg_hover)
+    assert rgba_near(color_of(mapped, "table_row_border"), colors.border)
+    assert rgba_near(color_of(mapped, "button_danger"), colors.danger)
+    assert rgba_near(color_of(mapped, "button_info"), colors.info)
+    // El carril es transparente y el pulgar usa los tonos de texto.
+    assert color_of(mapped, "scrollbar").a == 0.0
+    assert rgba_near(color_of(mapped, "scrollbar_thumb"), colors.fg_subtle)
+    assert rgba_near(color_of(mapped, "scrollbar_thumb_hover"), colors.fg_muted)
+}
+
+test "tokens: theme_by_id checks custom, builtin and falls back to dark" {
+    let custom_theme = wf.core.theme.default_theme()
+    custom_theme.id = "mi-tema"
+    custom_theme.name = "Mi tema"
+    let custom: Vec<wf.core.theme.Theme> = []
+    custom.push(custom_theme.clone())
+    let picked = wf.app.tokens.theme_by_id("mi-tema", custom)
+    assert picked.id == "mi-tema"
+    let builtin = wf.app.tokens.theme_by_id("whatsapp-light", custom)
+    assert builtin.id == "whatsapp-light"
+    let fallback = wf.app.tokens.theme_by_id("no-existe", custom)
+    assert fallback.id == "whatsapp-dark"
+    let empty = wf.app.tokens.theme_by_id("", custom)
+    assert empty.id == "whatsapp-dark"
+}
+
+test "tokens: apply_theme, accessibility and scale return the derived values" {
+    let dark = wf.app.tokens.app_theme(wf.core.theme.ThemeAppearance.Dark)
+    let applied = wf.app.tokens.apply_theme(dark, 1.25)
+    assert applied.mode_dark
+    // 1.25 se normaliza a 1.3 antes de calcular las medidas y las fuentes.
+    assert approx(applied.metrics.scale, 1.3)
+    assert applied.radius == applied.metrics.radii.sm
+    assert applied.radius_lg == applied.metrics.radii.lg
+    assert applied.font_size == applied.fonts.font_size
+    assert approx(applied.font_size, 16.0 * 1.3)
+    assert approx(applied.mono_font_size, 13.0 * 1.3)
+    assert applied.scrollbar_show_always
+    let light = wf.app.tokens.app_theme(wf.core.theme.ThemeAppearance.Light)
+    let applied_light = wf.app.tokens.apply_theme(light, 1.0)
+    assert !applied_light.mode_dark
+
+    let fg = wf.app.tokens.Rgba.srgb_u8(250u8, 250u8, 250u8, 1.0)
+    let off = wf.app.tokens.apply_accessibility_colors(false, true, fg)
+    assert !off.applied
+    let on_dark = wf.app.tokens.apply_accessibility_colors(true, true, fg)
+    assert on_dark.applied
+    assert approx(on_dark.muted_foreground.a, 0.92)
+    assert approx(on_dark.border.a, 0.45)
+    assert rgba_near(on_dark.ring, wf.app.tokens.Rgba.srgb_u8(0x38u8, 0xbdu8, 0xf8u8, 1.0))
+    let on_light = wf.app.tokens.apply_accessibility_colors(true, false, fg)
+    assert on_light.applied
+    assert approx(on_light.border.a, 0.55)
+    assert rgba_near(on_light.ring, wf.app.tokens.Rgba.srgb_u8(0x00u8, 0x52u8, 0xccu8, 1.0))
+
+    let scaled = wf.app.tokens.apply_theme_scale(1.25)
+    assert scaled.scale == 1.3
+    assert scaled.rem == scaled.fonts.font_size
+    assert approx(scaled.fonts.font_size, 16.0 * 1.3)
+    assert approx(scaled.fonts.mono_font_size, 13.0 * 1.3)
+    let clamped = wf.app.tokens.apply_theme_scale(9.0)
+    assert clamped.scale == 1.5
+    assert clamped.rem == 24.0
+}
+
+test "tokens: Rgba helpers convert to ui.Color and multiply alpha" {
+    let c = wf.app.tokens.Rgba.srgb_u8(0x38u8, 0xbdu8, 0xf8u8, 1.0)
+    assert c.to_ui() == ui.Color.srgb(0x38u8, 0xbdu8, 0xf8u8, 1.0)
+    let dim = c.opacity(0.5)
+    assert approx(dim.a, 0.5)
+    assert dim.r == c.r
+}

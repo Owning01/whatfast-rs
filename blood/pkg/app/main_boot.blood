@@ -1,0 +1,265 @@
+namespace wf.app.main_boot
+
+// El arranque de la ventana nativa de Whatfast.
+//
+// Port 1:1 de `crates/whatfast-ui/src/main.rs` en su parte portable: los
+// argumentos (el subcomando `mcp` corre antes de cualquier ventana y antes
+// del lock de instancia), el aviso cuando no se pudo abrir la ventana, la
+// tabla completa de atajos de teclado, la geometria de la ventana y las
+// marcas del binario (subsistema de Windows y allocator global).
+//
+// En Blood el ejecutable lo arma `wf.app.main`; este modulo no toca
+// `main.blood` ni abre una ventana real. Lo que es FFI de Win32
+// (`MessageBoxW`) se modela como [[WarnPlan]] con el mismo texto y flags.
+
+/// El nombre de la aplicacion.
+pub const APP_NAME: str = "Whatfast"
+/// La version del workspace (Cargo.toml).
+pub const APP_VERSION: str = "0.2.32"
+
+/// El subsistema de Windows: sin consola detras de la ventana.
+pub const WINDOWS_SUBSYSTEM: str = "windows"
+/// El allocator global de los buffers chicos y efimeros.
+pub const GLOBAL_ALLOCATOR: str = "mimalloc::MiMalloc"
+/// La marca de compilacion que habilita el servidor MCP.
+pub const MCP_FEATURE: str = "mcp"
+
+/// El texto exacto cuando el binario no se compilo con la feature `mcp`.
+pub const MCP_MISSING_MESSAGE: str = "This build of Whatfast has no MCP server: compile it with the `mcp` feature."
+/// El codigo de salida cuando falta el servidor MCP.
+pub const MCP_MISSING_EXIT_CODE: i32 = 1i32
+/// El texto exacto cuando no se pudo abrir la ventana.
+pub const WINDOW_OPEN_FAILED_MESSAGE: str = "Whatfast could not open its window."
+/// El codigo de salida cuando la ventana no abrio.
+pub const WINDOW_OPEN_FAILED_EXIT_CODE: i32 = 1i32
+/// El codigo de salida de una segunda instancia.
+pub const SECOND_INSTANCE_EXIT_CODE: i32 = 1i32
+
+/// La ventana abre centrada de 1180 x 760, con minimo 480 x 560.
+pub const WINDOW_WIDTH: f32 = 1180.0
+pub const WINDOW_HEIGHT: f32 = 760.0
+pub const WINDOW_MIN_WIDTH: f32 = 480.0
+pub const WINDOW_MIN_HEIGHT: f32 = 560.0
+
+/// `MB_OK` y `MB_ICONWARNING` de Win32; el aviso usa `MB_OK | MB_ICONWARNING`.
+pub const MB_OK: u32 = 0x0000_0000u32
+pub const MB_ICONWARNING: u32 = 0x0000_0030u32
+pub const WARNING_FLAGS: u32 = MB_OK | MB_ICONWARNING
+/// El titulo del cuadro de dialogo del aviso.
+pub const WARNING_TITLE: str = "Whatfast"
+
+/// El subcomando que ejecuta el servidor MCP.
+pub const MCP_SUBCOMMAND: str = "mcp"
+/// El prefijo de los atajos con la tecla Command de macOS.
+pub const CMD_MODIFIER: str = "cmd"
+
+/// El tamano de la ventana principal.
+@derive(Copy)
+pub struct WindowGeometry {
+    pub width: f32
+    pub height: f32
+    pub min_width: f32
+    pub min_height: f32
+    pub centered: bool
+}
+
+pub fn window_geometry() -> WindowGeometry {
+    WindowGeometry {
+        width: WINDOW_WIDTH
+        height: WINDOW_HEIGHT
+        min_width: WINDOW_MIN_WIDTH
+        min_height: WINDOW_MIN_HEIGHT
+        centered: true
+    }
+}
+
+/// Las marcas portables del binario: allocator, subsistema y feature MCP.
+@derive(Eq)
+pub struct AllocatorPlan {
+    pub global_allocator: str
+    pub windows_subsystem: str
+    pub mcp_feature: str
+    pub version: str
+}
+
+pub fn allocator_plan() -> AllocatorPlan {
+    AllocatorPlan {
+        global_allocator: GLOBAL_ALLOCATOR.clone()
+        windows_subsystem: WINDOWS_SUBSYSTEM.clone()
+        mcp_feature: MCP_FEATURE.clone()
+        version: APP_VERSION.clone()
+    }
+}
+
+/// El resultado de revisar el primer argumento del proceso.
+pub enum McpDecision {
+    /// El subcomando `mcp` vino primero: el servidor corre con el resto de
+    /// los argumentos y sin ventana ni lock de instancia.
+    RunMcp { args: Vec<str> }
+    /// El subcomando `mcp` vino primero pero el binario no trae la feature.
+    MissingFeature { message: str, exit_code: i32 }
+    /// No es el servidor MCP: sigue el arranque de la interfaz.
+    NotMcp
+}
+
+/// Los argumentos que siguen a `mcp`, cuando `args[0]` es el ejecutable.
+pub fn mcp_subcommand_args(args: [str]) -> Option<Vec<str>> {
+    if args.len() < 2u64 {
+        return Option<Vec<str>>.None
+    }
+    if args[1u64] != MCP_SUBCOMMAND {
+        return Option<Vec<str>>.None
+    }
+    let rest: Vec<str> = []
+    for i in 2u64..args.len() {
+        rest.push(args[i].clone())
+    }
+    Option<Vec<str>>.Some(rest)
+}
+
+/// Decide si este arranque es el servidor MCP.
+pub fn decide_mcp(args: [str], mcp_compiled: bool) -> McpDecision {
+    match mcp_subcommand_args(args) {
+        .Some(rest) => {
+            if mcp_compiled {
+                McpDecision.RunMcp { args: rest }
+            } else {
+                McpDecision.MissingFeature {
+                    message: MCP_MISSING_MESSAGE.clone()
+                    exit_code: MCP_MISSING_EXIT_CODE
+                }
+            }
+        },
+        .None => McpDecision.NotMcp,
+    }
+}
+
+/// Lo que hace una segunda instancia cuando el lock ya esta tomado.
+@derive(Eq)
+pub struct InstancePlan {
+    /// El enlace de esta apertura, que se deja en el perfil para la que corre.
+    pub queued_link: Option<str>
+    /// Pide a la instancia que corre que muestre su ventana (puede estar en
+    /// la bandeja).
+    pub show_running: bool
+    /// Sale con codigo 1.
+    pub exit_code: Option<i32>
+}
+
+/// Planifica el arranque frente al lock de instancia unica.
+pub fn plan_second_instance(lock_acquired: bool, startup_link: Option<str>) -> InstancePlan {
+    if lock_acquired {
+        return InstancePlan {
+            queued_link: Option<str>.None
+            show_running: false
+            exit_code: Option<i32>.None
+        }
+    }
+    InstancePlan {
+        queued_link: startup_link.clone()
+        show_running: true
+        exit_code: Option<i32>.Some(SECOND_INSTANCE_EXIT_CODE)
+    }
+}
+
+/// Por donde sale el aviso de un error anterior a la ventana.
+pub enum WarnChannel {
+    /// Cuadro de dialogo del sistema (`MessageBoxW` en Windows).
+    MessageBox { title: str, message: str, flags: u32 }
+    /// La salida de errores en el resto de los sistemas.
+    Stderr { message: str }
+}
+
+/// El aviso que se muestra cuando no hay ventana todavia.
+pub struct WarnPlan {
+    pub channel: WarnChannel
+    pub exit_code: i32
+}
+
+/// El aviso de que la ventana no se pudo abrir.
+pub fn warn_window_open_failed(windows: bool) -> WarnPlan {
+    let channel = if windows {
+        WarnChannel.MessageBox {
+            title: WARNING_TITLE.clone()
+            message: WINDOW_OPEN_FAILED_MESSAGE.clone()
+            flags: WARNING_FLAGS
+        }
+    } else {
+        WarnChannel.Stderr { message: WINDOW_OPEN_FAILED_MESSAGE.clone() }
+    }
+    WarnPlan {
+        channel: channel
+        exit_code: WINDOW_OPEN_FAILED_EXIT_CODE
+    }
+}
+
+/// Un atajo de teclado que dispara una accion de la aplicacion.
+@derive(Eq)
+pub struct KeyBinding {
+    pub key: str
+    pub action: wf.app.app_impl.Action
+}
+
+priv fn binding(key: str, action: wf.app.app_impl.Action) -> KeyBinding {
+    KeyBinding { key: key.clone(), action: action }
+}
+
+/// La tabla completa de atajos, en el mismo orden que `main.rs`.
+pub fn key_bindings() -> Vec<KeyBinding> {
+    let out: Vec<KeyBinding> = []
+    out.push(binding("ctrl-tab", wf.app.app_impl.Action.CycleRecentChat))
+    out.push(binding("ctrl-shift-tab", wf.app.app_impl.Action.CycleRecentChatReverse))
+    out.push(binding("ctrl-shift-s", wf.app.app_impl.Action.ToggleStates))
+    out.push(binding("ctrl-shift-n", wf.app.app_impl.Action.ToggleChannels))
+    out.push(binding("ctrl-shift-a", wf.app.app_impl.Action.ToggleAgents))
+    out.push(binding("ctrl-shift-h", wf.app.app_impl.Action.ToggleArchived))
+    out.push(binding("ctrl-f", wf.app.app_impl.Action.FocusSearch))
+    out.push(binding("cmd-f", wf.app.app_impl.Action.FocusSearch))
+    out.push(binding("ctrl-shift-q", wf.app.app_impl.Action.OpenQuickAsk))
+    out.push(binding("escape", wf.app.app_impl.Action.EscapeAction))
+    out.push(binding("ctrl-down", wf.app.app_impl.Action.ScrollToBottomAction))
+    out.push(binding("end", wf.app.app_impl.Action.ScrollToBottomAction))
+    out.push(binding("ctrl-up", wf.app.app_impl.Action.ScrollToTopAction))
+    out.push(binding("home", wf.app.app_impl.Action.ScrollToTopAction))
+    out.push(binding("pageup", wf.app.app_impl.Action.PageUpMessages))
+    out.push(binding("pagedown", wf.app.app_impl.Action.PageDownMessages))
+    out.push(binding("alt-up", wf.app.app_impl.Action.SelectPreviousChat))
+    out.push(binding("alt-down", wf.app.app_impl.Action.SelectNextChat))
+    out.push(binding("ctrl-,", wf.app.app_impl.Action.OpenSettingsAction))
+    out.push(binding("cmd-,", wf.app.app_impl.Action.OpenSettingsAction))
+    out.push(binding("ctrl-shift-d", wf.app.app_impl.Action.OpenDevStats))
+    out.push(binding("ctrl-k", wf.app.app_impl.Action.OpenCommandPalette))
+    out.push(binding("cmd-k", wf.app.app_impl.Action.OpenCommandPalette))
+    out.push(binding("ctrl-l", wf.app.app_impl.Action.LockAppAction))
+    out.push(binding("cmd-l", wf.app.app_impl.Action.LockAppAction))
+    out.push(binding("f6", wf.app.app_impl.Action.CyclePaneFocus))
+    out.push(binding("shift-f6", wf.app.app_impl.Action.CyclePaneFocusReverse))
+    out.push(binding("ctrl-e", wf.app.app_impl.Action.FocusComposerAction))
+    out.push(binding("cmd-e", wf.app.app_impl.Action.FocusComposerAction))
+    out.push(binding("ctrl-=", wf.app.app_impl.Action.ZoomInAction))
+    out.push(binding("ctrl-+", wf.app.app_impl.Action.ZoomInAction))
+    out.push(binding("cmd-=", wf.app.app_impl.Action.ZoomInAction))
+    out.push(binding("ctrl--", wf.app.app_impl.Action.ZoomOutAction))
+    out.push(binding("cmd--", wf.app.app_impl.Action.ZoomOutAction))
+    out.push(binding("ctrl-0", wf.app.app_impl.Action.ZoomResetAction))
+    out.push(binding("cmd-0", wf.app.app_impl.Action.ZoomResetAction))
+    out.push(binding("ctrl-/", wf.app.app_impl.Action.ToggleShortcutsHelp))
+    out.push(binding("cmd-/", wf.app.app_impl.Action.ToggleShortcutsHelp))
+    out.push(binding("f1", wf.app.app_impl.Action.ToggleShortcutsHelp))
+    out
+}
+
+/// Cuantos atajos trae la tabla.
+pub fn key_binding_count() -> u64 {
+    key_bindings().len()
+}
+
+/// La primera tecla que dispara una accion, si hay alguna.
+pub fn first_key_for(action: wf.app.app_impl.Action) -> Option<str> {
+    for binding in key_bindings() {
+        if binding.action == action {
+            return Option<str>.Some(binding.key)
+        }
+    }
+    Option<str>.None
+}

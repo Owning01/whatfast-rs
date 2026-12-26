@@ -1,0 +1,1168 @@
+namespace wf.app.settings_actions_tests
+
+// Tests de wf.app.settings_actions: persistencia, bloqueo con PIN, exportacion
+// de chats, temas propios y tokens, perfiles, vinculacion y actualizacion.
+
+priv fn approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001
+}
+
+priv fn isolate(dir: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("WHATFAST_CONFIG_DIR", dir.clone())
+    std.sys.Env.Test.set("WHATFAST_DATA_DIR", dir.clone())
+    std.sys.Env.Test.set("USERPROFILE", dir.clone())
+    std.sys.Env.Test.set("HOME", dir.clone())
+    std.sys.Env.Test.unset("WHATFAST_PROFILE")
+    std.sys.Env.Test.unset("WHATFAST_NO_UPDATE")
+    std.sys.Env.Test.unset("WHATFAST_UPDATE_URL")
+}
+
+priv fn utf8(text: str) -> Vec<u8> {
+    let buffer = std.bytes.Bytes.with_capacity(text.len)
+    buffer.push_str(text)
+    std.bytes.Bytes.into_vec(move buffer)
+}
+
+priv fn msg(id: str, chat_id: str, from_me: bool, text: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: chat_id.clone()
+        sender_id: if from_me { "me" } else { "ana" }
+        sender_name: if from_me { "Me" } else { "Ana" }
+        from_me: from_me
+        timestamp_ms: 1000i64
+        content: .Some(.Text(wf.protocol.TextContent { text: text.clone() }))
+    }
+}
+
+priv fn chat(id: str, title: str, unread: u32) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone()
+        title: title.clone()
+        unread_count: unread
+    }
+}
+
+priv fn manifest_030() -> wf.platform.update.Manifest {
+    wf.platform.update.Manifest {
+        version: "0.3.0".clone()
+        app: wf.platform.update.Asset {
+            name: "whatfast.exe".clone()
+            sha256: "a".repeat(64u64)
+        }
+        backend: wf.platform.update.Asset {
+            name: "whatfast-backend.exe".clone()
+            sha256: "b".repeat(64u64)
+        }
+    }
+}
+
+test "save_settings mirrors fields, persists and select/toggle theme emit effects" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-sa-save")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        isolate(dir.clone())
+
+        let state = wf.app.state.new()
+        state.ui_scale = 1.3
+        state.density = wf.model.Density.Compact
+        state.enter_to_send = false
+        state.split_view = true
+        state.battery_saver = true
+        state.do_not_disturb = true
+        state.high_contrast = true
+        state.reduced_motion = true
+        state.theme_id = "whatsapp-light".clone()
+        let sample = wf.core.theme.find_builtin_theme("midnight") ?? wf.core.theme.default_theme()
+        state.custom_themes.push(sample)
+
+        let effects = wf.app.settings_actions.save_settings(mut state)
+        assert effects.len() == 1u64
+        match effects[0].clone() {
+            .SaveSettings => (),
+            _ => assert false
+        }
+        assert approx(state.settings.ui_scale, 1.3)
+        let loaded = wf.model.load_settings()
+        assert approx(loaded.ui_scale, 1.3)
+        assert loaded.density is wf.model.Density.Compact
+        assert !loaded.enter_to_send
+        assert loaded.split_view
+        assert loaded.battery_saver
+        assert loaded.do_not_disturb
+        assert loaded.high_contrast
+        assert loaded.reduced_motion
+        assert loaded.theme_id == "whatsapp-light"
+        assert loaded.custom_themes_json.len() == 1u64
+
+        let selected = wf.app.settings_actions.select_theme(mut state, "midnight".clone())
+        assert state.theme_id == "midnight"
+        assert selected.len() == 3u64
+        match selected[0].clone() {
+            .ApplyTheme { theme_id } => assert theme_id == "midnight",
+            _ => assert false
+        }
+        match selected[1].clone() {
+            .InvalidateMessageHeights => (),
+            _ => assert false
+        }
+        match selected[2].clone() {
+            .SaveSettings => (),
+            _ => assert false
+        }
+        assert wf.model.load_settings().theme_id == "midnight"
+
+        let toggled = wf.app.settings_actions.toggle_theme(mut state)
+        assert state.theme_id == "whatsapp-light"
+        assert toggled.len() == 3u64
+        match toggled[0].clone() {
+            .ApplyTheme { theme_id } => assert theme_id == "whatsapp-light",
+            _ => assert false
+        }
+        let back = wf.app.settings_actions.toggle_theme(mut state)
+        assert state.theme_id == "whatsapp-dark"
+        assert back.len() == 3u64
+    }
+}
+
+test "lock flow: lock_now, auto lock, PIN dialog and unlock" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-sa-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        isolate(dir.clone())
+
+        let state = wf.app.state.new()
+        let no_pin = wf.app.settings_actions.lock_now(mut state)
+        assert no_pin.len() == 1u64
+        assert state.nav.sidebar_view is wf.app.navrail.SidebarView.Settings
+        assert state.nav.toast_info == Option<str>.Some("Set an App Lock PIN in Settings first")
+        match no_pin[0].clone() {
+            .OpenSettings => (),
+            _ => assert false
+        }
+        assert wf.app.settings_actions.check_auto_lock(mut state, 9_999_999i64).is_empty()
+        assert !state.locked
+
+        // Dialogo en modo Enable.
+        wf.app.settings_actions.open_pin_dialog(mut state)
+        match state.pin_dialog.clone() {
+            .Some(dialog) => {
+                assert dialog.mode is wf.app.overlays.PinDialogMode.Enable
+                assert dialog.error.is_none()
+            }
+            .None => assert false
+        }
+        state.pin_dialog = Option<wf.app.overlays.PinDialogState>.Some(wf.app.overlays.PinDialogState {
+            mode: wf.app.overlays.PinDialogMode.Enable
+            pin: "12".clone()
+            repeat: "12".clone()
+            error: Option<str>.None
+        })
+        assert wf.app.settings_actions.submit_pin_dialog(mut state).is_empty()
+        match state.pin_dialog.clone() {
+            .Some(dialog) => assert dialog.error == Option<str>.Some("The PIN needs 4 to 8 digits"),
+            .None => assert false
+        }
+        state.pin_dialog = Option<wf.app.overlays.PinDialogState>.Some(wf.app.overlays.PinDialogState {
+            mode: wf.app.overlays.PinDialogMode.Enable
+            pin: "1234".clone()
+            repeat: "1235".clone()
+            error: Option<str>.None
+        })
+        assert wf.app.settings_actions.submit_pin_dialog(mut state).is_empty()
+        match state.pin_dialog.clone() {
+            .Some(dialog) => assert dialog.error == Option<str>.Some("The two PINs are not the same"),
+            .None => assert false
+        }
+        state.pin_dialog = Option<wf.app.overlays.PinDialogState>.Some(wf.app.overlays.PinDialogState {
+            mode: wf.app.overlays.PinDialogMode.Enable
+            pin: "1234".clone()
+            repeat: "1234".clone()
+            error: Option<str>.None
+        })
+        let saved = wf.app.settings_actions.submit_pin_dialog(mut state)
+        assert saved.len() == 1u64
+        match saved[0].clone() {
+            .SaveSettings => (),
+            _ => assert false
+        }
+        assert state.pin_dialog.is_none()
+        assert !state.settings.app_lock_hash.is_empty()
+        assert !state.settings.app_lock_salt.is_empty()
+        let on_disk = wf.model.load_settings()
+        assert on_disk.app_lock_hash == state.settings.app_lock_hash
+        assert on_disk.app_lock_salt == state.settings.app_lock_salt
+
+        // Auto-lock por inactividad.
+        state.settings.auto_lock_minutes = 5u32
+        state.last_activity_ms = 10_000i64
+        assert wf.app.settings_actions.check_auto_lock(mut state, 309_999i64).is_empty()
+        assert !state.locked
+        let locked = wf.app.settings_actions.check_auto_lock(mut state, 310_000i64)
+        assert locked.len() == 1u64
+        match locked[0].clone() {
+            .Lock => (),
+            _ => assert false
+        }
+        assert state.locked
+        assert state.nav.locked
+        assert state.overlays.locked
+        assert wf.app.settings_actions.check_auto_lock(mut state, 99_000_000i64).is_empty()
+
+        // PIN incorrecto con enter.
+        let wrong = wf.app.settings_actions.try_unlock(mut state)
+        assert wrong.is_empty()
+        assert state.lock_error == Option<str>.Some("Wrong PIN. Try again.")
+        assert state.locked
+        assert state.pin_buffer.is_empty()
+
+        // Teclado del bloqueo: maximo 8 digitos, enter, backspace, escape.
+        assert wf.app.settings_actions.lock_key(mut state, "1".clone())
+        assert wf.app.settings_actions.lock_key(mut state, "2".clone())
+        assert wf.app.settings_actions.lock_key(mut state, "3".clone())
+        assert wf.app.settings_actions.lock_key(mut state, "4".clone())
+        assert wf.app.settings_actions.lock_key(mut state, "5".clone())
+        assert wf.app.settings_actions.lock_key(mut state, "6".clone())
+        assert wf.app.settings_actions.lock_key(mut state, "7".clone())
+        assert wf.app.settings_actions.lock_key(mut state, "8".clone())
+        assert state.pin_buffer == "12345678"
+        assert !wf.app.settings_actions.lock_key(mut state, "9".clone())
+        assert !wf.app.settings_actions.lock_key(mut state, "a".clone())
+        assert !wf.app.settings_actions.lock_key(mut state, "12".clone())
+        assert wf.app.settings_actions.lock_key(mut state, "enter".clone())
+        assert state.locked
+        assert state.lock_error == Option<str>.Some("Wrong PIN. Try again.")
+        assert state.pin_buffer.is_empty()
+        assert wf.app.settings_actions.lock_key(mut state, "1".clone())
+        assert wf.app.settings_actions.lock_key(mut state, "2".clone())
+        assert wf.app.settings_actions.lock_key(mut state, "3".clone())
+        assert wf.app.settings_actions.lock_key(mut state, "4".clone())
+        assert wf.app.settings_actions.lock_key(mut state, "escape".clone())
+        assert wf.app.settings_actions.lock_key(mut state, "enter".clone())
+        assert !state.locked
+        assert !state.nav.locked
+        assert !state.overlays.locked
+        assert state.lock_error.is_none()
+        assert wf.app.settings_actions.lock_key(mut state, "backspace".clone())
+        assert state.pin_buffer.is_empty()
+        assert wf.app.settings_actions.lock_key(mut state, "escape".clone())
+        assert !wf.app.settings_actions.lock_key(mut state, "x".clone())
+
+        // try_unlock correcto emite Unlock.
+        state.locked = true
+        state.nav.locked = true
+        state.overlays.locked = true
+        state.lock_error = Option<str>.Some("viejo".clone())
+        state.pin_buffer = "1234".clone()
+        let unlocked = wf.app.settings_actions.try_unlock(mut state)
+        assert unlocked.len() == 1u64
+        match unlocked[0].clone() {
+            .Unlock => (),
+            _ => assert false
+        }
+        assert !state.locked
+        assert state.lock_error.is_none()
+        assert state.pin_buffer.is_empty()
+
+        // Quitar el PIN: primero uno incorrecto y luego el bueno.
+        wf.app.settings_actions.open_pin_dialog(mut state)
+        match state.pin_dialog.clone() {
+            .Some(dialog) => assert dialog.mode is wf.app.overlays.PinDialogMode.Disable,
+            .None => assert false
+        }
+        state.pin_dialog = Option<wf.app.overlays.PinDialogState>.Some(wf.app.overlays.PinDialogState {
+            mode: wf.app.overlays.PinDialogMode.Disable
+            pin: "0000".clone()
+            repeat: "".clone()
+            error: Option<str>.None
+        })
+        assert wf.app.settings_actions.submit_pin_dialog(mut state).is_empty()
+        match state.pin_dialog.clone() {
+            .Some(dialog) => assert dialog.error == Option<str>.Some("Wrong PIN. Try again."),
+            .None => assert false
+        }
+        assert !state.settings.app_lock_hash.is_empty()
+        state.pin_dialog = Option<wf.app.overlays.PinDialogState>.Some(wf.app.overlays.PinDialogState {
+            mode: wf.app.overlays.PinDialogMode.Disable
+            pin: "1234".clone()
+            repeat: "".clone()
+            error: Option<str>.None
+        })
+        let removed = wf.app.settings_actions.submit_pin_dialog(mut state)
+        assert removed.len() == 2u64
+        match removed[0].clone() {
+            .Unlock => (),
+            _ => assert false
+        }
+        match removed[1].clone() {
+            .SaveSettings => (),
+            _ => assert false
+        }
+        assert state.pin_dialog.is_none()
+        assert state.settings.app_lock_hash.is_empty()
+        assert state.settings.app_lock_salt.is_empty()
+        let cleared = wf.model.load_settings()
+        assert cleared.app_lock_hash.is_empty()
+    }
+}
+
+test "export_active_chat_as writes txt/json/html and reports missing selection" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-sa-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        isolate(dir.clone())
+
+        let state = wf.app.state.new()
+        let none = wf.app.settings_actions.export_active_chat_txt(mut state)
+        assert none.len() == 1u64
+        match none[0].clone() {
+            .ExportFailed { error } => assert error == "Select a conversation first",
+            _ => assert false
+        }
+        assert state.nav.toast_error == Option<str>.Some("Select a conversation first")
+
+        state.store.set_chats([chat("c1", "Ana", 0u32)])
+        state.store.select_chat("c1")
+        state.store.set_messages("c1", [
+            msg("m1", "c1", true, "hola export"),
+            msg("m2", "c1", false, "chau"),
+        ])
+
+        let txt_effects = wf.app.settings_actions.export_active_chat_txt(mut state)
+        assert txt_effects.len() == 1u64
+        let txt_path = ""
+        match txt_effects[0].clone() {
+            .Exported { path } => {
+                txt_path = path.clone()
+                assert path.ends_with(".txt")
+                assert std.sys.Fs.exists(path.clone())?
+                let content = std.sys.Fs.read_text(path.clone())?
+                assert content.contains("hola export")
+                assert content.contains("chau")
+            }
+            _ => assert false
+        }
+        assert state.nav.toast_info == Option<str>.Some("Exported: ${txt_path}")
+
+        let json_effects = wf.app.settings_actions.export_active_chat_as(mut state, "json".clone())
+        assert json_effects.len() == 1u64
+        match json_effects[0].clone() {
+            .Exported { path } => {
+                assert path.ends_with(".json")
+                assert std.sys.Fs.exists(path.clone())?
+                let content = std.sys.Fs.read_text(path.clone())?
+                assert content.contains("hola export")
+                assert content.contains("\"from_me\"")
+            }
+            _ => assert false
+        }
+        let html_effects = wf.app.settings_actions.export_active_chat_as(mut state, "html".clone())
+        assert html_effects.len() == 1u64
+        match html_effects[0].clone() {
+            .Exported { path } => {
+                assert path.ends_with(".html")
+                let content = std.sys.Fs.read_text(path.clone())?
+                assert content.contains("hola export")
+                assert content.contains("chau")
+            }
+            _ => assert false
+        }
+        assert wf.app.settings_actions.export_active_chat_as(mut state, "xt".clone()).len() == 1u64
+    }
+}
+
+
+test "appearance settings: scale, language, density, toggles, bubbles and wallpapers" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-sa-ui")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        isolate(dir.clone())
+
+        let state = wf.app.state.new()
+        let scaled = wf.app.settings_actions.set_ui_scale(mut state, 3.0)
+        assert approx(state.ui_scale, 1.5)
+        assert approx(state.nav.ui_scale, 1.5)
+        assert scaled.len() == 3u64
+        match scaled[0].clone() {
+            .ApplyScale { scale } => assert approx(scale, 1.5),
+            _ => assert false
+        }
+        match scaled[1].clone() {
+            .InvalidateMessageHeights => (),
+            _ => assert false
+        }
+        match scaled[2].clone() {
+            .SaveSettings => (),
+            _ => assert false
+        }
+        assert approx(wf.model.load_settings().ui_scale, 1.5)
+        assert wf.app.settings_actions.adjust_ui_scale(mut state, -9.0).len() == 3u64
+        assert approx(state.ui_scale, 1.0)
+
+        let lang = wf.app.settings_actions.set_language(mut state, "es".clone())
+        assert lang.len() == 3u64
+        match lang[0].clone() {
+            .LanguageChanged { code } => assert code == "es",
+            _ => assert false
+        }
+        match lang[1].clone() {
+            .RefreshPlaceholders => (),
+            _ => assert false
+        }
+        match lang[2].clone() {
+            .SaveSettings => (),
+            _ => assert false
+        }
+        assert wf.i18n.locale(state.catalog) == wf.i18n.Locale.Es
+        assert state.settings.language == "es"
+        assert state.nav.language == "es"
+        assert wf.model.load_settings().language == "es"
+        assert wf.app.settings_actions.set_language(mut state, "zz".clone()).is_empty()
+        assert state.settings.language == "es"
+        assert wf.app.settings_actions.refresh_placeholders(state.clone()).len() == 1u64
+
+        assert wf.app.settings_actions.set_density(mut state, wf.model.Density.Comfortable).is_empty()
+        let dense = wf.app.settings_actions.set_density(mut state, wf.model.Density.Compact)
+        assert state.density is wf.model.Density.Compact
+        assert dense.len() == 2u64
+        match dense[0].clone() {
+            .InvalidateMessageHeights => (),
+            _ => assert false
+        }
+        match dense[1].clone() {
+            .SaveSettings => (),
+            _ => assert false
+        }
+
+        assert wf.app.settings_actions.set_enter_to_send(mut state, true).is_empty()
+        assert wf.app.settings_actions.set_enter_to_send(mut state, false).len() == 1u64
+        assert !state.enter_to_send
+        assert wf.app.settings_actions.set_notifications(mut state, true).is_empty()
+        assert wf.app.settings_actions.set_notifications(mut state, false).len() == 1u64
+        assert !state.settings.notifications_enabled
+        assert wf.app.settings_actions.set_notification_previews(mut state, true).is_empty()
+        assert wf.app.settings_actions.set_notification_previews(mut state, false).len() == 1u64
+        assert !state.settings.notification_previews
+        assert wf.app.settings_actions.set_split_view(mut state, false).is_empty()
+        assert wf.app.settings_actions.set_split_view(mut state, true).len() == 1u64
+        assert state.split_view
+        assert state.nav.split_view
+        assert wf.app.settings_actions.set_check_updates(mut state, true).is_empty()
+        assert wf.app.settings_actions.set_check_updates(mut state, false).len() == 1u64
+        assert !state.check_updates
+        assert !state.settings.check_updates
+        assert !wf.model.load_settings().check_updates
+
+        assert wf.app.settings_actions.set_statuses_gallery(mut state, false).is_empty()
+        let gallery = wf.app.settings_actions.set_statuses_gallery(mut state, true)
+        assert gallery.len() == 2u64
+        match gallery[0].clone() {
+            .SaveSettings => (),
+            _ => assert false
+        }
+        match gallery[1].clone() {
+            .DownloadStatusMedia => (),
+            _ => assert false
+        }
+        assert state.settings.statuses_gallery
+
+        // Battery saver detiene el scroll suave y guarda.
+        state.message_smooth_scroll.running = true
+        state.chat_smooth_scroll.running = true
+        let battery = wf.app.settings_actions.set_battery_saver(mut state, true)
+        assert battery.len() == 4u64
+        match battery[0].clone() {
+            .SetBatterySaver { enabled } => assert enabled,
+            _ => assert false
+        }
+        match battery[1].clone() {
+            .StopSmoothScroll { surface } => assert surface is wf.app.state.ScrollSurface.Messages,
+            _ => assert false
+        }
+        match battery[2].clone() {
+            .StopSmoothScroll { surface } => assert surface is wf.app.state.ScrollSurface.ChatList,
+            _ => assert false
+        }
+        match battery[3].clone() {
+            .SaveSettings => (),
+            _ => assert false
+        }
+        assert state.battery_saver
+        assert state.settings.battery_saver
+        assert !state.message_smooth_scroll.running
+        assert !state.chat_smooth_scroll.running
+        assert wf.app.settings_actions.set_battery_saver(mut state, true).is_empty()
+        let battery_off = wf.app.settings_actions.set_battery_saver(mut state, false)
+        assert battery_off.len() == 2u64
+
+        // Burbujas, radio y fuente con clamp.
+        let radius = wf.app.settings_actions.set_bubble_radius(mut state, Option<f32>.Some(99.0))
+        assert approx(state.settings.bubble_radius, 20.0)
+        assert radius.len() == 2u64
+        assert wf.app.settings_actions.set_bubble_radius(mut state, Option<f32>.None).len() == 2u64
+        assert approx(state.settings.bubble_radius, -1.0)
+        assert wf.app.settings_actions.set_bubble_width(mut state, Option<f32>.Some(0.1)).len() == 2u64
+        assert approx(state.settings.bubble_width, 0.45)
+        assert wf.app.settings_actions.set_bubble_width(mut state, Option<f32>.Some(9.0)).len() == 2u64
+        assert approx(state.settings.bubble_width, 0.85)
+        assert wf.app.settings_actions.set_bubble_width(mut state, Option<f32>.None).len() == 2u64
+        assert approx(state.settings.bubble_width, -1.0)
+        assert wf.app.settings_actions.set_message_font_scale(mut state, 9.0).len() == 2u64
+        assert approx(state.settings.message_font_scale, 1.3)
+        assert wf.app.settings_actions.set_message_font_scale(mut state, 0.1).len() == 2u64
+        assert approx(state.settings.message_font_scale, 0.85)
+
+        // Fondos de la conversacion.
+        assert wf.app.settings_actions.set_chat_background(mut state, wf.model.ChatBackground.Pattern).len() == 1u64
+        assert wf.app.settings_actions.set_chat_wallpaper(mut state, "wallpapers/x.png".clone()).len() == 1u64
+        assert state.settings.chat_background is wf.model.ChatBackground.Image
+        assert state.settings.chat_wallpaper == "wallpapers/x.png"
+        assert wf.app.settings_actions.set_chat_background(mut state, wf.model.ChatBackground.Image).is_empty()
+        assert wf.app.settings_actions.set_chat_background(mut state, wf.model.ChatBackground.Color).len() == 1u64
+        assert state.settings.chat_wallpaper.is_empty()
+        assert wf.app.settings_actions.set_chat_background_color(mut state, " #AABBCC ".clone()).len() == 1u64
+        assert state.settings.chat_background_color == "#aabbcc"
+        assert wf.app.settings_actions.set_chat_wallpaper_opacity(mut state, 0.01).len() == 1u64
+        assert approx(state.settings.chat_wallpaper_opacity, 0.15)
+        assert wf.app.settings_actions.set_chat_wallpaper_opacity(mut state, 5.0).len() == 1u64
+        assert approx(state.settings.chat_wallpaper_opacity, 1.0)
+        assert wf.app.settings_actions.clear_chat_wallpaper(mut state).len() == 1u64
+        assert state.settings.chat_background is wf.model.ChatBackground.Pattern
+
+        assert wf.app.settings_actions.select_gallery_wallpaper(mut state, "nope".clone()).is_empty()
+        let gallery_wp = wf.app.settings_actions.select_gallery_wallpaper(mut state, "night-paper".clone())
+        assert gallery_wp.len() == 1u64
+        assert state.settings.chat_wallpaper == "wallpapers/gallery-night-paper.jpg"
+        assert state.settings.chat_background is wf.model.ChatBackground.Image
+        assert wf.app.settings_actions.choose_chat_wallpaper(state.clone()).len() == 1u64
+        assert wf.app.settings_actions.choose_download_dir(state.clone()).len() == 1u64
+        let dl_dir = wf.app.settings_actions.set_download_dir(mut state, Option<str>.Some("C:/descargas".clone()))
+        assert dl_dir.len() == 1u64
+        assert state.settings.download_dir == "C:/descargas"
+        assert wf.app.settings_actions.set_download_dir(mut state, Option<str>.None).len() == 1u64
+        assert state.settings.download_dir.is_empty()
+
+        // Copiar una imagen al perfil.
+        let src = wf.model.join_path(dir.clone(), "mi-foto.PNG")
+        std.sys.Fs.write(src.clone(), utf8("fake-png-bytes"))?
+        let copied = wf.app.settings_actions.copy_chat_wallpaper(mut state, src.clone())
+        assert copied.len() == 1u64
+        assert state.settings.chat_wallpaper.starts_with("wallpapers/")
+        assert state.settings.chat_wallpaper.ends_with(".png")
+        let copied_path = wf.model.join_path(wf.model.config_dir(), state.settings.chat_wallpaper.clone())
+        assert std.sys.Fs.exists(copied_path.clone())?
+        assert std.sys.Fs.read_text(copied_path)?.contains("fake-png-bytes")
+        let bmp = wf.model.join_path(dir.clone(), "foto.bmp")
+        std.sys.Fs.write(bmp.clone(), utf8("bmp-data"))?
+        assert wf.app.settings_actions.copy_chat_wallpaper(mut state, bmp).len() == 1u64
+        assert state.settings.chat_wallpaper.ends_with(".png")
+        let missing = wf.app.settings_actions.copy_chat_wallpaper(
+            mut state,
+            wf.model.join_path(dir.clone(), "no-existe.png"),
+        )
+        assert missing.is_empty()
+        match state.nav.toast_error.clone() {
+            .Some(message) => assert message.starts_with("Could not read the image"),
+            .None => assert false
+        }
+    }
+}
+
+test "custom themes: create, duplicate, accent, tokens, export and import" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-sa-themes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        isolate(dir.clone())
+
+        let state = wf.app.state.new()
+        let created = wf.app.settings_actions.create_custom_theme(mut state)
+        assert created.len() == 3u64
+        assert state.custom_themes.len() == 1u64
+        let first_id = state.custom_themes[0].id.clone()
+        assert first_id.starts_with("custom-")
+        assert state.custom_themes[0].name == "My theme 1"
+        assert state.theme_id == first_id
+        assert state.editing_theme == Option<str>.Some(first_id.clone())
+        assert state.custom_themes[0].builtin.is_none()
+        match created[0].clone() {
+            .ApplyTheme { theme_id } => assert theme_id == first_id,
+            _ => assert false
+        }
+        match created[1].clone() {
+            .InvalidateMessageHeights => (),
+            _ => assert false
+        }
+        match created[2].clone() {
+            .SaveSettings => (),
+            _ => assert false
+        }
+        assert wf.model.load_settings().custom_themes_json.len() == 1u64
+
+        let created2 = wf.app.settings_actions.create_custom_theme(mut state)
+        assert created2.len() == 3u64
+        assert state.custom_themes.len() == 2u64
+        assert state.custom_themes[1].name == "My theme 2"
+        assert state.custom_themes[0].id != state.custom_themes[1].id
+
+        let duplicated = wf.app.settings_actions.duplicate_theme(mut state, "midnight".clone())
+        assert duplicated.len() == 3u64
+        assert state.custom_themes.len() == 3u64
+        assert state.custom_themes[2].name == "My theme 3"
+        assert state.custom_themes[2].id.starts_with("custom-")
+        assert state.theme_id == state.custom_themes[2].id
+        assert wf.app.settings_actions.duplicate_theme(mut state, "no-theme".clone()).is_empty()
+
+        let accent_id = state.custom_themes[2].id.clone()
+        let accent = wf.app.settings_actions.set_theme_accent(mut state, accent_id.clone(), 0xff0000u32)
+        assert accent.len() == 3u64
+        assert state.custom_themes[2].tokens.get(wf.core.theme.ThemeToken.Accent) == "#ff0000"
+        assert state.custom_themes[2].tokens.get(wf.core.theme.ThemeToken.AccentHover) == "#d10000"
+        assert state.custom_themes[2].tokens.get(wf.core.theme.ThemeToken.AccentSoft) == "rgba(255, 0, 0, 0.18)"
+        assert state.custom_themes[2].tokens.get(wf.core.theme.ThemeToken.AccentFg) == "#ffffff"
+        assert state.custom_themes[2].tokens.get(wf.core.theme.ThemeToken.QuoteBar) == "#ff0000"
+        let bright = wf.app.settings_actions.set_theme_accent(mut state, accent_id.clone(), 0xffff00u32)
+        assert bright.len() == 3u64
+        assert state.custom_themes[2].tokens.get(wf.core.theme.ThemeToken.Accent) == "#ffff00"
+        assert state.custom_themes[2].tokens.get(wf.core.theme.ThemeToken.AccentFg) == "#000000"
+        let other_id = state.custom_themes[0].id.clone()
+        let other_accent = wf.app.settings_actions.set_theme_accent(mut state, other_id.clone(), 0x0000ffu32)
+        assert other_accent.len() == 1u64
+        match other_accent[0].clone() {
+            .SaveSettings => (),
+            _ => assert false
+        }
+        assert state.custom_themes[0].tokens.get(wf.core.theme.ThemeToken.Accent) == "#0000ff"
+
+        assert wf.app.settings_actions.begin_editing_token(mut state, wf.core.theme.ThemeToken.Accent).is_empty()
+        match state.editing_token.clone() {
+            .Some(token) => assert token is wf.core.theme.ThemeToken.Accent,
+            .None => assert false
+        }
+        assert state.theme_token_draft == "#ffff00"
+        state.theme_token_draft = " #00ff00 ".clone()
+        let applied = wf.app.settings_actions.apply_theme_token(mut state)
+        assert applied.len() == 3u64
+        assert state.custom_themes[2].tokens.get(wf.core.theme.ThemeToken.Accent) == "#00ff00"
+        state.theme_token_draft = "   ".clone()
+        assert wf.app.settings_actions.apply_theme_token(mut state).is_empty()
+
+        let deleted = wf.app.settings_actions.delete_custom_theme(mut state, accent_id.clone())
+        assert deleted.len() == 3u64
+        assert state.custom_themes.len() == 2u64
+        assert state.theme_id.is_empty()
+        assert state.editing_theme.is_none()
+        match deleted[0].clone() {
+            .ApplyTheme { theme_id } => assert theme_id == "whatsapp-dark",
+            _ => assert false
+        }
+
+        let exported = wf.app.settings_actions.export_theme(state.clone(), "midnight".clone())
+        assert exported.len() == 1u64
+        match exported[0].clone() {
+            .ExportTheme { directory, suggested, json } => {
+                assert directory == wf.model.config_dir()
+                assert suggested == "midnight.json"
+                assert json.contains("\"id\": \"midnight\"")
+            }
+            _ => assert false
+        }
+        state.settings.download_dir = "C:/exports".clone()
+        let exported2 = wf.app.settings_actions.export_theme(state.clone(), "midnight".clone())
+        match exported2[0].clone() {
+            .ExportTheme { directory, suggested, json } => {
+                assert directory == "C:/exports"
+                assert suggested == "midnight.json"
+                assert !json.is_empty()
+            }
+            _ => assert false
+        }
+        assert wf.app.settings_actions.export_theme(state.clone(), "missing".clone()).is_empty()
+        let imported = wf.app.settings_actions.import_theme(state.clone())
+        assert imported.len() == 1u64
+        match imported[0].clone() {
+            .ImportTheme => (),
+            _ => assert false
+        }
+
+        let before = state.custom_themes.len()
+        let bad_value = std.json.Value.parse("\"no-theme\"")?
+        assert wf.app.settings_actions.add_imported_theme(mut state, bad_value).is_empty()
+        assert state.nav.toast_error == Option<str>.Some("That file is not a theme")
+        assert state.custom_themes.len() == before
+        let source_theme = wf.core.theme.find_builtin_theme("midnight") ?? wf.core.theme.default_theme()
+        let good_value = std.json.Value.parse(wf.core.theme.export_theme(source_theme))?
+        let added = wf.app.settings_actions.add_imported_theme(mut state, good_value)
+        assert added.len() == 3u64
+        assert state.custom_themes.len() == before + 1u64
+        let last = state.custom_themes[state.custom_themes.len() - 1u64].clone()
+        assert last.id.starts_with("custom-")
+        assert last.builtin.is_none()
+        assert state.theme_id == last.id
+        assert state.editing_theme == Option<str>.Some(last.id.clone())
+        match added[0].clone() {
+            .ApplyTheme { theme_id } => assert theme_id == last.id,
+            _ => assert false
+        }
+    }
+}
+
+test "create group dialog requests CreateGroup and logout asks confirmation" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-sa-group")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        isolate(dir.clone())
+
+        let state = wf.app.state.new()
+        let asked = wf.app.settings_actions.ask_logout(mut state)
+        assert asked.len() == 1u64
+        assert state.confirm_logout_open
+        match asked[0].clone() {
+            .ConfirmLogout => (),
+            _ => assert false
+        }
+
+        let opened = wf.app.settings_actions.open_create_group(mut state)
+        assert opened.is_empty()
+        match state.create_group.clone() {
+            .Some(group) => {
+                assert group.name.is_empty()
+                assert group.selected.is_empty()
+                assert !group.pending
+            }
+            .None => assert false
+        }
+        assert wf.app.settings_actions.toggle_group_participant(mut state, "a@s.whatsapp.net".clone()).is_empty()
+        assert wf.app.settings_actions.toggle_group_participant(mut state, "b@s.whatsapp.net".clone()).is_empty()
+        match state.create_group.clone() {
+            .Some(group) => assert group.selected.len() == 2u64,
+            .None => assert false
+        }
+        assert wf.app.settings_actions.toggle_group_participant(mut state, "a@s.whatsapp.net".clone()).is_empty()
+        match state.create_group.clone() {
+            .Some(group) => {
+                assert group.selected.len() == 1u64
+                assert group.selected[0] == "b@s.whatsapp.net"
+            }
+            .None => assert false
+        }
+        assert wf.app.settings_actions.submit_create_group(mut state).is_empty()
+        match state.create_group.clone() {
+            .Some(group) => {
+                let next = group.clone()
+                next.name = "Equipo".clone()
+                state.create_group = Option<wf.app.overlays.CreateGroupState>.Some(next)
+            }
+            .None => assert false
+        }
+        let sent = wf.app.settings_actions.submit_create_group(mut state)
+        assert sent.len() == 1u64
+        match sent[0].clone() {
+            .Request { pending, request } => {
+                match pending {
+                    .CreateGroup => (),
+                    _ => assert false
+                }
+                match request {
+                    wf.protocol.RpcRequest_Request.CreateGroup(req) => {
+                        assert req.subject == "Equipo"
+                        assert req.participant_jids.len() == 1u64
+                        assert req.participant_jids[0] == "b@s.whatsapp.net"
+                    }
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        assert wf.app.state.has_inflight(state.clone(), wf.app.rpc.PendingRequest.CreateGroup)
+        match state.create_group.clone() {
+            .Some(group) => assert group.pending,
+            .None => assert false
+        }
+        assert wf.app.settings_actions.submit_create_group(mut state).is_empty()
+        assert wf.app.settings_actions.close_create_group(mut state).is_empty()
+        assert state.create_group.is_none()
+    }
+}
+
+test "profiles: refresh, add, open and switch effects" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-sa-profiles")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        isolate(dir.clone())
+
+        let state = wf.app.state.new()
+        state.profile_error = Option<str>.Some("viejo".clone())
+        let refreshed = wf.app.settings_actions.refresh_profiles(mut state)
+        assert refreshed.len() == 1u64
+        match refreshed[0].clone() {
+            .RefreshProfiles => (),
+            _ => assert false
+        }
+        assert state.profile_error.is_none()
+        let opened = wf.app.settings_actions.open_profile_window(mut state, Option<str>.Some("Cuenta 2".clone()))
+        assert opened.len() == 1u64
+        match opened[0].clone() {
+            .OpenProfile { target } => assert target == Option<str>.Some("Cuenta 2"),
+            _ => assert false
+        }
+        let switched = wf.app.settings_actions.switch_profile(mut state, Option<str>.None)
+        assert switched.len() == 3u64
+        match switched[0].clone() {
+            .SwitchProfile { target } => assert target.is_none(),
+            _ => assert false
+        }
+        match switched[1].clone() {
+            .ReleaseInstance => (),
+            _ => assert false
+        }
+        match switched[2].clone() {
+            .Quit => (),
+            _ => assert false
+        }
+
+        let added = wf.app.settings_actions.add_profile(mut state)
+        assert added.len() == 2u64
+        match added[0].clone() {
+            .RefreshProfiles => (),
+            _ => assert false
+        }
+        match added[1].clone() {
+            .OpenProfile { target } => assert target == Option<str>.Some("Cuenta 2"),
+            _ => assert false
+        }
+        assert std.sys.Fs.exists(wf.app.profiles.config_folder("Cuenta 2".clone()))?
+        assert std.sys.Fs.exists(wf.app.profiles.data_folder("Cuenta 2".clone()))?
+        let found = false
+        for i in 0..state.profiles.len() {
+            if state.profiles[i].clone().display() == "Cuenta 2" {
+                found = true
+            }
+        }
+        assert found
+        let added2 = wf.app.settings_actions.add_profile(mut state)
+        assert added2.len() == 2u64
+        match added2[1].clone() {
+            .OpenProfile { target } => assert target == Option<str>.Some("Cuenta 3"),
+            _ => assert false
+        }
+    }
+}
+
+test "begin_pairing clears account state and auth/logout requests dedupe" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-sa-pairing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        isolate(dir.clone())
+
+        let state = wf.app.state.new()
+        state.store.set_chats([chat("c1", "Ana", 2u32)])
+        state.store.select_chat("c1")
+        state.store.set_messages("c1", [msg("m1", "c1", true, "hola")])
+        state.nav.recent_chat_ids = ["c1".clone()]
+        state.nav.chat_drafts.insert("c1", wf.app.navigation.ChatDraft { text: "borrador".clone() })
+        state.avatar_attempted.insert("a".clone())
+        state.image_failures.insert("k".clone(), "e".clone())
+        state.attachment_failures.insert("k".clone(), "e".clone())
+        state.integrity_checking = true
+        state.newsletters_loading = true
+        state.confirming_logout = true
+        state.confirm_logout_open = true
+        state.sync_complete_reloaded = true
+        state.last_event_sequence = 7u64
+        state.nav.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(wf.app.chat_info.ChatInfoState.new("c1".clone()))
+        state.nav.replying_to_message_id = Option<str>.Some("m1".clone())
+
+        let effects = wf.app.settings_actions.begin_pairing(mut state)
+        assert effects.len() == 3u64
+        match effects[0].clone() {
+            .SaveDraftsNow => (),
+            _ => assert false
+        }
+        match effects[1].clone() {
+            .BeginPairing => (),
+            _ => assert false
+        }
+        match effects[2].clone() {
+            .Request { pending, request } => {
+                match pending {
+                    .Pairing => (),
+                    _ => assert false
+                }
+                match request {
+                    wf.protocol.RpcRequest_Request.StartPairing(_) => (),
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        assert state.nav.screen is wf.app.navigation.Screen.Pairing
+        match state.store.connection_state {
+            .Pairing => (),
+            _ => assert false
+        }
+        assert !state.nav.account_ready
+        assert state.auth_probe == 0u8
+        assert state.message_generation == 1u64
+        assert state.store.chats.len() == 0u64
+        assert state.nav.chat_drafts.len() == 0u64
+        assert state.nav.recent_chat_ids.len() == 0u64
+        assert !state.avatar_attempted.contains_str("a")
+        assert state.image_failures.len() == 0u64
+        assert state.attachment_failures.len() == 0u64
+        assert !state.integrity_checking
+        assert !state.newsletters_loading
+        assert !state.confirming_logout
+        assert !state.confirm_logout_open
+        assert !state.sync_complete_reloaded
+        assert state.last_event_sequence == 0u64
+        assert state.nav.chat_info.is_none()
+        assert state.nav.replying_to_message_id.is_none()
+        assert wf.app.state.has_inflight(state.clone(), wf.app.rpc.PendingRequest.Pairing)
+        let drafts_file = wf.model.join_path(wf.model.data_dir(), "drafts.json")
+        assert std.sys.Fs.exists(drafts_file.clone())?
+
+        // Mientras sigue Pairing y hay un Pairing en vuelo, no repite.
+        let again = wf.app.settings_actions.begin_pairing(mut state)
+        assert again.is_empty()
+        assert state.message_generation == 1u64
+        assert wf.app.settings_actions.request_pairing(mut state).is_empty()
+        state.inflight = []
+        let pairing = wf.app.settings_actions.request_pairing(mut state)
+        assert pairing.len() == 1u64
+        match pairing[0].clone() {
+            .Request { pending, request } => {
+                match pending {
+                    .Pairing => (),
+                    _ => assert false
+                }
+                match request {
+                    wf.protocol.RpcRequest_Request.StartPairing(_) => (),
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        assert wf.app.settings_actions.request_pairing(mut state).is_empty()
+
+        // Auth probe: no en Pairing/Fatal, no con cuenta lista, dedupe en vuelo.
+        assert wf.app.settings_actions.auth_probe_tick(mut state).is_empty()
+        state.nav.screen = wf.app.navigation.Screen.Chats
+        state.nav.account_ready = true
+        assert wf.app.settings_actions.auth_probe_tick(mut state).is_empty()
+        state.nav.account_ready = false
+        state.inflight = []
+        let probe = wf.app.settings_actions.auth_probe_tick(mut state)
+        assert probe.len() == 1u64
+        assert state.auth_probe == 1u8
+        match probe[0].clone() {
+            .Request { pending, request } => {
+                match pending {
+                    .Auth => (),
+                    _ => assert false
+                }
+                match request {
+                    wf.protocol.RpcRequest_Request.GetAuthState(_) => (),
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        assert wf.app.settings_actions.auth_probe_tick(mut state).is_empty()
+        state.nav.screen = wf.app.navigation.Screen.Fatal
+        state.inflight = []
+        assert wf.app.settings_actions.auth_probe_tick(mut state).is_empty()
+        let scheduled = wf.app.settings_actions.schedule_auth_probe(state.clone())
+        assert scheduled.len() == 1u64
+        match scheduled[0].clone() {
+            .ScheduleAuthProbe { delay_ms } => assert delay_ms == 200i64,
+            _ => assert false
+        }
+
+        // Logout con dedupe.
+        state.inflight = []
+        let logout = wf.app.settings_actions.request_logout(mut state)
+        assert logout.len() == 1u64
+        match logout[0].clone() {
+            .Request { pending, request } => {
+                match pending {
+                    .Logout => (),
+                    _ => assert false
+                }
+                match request {
+                    wf.protocol.RpcRequest_Request.Logout(_) => (),
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        assert wf.app.settings_actions.request_logout(mut state).is_empty()
+    }
+}
+
+test "updates: check, events, download and install effects" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-sa-updates")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        isolate(dir.clone())
+
+        let state = wf.app.state.new()
+        let checking = wf.app.settings_actions.start_update_check(mut state, false)
+        assert state.update_phase is wf.app.state.UpdatePhase.Checking
+        assert state.update_error.is_empty()
+        assert checking.len() == 1u64
+        match checking[0].clone() {
+            .StartUpdateCheck { automatic, base, manifest } => {
+                assert !automatic
+                assert base == wf.platform.update.DEFAULT_BASE
+                match wf.platform.update.platform_manifest() {
+                    .Some(expected) => assert manifest == expected,
+                    .None => assert false
+                }
+            }
+            _ => assert false
+        }
+        assert wf.app.settings_actions.start_update_check(mut state, true).is_empty()
+
+        // Check automatico con URL alternativa (sin barras finales).
+        let state2 = wf.app.state.new()
+        std.sys.Env.Test.set("WHATFAST_UPDATE_URL", "https://mirror.example/releases///".clone())
+        let alt = wf.app.settings_actions.start_update_check(mut state2, true)
+        assert alt.len() == 1u64
+        match alt[0].clone() {
+            .StartUpdateCheck { automatic, base, manifest } => {
+                assert automatic
+                assert base == "https://mirror.example/releases"
+                assert !manifest.is_empty()
+            }
+            _ => assert false
+        }
+        std.sys.Env.Test.unset("WHATFAST_UPDATE_URL")
+
+        let manifest = manifest_030()
+        let found = wf.app.settings_actions.on_update_event(
+            mut state,
+            wf.platform.update.Event.Found(manifest.clone()),
+            true,
+            5000i64,
+        )
+        assert state.update_phase is wf.app.state.UpdatePhase.Available
+        assert state.update_version == "0.3.0"
+        assert state.update_error.is_empty()
+        assert state.update_manifest.is_some()
+        assert found.len() == 1u64
+        match found[0].clone() {
+            .ClearToastInfoLater => (),
+            _ => assert false
+        }
+        assert state.nav.toast_info == Option<str>.Some("Whatfast 0.3.0 is available. Open Settings, Updates.")
+
+        let dl = wf.app.settings_actions.start_update_download(mut state)
+        assert state.update_phase is wf.app.state.UpdatePhase.Downloading
+        assert dl.len() == 1u64
+        match dl[0].clone() {
+            .StartUpdateDownload { version, base, staging } => {
+                assert version == "0.3.0"
+                assert base == wf.platform.update.DEFAULT_BASE
+                assert !staging.is_empty()
+            }
+            _ => assert false
+        }
+        assert wf.app.settings_actions.install_update(mut state).is_empty()
+
+        let progressed = wf.app.settings_actions.on_update_event(
+            mut state,
+            wf.platform.update.Event.Progress { received: 40u64, total: 100u64 },
+            false,
+            6000i64,
+        )
+        assert progressed.is_empty()
+        assert state.update_phase is wf.app.state.UpdatePhase.Downloading
+        assert state.update_received == 40u64
+        assert state.update_total == 100u64
+
+        let failed = wf.app.settings_actions.on_update_event(
+            mut state,
+            wf.platform.update.Event.Failed("sin red".clone()),
+            false,
+            7000i64,
+        )
+        assert failed.is_empty()
+        assert state.update_phase is wf.app.state.UpdatePhase.Failed
+        assert state.update_error == "sin red"
+
+        let downloaded = wf.app.settings_actions.on_update_event(
+            mut state,
+            wf.platform.update.Event.Downloaded("/staging/0.3.0".clone()),
+            false,
+            8000i64,
+        )
+        assert state.update_phase is wf.app.state.UpdatePhase.Ready
+        assert state.update_staging == Option<str>.Some("/staging/0.3.0")
+        assert state.update_ready_at_ms == Option<i64>.Some(8000i64)
+        assert state.update_received == 0u64
+        assert state.update_total == 0u64
+        assert downloaded.len() == 1u64
+        match downloaded[0].clone() {
+            .ClearToastInfoLater => (),
+            _ => assert false
+        }
+        assert state.nav.toast_info == Option<str>.Some("Whatfast 0.3.0 is ready. Restart from Settings, Updates.")
+
+        let install = wf.app.settings_actions.install_update(mut state)
+        assert state.update_phase is wf.app.state.UpdatePhase.Installing
+        assert install.len() == 3u64
+        match install[0].clone() {
+            .SaveDraftsNow => (),
+            _ => assert false
+        }
+        match install[1].clone() {
+            .StopBackend => (),
+            _ => assert false
+        }
+        match install[2].clone() {
+            .InstallUpdate { version, staging } => {
+                assert version == "0.3.0"
+                assert staging == "/staging/0.3.0"
+            }
+            _ => assert false
+        }
+        assert wf.app.settings_actions.install_update(mut state).is_empty()
+
+        let current = wf.app.settings_actions.on_update_event(
+            mut state,
+            wf.platform.update.Event.Current,
+            false,
+            9000i64,
+        )
+        assert current.is_empty()
+        assert state.update_phase is wf.app.state.UpdatePhase.UpToDate
+        assert state.update_error.is_empty()
+
+        state.nav.toast_info = Option<str>.None
+        let manual = wf.app.settings_actions.on_update_event(
+            mut state,
+            wf.platform.update.Event.Found(manifest.clone()),
+            false,
+            10000i64,
+        )
+        assert manual.is_empty()
+        assert state.nav.toast_info.is_none()
+
+        std.sys.Env.Test.set("WHATFAST_NO_UPDATE", "1".clone())
+        let state3 = wf.app.state.new()
+        let off = wf.app.settings_actions.start_update_check(mut state3, false)
+        assert off.is_empty()
+        assert state3.update_phase is wf.app.state.UpdatePhase.Failed
+        assert state3.update_error == "The automatic update is off in this copy."
+        std.sys.Env.Test.unset("WHATFAST_NO_UPDATE")
+    }
+}

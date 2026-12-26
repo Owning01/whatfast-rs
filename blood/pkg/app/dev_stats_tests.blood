@@ -1,0 +1,213 @@
+namespace wf.app.dev_stats_tests
+
+// Tests de wf.app.dev_stats: records de arranque, formateo de bytes y
+// etiquetas, tail del log, uso de carpeta, collect, toggle y smoke draw.
+
+priv fn sample_cache() -> wf.app.image_cache.ImageCacheStats {
+    wf.app.image_cache.ImageCacheStats {
+        entries: 12u64
+        max_entries: 1024u64
+        bytes: 1024u64 * 1024u64
+        max_bytes: 384u64 * 1024u64 * 1024u64
+        in_flight: 2u64
+        hits: 30u64
+        misses: 4u64
+        evictions: 1u64
+        battery_saver: true
+    }
+}
+
+priv fn sample_stats() -> wf.app.dev_stats.DevStats {
+    let s = wf.app.dev_stats.DevStats.new()
+    wf.app.dev_stats.record_boot_start(mut s, 1000u64)
+    wf.app.dev_stats.record_emoji_font_ready(mut s, 1250u64)
+    wf.app.dev_stats.record_window_ready(mut s, 1600u64)
+    wf.app.dev_stats.record_rpc_rtt_ms(mut s, 42u64)
+    s
+}
+
+priv fn sample_snapshot() -> wf.app.dev_stats.DevStatsSnapshot {
+    let input = wf.app.dev_stats.CollectInput {
+        cache: sample_cache()
+        db_bytes: 2048u64
+        wal_bytes: 512u64
+        media_files: 3u64
+        media_bytes: 5u64 * 1024u64 * 1024u64
+        platform: "Windows".clone()
+        ffmpeg_found: true
+        tray_active: false
+        video_running: true
+        audio_playing: false
+        log_tail: ["line one".clone(), "line two".clone()]
+    }
+    wf.app.dev_stats.DevStatsSnapshot.collect(sample_stats(), move input)
+}
+
+test "dev_stats: startup records compute emoji, window and total timings" {
+    let s = sample_stats()
+    let t = wf.app.dev_stats.startup_timings(s)
+    assert t.emoji_font_ms == 250u64
+    assert t.window_open_ms == 350u64
+    assert t.total_startup_ms == 600u64
+    assert s.last_rpc_rtt_ms == 42u64
+    // Sin arranque registrado no se inventa nada.
+    let blank = wf.app.dev_stats.DevStats.new()
+    wf.app.dev_stats.record_emoji_font_ready(mut blank, 5000u64)
+    wf.app.dev_stats.record_window_ready(mut blank, 6000u64)
+    let bt = wf.app.dev_stats.startup_timings(blank)
+    assert bt.emoji_font_ms == 0u64
+    assert bt.window_open_ms == 0u64
+    assert bt.total_startup_ms == 0u64
+    assert blank.boot_start_ms is .None
+    // El primer arranque gana; un segundo registro no lo pisa.
+    wf.app.dev_stats.record_boot_start(mut blank, 100u64)
+    wf.app.dev_stats.record_boot_start(mut blank, 9000u64)
+    wf.app.dev_stats.record_emoji_font_ready(mut blank, 150u64)
+    wf.app.dev_stats.record_window_ready(mut blank, 200u64)
+    let bt2 = wf.app.dev_stats.startup_timings(blank)
+    assert bt2.emoji_font_ms == 50u64
+    assert bt2.window_open_ms == 50u64
+    assert bt2.total_startup_ms == 100u64
+    // reset vuelve todo a cero.
+    wf.app.dev_stats.DevStats.reset(mut s)
+    let cleared = wf.app.dev_stats.startup_timings(s)
+    assert cleared.total_startup_ms == 0u64
+    assert s.last_rpc_rtt_ms == 0u64
+    assert s.boot_start_ms is .None
+}
+
+test "dev_stats: format_bytes uses GiB two decimals and MiB/KiB one" {
+    assert wf.app.dev_stats.format_bytes(0u64) == "0 B"
+    assert wf.app.dev_stats.format_bytes(1023u64) == "1023 B"
+    assert wf.app.dev_stats.format_bytes(1024u64) == "1.0 KiB"
+    assert wf.app.dev_stats.format_bytes(1536u64) == "1.5 KiB"
+    assert wf.app.dev_stats.format_bytes(1024u64 * 1024u64) == "1.0 MiB"
+    assert wf.app.dev_stats.format_bytes(3u64 * 1024u64 * 1024u64 / 2u64) == "1.5 MiB"
+    assert wf.app.dev_stats.format_bytes(1024u64 * 1024u64 * 1024u64) == "1.00 GiB"
+    assert wf.app.dev_stats.format_bytes(5u64 * 1024u64 * 1024u64 * 1024u64 / 2u64) == "2.50 GiB"
+}
+
+test "dev_stats: dir_usage_sizes counts and sums file sizes" {
+    let sizes: [u64; 3] = [10u64, 20u64, 30u64]
+    let usage = wf.app.dev_stats.dir_usage_sizes(sizes)
+    assert usage.0 == 3u64
+    assert usage.1 == 60u64
+    let empty: [u64; 0] = []
+    let none = wf.app.dev_stats.dir_usage_sizes(empty)
+    assert none.0 == 0u64
+    assert none.1 == 0u64
+}
+
+test "dev_stats: platform_label matches the oracle strings" {
+    assert wf.app.dev_stats.platform_label(true, true, true, "linux") == "Windows"
+    assert wf.app.dev_stats.platform_label(false, true, true, "linux") == "Linux (Wayland)"
+    assert wf.app.dev_stats.platform_label(false, true, false, "linux") == "Linux (X11)"
+    assert wf.app.dev_stats.platform_label(false, false, false, "macos") == "macos"
+}
+
+test "dev_stats: tail_lines skips the cut first line and keeps the last N" {
+    let text = "one\ntwo\nthree\nfour\n"
+    let all = wf.app.dev_stats.tail_lines(text, false, 30u64)
+    assert all.len() == 4u64
+    assert all[0u64] == "one"
+    assert all[3u64] == "four"
+    let last2 = wf.app.dev_stats.tail_lines(text, false, 2u64)
+    assert last2.len() == 2u64
+    assert last2[0u64] == "three"
+    assert last2[1u64] == "four"
+    // Con skip_first se descarta la primera linea (puede estar cortada).
+    let skipped = wf.app.dev_stats.tail_lines(text, true, 30u64)
+    assert skipped.len() == 3u64
+    assert skipped[0u64] == "two"
+    let skipped2 = wf.app.dev_stats.tail_lines(text, true, 2u64)
+    assert skipped2.len() == 2u64
+    assert skipped2[0u64] == "three"
+    assert skipped2[1u64] == "four"
+    // Un texto vacio no tiene lineas.
+    assert wf.app.dev_stats.tail_lines("", false, 30u64).is_empty()
+}
+
+test "dev_stats: labels and values match the oracle strings" {
+    let snap = sample_snapshot()
+    assert wf.app.dev_stats.startup_value(snap.startup) == "600 ms"
+    assert wf.app.dev_stats.startup_detail(snap.startup) == "fonts 250 ms · window 350 ms"
+    assert wf.app.dev_stats.cache_value(snap.cache) == "1.0 MiB / 384.0 MiB"
+    assert wf.app.dev_stats.cache_detail(snap.cache) == "12/1024 items · 2 in-flight · hits 30 / misses 4 · evictions 1 (eco)"
+    assert wf.app.dev_stats.storage_value(snap) == "2.5 KiB"
+    assert wf.app.dev_stats.storage_detail(snap) == "db 2.0 KiB · wal 512 B · 3 media (5.0 MiB)"
+    assert wf.app.dev_stats.subsystems_value(snap) == "ffmpeg: ok · tray: off"
+    assert wf.app.dev_stats.subsystems_detail(snap) == "video: playing · audio: idle · RPC RTT: 42 ms"
+    let cat = wf.i18n.Catalog.fallback()
+    assert wf.app.dev_stats.modal_title(snap, cat) == "DevStats Inspector (Windows)"
+    assert wf.app.dev_stats.log_empty_label(cat) == "No log file entries found."
+    assert wf.app.dev_stats.KEY_COLD_STARTUP == "Cold Startup"
+    assert wf.app.dev_stats.MODAL_WIDTH == 680.0
+    assert wf.app.dev_stats.MODAL_MAX_HEIGHT == 620.0
+    assert wf.app.dev_stats.CARD_MIN_WIDTH == 170.0
+    assert wf.app.dev_stats.LOG_HEIGHT == 220.0
+    assert wf.app.dev_stats.MAX_TAIL_BYTES == 65_536u64
+    assert wf.app.dev_stats.LOG_CANDIDATES[0u64] == "backend.log"
+    assert wf.app.dev_stats.LOG_CANDIDATES[2u64] == "logs/whatfast.log"
+    // Sin eco el detalle no agrega el sufijo.
+    let cache = sample_cache()
+    cache.battery_saver = false
+    assert wf.app.dev_stats.cache_detail(cache) == "12/1024 items · 2 in-flight · hits 30 / misses 4 · evictions 1"
+}
+
+test "dev_stats: toggle and refresh keep or replace the snapshot" {
+    let ui_state = wf.app.dev_stats.DevStatsUi.new()
+    assert !ui_state.open
+    assert ui_state.snapshot is .None
+    ui_state.toggle(move sample_snapshot())
+    assert ui_state.open
+    assert ui_state.snapshot is .Some(_)
+    ui_state.toggle(move sample_snapshot())
+    assert !ui_state.open
+    assert ui_state.snapshot is .Some(_)
+    let second = sample_snapshot()
+    second.db_bytes = 4096u64
+    ui_state.refresh(move second)
+    match ui_state.snapshot {
+        .Some(s) => assert s.db_bytes == 4096u64,
+        .None => assert false,
+    }
+    assert !ui_state.open
+}
+
+test "dev_stats: read_log_tail finds the candidate and dir_usage counts files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-app-dev-stats")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.write(std.path.join(root.clone(), "whatfast.log"), std.bytes.of_str("alpha\nbeta\n"))?
+        let tail = wf.app.dev_stats.read_log_tail(root, 30u64)
+        assert tail.len() == 2u64
+        assert tail[0u64] == "alpha"
+        assert tail[1u64] == "beta"
+        // Si no hay logs devuelve vacio.
+        assert wf.app.dev_stats.read_log_tail(std.path.join(root.clone(), "nada"), 30u64).is_empty()
+        let dir = std.path.join(root.clone(), "media")
+        std.sys.Fs.create_dir(dir)?
+        std.sys.Fs.write(std.path.join(dir.clone(), "a.bin"), std.bytes.of_str("12345"))?
+        let usage = wf.app.dev_stats.dir_usage(dir)
+        assert usage.0 == 1u64
+        assert usage.1 == 5u64
+    }
+}
+
+test "dev_stats: draw renders the modal and handles an empty log" {
+    let snap = sample_snapshot()
+    let cat = wf.i18n.Catalog.fallback()
+    let pal = wf.app.theme.palette_for_id("whatsapp-dark")
+    let v = ui.View.new<wf.app.dev_stats.Msg>(4096u64, 900.0, 760.0)
+    wf.app.dev_stats.draw(snap, cat, pal, 1.0, mut v)
+    let nodes = v.node_count()
+    assert nodes > 20u64
+
+    let empty = sample_snapshot()
+    empty.log_tail = Vec.new<str>()
+    let v2 = ui.View.new<wf.app.dev_stats.Msg>(2048u64, 900.0, 760.0)
+    wf.app.dev_stats.draw(empty, cat, pal, 1.25, mut v2)
+    assert v2.node_count() > 10u64
+    assert v2.node_count() < nodes
+}
