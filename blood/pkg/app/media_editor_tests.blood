@@ -1,0 +1,1086 @@
+namespace wf.app.media_editor_tests
+
+// Tests de wf.app.media_editor y wf.app.media_overlays:
+// constantes, filtros, mosaico, trazos, rotacion, recorte, exportacion,
+// sticker con fondo recortado, capas flotantes, maquina de estados del
+// editor, deshacer/rehacer y arrastres.
+
+priv fn ps(w: f64, h: f64) -> wf.core.media_crop.PixelSize {
+    wf.core.media_crop.PixelSize { width: w, height: h }
+}
+
+priv fn rc(x: f64, y: f64, w: f64, h: f64) -> wf.core.media_crop.CropRect {
+    wf.core.media_crop.CropRect { x: x, y: y, width: w, height: h }
+}
+
+priv fn approx(actual: f64, expected: f64) -> bool {
+    let diff = actual - expected
+    if diff < 0.0 { -diff <= 1e-6 } else { diff <= 1e-6 }
+}
+
+priv fn solid(width: u32, height: u32, color: [u8; 4]) -> image.Image {
+    let count = width.to_u64() * height.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(count * 4u64)
+    let i: u64 = 0u64
+    while i < count {
+        pixels.push(color[0])
+        pixels.push(color[1])
+        pixels.push(color[2])
+        pixels.push(color[3])
+        i += 1u64
+    }
+    image.Image { w: width, h: height, pixels: pixels }
+}
+
+priv fn pixel(img: image.Image, x: u32, y: u32) -> [u8; 4] {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64
+    let out: [u8; 4] = [
+        img.pixels[at],
+        img.pixels[at + 1u64],
+        img.pixels[at + 2u64],
+        img.pixels[at + 3u64],
+    ]
+    out
+}
+
+priv fn put(mut img: image.Image, x: u32, y: u32, color: [u8; 4]) {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64
+    img.pixels[at] = color[0]
+    img.pixels[at + 1u64] = color[1]
+    img.pixels[at + 2u64] = color[2]
+    img.pixels[at + 3u64] = color[3]
+}
+
+priv fn ramp_image() -> image.Image {
+    // 2 x 3 con rojo = 1, 2 / 11, 12 / 21, 22.
+    let img = solid(2u32, 3u32, [0u8, 0u8, 0u8, 255u8])
+    let y: u32 = 0u32
+    while y < 3u32 {
+        let x: u32 = 0u32
+        while x < 2u32 {
+            let value = (x + y * 10u32 + 1u32).to_u8()
+            put(mut img, x, y, [value, 99u8, 55u8, 255u8])
+            x += 1u32
+        }
+        y += 1u32
+    }
+    img
+}
+
+/// Error de test para propagar un `Result<_, str>` con `?` desde un test.
+pub struct TestFailure {
+    pub message: str
+}
+
+priv fn checked<T: ?Discard>(move result: Result<T, str>) -> T fails { TestFailure } {
+    match move result {
+        .Ok(value) => value,
+        .Err(message) => fail TestFailure { message: message.clone() },
+    }
+}
+
+test "media_editor constants and defaults match the Rust oracle" {
+    assert wf.app.media_editor.PREVIEW_EDGE == 620.0
+    assert wf.app.media_editor.MIN_CROP_EDGE == 24.0
+    assert wf.app.media_editor.HANDLE_RADIUS == 10.0
+    assert wf.app.media_editor.HANDLE_EDGE == 12.0
+    assert wf.app.media_overlays.TEXT_SIZE == 18.0f32
+    assert wf.app.media_overlays.TEXT_PAD_X == 10.0
+    assert wf.app.media_overlays.TEXT_PAD_Y == 4.0
+    assert wf.app.media_overlays.SHAPE_BORDER == 3.0
+    let pair = wf.app.media_editor.MediaEditor.default_colors()
+    assert pair.0 == [0u8, 168, 132, 255]
+    assert pair.1 == [255u8, 255, 255, 255]
+    assert wf.app.media_editor.EditorTool.default() == wf.app.media_editor.EditorTool.None
+    assert wf.app.media_editor.ImageFilter.default() == wf.app.media_editor.ImageFilter.Normal
+    assert wf.app.media_editor.MediaEditError.to_text(wf.app.media_editor.MediaEditError.NoPicture) == "the photo could not be edited"
+    assert wf.app.media_editor.MediaEditError.to_text(wf.app.media_editor.MediaEditError.Geometry("bad geom")) == "bad geom"
+}
+
+test "filters transform every channel exactly like the formula" {
+
+    let normal = solid(1u32, 1u32, [100u8, 150, 200, 77])
+    wf.app.media_editor.apply_filter_to_image(mut normal, wf.app.media_editor.ImageFilter.Normal)
+    assert pixel(normal, 0u32, 0u32) == [100u8, 150, 200, 77]
+
+    let gray = solid(1u32, 1u32, [100u8, 0, 0, 200])
+    wf.app.media_editor.apply_filter_to_image(mut gray, wf.app.media_editor.ImageFilter.Grayscale)
+    assert pixel(gray, 0u32, 0u32) == [29u8, 29, 29, 200]
+
+    let warm = solid(1u32, 1u32, [100u8, 100, 100, 255])
+    wf.app.media_editor.apply_filter_to_image(mut warm, wf.app.media_editor.ImageFilter.Warm)
+    assert pixel(warm, 0u32, 0u32) == [128u8, 112, 82, 255]
+
+    let warm_max = solid(1u32, 1u32, [250u8, 250, 5, 255])
+    wf.app.media_editor.apply_filter_to_image(mut warm_max, wf.app.media_editor.ImageFilter.Warm)
+    assert pixel(warm_max, 0u32, 0u32) == [255u8, 255, 0, 255]
+
+    let cool = solid(1u32, 1u32, [100u8, 100, 100, 255])
+    wf.app.media_editor.apply_filter_to_image(mut cool, wf.app.media_editor.ImageFilter.Cool)
+    assert pixel(cool, 0u32, 0u32) == [82u8, 108, 132, 255]
+
+    let cool_min = solid(1u32, 1u32, [5u8, 250, 250, 255])
+    wf.app.media_editor.apply_filter_to_image(mut cool_min, wf.app.media_editor.ImageFilter.Cool)
+    assert pixel(cool_min, 0u32, 0u32) == [0u8, 255, 255, 255]
+
+    let contrast = solid(1u32, 1u32, [100u8, 128, 255, 77])
+    wf.app.media_editor.apply_filter_to_image(mut contrast, wf.app.media_editor.ImageFilter.HighContrast)
+    assert pixel(contrast, 0u32, 0u32) == [90u8, 128, 255, 77]
+
+    let sepia = solid(1u32, 1u32, [10u8, 20, 30, 255])
+    wf.app.media_editor.apply_filter_to_image(mut sepia, wf.app.media_editor.ImageFilter.Sepia)
+    assert pixel(sepia, 0u32, 0u32) == [24u8, 22, 17, 255]
+}
+
+test "mosaic averages blocks, clamps block size to 4 and respects the region" {
+
+    let img = solid(4u32, 4u32, [0u8, 0u8, 0u8, 255u8])
+    let i: u32 = 0u32
+    while i < 16u32 {
+        let x = i % 4u32
+        let y = i / 4u32
+        put(mut img, x, y, [i.to_u8(), 0u8, 0u8, 255u8])
+        i += 1u32
+    }
+    // block_size 1 se lleva a 4; promedio 0..15 = 7.5 -> 7.
+    wf.app.media_editor.apply_mosaic_to_image(mut img, rc(0.0, 0.0, 4.0, 4.0), 1u32)
+    let y: u32 = 0u32
+    while y < 4u32 {
+        let x: u32 = 0u32
+        while x < 4u32 {
+            assert pixel(img, x, y)[0] == 7u8
+            x += 1u32
+        }
+        y += 1u32
+    }
+
+    // Region parcial: solo (2..6, 2..6) se toca; el pixel 200 promedia con ceros -> 12.
+    let img2 = solid(8u32, 8u32, [0u8, 0u8, 0u8, 255u8])
+    put(mut img2, 2u32, 2u32, [200u8, 0u8, 0u8, 255u8])
+    wf.app.media_editor.apply_mosaic_to_image(mut img2, rc(2.0, 2.0, 4.0, 4.0), 4u32)
+    assert pixel(img2, 2u32, 2u32)[0] == 12u8
+    assert pixel(img2, 5u32, 5u32)[0] == 12u8
+    assert pixel(img2, 1u32, 1u32)[0] == 0u8
+    assert pixel(img2, 6u32, 6u32)[0] == 0u8
+
+    // Fuera de limites: rectangulo que empieza en el borde no panic.
+    wf.app.media_editor.apply_mosaic_to_image(mut img2, rc(8.0, 8.0, 10.0, 10.0), 4u32)
+    assert pixel(img2, 7u32, 7u32)[0] == 0u8
+    wf.app.media_editor.apply_mosaic_to_image(mut img2, rc(-20.0, -20.0, 4.0, 4.0), 4u32)
+    assert pixel(img2, 0u32, 0u32)[3] == 255u8
+}
+
+test "pen strokes draw line segments and ignore single points" {
+    let img = solid(10u32, 10u32, [0u8, 0u8, 0u8, 255u8])
+    wf.app.media_editor.draw_line_on_image(mut img, 2.0, 5.0, 7.0, 5.0, [255u8, 0u8, 0u8, 255u8], 1.0)
+    assert pixel(img, 5u32, 5u32) == [255u8, 0, 0, 255]
+    assert pixel(img, 5u32, 4u32) == [255u8, 0, 0, 255]
+    assert pixel(img, 5u32, 6u32) == [255u8, 0, 0, 255]
+    assert pixel(img, 0u32, 0u32) == [0u8, 0, 0, 255]
+
+    let img2 = solid(10u32, 10u32, [0u8, 0u8, 0u8, 255u8])
+    let points: Vec<(f64, f64)> = []
+    points.push((1.0, 1.0))
+    points.push((8.0, 1.0))
+    let stroke = wf.app.media_editor.DrawStroke { points: points, color: [0u8, 255u8, 0u8, 255u8], width: 2.0 }
+    wf.app.media_editor.apply_stroke_to_image(mut img2, stroke)
+    assert pixel(img2, 4u32, 1u32) == [0u8, 255, 0, 255]
+
+    let single: Vec<(f64, f64)> = []
+    single.push((3.0, 3.0))
+    let one_point = wf.app.media_editor.DrawStroke { points: single, color: [255u8, 255u8, 255u8, 255u8], width: 4.0 }
+    let before = img2.clone()
+    wf.app.media_editor.apply_stroke_to_image(mut img2, one_point)
+    assert img2.pixels == before.pixels
+}
+
+test "rotation rotates clockwise and keeps pixel data" {
+    let src = ramp_image()
+    let rot90 = wf.app.media_editor.rotate_picture(src, wf.core.media_crop.Rotation.Deg90)
+    assert rot90.w == 3u32 && rot90.h == 2u32
+    // fila 0: 21, 11, 1 ; fila 1: 22, 12, 2
+    assert pixel(rot90, 0u32, 0u32)[0] == 21u8
+    assert pixel(rot90, 1u32, 0u32)[0] == 11u8
+    assert pixel(rot90, 2u32, 0u32)[0] == 1u8
+    assert pixel(rot90, 0u32, 1u32)[0] == 22u8
+    assert pixel(rot90, 1u32, 1u32)[0] == 12u8
+    assert pixel(rot90, 2u32, 1u32)[0] == 2u8
+
+    let rot180 = wf.app.media_editor.rotate_picture(src, wf.core.media_crop.Rotation.Deg180)
+    assert rot180.w == 2u32 && rot180.h == 3u32
+    assert pixel(rot180, 0u32, 0u32)[0] == 22u8
+    assert pixel(rot180, 1u32, 2u32)[0] == 1u8
+
+    let rot270 = wf.app.media_editor.rotate_picture(src, wf.core.media_crop.Rotation.Deg270)
+    assert rot270.w == 3u32 && rot270.h == 2u32
+    assert pixel(rot270, 0u32, 0u32)[0] == 2u8
+    assert pixel(rot270, 1u32, 0u32)[0] == 12u8
+    assert pixel(rot270, 2u32, 0u32)[0] == 22u8
+    assert pixel(rot270, 0u32, 1u32)[0] == 1u8
+    assert pixel(rot270, 1u32, 1u32)[0] == 11u8
+    assert pixel(rot270, 2u32, 1u32)[0] == 21u8
+
+    let same = wf.app.media_editor.rotate_picture(src, wf.core.media_crop.Rotation.Deg0)
+    assert same.pixels == src.pixels
+    let back = wf.app.media_editor.rotate_picture(rot90, wf.core.media_crop.Rotation.Deg270)
+    assert back.pixels == src.pixels
+
+    // to_render_image swaps R and B for the GPU buffer.
+    let swapped = wf.app.media_editor.to_render_image(src)
+    assert pixel(swapped, 0u32, 0u32) == [55u8, 99, 1, 255]
+}
+
+test "scales, steps, inverse rotation and carried crop match media_crop" {
+    assert approx(wf.app.media_editor.preview_scale(ps(1240.0, 620.0)), 0.5)
+    assert approx(wf.app.media_editor.preview_scale(ps(100.0, 50.0)), 1.0)
+    assert approx(wf.app.media_editor.preview_scale(ps(0.0, 50.0)), 0.0)
+    assert approx(wf.app.media_editor.display_scale(ps(900.0, 580.0)), 1.0)
+    assert approx(wf.app.media_editor.display_scale(ps(1800.0, 1160.0)), 0.5)
+    assert approx(wf.app.media_editor.display_scale(ps(10000.0, 100.0)), 0.09)
+    assert approx(wf.app.media_editor.display_scale(ps(100000.0, 100.0)), 0.05)
+    assert approx(wf.app.media_editor.display_scale(ps(100.0, 100.0)), 2.5)
+
+    assert wf.app.media_editor.steps_of(0u32) == wf.core.media_crop.Rotation.Deg0
+    assert wf.app.media_editor.steps_of(45u32) == wf.core.media_crop.Rotation.Deg90
+    assert wf.app.media_editor.steps_of(44u32) == wf.core.media_crop.Rotation.Deg0
+    assert wf.app.media_editor.steps_of(90u32) == wf.core.media_crop.Rotation.Deg90
+    assert wf.app.media_editor.steps_of(180u32) == wf.core.media_crop.Rotation.Deg180
+    assert wf.app.media_editor.steps_of(270u32) == wf.core.media_crop.Rotation.Deg270
+    assert wf.app.media_editor.steps_of(360u32) == wf.core.media_crop.Rotation.Deg0
+    assert wf.app.media_editor.steps_of(450u32) == wf.core.media_crop.Rotation.Deg90
+
+    assert wf.app.media_editor.inverse_rotation(wf.core.media_crop.Rotation.Deg0) == wf.core.media_crop.Rotation.Deg0
+    assert wf.app.media_editor.inverse_rotation(wf.core.media_crop.Rotation.Deg90) == wf.core.media_crop.Rotation.Deg270
+    assert wf.app.media_editor.inverse_rotation(wf.core.media_crop.Rotation.Deg180) == wf.core.media_crop.Rotation.Deg180
+    assert wf.app.media_editor.inverse_rotation(wf.core.media_crop.Rotation.Deg270) == wf.core.media_crop.Rotation.Deg90
+
+    let carried_opt = wf.app.media_editor.carried_crop(rc(1.0, 0.0, 2.0, 1.0), ps(4.0, 2.0), 90u32)
+    match carried_opt {
+        .Some(carried) => {
+            assert approx(carried.x, 1.0)
+            assert approx(carried.y, 1.0)
+            assert approx(carried.width, 1.0)
+            assert approx(carried.height, 2.0)
+        }
+        .None => assert false,
+    }
+    let bad = wf.app.media_editor.carried_crop(rc(1.0, 0.0, 2.0, 1.0), ps(-4.0, 2.0), 90u32)
+    assert bad is .None
+}
+
+test "overlays fill, stroke, line, ellipse, arrow and blend" {
+
+    let img = solid(6u32, 6u32, [0u8, 0u8, 0u8, 0u8])
+    wf.app.media_overlays.fill_rect(mut img, 2.0, 2.0, 3.0, 2.0, [10u8, 20u8, 30u8, 255u8])
+    assert pixel(img, 2u32, 2u32) == [10u8, 20, 30, 255]
+    assert pixel(img, 4u32, 3u32) == [10u8, 20, 30, 255]
+    assert pixel(img, 5u32, 2u32) == [0u8, 0, 0, 0]
+    assert pixel(img, 2u32, 4u32) == [0u8, 0, 0, 0]
+
+    // Alfa 128 sobre transparente: 255 * 128 / 255 = 128 exacto; to_u8 trunca 127.99? f32 da 128.
+    let half = solid(2u32, 2u32, [0u8, 0u8, 0u8, 0u8])
+    wf.app.media_overlays.fill_rect(mut half, 0.0, 0.0, 1.0, 1.0, [255u8, 0u8, 0u8, 128u8])
+    let hp = pixel(half, 0u32, 0u32)
+    assert hp[0] >= 127u8 && hp[0] <= 128u8
+    assert hp[1] == 0u8 && hp[2] == 0u8 && hp[3] == 255u8
+
+    let rect = solid(10u32, 10u32, [0u8, 0u8, 0u8, 0u8])
+    wf.app.media_overlays.stroke_rect(mut rect, 1.0, 1.0, 6.0, 4.0, 1.0, [255u8, 255u8, 255u8, 255u8])
+    assert pixel(rect, 1u32, 1u32)[3] == 255u8
+    assert pixel(rect, 6u32, 1u32)[3] == 255u8
+    assert pixel(rect, 1u32, 4u32)[3] == 255u8
+    assert pixel(rect, 6u32, 4u32)[3] == 255u8
+    assert pixel(rect, 3u32, 2u32)[3] == 0u8
+
+    let line = solid(12u32, 12u32, [0u8, 0u8, 0u8, 0u8])
+    wf.app.media_overlays.draw_line(mut line, 1.0, 1.0, 10.0, 10.0, 2.0, [0u8, 255u8, 0u8, 255u8])
+    assert pixel(line, 5u32, 5u32)[1] == 255u8
+    assert pixel(line, 5u32, 4u32)[1] == 255u8
+    assert pixel(line, 0u32, 0u32)[3] == 0u8
+    // El oracle solo mira pixeles dentro de la caja de los extremos: una linea
+    // horizontal exacta en y=6 no toca centros (y+0.5) y no pinta nada.
+    let flat = solid(12u32, 12u32, [0u8, 0u8, 0u8, 0u8])
+    wf.app.media_overlays.draw_line(mut flat, 1.0, 6.0, 10.0, 6.0, 2.0, [0u8, 255u8, 0u8, 255u8])
+    assert pixel(flat, 5u32, 6u32)[1] == 0u8
+
+    let ellipse = solid(20u32, 20u32, [0u8, 0u8, 0u8, 0u8])
+    wf.app.media_overlays.stroke_ellipse(mut ellipse, 2.0, 2.0, 16.0, 16.0, 2.0, [255u8, 255u8, 255u8, 255u8])
+    assert pixel(ellipse, 10u32, 10u32)[3] == 0u8
+    let changed: u64 = 0u64
+    for p in ellipse.pixels {
+        let _ = p
+    }
+    let i: u64 = 0u64
+    while i < ellipse.pixels.len() {
+        if ellipse.pixels[i + 3u64] == 255u8 {
+            changed += 1u64
+        }
+        i += 4u64
+    }
+    assert changed > 20u64
+    // Radio invalido no dibuja.
+    wf.app.media_overlays.stroke_ellipse(mut ellipse, 0.0, 0.0, 0.0, 10.0, 2.0, [255u8, 255u8, 255u8, 255u8])
+
+    let shape_img = solid(40u32, 40u32, [0u8, 0u8, 0u8, 255u8])
+    let arrow = wf.app.media_editor.ShapeOverlay {
+        kind: wf.app.media_editor.ShapeKind.Arrow
+        x: 5.0
+        y: 10.0
+        width: 20.0
+        height: 10.0
+        color: [255u8, 0u8, 0u8, 255u8]
+    }
+    let shapes: Vec<wf.app.media_editor.ShapeOverlay> = []
+    shapes.push(arrow)
+    let texts: Vec<wf.app.media_editor.TextOverlay> = []
+    let emojis: Vec<wf.app.media_editor.EmojiOverlay> = []
+    wf.app.media_overlays.draw(mut shape_img, shapes, texts, emojis, 1.0)
+    assert pixel(shape_img, 15u32, 15u32) == [255u8, 0, 0, 255]
+
+    let rect_img = solid(20u32, 20u32, [0u8, 0u8, 0u8, 0u8])
+    let rect_shape = wf.app.media_editor.ShapeOverlay {
+        kind: wf.app.media_editor.ShapeKind.Rectangle
+        x: 2.0
+        y: 2.0
+        width: 10.0
+        height: 8.0
+        color: [0u8, 255u8, 0u8, 255u8]
+    }
+    wf.app.media_overlays.draw_shape(mut rect_img, rect_shape, 1.0)
+    assert pixel(rect_img, 2u32, 2u32) == [0u8, 255, 0, 255]
+    assert pixel(rect_img, 7u32, 5u32)[3] == 0u8
+
+    // Escala invalida (0) cae a 1.0; el borde queda 3 px.
+    let scaled_img = solid(20u32, 20u32, [0u8, 0u8, 0u8, 0u8])
+    let circle_shape = wf.app.media_editor.ShapeOverlay {
+        kind: wf.app.media_editor.ShapeKind.Circle
+        x: 2.0
+        y: 2.0
+        width: 12.0
+        height: 12.0
+        color: [0u8, 0u8, 255u8, 255u8]
+    }
+    wf.app.media_overlays.draw_shape(mut scaled_img, circle_shape, 0.0)
+    assert pixel(scaled_img, 8u32, 2u32)[2] == 255u8
+
+    // draw_rgba copia source en (x, y) saltando pixeles transparentes.
+    let dst = solid(8u32, 8u32, [0u8, 0u8, 0u8, 0u8])
+    let src = solid(2u32, 2u32, [10u8, 20u8, 30u8, 255u8])
+    put(mut src, 1u32, 1u32, [99u8, 0u8, 0u8, 0u8])
+    wf.app.media_overlays.draw_rgba(mut dst, src, 3.0, 4.0)
+    assert pixel(dst, 3u32, 4u32) == [10u8, 20, 30, 255]
+    assert pixel(dst, 4u32, 5u32)[3] == 0u8
+
+    assert approx(wf.app.media_overlays.distance_to_segment(5.0, 3.0, 0.0, 0.0, 10.0, 0.0), 3.0)
+    assert approx(wf.app.media_overlays.distance_to_segment(3.0, 4.0, 0.0, 0.0, 0.0, 0.0), 5.0)
+}
+
+test "load_picture, apply_media_edit and apply_edit rotate, crop and encode" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-media-editor")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let source_path = wf.model.join_path(dir.clone(), "photo.png")
+        let bytes = image.png_encode(ramp_image())?
+        std.sys.Fs.write(source_path.clone(), bytes)?
+
+        let loaded = checked(wf.app.media_editor.load_picture(source_path.clone()))?
+        assert loaded.natural.width == 2.0 && loaded.natural.height == 3.0
+        assert loaded.preview.w == 2u32 && loaded.preview.h == 3u32
+        assert pixel(loaded.preview, 0u32, 0u32)[0] == 1u8
+
+        // Rotacion 90 y recorte completo: la salida mide 3 x 2 y conserva los pixeles.
+        let plan90 = wf.core.media_crop.plan_edit(ps(2.0, 3.0), rc(0.0, 0.0, 2.0, 3.0), wf.core.media_crop.Rotation.Deg90)?
+        let out90 = wf.model.join_path(dir.clone(), "out90.png")
+        let edit90 = wf.app.media_editor.MediaEdit {
+            path: source_path.clone()
+            plan: plan90
+            caption: ""
+            filter: wf.app.media_editor.ImageFilter.Normal
+            strokes: Vec.new<wf.app.media_editor.DrawStroke>()
+            blurs: Vec.new<wf.app.media_editor.BlurRegion>()
+            texts: Vec.new<wf.app.media_editor.TextOverlay>()
+            emojis: Vec.new<wf.app.media_editor.EmojiOverlay>()
+            shapes: Vec.new<wf.app.media_editor.ShapeOverlay>()
+            overlay_scale: 1.0
+            is_hd: false
+        }
+        checked(wf.app.media_editor.apply_media_edit(edit90, out90.clone()))?
+        let decoded90 = image.decode(std.sys.Fs.read(out90)?, image.Caps.default())?
+        assert decoded90.w == 3u32 && decoded90.h == 2u32
+        assert pixel(decoded90, 0u32, 0u32)[0] == 21u8
+        assert pixel(decoded90, 2u32, 1u32)[0] == 2u8
+
+        // Recorte 1..3 x 0..2 sin rotacion: salida 2 x 2 con los dos pixeles pedidos.
+        let plan_crop = wf.core.media_crop.plan_edit(ps(2.0, 3.0), rc(1.0, 0.0, 1.0, 2.0), wf.core.media_crop.Rotation.Deg0)?
+        let out_crop = wf.model.join_path(dir.clone(), "out_crop.png")
+        let edit_crop = wf.app.media_editor.MediaEdit {
+            path: source_path.clone()
+            plan: plan_crop
+            caption: ""
+            filter: wf.app.media_editor.ImageFilter.Normal
+            strokes: Vec.new<wf.app.media_editor.DrawStroke>()
+            blurs: Vec.new<wf.app.media_editor.BlurRegion>()
+            texts: Vec.new<wf.app.media_editor.TextOverlay>()
+            emojis: Vec.new<wf.app.media_editor.EmojiOverlay>()
+            shapes: Vec.new<wf.app.media_editor.ShapeOverlay>()
+            overlay_scale: 1.0
+            is_hd: false
+        }
+        checked(wf.app.media_editor.apply_media_edit(edit_crop, out_crop.clone()))?
+        let decoded_crop = image.decode(std.sys.Fs.read(out_crop)?, image.Caps.default())?
+        assert decoded_crop.w == 1u32 && decoded_crop.h == 2u32
+        assert pixel(decoded_crop, 0u32, 0u32)[0] == 2u8
+        assert pixel(decoded_crop, 0u32, 1u32)[0] == 12u8
+
+        // apply_edit legacy con jpg escribe un JPEG valido.
+        let plan_full = wf.core.media_crop.plan_edit(ps(2.0, 3.0), rc(0.0, 0.0, 2.0, 3.0), wf.core.media_crop.Rotation.Deg0)?
+        let out_jpg = wf.model.join_path(dir.clone(), "out.jpg")
+        checked(wf.app.media_editor.apply_edit(source_path.clone(), plan_full, out_jpg.clone()))?
+        let jpg_bytes = std.sys.Fs.read(out_jpg)?
+        assert jpg_bytes.len() > 10u64
+        assert jpg_bytes[0u64] == 0xffu8 && jpg_bytes[1u64] == 0xd8u8
+        let decoded_jpg = image.decode(jpg_bytes, image.Caps.default())?
+        assert decoded_jpg.w == 2u32 && decoded_jpg.h == 3u32
+
+        // Extension desconocida devuelve error.
+        let out_bad = wf.model.join_path(dir.clone(), "out.xyz")
+        let bad_answer = wf.app.media_editor.apply_edit(source_path.clone(), plan_full, out_bad)
+        match bad_answer {
+            .Err(message) => assert message == "the picture could not be saved: unsupported image format",
+            .Ok(()) => assert false,
+        }
+
+        // Filtro, trazo y forma integrados en apply_media_edit.
+        let solid_path = wf.model.join_path(dir.clone(), "solid.png")
+        std.sys.Fs.write(solid_path.clone(), image.png_encode(solid(20u32, 20u32, [100u8, 100, 100, 255]))?)?
+        let plan_layers = wf.core.media_crop.plan_edit(ps(20.0, 20.0), rc(0.0, 0.0, 20.0, 20.0), wf.core.media_crop.Rotation.Deg0)?
+        let shape = wf.app.media_editor.ShapeOverlay {
+            kind: wf.app.media_editor.ShapeKind.Rectangle
+            x: 0.0
+            y: 0.0
+            width: 20.0
+            height: 20.0
+            color: [255u8, 0u8, 0u8, 255u8]
+        }
+        let shapes: Vec<wf.app.media_editor.ShapeOverlay> = []
+        shapes.push(shape)
+        let edit_layers = wf.app.media_editor.MediaEdit {
+            path: solid_path.clone()
+            plan: plan_layers
+            caption: ""
+            filter: wf.app.media_editor.ImageFilter.Warm
+            strokes: Vec.new<wf.app.media_editor.DrawStroke>()
+            blurs: Vec.new<wf.app.media_editor.BlurRegion>()
+            texts: Vec.new<wf.app.media_editor.TextOverlay>()
+            emojis: Vec.new<wf.app.media_editor.EmojiOverlay>()
+            shapes: shapes
+            overlay_scale: 1.0
+            is_hd: false
+        }
+        let out_layers = wf.model.join_path(dir.clone(), "layers.png")
+        checked(wf.app.media_editor.apply_media_edit(edit_layers, out_layers.clone()))?
+        let decoded_layers = image.decode(std.sys.Fs.read(out_layers)?, image.Caps.default())?
+        // El borde rojo de la forma tapa el pixel (1, 0): borde de 3 px sobre 20x20.
+        assert pixel(decoded_layers, 1u32, 0u32) == [255u8, 0, 0, 255]
+        // El centro (10, 10) conserva el filtro calido: 100 -> 128, 112, 82.
+        assert pixel(decoded_layers, 10u32, 10u32) == [128u8, 112, 82, 255]
+    }
+}
+
+test "cutout border floods the background and build_sticker_cutout_webp makes a 512 WebP" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let img = solid(10u32, 10u32, [240u8, 240u8, 240u8, 255u8])
+        let y: u32 = 3u32
+        while y < 7u32 {
+            let x: u32 = 3u32
+            while x < 7u32 {
+                put(mut img, x, y, [255u8, 0u8, 0u8, 255u8])
+                x += 1u32
+            }
+            y += 1u32
+        }
+        wf.app.media_editor.cutout_border_background(mut img, 42)
+        assert pixel(img, 0u32, 0u32)[3] == 0u8
+        assert pixel(img, 9u32, 9u32)[3] == 0u8
+        assert pixel(img, 3u32, 3u32) == [255u8, 0, 0, 255]
+        assert pixel(img, 6u32, 6u32) == [255u8, 0, 0, 255]
+
+        let tmp = std.r#test.TempDir.with_prefix("wf-media-sticker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let source_path = wf.model.join_path(dir.clone(), "sticker.png")
+        let bytes = image.png_encode(solid(8u32, 8u32, [240u8, 240u8, 240u8, 255u8]))?
+        std.sys.Fs.write(source_path.clone(), bytes)?
+        let plan = wf.core.media_crop.plan_edit(ps(8.0, 8.0), rc(0.0, 0.0, 8.0, 8.0), wf.core.media_crop.Rotation.Deg0)?
+        let edit = wf.app.media_editor.MediaEdit {
+            path: source_path.clone()
+            plan: plan
+            caption: ""
+            filter: wf.app.media_editor.ImageFilter.Normal
+            strokes: Vec.new<wf.app.media_editor.DrawStroke>()
+            blurs: Vec.new<wf.app.media_editor.BlurRegion>()
+            texts: Vec.new<wf.app.media_editor.TextOverlay>()
+            emojis: Vec.new<wf.app.media_editor.EmojiOverlay>()
+            shapes: Vec.new<wf.app.media_editor.ShapeOverlay>()
+            overlay_scale: 1.0
+            is_hd: false
+        }
+        let webp = checked(wf.app.media_editor.build_sticker_cutout_webp(edit))?
+        assert webp.len() > 30u64
+        assert webp[0u64] == 82u8 && webp[1u64] == 73u8 && webp[2u64] == 70u8 && webp[3u64] == 70u8
+        assert webp[8u64] == 87u8 && webp[9u64] == 69u8 && webp[10u64] == 66u8 && webp[11u64] == 80u8
+        let decoded = image.decode(webp, image.Caps.default())?
+        assert decoded.w == 512u32 && decoded.h == 512u32
+        // Toda la imagen era el color de fondo: el sticker queda transparente.
+        assert pixel(decoded, 0u32, 0u32)[3] == 0u8
+        assert pixel(decoded, 256u32, 256u32)[3] == 0u8
+
+        let missing_path = wf.model.join_path(dir.clone(), "missing.png")
+        let edit_missing = wf.app.media_editor.MediaEdit {
+            path: missing_path
+            plan: plan
+            caption: ""
+            filter: wf.app.media_editor.ImageFilter.Normal
+            strokes: Vec.new<wf.app.media_editor.DrawStroke>()
+            blurs: Vec.new<wf.app.media_editor.BlurRegion>()
+            texts: Vec.new<wf.app.media_editor.TextOverlay>()
+            emojis: Vec.new<wf.app.media_editor.EmojiOverlay>()
+            shapes: Vec.new<wf.app.media_editor.ShapeOverlay>()
+            overlay_scale: 1.0
+            is_hd: false
+        }
+        let answer = wf.app.media_editor.build_sticker_cutout_webp(edit_missing)
+        match answer {
+            .Err(message) => assert message == "the picture could not be opened",
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "MediaItem snapshot, restore and file name rules" {
+    let item = wf.app.media_editor.MediaItem.new("C:/fotos/vacaciones.png")
+    assert item.file_name == "vacaciones.png"
+    assert item.path == "C:/fotos/vacaciones.png"
+    assert item.filter == wf.app.media_editor.ImageFilter.Normal
+    assert item.rotation == wf.core.media_crop.Rotation.Deg0
+    assert item.crop is .None
+    assert !item.is_hd
+    assert item.rendered_version == 0u64
+    let fallback = wf.app.media_editor.MediaItem.new("C:")
+    assert fallback.file_name == "photo"
+
+    assert wf.app.media_editor.is_editable_picture("a/b/FOTO.PNG")
+    assert wf.app.media_editor.is_editable_picture("a/b/foto.jpeg")
+    assert wf.app.media_editor.is_editable_picture("foto.webp")
+    assert wf.app.media_editor.is_editable_picture("foto.gif")
+    assert wf.app.media_editor.is_editable_picture("foto.bmp")
+    assert wf.app.media_editor.is_editable_picture("foto.jpg")
+    assert !wf.app.media_editor.is_editable_picture("video.mp4")
+    assert !wf.app.media_editor.is_editable_picture("sin_extension")
+    assert wf.app.media_editor.extension_lower("foto.JPEG") is .Some("jpeg")
+    assert wf.app.media_editor.extension_lower("foto") is .None
+
+    let mut_item = wf.app.media_editor.MediaItem.new("a.png")
+    mut_item.natural = ps(20.0, 10.0)
+    mut_item.filter = wf.app.media_editor.ImageFilter.Grayscale
+    mut_item.rotation = wf.core.media_crop.Rotation.Deg90
+    mut_item.crop = Option.Some(rc(1.0, 2.0, 3.0, 4.0))
+    let snap = mut_item.snapshot()
+    let mut_item2 = wf.app.media_editor.MediaItem.new("a.png")
+    mut_item2.natural = ps(20.0, 10.0)
+    mut_item2.rotation = wf.core.media_crop.Rotation.Deg180
+    mut_item2.restore(move snap)
+    assert mut_item2.filter == wf.app.media_editor.ImageFilter.Grayscale
+    assert mut_item2.rotation == wf.core.media_crop.Rotation.Deg90
+    let restored_crop = match mut_item2.crop {
+        .Some(value) => value,
+        .None => rc(-1.0, -1.0, -1.0, -1.0),
+    }
+    assert approx(restored_crop.x, 1.0) && approx(restored_crop.width, 3.0)
+    assert mut_item2.rotated_size().width == 10.0 && mut_item2.rotated_size().height == 20.0
+    let fallback_crop = wf.app.media_editor.MediaItem.crop_rect(mut_item2)
+    assert approx(fallback_crop.width, 3.0)
+}
+
+test "MediaEditor state machine: filters, undo/redo, rotate, crop, overlays" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-media-state")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = wf.model.join_path(dir.clone(), "photo.png")
+        let bytes = image.png_encode(solid(100u32, 50u32, [10u8, 20, 30, 255]))?
+        std.sys.Fs.write(path.clone(), bytes)?
+        let catalog = wf.i18n.Catalog.fallback()
+
+        let editor = wf.app.media_editor.MediaEditor.new(path.clone(), catalog)
+        assert editor.items.len() == 1u64
+        assert wf.app.media_editor.MediaEditor.active_index(editor) == 0u64
+        assert wf.app.media_editor.MediaEditor.file_name(editor) == "photo.png"
+        assert wf.app.media_editor.MediaEditor.path(editor) == path
+        assert !editor.working
+        assert editor.error is .None
+        assert editor.active_tool == wf.app.media_editor.EditorTool.None
+        assert editor.pen_color == [0u8, 168, 132, 255]
+        assert editor.pen_width == 5.0
+        assert editor.blur_block_size == 14u32
+        assert editor.text_color == [255u8, 255, 255, 255]
+        assert editor.text_has_bg
+        assert editor.shape_color == [0u8, 168, 132, 255]
+        assert editor.status_privacy_mode == "Status (Excluded)"
+        assert editor.items[0u64].natural.width == 100.0
+        assert editor.items[0u64].natural.height == 50.0
+        assert editor.items[0u64].rendered_version == 1u64
+        assert editor.items[0u64].preview_baked is .Some(_)
+        assert wf.app.media_editor.MediaEditor.rendered_preview(editor) is .Some(_)
+
+        // Herramientas alternan.
+        wf.app.media_editor.MediaEditor.toggle_tool(mut editor, wf.app.media_editor.EditorTool.Pen)
+        assert editor.active_tool == wf.app.media_editor.EditorTool.Pen
+        wf.app.media_editor.MediaEditor.toggle_tool(mut editor, wf.app.media_editor.EditorTool.Pen)
+        assert editor.active_tool == wf.app.media_editor.EditorTool.None
+        wf.app.media_editor.MediaEditor.toggle_tool(mut editor, wf.app.media_editor.EditorTool.Crop)
+        assert editor.active_tool == wf.app.media_editor.EditorTool.Crop
+
+        // Filtro calido, undo, redo y nueva rama limpia redo.
+        wf.app.media_editor.MediaEditor.set_filter(mut editor, wf.app.media_editor.ImageFilter.Warm)
+        assert editor.items[0u64].filter == wf.app.media_editor.ImageFilter.Warm
+        assert editor.undo_stack.len() == 1u64
+        let warm_preview = match editor.items[0u64].preview_baked {
+            .Some(img) => img.clone(),
+            .None => solid(1u32, 1u32, [0u8, 0, 0, 0]),
+        }
+        assert pixel(warm_preview, 0u32, 0u32) == [38u8, 32, 12, 255]
+        wf.app.media_editor.MediaEditor.set_filter(mut editor, wf.app.media_editor.ImageFilter.Warm)
+        assert editor.undo_stack.len() == 1u64
+        wf.app.media_editor.MediaEditor.undo(mut editor)
+        assert editor.items[0u64].filter == wf.app.media_editor.ImageFilter.Normal
+        assert editor.redo_stack.len() == 1u64
+        let normal_preview = match editor.items[0u64].preview_baked {
+            .Some(img) => img.clone(),
+            .None => solid(1u32, 1u32, [0u8, 0, 0, 0]),
+        }
+        assert pixel(normal_preview, 0u32, 0u32) == [10u8, 20, 30, 255]
+        wf.app.media_editor.MediaEditor.redo(mut editor)
+        assert editor.items[0u64].filter == wf.app.media_editor.ImageFilter.Warm
+        assert editor.undo_stack.len() == 1u64
+        wf.app.media_editor.MediaEditor.undo(mut editor)
+        wf.app.media_editor.MediaEditor.set_filter(mut editor, wf.app.media_editor.ImageFilter.Cool)
+        assert editor.redo_stack.len() == 0u64
+        wf.app.media_editor.MediaEditor.set_filter(mut editor, wf.app.media_editor.ImageFilter.Normal)
+
+        // Rotacion con recorte llevado al nuevo marco.
+        editor.items[0u64].crop = Option.Some(rc(10.0, 5.0, 20.0, 10.0))
+        wf.app.media_editor.MediaEditor.rotate_right(mut editor)
+        assert wf.app.media_editor.MediaEditor.rotation(editor) == wf.core.media_crop.Rotation.Deg90
+        assert wf.app.media_editor.MediaEditor.rotated_size(editor).width == 50.0
+        assert wf.app.media_editor.MediaEditor.rotated_size(editor).height == 100.0
+        let carried = match editor.items[0u64].crop {
+            .Some(value) => value,
+            .None => rc(-1.0, -1.0, -1.0, -1.0),
+        }
+        assert approx(carried.x, 35.0) && approx(carried.y, 10.0)
+        assert approx(carried.width, 10.0) && approx(carried.height, 20.0)
+        wf.app.media_editor.MediaEditor.rotate_left(mut editor)
+        assert wf.app.media_editor.MediaEditor.rotation(editor) == wf.core.media_crop.Rotation.Deg0
+
+        // Aspect ratio y reset.
+        wf.app.media_editor.MediaEditor.reset_crop(mut editor)
+        assert editor.items[0u64].crop is .None
+        wf.app.media_editor.MediaEditor.set_aspect_ratio(mut editor, 1.0)
+        let square = match editor.items[0u64].crop {
+            .Some(value) => value,
+            .None => rc(-1.0, -1.0, -1.0, -1.0),
+        }
+        assert approx(square.x, 25.0) && approx(square.y, 0.0)
+        assert approx(square.width, 50.0) && approx(square.height, 50.0)
+        wf.app.media_editor.MediaEditor.set_aspect_ratio(mut editor, 16.0 / 9.0)
+        let wide = match editor.items[0u64].crop {
+            .Some(value) => value,
+            .None => rc(-1.0, -1.0, -1.0, -1.0),
+        }
+        assert approx(wide.width, 50.0 * 16.0 / 9.0)
+        assert approx(wide.height, 50.0)
+        assert approx(wide.x, (100.0 - 50.0 * 16.0 / 9.0) / 2.0)
+        wf.app.media_editor.MediaEditor.reset_crop(mut editor)
+
+        // Texto, formas, emojis, blur automatico y limpiezas.
+        editor.text_input = "  Hola  "
+        wf.app.media_editor.MediaEditor.add_text_from_input(mut editor, catalog)
+        assert editor.text_input == ""
+        assert editor.items[0u64].texts.len() == 1u64
+        assert editor.items[0u64].texts[0u64].text == "Hola"
+        assert editor.items[0u64].texts[0u64].x == 50.0
+        assert editor.items[0u64].texts[0u64].y == 30.0
+        assert editor.items[0u64].texts[0u64].has_bg
+        assert editor.save_notice is .Some("Text added")
+
+        wf.app.media_editor.MediaEditor.add_shape(mut editor, wf.app.media_editor.ShapeKind.Arrow)
+        assert editor.items[0u64].shapes.len() == 1u64
+        assert editor.items[0u64].shapes[0u64].kind == wf.app.media_editor.ShapeKind.Arrow
+        assert editor.items[0u64].shapes[0u64].width == 50.0
+        assert editor.items[0u64].shapes[0u64].height == 25.0
+        assert editor.items[0u64].shapes[0u64].x == 25.0
+        assert editor.items[0u64].shapes[0u64].y == 12.5
+
+        wf.app.media_editor.MediaEditor.add_emoji(mut editor, "🔥")
+        assert editor.items[0u64].emojis.len() == 1u64
+        assert editor.items[0u64].emojis[0u64].emoji == "🔥"
+        assert editor.items[0u64].emojis[0u64].x == 50.0
+        assert editor.items[0u64].emojis[0u64].size == 40.0f32
+
+        wf.app.media_editor.MediaEditor.add_auto_blur(mut editor)
+        assert editor.items[0u64].blurs.len() == 1u64
+        assert editor.items[0u64].blurs[0u64].block_size == 14u32
+        assert approx(editor.items[0u64].blurs[0u64].rect.x, 20.0)
+        assert approx(editor.items[0u64].blurs[0u64].rect.y, 15.0)
+        assert approx(editor.items[0u64].blurs[0u64].rect.width, 60.0)
+        assert approx(editor.items[0u64].blurs[0u64].rect.height, 20.0)
+
+        wf.app.media_editor.MediaEditor.clear_blurs(mut editor)
+        assert editor.items[0u64].blurs.len() == 0u64
+        wf.app.media_editor.MediaEditor.clear_shapes(mut editor)
+        assert editor.items[0u64].shapes.len() == 0u64
+        wf.app.media_editor.MediaEditor.clear_texts(mut editor)
+        assert editor.items[0u64].texts.len() == 0u64
+        wf.app.media_editor.MediaEditor.clear_emojis(mut editor)
+        assert editor.items[0u64].emojis.len() == 0u64
+        wf.app.media_editor.MediaEditor.clear_strokes(mut editor)
+        assert editor.items[0u64].strokes.len() == 0u64
+
+        wf.app.media_editor.MediaEditor.append_caption_emoji(mut editor, "😀")
+        assert editor.caption == "😀"
+        editor.caption_emoji_open = true
+        wf.app.media_editor.MediaEditor.append_caption_emoji(mut editor, "🎉")
+        assert editor.caption == "😀🎉"
+        assert !editor.caption_emoji_open
+
+        wf.app.media_editor.MediaEditor.toggle_hd(mut editor, catalog)
+        assert editor.items[0u64].is_hd
+        assert editor.save_notice is .Some("HD quality on")
+        wf.app.media_editor.MediaEditor.toggle_hd(mut editor, catalog)
+        assert !editor.items[0u64].is_hd
+        assert editor.save_notice is .Some("Standard quality on")
+
+        assert wf.app.media_editor.MediaEditor.cancel(editor) is .Cancelled
+    }
+}
+
+test "MediaEditor apply, plan, items, captions and export" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-media-apply")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", dir.clone())
+        let catalog = wf.i18n.Catalog.fallback()
+
+        let path1 = wf.model.join_path(dir.clone(), "uno.png")
+        std.sys.Fs.write(path1.clone(), image.png_encode(solid(100u32, 50u32, [10u8, 20, 30, 255]))?)?
+        let path2 = wf.model.join_path(dir.clone(), "dos.png")
+        std.sys.Fs.write(path2.clone(), image.png_encode(solid(40u32, 30u32, [200u8, 100, 50, 255]))?)?
+
+        let editor = wf.app.media_editor.MediaEditor.new(path1.clone(), catalog)
+        editor.items[0u64].crop = Option.Some(rc(10.0, 5.0, 30.0, 20.0))
+        let plan = match wf.app.media_editor.MediaEditor.plan(editor) {
+            .Ok(value) => value,
+            .Err(_) => wf.core.media_crop.EditPlan {
+                rotation: wf.core.media_crop.Rotation.Deg0
+                crop: rc(-1.0, -1.0, -1.0, -1.0)
+                output: ps(-1.0, -1.0)
+            }
+        }
+        assert approx(plan.crop.x, 10.0) && approx(plan.crop.y, 5.0)
+        assert approx(plan.crop.width, 30.0) && approx(plan.crop.height, 20.0)
+        assert approx(plan.output.width, 30.0) && approx(plan.output.height, 20.0)
+
+        // Item sin imagen natural: NoPicture.
+        let empty_item = wf.app.media_editor.MediaItem.new("video.mp4")
+        match wf.app.media_editor.plan_for_item(empty_item) {
+            .Err(error) => assert error == wf.app.media_editor.MediaEditError.NoPicture,
+            .Ok(_) => assert false,
+        }
+
+        // Agregar items: filtra no-fotos y activa la ultima foto.
+        let paths: Vec<str> = []
+        paths.push(path2.clone())
+        paths.push("nota.txt")
+        wf.app.media_editor.MediaEditor.add_items_from_paths(mut editor, paths, catalog)
+        assert editor.items.len() == 2u64
+        assert wf.app.media_editor.MediaEditor.active_index(editor) == 1u64
+        assert wf.app.media_editor.MediaEditor.file_name(editor) == "dos.png"
+        assert editor.error is .Some("Only photos can be added to the editor.")
+
+        // Caption se sincroniza al cambiar de item: el texto pertenece al item activo (1).
+        editor.caption = "  primera  "
+        wf.app.media_editor.MediaEditor.select_item(mut editor, 0u64)
+        assert editor.items[1u64].caption == "primera"
+        assert editor.items[0u64].caption == ""
+        assert editor.caption == ""
+        assert wf.app.media_editor.MediaEditor.active_index(editor) == 0u64
+
+        // apply sincroniza caption y devuelve Applied con las ediciones.
+        editor.caption = "  final  "
+        let applied = wf.app.media_editor.MediaEditor.apply(mut editor, catalog)
+        match applied {
+            .Some(event) => match event {
+                .Applied(edits) => {
+                    assert edits.len() == 2u64
+                    assert edits[0u64].caption == "final"
+                    assert edits[1u64].caption == "primera"
+                }
+                _ => assert false,
+            }
+            .None => assert false,
+        }
+
+        // Un item no-foto se omite y deja el aviso.
+        editor.items.push(wf.app.media_editor.MediaItem.new("clip.mp4"))
+        let applied2 = wf.app.media_editor.MediaEditor.apply(mut editor, catalog)
+        match applied2 {
+            .Some(event) => match event {
+                .Applied(edits) => assert edits.len() == 2u64,
+                _ => assert false,
+            }
+            .None => assert false,
+        }
+        assert editor.save_notice is .Some("The files that are not photos were skipped.")
+
+        // Editor sin fotos validas: error y None.
+        let missing = wf.model.join_path(dir.clone(), "nada.mp4")
+        let empty_editor = wf.app.media_editor.MediaEditor.new(missing, catalog)
+        assert wf.app.media_editor.MediaEditor.apply(mut empty_editor, catalog) is .None
+        assert empty_editor.error is .Some("The photo could not be edited")
+
+        // remove_item conserva al menos uno y ajusta el indice activo.
+        wf.app.media_editor.MediaEditor.remove_item(mut editor, 0u64)
+        assert editor.items.len() == 2u64
+        assert wf.app.media_editor.MediaEditor.file_name(editor) == "dos.png"
+        wf.app.media_editor.MediaEditor.remove_item(mut editor, 1u64)
+        assert editor.items.len() == 1u64
+        wf.app.media_editor.MediaEditor.remove_item(mut editor, 0u64)
+        assert editor.items.len() == 1u64
+
+        // Guardar en Descargas: crea el jpg y deja el aviso.
+        let downloads = wf.model.join_path(dir.clone(), "Downloads")
+        std.sys.Fs.make_dir_all(downloads.clone())?
+        std.sys.Env.Test.set("USERPROFILE", dir.clone())
+        let save_editor = wf.app.media_editor.MediaEditor.new(path2.clone(), catalog)
+        wf.app.media_editor.MediaEditor.save_to_disk(mut save_editor, catalog)
+        assert save_editor.save_notice is .Some("Photo saved to Downloads")
+        assert save_editor.error is .None
+        let entries = std.sys.Fs.list(downloads.clone())?
+        assert entries.len() == 1u64
+
+        // Exportar sticker: devuelve SendSticker y escribe custom-*.webp.
+        let sticker_editor = wf.app.media_editor.MediaEditor.new(path2.clone(), catalog)
+        let event = wf.app.media_editor.MediaEditor.export_sticker_cutout(mut sticker_editor)
+        match event {
+            .Some(value) => match value {
+                .SendSticker(bytes) => assert bytes.len() > 30u64,
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        let stickers_dir = wf.model.join_path(dir.clone(), "stickers")
+        let sticker_files = std.sys.Fs.list(stickers_dir)?
+        assert sticker_files.len() == 1u64
+    }
+}
+
+test "MediaEditor drags: pen, blur and crop handles with gesture capture" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-media-drag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = wf.model.join_path(dir.clone(), "photo.png")
+        std.sys.Fs.write(path.clone(), image.png_encode(solid(100u32, 50u32, [10u8, 20, 30, 255]))?)?
+        let catalog = wf.i18n.Catalog.fallback()
+        let editor = wf.app.media_editor.MediaEditor.new(path, catalog)
+        editor.surface = Option.Some(wf.app.media_editor.SurfaceBounds { x: 0.0, y: 0.0, width: 100.0, height: 50.0 })
+        assert wf.app.media_editor.MediaEditor.window_per_picture(editor) == (1.0, 1.0)
+        assert approx(wf.app.media_editor.MediaEditor.min_edge(editor), 24.0)
+        assert approx(wf.app.media_editor.MediaEditor.handle_radius(editor), 10.0)
+        match wf.app.media_editor.MediaEditor.picture_point(editor, 30.0, 20.0) {
+            .Some(point) => {
+                assert approx(point.0, 30.0)
+                assert approx(point.1, 20.0)
+            }
+            .None => assert false,
+        }
+        let scales = wf.app.media_editor.MediaEditor.drawn_size(editor)
+        assert approx(scales.width, 250.0) && approx(scales.height, 125.0)
+        assert approx(wf.app.media_editor.MediaEditor.overlay_scale_for(editor, editor.items[0u64]), 1.0)
+
+        // surface desplazada y escalada: 50 px de ancho para 100 px de foto.
+        editor.surface = Option.Some(wf.app.media_editor.SurfaceBounds { x: 10.0, y: 5.0, width: 50.0, height: 50.0 })
+        let wp = wf.app.media_editor.MediaEditor.window_per_picture(editor)
+        assert approx(wp.0, 0.5) && approx(wp.1, 1.0)
+        let mapped = wf.app.media_editor.MediaEditor.picture_point(editor, 35.0, 25.0)
+        match mapped {
+            .Some(point) => {
+                assert approx(point.0, 50.0)
+                assert approx(point.1, 20.0)
+            }
+            .None => assert false,
+        }
+        assert approx(wf.app.media_editor.MediaEditor.overlay_scale_for(editor, editor.items[0u64]), 0.5)
+
+        // Volver a 1:1 para los gestos.
+        editor.surface = Option.Some(wf.app.media_editor.SurfaceBounds { x: 0.0, y: 0.0, width: 100.0, height: 50.0 })
+
+        // Lapiz: el gesto en curso manda aunque la barra cambie de herramienta.
+        wf.app.media_editor.MediaEditor.toggle_tool(mut editor, wf.app.media_editor.EditorTool.Pen)
+        wf.app.media_editor.MediaEditor.begin_drag(mut editor, 10.0, 10.0)
+        assert editor.active_gesture is .Some(.Pen)
+        assert editor.active_stroke is .Some(_)
+        assert editor.undo_stack.len() == 1u64
+        wf.app.media_editor.MediaEditor.toggle_tool(mut editor, wf.app.media_editor.EditorTool.Filters)
+        assert editor.active_tool == wf.app.media_editor.EditorTool.Filters
+        wf.app.media_editor.MediaEditor.move_drag(mut editor, 20.0, 10.0)
+        let active_points = match editor.active_stroke {
+            .Some(stroke) => stroke.points.len(),
+            .None => 0u64,
+        }
+        assert active_points == 2u64
+        wf.app.media_editor.MediaEditor.end_drag(mut editor)
+        assert editor.items[0u64].strokes.len() == 1u64
+        assert editor.items[0u64].strokes[0u64].points.len() == 2u64
+        assert editor.active_stroke is .None
+        assert editor.active_gesture is .None
+
+        // Un punto solo no se guarda, pero consume el snapshot de undo.
+        wf.app.media_editor.MediaEditor.toggle_tool(mut editor, wf.app.media_editor.EditorTool.None)
+        wf.app.media_editor.MediaEditor.toggle_tool(mut editor, wf.app.media_editor.EditorTool.Pen)
+        let undo_before = editor.undo_stack.len()
+        wf.app.media_editor.MediaEditor.begin_drag(mut editor, 5.0, 5.0)
+        wf.app.media_editor.MediaEditor.end_drag(mut editor)
+        assert editor.items[0u64].strokes.len() == 1u64
+        assert editor.undo_stack.len() == undo_before + 1u64
+
+        // Herramienta que no inicia gesto: no pasa nada.
+        wf.app.media_editor.MediaEditor.toggle_tool(mut editor, wf.app.media_editor.EditorTool.Filters)
+        let strokes_before = editor.items[0u64].strokes.len()
+        wf.app.media_editor.MediaEditor.begin_drag(mut editor, 5.0, 5.0)
+        assert editor.active_gesture is .None
+        assert editor.drag is .None
+        wf.app.media_editor.MediaEditor.move_drag(mut editor, 8.0, 8.0)
+        wf.app.media_editor.MediaEditor.end_drag(mut editor)
+        assert editor.items[0u64].strokes.len() == strokes_before
+
+        // Mosaico a mano: rectangulo normalizado min/max y descartado si es chico.
+        wf.app.media_editor.MediaEditor.toggle_tool(mut editor, wf.app.media_editor.EditorTool.Blur)
+        wf.app.media_editor.MediaEditor.begin_drag(mut editor, 30.0, 20.0)
+        wf.app.media_editor.MediaEditor.move_drag(mut editor, 10.0, 10.0)
+        let active_rect = match editor.active_blur_rect {
+            .Some(value) => value,
+            .None => rc(-1.0, -1.0, -1.0, -1.0),
+        }
+        assert approx(active_rect.x, 10.0) && approx(active_rect.y, 10.0)
+        assert approx(active_rect.width, 20.0) && approx(active_rect.height, 10.0)
+        wf.app.media_editor.MediaEditor.end_drag(mut editor)
+        assert editor.items[0u64].blurs.len() == 1u64
+        let blur_rect = editor.items[0u64].blurs[0u64].rect
+        assert approx(blur_rect.width, 20.0) && approx(blur_rect.height, 10.0)
+        assert editor.active_blur_rect is .None
+        assert editor.active_blur_start is .None
+
+        wf.app.media_editor.MediaEditor.begin_drag(mut editor, 10.0, 10.0)
+        wf.app.media_editor.MediaEditor.move_drag(mut editor, 12.0, 12.0)
+        wf.app.media_editor.MediaEditor.end_drag(mut editor)
+        assert editor.items[0u64].blurs.len() == 1u64
+
+        // handle_under: esquinas, lados, centro y crear afuera.
+        let sub = rc(20.0, 10.0, 40.0, 20.0)
+        assert wf.app.media_editor.MediaEditor.handle_under(editor, 20.0, 10.0, sub) == wf.app.media_editor.DragMode.NorthWest
+        assert wf.app.media_editor.MediaEditor.handle_under(editor, 40.0, 10.0, sub) == wf.app.media_editor.DragMode.North
+        assert wf.app.media_editor.MediaEditor.handle_under(editor, 60.0, 10.0, sub) == wf.app.media_editor.DragMode.NorthEast
+        assert wf.app.media_editor.MediaEditor.handle_under(editor, 60.0, 20.0, sub) == wf.app.media_editor.DragMode.East
+        assert wf.app.media_editor.MediaEditor.handle_under(editor, 60.0, 30.0, sub) == wf.app.media_editor.DragMode.SouthEast
+        assert wf.app.media_editor.MediaEditor.handle_under(editor, 40.0, 30.0, sub) == wf.app.media_editor.DragMode.South
+        assert wf.app.media_editor.MediaEditor.handle_under(editor, 20.0, 30.0, sub) == wf.app.media_editor.DragMode.SouthWest
+        assert wf.app.media_editor.MediaEditor.handle_under(editor, 20.0, 20.0, sub) == wf.app.media_editor.DragMode.West
+        let big = rc(10.0, 5.0, 80.0, 40.0)
+        assert wf.app.media_editor.MediaEditor.handle_under(editor, 50.0, 25.0, big) == wf.app.media_editor.DragMode.Move
+        assert wf.app.media_editor.MediaEditor.handle_under(editor, 200.0, 200.0, sub) == wf.app.media_editor.DragMode.Create
+
+        // Recorte: arrastrar la esquina NO de la foto entera.
+        wf.app.media_editor.MediaEditor.toggle_tool(mut editor, wf.app.media_editor.EditorTool.Crop)
+        editor.items[0u64].crop = Option<wf.core.media_crop.CropRect>.None
+        wf.app.media_editor.MediaEditor.begin_drag(mut editor, 2.0, 2.0)
+        match editor.drag {
+            .Some(drag) => assert drag.mode == wf.app.media_editor.DragMode.NorthWest,
+            .None => assert false,
+        }
+        wf.app.media_editor.MediaEditor.move_drag(mut editor, 20.0, 20.0)
+        let crop1 = match editor.items[0u64].crop {
+            .Some(value) => value,
+            .None => rc(-1.0, -1.0, -1.0, -1.0),
+        }
+        assert approx(crop1.x, 20.0) && approx(crop1.y, 20.0)
+        assert approx(crop1.width, 80.0) && approx(crop1.height, 30.0)
+        wf.app.media_editor.MediaEditor.end_drag(mut editor)
+        assert editor.drag is .None
+
+        // Recorte a tamano minimo: 24 px en ambos ejes (partiendo de la foto entera).
+        editor.items[0u64].crop = Option<wf.core.media_crop.CropRect>.None
+        wf.app.media_editor.MediaEditor.begin_drag(mut editor, 2.0, 2.0)
+        wf.app.media_editor.MediaEditor.move_drag(mut editor, 99.0, 49.0)
+        let crop2 = match editor.items[0u64].crop {
+            .Some(value) => value,
+            .None => rc(-1.0, -1.0, -1.0, -1.0),
+        }
+        assert approx(crop2.x, 76.0) && approx(crop2.y, 26.0)
+        assert approx(crop2.width, 24.0) && approx(crop2.height, 24.0)
+        wf.app.media_editor.MediaEditor.end_drag(mut editor)
+
+        // end_drag agranda un recorte diminuto que se armo a mano.
+        editor.items[0u64].crop = Option.Some(rc(10.0, 10.0, 2.0, 2.0))
+        editor.drag = Option.Some(wf.app.media_editor.DragState {
+            mode: wf.app.media_editor.DragMode.Create
+            origin_x: 10.0
+            origin_y: 10.0
+            start: rc(0.0, 0.0, 100.0, 50.0)
+        })
+        editor.active_gesture = Option<wf.app.media_editor.EditorTool>.Some(wf.app.media_editor.EditorTool.Crop)
+        wf.app.media_editor.MediaEditor.end_drag(mut editor)
+        let crop3 = match editor.items[0u64].crop {
+            .Some(value) => value,
+            .None => rc(-1.0, -1.0, -1.0, -1.0),
+        }
+        assert approx(crop3.x, 10.0) && approx(crop3.y, 10.0)
+        assert approx(crop3.width, 24.0) && approx(crop3.height, 24.0)
+
+        // Mover el recorte desde el centro.
+        editor.items[0u64].crop = Option.Some(rc(10.0, 10.0, 60.0, 30.0))
+        editor.active_tool = wf.app.media_editor.EditorTool.None
+        wf.app.media_editor.MediaEditor.begin_drag(mut editor, 40.0, 25.0)
+        match editor.drag {
+            .Some(drag) => assert drag.mode == wf.app.media_editor.DragMode.Move,
+            .None => assert false,
+        }
+        wf.app.media_editor.MediaEditor.move_drag(mut editor, 50.0, 30.0)
+        let moved = match editor.items[0u64].crop {
+            .Some(value) => value,
+            .None => rc(-1.0, -1.0, -1.0, -1.0),
+        }
+        assert approx(moved.x, 20.0) && approx(moved.y, 15.0)
+        assert approx(moved.width, 60.0) && approx(moved.height, 30.0)
+        wf.app.media_editor.MediaEditor.end_drag(mut editor)
+
+        // Agarrar el tirador East y estirar.
+        editor.items[0u64].crop = Option.Some(rc(10.0, 10.0, 40.0, 20.0))
+        wf.app.media_editor.MediaEditor.begin_drag(mut editor, 50.0, 20.0)
+        match editor.drag {
+            .Some(drag) => assert drag.mode == wf.app.media_editor.DragMode.East,
+            .None => assert false,
+        }
+        wf.app.media_editor.MediaEditor.move_drag(mut editor, 70.0, 20.0)
+        let stretched = match editor.items[0u64].crop {
+            .Some(value) => value,
+            .None => rc(-1.0, -1.0, -1.0, -1.0),
+        }
+        assert approx(stretched.x, 10.0) && approx(stretched.width, 60.0)
+        assert approx(stretched.height, 20.0)
+        wf.app.media_editor.MediaEditor.end_drag(mut editor)
+    }
+}

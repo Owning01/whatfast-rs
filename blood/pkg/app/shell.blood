@@ -1,0 +1,703 @@
+// The first vertical slice of the Whatfast Blood desktop app: state, update
+// and draw for the main window over pkg/ui. It talks to the deterministic
+// fake backend (wf.protocol.FakeBackend) through the same envelopes the real
+// client uses, and keeps the loaded chats and threads in wf.model.Store.
+namespace wf.app.shell
+
+pub const WINDOW_W: f32 = 1200.0
+pub const WINDOW_H: f32 = 800.0
+
+/// How many chats the first page asks the backend for.
+pub const LOADED_CHATS: u32 = 60u32
+
+/// How many messages of the selected conversation are loaded at once.
+pub const MESSAGE_LIMIT: u32 = 12u32
+
+/// The sections of the left navigation rail.
+@derive(Copy, Eq)
+pub enum Nav {
+    Chats,
+    Statuses,
+    Channels,
+    Archive,
+    Settings,
+}
+
+/// Every event the window can send back to the state.
+pub enum Msg {
+    SelectChat { id: str }
+    SearchChanged { text: str }
+    DraftChanged { text: str }
+    Send
+    ToggleTheme
+    NavClick { nav: Nav }
+    Noop
+}
+
+/// One row of the chat list, ready to paint.
+pub struct ChatRow {
+    pub id: str = ""
+    pub title: str = ""
+    pub preview: str = ""
+    pub time: str = ""
+    pub unread: u32 = 0u32
+    pub selected: bool = false
+    pub muted: bool = false
+    pub pinned: bool = false
+}
+
+/// One bubble of the selected conversation.
+pub struct MessageItem {
+    pub id: str = ""
+    pub text: str = ""
+    pub time: str = ""
+    pub own: bool = false
+    pub sender: str = ""
+}
+
+/// The state of the window.
+pub struct App {
+    pub backend: wf.protocol.FakeBackend
+    pub store: wf.model.Store
+    pub catalog: wf.i18n.Catalog
+    pub profile_dir: str = ""
+    pub query: str = ""
+    pub draft: str = ""
+    pub light: bool = false
+    pub nav: Nav = .Chats
+    pub next_request_id: u64 = 1u64
+    /// The chat whose thread was loaded last; clicking it again keeps the
+    /// locally sent messages in place.
+    pub loaded_chat: str = ""
+    pub tz_offset_min: i32 = 0i32
+    pub total_chats: u64 = 0u64
+}
+
+pub fn App.new(
+    backend: wf.protocol.FakeBackend,
+    catalog: wf.i18n.Catalog,
+    profile_dir: str,
+    tz_offset_min: i32,
+) -> App {
+    App {
+        backend: backend.clone()
+        store: wf.model.Store.new()
+        catalog: catalog.clone()
+        profile_dir: profile_dir.clone()
+        tz_offset_min: tz_offset_min
+    }
+}
+
+/// Starts the app against the demonstration backend and loads the first page
+/// of chats (and the thread of the first one).
+pub fn App.start() -> App needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    wf.platform.WinPlatform,
+} {
+    let profile: str = wf.model.data_dir()
+    let now_ms: i64 = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+    let tz: i32 = wf.platform.local_time.local_offset_minutes(now_ms)
+    let backend: wf.protocol.FakeBackend = wf.protocol.FakeBackend.from_env(profile.clone())
+    let catalog: wf.i18n.Catalog = wf.i18n.load_default(".")
+    let app = App.new(backend, catalog, profile, tz)
+    let _ = app.bootstrap()
+    app
+}
+
+/// Handshake plus the first page of chats from the backend, then selects the
+/// first conversation of the store. Every envelope is processed through the
+/// fake backend, so events and responses follow the protocol shapes.
+pub fn App.bootstrap(mut app: App) -> bool needs { std.sys.Fs } {
+    let hello_id = app.next_request_id
+    app.next_request_id = hello_id + 1u64
+    let hello = wf.protocol.RpcRequest_Request.Hello(wf.protocol.HelloRequest {
+        desktop_version: "whatfast-blood-0.1"
+        minimum_protocol_version: wf.protocol.PROTOCOL_VERSION
+        maximum_protocol_version: wf.protocol.PROTOCOL_VERSION
+    })
+    let hello_envs = app.backend.handle_envelope(request_envelope(hello_id, hello))
+    let _ = hello_envs.len()
+
+    let chats_id = app.next_request_id
+    app.next_request_id = chats_id + 1u64
+    let chats_req = wf.protocol.RpcRequest_Request.ListChats(wf.protocol.ListChatsRequest {
+        cursor: "0"
+        limit: LOADED_CHATS
+    })
+    let envs = app.backend.handle_envelope(request_envelope(chats_id, chats_req))
+    let loaded = false
+    for i in 0..envs.len() {
+        let env = envs[i].clone()
+        match env.body {
+            .Some(.Event(event)) => app.store.apply_event(event.clone()),
+            .Some(.Response(response)) => match response.result {
+                .Some(.ListChats(resp)) => {
+                    app.store.set_chats(resp.chats.clone())
+                    app.total_chats = resp.total_count
+                    loaded = true
+                },
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+    if !loaded {
+        return false
+    }
+    match app.store.chats.get_cloned(0u64) {
+        .Some(chat) => {
+            let _ = app.select_chat(chat.id.clone())
+        },
+        .None => (),
+    }
+    true
+}
+
+/// Selects a conversation, clears its unread badge and loads its last page of
+/// messages when it is not the thread already loaded.
+pub fn App.select_chat(mut app: App, id: str) -> bool needs { std.sys.Fs } {
+    if app.store.chat_by_id(id.clone()) is .None {
+        return false
+    }
+    app.store.select_chat(id.clone())
+    let _ = app.store.mark_chat_read(id.clone())
+    if app.loaded_chat == id && !app.store.messages_for(id.clone()).is_empty() {
+        return true
+    }
+    let req_id = app.next_request_id
+    app.next_request_id = req_id + 1u64
+    let req = wf.protocol.RpcRequest_Request.ListMessages(wf.protocol.ListMessagesRequest {
+        chat_id: id.clone()
+        before_timestamp_ms: 0i64
+        before_message_id: ""
+        limit: MESSAGE_LIMIT
+    })
+    let envs = app.backend.handle_envelope(request_envelope(req_id, req))
+    let loaded = false
+    for i in 0..envs.len() {
+        let env = envs[i].clone()
+        match env.body {
+            .Some(.Event(event)) => app.store.apply_event(event),
+            .Some(.Response(response)) => match response.result {
+                .Some(.ListMessages(resp)) => {
+                    app.store.set_messages(id, resp.messages)
+                    loaded = true
+                },
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+    if loaded {
+        app.loaded_chat = id.clone()
+    }
+    loaded
+}
+
+/// Sends the composer draft as a text message to the selected conversation.
+/// Returns false (and changes nothing) when there is no draft or no chat.
+pub fn App.send(mut app: App) -> bool needs { std.sys.Fs } {
+    let text = app.draft.trim().clone()
+    if text.is_empty() {
+        return false
+    }
+    let chat_id = match app.store.selected_chat_id.clone() {
+        .Some(id) => id,
+        .None => return false,
+    }
+    let req_id = app.next_request_id
+    app.next_request_id = req_id + 1u64
+    let client_id = "blood-${req_id}"
+    let req = wf.protocol.RpcRequest_Request.SendText(wf.protocol.SendTextRequest {
+        client_message_id: client_id
+        chat_id: chat_id.clone()
+        text: text.clone()
+        reply_to_message_id: ""
+        mentioned_jids: []
+        reply_to_chat_id: ""
+    })
+    let envs = app.backend.handle_envelope(request_envelope(req_id, req))
+    let sent: std.Option<wf.protocol.Message> = .None
+    for i in 0..envs.len() {
+        let env = envs[i].clone()
+        match env.body {
+            .Some(.Event(event)) => {
+                app.store.apply_event(event.clone())
+                match event.event.clone() {
+                    .Some(.MessageUpserted(upserted)) => match upserted.message.clone() {
+                        .Some(message) => {
+                            app.note_outgoing(message.clone())
+                            sent = .Some(message)
+                        },
+                        .None => (),
+                    },
+                    _ => (),
+                }
+            },
+            .Some(.Response(response)) => match response.result.clone() {
+                .Some(.SendText(resp)) => match resp.message.clone() {
+                    .Some(message) => {
+                        app.store.upsert_message(message.clone())
+                        app.note_outgoing(message.clone())
+                        sent = .Some(message)
+                    },
+                    .None => (),
+                },
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+    if sent.is_some() {
+        app.draft = ""
+        true
+    } else {
+        false
+    }
+}
+
+/// Moves a sent message to the top of its conversation's row.
+priv fn App.note_outgoing(mut app: App, message: wf.protocol.Message) {
+    let chat_id = message.chat_id.clone()
+    match app.store.chat_by_id(chat_id) {
+        .Some(chat) => {
+            let text = wf.app.helpers.one_line(wf.model.message_text(message.clone()))
+            let preview = if text.is_empty() { app.catalog.t("Media message") } else { text }
+            chat.last_message_preview = preview
+            chat.last_message_timestamp_ms = message.timestamp_ms
+            chat.last_message_from_me = true
+            app.store.upsert_chat(chat)
+        },
+        .None => (),
+    }
+}
+
+/// Applies one message from the UI (all the state transitions live here).
+pub fn App.apply(mut app: App, move msg: Msg) needs { std.sys.Fs } {
+    match move msg {
+        .Noop => {},
+        .SelectChat { id } => {
+            let _ = app.select_chat(id)
+        },
+        .SearchChanged { text } => {
+            app.query = text
+        },
+        .DraftChanged { text } => {
+            app.draft = text
+        },
+        .Send => {
+            let _ = app.send()
+        },
+        .ToggleTheme => {
+            app.light = !app.light
+        },
+        .NavClick { nav } => {
+            app.nav = nav
+        },
+    }
+}
+
+/// The update callback handed to ui.app.run.
+pub fn update(mut app: App, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    app.apply(msg)
+}
+
+// ---------------------------------------------------------------------------
+// Model helpers (pure)
+// ---------------------------------------------------------------------------
+
+pub fn request_envelope(request_id: u64, request: wf.protocol.RpcRequest_Request) -> wf.protocol.Envelope {
+    wf.protocol.Envelope {
+        protocol_version: wf.protocol.PROTOCOL_VERSION
+        request_id: request_id
+        body: .Some(wf.protocol.Envelope_Body.Request(wf.protocol.RpcRequest { request: .Some(request.clone()) }))
+    }
+}
+
+pub fn chat_title(chat: wf.protocol.Chat) -> str {
+    if !chat.title.is_empty() { return chat.title.clone() }
+    if !chat.contact_name.is_empty() { return chat.contact_name.clone() }
+    if !chat.push_name.is_empty() { return chat.push_name.clone() }
+    if !chat.business_name.is_empty() { return chat.business_name.clone() }
+    if !chat.phone_number.is_empty() { return chat.phone_number.clone() }
+    chat.id.clone()
+}
+
+pub fn chat_status(chat: wf.protocol.Chat, catalog: wf.i18n.Catalog) -> str {
+    match chat.kind {
+        .Group => catalog.t("Group"),
+        _ => catalog.t("online"),
+    }
+}
+
+priv fn pad2(v: i64) -> str {
+    if v < 10i64 { "0${v}" } else { "${v}" }
+}
+
+/// HH:MM of one epoch in the given timezone offset (minutes east of UTC).
+pub fn clock_time(timestamp_ms: i64, offset_minutes: i32) -> str {
+    let local_ms = timestamp_ms + offset_minutes.to_i64() * 60_000i64
+    let day_ms: i64 = 86_400_000i64
+    let rem = local_ms % day_ms
+    let positive = if rem < 0i64 { rem + day_ms } else { rem }
+    let minutes = positive / 60_000i64
+    let hh = minutes / 60i64
+    let mm = minutes % 60i64
+    "${pad2(hh)}:${pad2(mm)}"
+}
+
+/// The text of one bubble; empty media captions become a readable label.
+pub fn bubble_text(message: wf.protocol.Message, catalog: wf.i18n.Catalog) -> str {
+    if message.revoked {
+        return catalog.t("This message was deleted")
+    }
+    let text = wf.app.helpers.one_line(wf.model.message_text(message.clone()))
+    if text.is_empty() {
+        return catalog.t("Media message")
+    }
+    wf.app.uix.ellipsize_chars(text, 220u64)
+}
+
+/// Builds one chat-list row from a chat.
+pub fn build_chat_row(
+    chat: wf.protocol.Chat,
+    catalog: wf.i18n.Catalog,
+    tz_offset_min: i32,
+    selected: bool,
+) -> ChatRow {
+    let raw_preview = wf.app.helpers.one_line(chat.last_message_preview.clone())
+    let preview_body = if raw_preview.is_empty() {
+        catalog.t("No messages yet")
+    } else {
+        wf.app.uix.ellipsize_chars(raw_preview.clone(), 40u64)
+    }
+    let preview = if chat.last_message_from_me && !raw_preview.is_empty() {
+        catalog.t_args("You: {preview}", [("preview", preview_body)])
+    } else {
+        preview_body
+    }
+    let time = if chat.last_message_timestamp_ms <= 0i64 {
+        ""
+    } else {
+        clock_time(chat.last_message_timestamp_ms, tz_offset_min)
+    }
+    ChatRow {
+        id: chat.id.clone()
+        title: chat_title(chat.clone())
+        preview: preview
+        time: time
+        unread: chat.unread_count
+        selected: selected
+        muted: chat.muted
+        pinned: chat.pinned
+    }
+}
+
+/// The visible rows of the chat list: search query + the selected nav section.
+pub fn chat_rows(app: App) -> std.Vec<ChatRow> {
+    let filter: wf.model.ChatFilter = if app.nav == .Archive { .Archived } else { .All }
+    let favorites: Set<str> = Set.new()
+    let folder: Option<wf.model.ChatFolder> = .None
+    let chats = app.store.filtered_chats(app.query.clone(), filter, favorites, folder)
+    let selected_id = match app.store.selected_chat_id.clone() {
+        .Some(id) => id,
+        .None => "",
+    }
+    let rows: std.Vec<ChatRow> = []
+    for i in 0..chats.len() {
+        let chat = chats[i].clone()
+        let is_selected = !selected_id.is_empty() && selected_id == chat.id
+        rows.push(build_chat_row(chat, app.catalog, app.tz_offset_min, is_selected))
+    }
+    rows
+}
+
+/// The bubbles of the selected conversation, oldest first.
+pub fn message_items(app: App) -> std.Vec<MessageItem> {
+    let items: std.Vec<MessageItem> = []
+    let selected = app.store.selected_chat_id.clone()
+    match selected {
+        .Some(chat_id) => {
+            let messages = app.store.messages_for(chat_id)
+            for i in 0..messages.len() {
+                let message = messages[i].clone()
+                items.push(MessageItem {
+                    id: message.id.clone()
+                    text: bubble_text(message.clone(), app.catalog)
+                    time: clock_time(message.timestamp_ms, app.tz_offset_min)
+                    own: message.from_me
+                    sender: message.sender_name.clone()
+                })
+            }
+        },
+        .None => (),
+    }
+    items
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+pub fn draw(app: App, mut v: ui.View<Msg>) {
+    let pal = wf.app.theme.palette_for_id(if app.light { "whatsapp-light" } else { "whatsapp-dark" })
+    let met = wf.app.theme.metrics(1.0, wf.core.theme.ThemeVisualStyle.Modern)
+    // Enter sends the composer draft from anywhere on the window.
+    v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Send)
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg_app) })
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, { mut v =>
+        draw_rail(mut v, app, pal, met)
+        draw_chat_list(mut v, app, pal, met)
+        draw_conversation(mut v, app, pal, met)
+    })
+}
+
+priv fn draw_rail(mut v: ui.View<Msg>, app: App, pal: wf.app.theme.Palette, met: wf.app.theme.Metrics) {
+    let rail_st = v.style(ui.Style { bg: .Some(pal.bg_rail) })
+    let box_size = 42.0 * met.scale
+    let icon_size = 22.0 * met.scale
+    v.col("rail", ui.Box {
+        w: .Fixed { pt: met.nav_rail_w }
+        h: .Fill
+        align: .Center
+        gap: 6.0
+        pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 12.0 }
+        style: rail_st
+    }, { mut v =>
+        nav_item(mut v, "nav-chats", app.nav == .Chats, .Chats, Msg.NavClick { nav: .Chats }, pal, box_size, icon_size)
+        nav_item(mut v, "nav-statuses", app.nav == .Statuses, .Statuses, Msg.NavClick { nav: .Statuses }, pal, box_size, icon_size)
+        nav_item(mut v, "nav-channels", app.nav == .Channels, .Channels, Msg.NavClick { nav: .Channels }, pal, box_size, icon_size)
+        nav_item(mut v, "nav-archive", app.nav == .Archive, .Archive, Msg.NavClick { nav: .Archive }, pal, box_size, icon_size)
+        v.spacer("rail-grow", ui.Sizing.Fill, ui.Sizing.Fill)
+        nav_item(mut v, "nav-settings", app.nav == .Settings, .Settings, Msg.NavClick { nav: .Settings }, pal, box_size, icon_size)
+    })
+}
+
+priv fn nav_item(
+    mut v: ui.View<Msg>,
+    key: str,
+    active: bool,
+    icon: wf.app.icons.Icon,
+    move msg: Msg,
+    pal: wf.app.theme.Palette,
+    box_size: f32,
+    icon_size: f32,
+) {
+    let fg = if active { pal.accent } else { pal.fg_muted }
+    let bg: Option<ui.Color> = if active { .Some(pal.accent_soft) } else { .None }
+    wf.app.uix.icon_btn(mut v, key, box_size, icon_size, icon, fg, bg, pal.bg_hover, 10.0, move msg)
+}
+
+priv fn draw_chat_list(mut v: ui.View<Msg>, app: App, pal: wf.app.theme.Palette, met: wf.app.theme.Metrics) {
+    let list_st = v.style(ui.Style { bg: .Some(pal.bg_panel) })
+    let title_st = v.style(wf.app.theme.bold_style(19.0, pal.fg))
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        radius: 10.0
+        pad: ui.Insets.xy(12.0, 8.0)
+        color: .Some(pal.fg)
+        font: ui.Font.sized(13.5 * met.scale, ui.FACE_REGULAR)
+    })
+    let div_st = v.style(ui.Style { bg: .Some(pal.border) })
+    let empty_st = v.style(wf.app.theme.text_style(13.0, pal.fg_muted))
+    let theme_label = if app.light { app.catalog.t("Dark") } else { app.catalog.t("Light") }
+    let search_spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 36.0 }
+        font: .Some(ui.Font.sized(13.5 * met.scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+    v.col("chatlist", ui.Box {
+        w: .Fixed { pt: met.chat_list_w }
+        h: .Fill
+        style: list_st
+    }, { mut v =>
+        v.row("cl-head", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 54.0 }
+            align: .Center
+            justify: .SpaceBetween
+            gap: 8.0
+            pad: ui.Insets { left: 16.0, top: 0.0, right: 12.0, bottom: 0.0 }
+        }, { mut v =>
+            v.text("chats-title", app.catalog.t("Chats"), title_st)
+            wf.app.uix.filter_chip(mut v, "theme-chip", theme_label, false, pal, met.scale, Msg.ToggleTheme)
+        })
+        v.col("search-wrap", ui.Box {
+            w: .Fill
+            h: .Hug
+            pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 8.0 }
+        }, { mut v =>
+            v.field("search-field", app.catalog.t("Search chats"), app.query, search_spec) { move value =>
+                Msg.SearchChanged { text: move value }
+            }
+        })
+        v.rect("cl-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+        v.scroll("chat-scroll", ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: 2.0
+            pad: ui.Insets { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 }
+        }, { mut v =>
+            let rows = chat_rows(app)
+            if rows.is_empty() {
+                v.col("no-chats", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(24.0), align: .Center }, { mut v =>
+                    v.text("no-chats-text", app.catalog.t("Search chats"), empty_st)
+                })
+            }
+            for i in 0..rows.len() {
+                let row = rows[i].clone()
+                chat_row_view(mut v, i, row, pal, met.scale)
+            }
+        })
+    })
+}
+
+priv fn chat_row_view(mut v: ui.View<Msg>, ix: u64, row: ChatRow, pal: wf.app.theme.Palette, scale: f32) {
+    let bg = if row.selected { pal.bg_active } else { pal.bg_panel }
+    let row_st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(pal.bg_hover), radius: 10.0 })
+    let name_st = v.style(wf.app.theme.semi_style(14.0 * scale, pal.fg))
+    let time_st = v.style(wf.app.theme.text_style(11.0 * scale, if row.unread > 0u32 { pal.accent } else { pal.fg_subtle }))
+    let prev_st = v.style(wf.app.theme.text_style(12.5 * scale, pal.fg_muted))
+    let title_text = wf.app.uix.ellipsize_chars(row.title.clone(), 24u64)
+    let prev_text = wf.app.uix.ellipsize_chars(row.preview.clone(), 32u64)
+    let click_id = row.id.clone()
+    v.row("chat-${ix}", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 10.0
+        align: .Center
+        pad: ui.Insets.xy(8.0, 8.0)
+        style: row_st
+    }, { mut v =>
+        v.on_click(Msg.SelectChat { id: click_id.clone() })
+        wf.app.uix.avatar_circle(mut v, "av", row.id.clone(), row.title.clone(), 44.0 * scale, pal.is_dark, ui.ImageId.none())
+        v.col("mid", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, { mut v =>
+            v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 6.0 }, { mut v =>
+                v.text("name", title_text, name_st)
+                v.text("time", row.time.clone(), time_st)
+            })
+            v.row("bot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 6.0 }, { mut v =>
+                v.text("prev", prev_text, prev_st)
+                wf.app.uix.unread_badge(mut v, "badge", row.unread, pal, scale)
+            })
+        })
+    })
+}
+
+priv fn draw_conversation(mut v: ui.View<Msg>, app: App, pal: wf.app.theme.Palette, met: wf.app.theme.Metrics) {
+    let chat_bg = v.style(ui.Style { bg: .Some(pal.bg_chat) })
+    let empty_st = v.style(wf.app.theme.text_style(15.0, pal.fg_muted))
+    v.col("conversation", ui.Box { w: .Fill, h: .Fill, style: chat_bg }, { mut v =>
+        match app.store.selected_chat() {
+            .Some(chat) => {
+                draw_header(mut v, app, chat.clone(), pal, met)
+                let scroll_key = "messages-${chat.id}"
+                v.scroll(scroll_key, ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    gap: 6.0
+                    pad: ui.Insets.xy(26.0, 16.0)
+                }, { mut v =>
+                    let items = message_items(app)
+                    if items.is_empty() {
+                        v.text("messages-empty", app.catalog.t("No messages yet"), empty_st)
+                    }
+                    for i in 0..items.len() {
+                        bubble(mut v, i, items[i].clone(), pal, met.scale)
+                    }
+                })
+                draw_composer(mut v, app, pal, met)
+            },
+            .None => {
+                v.col("conversation-empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, { mut v =>
+                    v.text("empty-text", app.catalog.t("Chats"), empty_st)
+                })
+            },
+        }
+    })
+}
+
+priv fn draw_header(mut v: ui.View<Msg>, app: App, chat: wf.protocol.Chat, pal: wf.app.theme.Palette, met: wf.app.theme.Metrics) {
+    let header_st = v.style(ui.Style { bg: .Some(pal.bg_panel) })
+    let div_st = v.style(ui.Style { bg: .Some(pal.border) })
+    let name_st = v.style(wf.app.theme.bold_style(15.0 * met.scale, pal.fg))
+    let status_st = v.style(wf.app.theme.text_style(12.0 * met.scale, pal.fg_muted))
+    let title_text = chat_title(chat.clone())
+    v.row("conv-header", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: met.header_h }
+        align: .Center
+        gap: 12.0
+        pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 0.0 }
+        style: header_st
+    }, { mut v =>
+        wf.app.uix.avatar_circle(mut v, "hdr-av", chat.id.clone(), title_text.clone(), 38.0 * met.scale, pal.is_dark, ui.ImageId.none())
+        v.col("hdr-meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, { mut v =>
+            v.text("hdr-name", title_text.clone(), name_st)
+            v.text("hdr-status", chat_status(chat.clone(), app.catalog), status_st)
+        })
+        wf.app.uix.icon_view(mut v, "hdr-phone", 20.0 * met.scale, .Phone, pal.fg_muted, 1.6)
+        wf.app.uix.icon_view(mut v, "hdr-video", 20.0 * met.scale, .VideoCall, pal.fg_muted, 1.6)
+    })
+    v.rect("hdr-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+}
+
+priv fn bubble(mut v: ui.View<Msg>, ix: u64, item: MessageItem, pal: wf.app.theme.Palette, scale: f32) {
+    let justify = if item.own { ui.Justify.End } else { ui.Justify.Start }
+    let bg = if item.own { pal.bubble_out_bg } else { pal.bubble_in_bg }
+    let fg = if item.own { pal.bubble_out_fg } else { pal.bubble_in_fg }
+    let bubble_st = v.style(ui.Style { bg: .Some(bg), radius: 10.0, pad: ui.Insets.xy(10.0, 7.0) })
+    let txt_st = v.style(wf.app.theme.text_style(13.5 * scale, fg))
+    let meta_fg = if item.own { pal.bubble_out_fg.with_alpha(0.65) } else { pal.fg_subtle }
+    let time_st = v.style(wf.app.theme.text_style(10.5 * scale, meta_fg))
+    v.row("mrow-${ix}", ui.Box { w: .Fill, h: .Hug, justify: justify }, { mut v =>
+        v.col("bubble", ui.Box { w: .Hug, h: .Hug, max_w: 520.0, gap: 2.0, style: bubble_st }, { mut v =>
+            v.text("btxt", item.text.clone(), txt_st)
+            v.row("bmeta", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .End, gap: 4.0 }, { mut v =>
+                v.text("btime", item.time.clone(), time_st)
+                if item.own {
+                    wf.app.uix.icon_view(mut v, "tick", 12.0 * scale, .DoubleCheck, meta_fg, 1.5)
+                }
+            })
+        })
+    })
+}
+
+priv fn draw_composer(mut v: ui.View<Msg>, app: App, pal: wf.app.theme.Palette, met: wf.app.theme.Metrics) {
+    let bar_st = v.style(ui.Style { bg: .Some(pal.bg_panel) })
+    let div_st = v.style(ui.Style { bg: .Some(pal.border) })
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        radius: 12.0
+        pad: ui.Insets.xy(14.0, 9.0)
+        color: .Some(pal.fg)
+        font: ui.Font.sized(met.font_ui, ui.FACE_REGULAR)
+    })
+    let spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 40.0 }
+        font: .Some(ui.Font.sized(met.font_ui, ui.FACE_REGULAR))
+        style: input_st
+    }
+    let empty = app.draft.trim().is_empty()
+    let send_bg: Option<ui.Color> = if empty { .Some(pal.bg_elevated) } else { .Some(pal.accent) }
+    let send_fg = if empty { pal.fg_muted } else { pal.accent_fg }
+    v.rect("comp-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+    v.row("composer", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: met.composer_h }
+        align: .Center
+        gap: 10.0
+        pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 }
+        style: bar_st
+    }, { mut v =>
+        v.field("composer-field", app.catalog.t("Type a message"), app.draft, spec) { move value =>
+            Msg.DraftChanged { text: move value }
+        }
+        wf.app.uix.icon_btn(mut v, "send-btn", 42.0, 19.0, .Send, send_fg, send_bg, pal.accent_hover, 21.0, Msg.Send)
+    })
+}

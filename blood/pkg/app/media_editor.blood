@@ -1,0 +1,2211 @@
+namespace wf.app.media_editor
+
+// El editor de imagenes y media (port de
+// `crates/whatfast-ui/src/media_editor.rs`).
+//
+// En Rust el editor es una entidad GPUI que pinta toda la pantalla y usa
+// `cx.spawn` para decodificar y guardar en segundo plano. En Blood no hay
+// entidad GPUI: este modulo conserva la maquina de estados completa
+// (herramientas, recorte y rotacion, filtros, trazos, mosaico, texto, emoji,
+// formas, deshacer/rehacer y arrastres) y las operaciones puras de imagen,
+// adaptadas al paquete `image`. Las funciones que devolvian un `Div` de GPUI
+// quedaron fuera (ver el reporte); los efectos de los botones de la barra se
+// exponen como metodos de estado.
+
+/// El borde mas largo del buffer de vista previa, en pixeles.
+pub const PREVIEW_EDGE: f64 = 620.0
+
+/// El recorte mas chico que el usuario puede dejar, en pixeles de la vista previa.
+pub const MIN_CROP_EDGE: f64 = 24.0
+
+/// El radio del area que agarra un tirador, en pixeles de la vista previa.
+pub const HANDLE_RADIUS: f64 = 10.0
+
+/// El lado del cuadrado que dibuja un tirador, en pixeles de la vista previa.
+pub const HANDLE_EDGE: f64 = 12.0
+
+/// La herramienta activa de la barra superior.
+@derive(Copy, Eq)
+pub enum EditorTool {
+    None,
+    Crop,
+    Filters,
+    Pen,
+    Text,
+    Shapes,
+    Blur,
+    Stickers,
+}
+
+pub fn EditorTool.default() -> EditorTool {
+    EditorTool.None
+}
+
+/// Los filtros de imagen, como los de WhatsApp.
+@derive(Copy, Eq)
+pub enum ImageFilter {
+    Normal,
+    HighContrast,
+    Grayscale,
+    Warm,
+    Cool,
+    Sepia,
+}
+
+pub fn ImageFilter.default() -> ImageFilter {
+    ImageFilter.Normal
+}
+
+/// Un trazo libre del lapiz.
+pub struct DrawStroke {
+    pub points: Vec<(f64, f64)>
+    pub color: [u8; 4]
+    pub width: f64
+}
+
+/// Un rectangulo pixelado de mosaico / censura.
+pub struct BlurRegion {
+    pub rect: wf.core.media_crop.CropRect
+    pub block_size: u32
+}
+
+/// Un texto flotante.
+pub struct TextOverlay {
+    pub text: str
+    pub x: f64
+    pub y: f64
+    pub color: [u8; 4]
+    pub has_bg: bool
+}
+
+/// Un emoji flotante.
+pub struct EmojiOverlay {
+    pub emoji: str
+    pub x: f64
+    pub y: f64
+    pub size: f32
+}
+
+/// Los tipos de forma flotante.
+@derive(Copy, Eq)
+pub enum ShapeKind {
+    Rectangle,
+    Circle,
+    Arrow,
+}
+
+/// Una forma flotante.
+pub struct ShapeOverlay {
+    pub kind: ShapeKind
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub color: [u8; 4]
+}
+
+/// El tirador que el usuario esta arrastrando.
+@derive(Copy, Eq)
+pub enum DragMode {
+    Create,
+    Move,
+    NorthWest,
+    North,
+    NorthEast,
+    East,
+    SouthEast,
+    South,
+    SouthWest,
+    West,
+}
+
+/// El estado de un arrastre.
+@derive(Copy)
+pub struct DragState {
+    pub mode: DragMode
+    pub origin_x: f64
+    pub origin_y: f64
+    pub start: wf.core.media_crop.CropRect
+}
+
+/// Foto de un item para deshacer / rehacer.
+pub struct ItemStateSnapshot {
+    pub rotation: wf.core.media_crop.Rotation
+    pub crop: Option<wf.core.media_crop.CropRect>
+    pub filter: ImageFilter
+    pub strokes: Vec<DrawStroke>
+    pub blurs: Vec<BlurRegion>
+    pub texts: Vec<TextOverlay>
+    pub emojis: Vec<EmojiOverlay>
+    pub shapes: Vec<ShapeOverlay>
+}
+
+/// Un item de media dentro del carrusel del editor.
+pub struct MediaItem {
+    pub path: str
+    pub file_name: str
+    pub natural: wf.core.media_crop.PixelSize
+    pub rotation: wf.core.media_crop.Rotation
+    pub crop: Option<wf.core.media_crop.CropRect>
+    pub filter: ImageFilter
+    pub strokes: Vec<DrawStroke>
+    pub blurs: Vec<BlurRegion>
+    pub texts: Vec<TextOverlay>
+    pub emojis: Vec<EmojiOverlay>
+    pub shapes: Vec<ShapeOverlay>
+    pub caption: str
+    pub is_hd: bool
+    pub preview_base: Option<image.Image>
+    pub preview_baked: Option<image.Image>
+    /// Port: en Rust era `Option<Arc<gpui::RenderImage>>`; aca es la misma
+    /// imagen en BGRA como dato (`to_render_image`).
+    pub rendered: Option<image.Image>
+    pub rendered_version: u64
+}
+
+/// La edicion que el usuario aplico a una foto.
+pub struct MediaEdit {
+    pub path: str
+    pub plan: wf.core.media_crop.EditPlan
+    pub caption: str
+    pub filter: ImageFilter
+    pub strokes: Vec<DrawStroke>
+    pub blurs: Vec<BlurRegion>
+    pub texts: Vec<TextOverlay>
+    pub emojis: Vec<EmojiOverlay>
+    pub shapes: Vec<ShapeOverlay>
+    /// Pixeles de pantalla por pixel de la foto cuando el usuario coloco las
+    /// capas. Los tamanos de letra y emoji estan en pixeles de pantalla; el
+    /// export los lleva al tamano de la foto.
+    pub overlay_scale: f64
+    pub is_hd: bool
+}
+
+/// Los eventos del editor.
+pub enum MediaEditorEvent {
+    Applied(Vec<MediaEdit>)
+    SendSticker(Vec<u8>)
+    Cancelled
+}
+
+/// El motivo por el que el editor no pudo armar el plan de la edicion.
+@derive(Eq)
+pub enum MediaEditError {
+    NoPicture
+    Geometry(str)
+}
+
+/// Port de `Display` de Rust.
+pub fn MediaEditError.to_text(error: MediaEditError) -> str {
+    match error {
+        .NoPicture => "the photo could not be edited",
+        .Geometry(message) => message.clone(),
+    }
+}
+
+/// La foto cargada: su tamano natural y la vista previa reducida.
+pub struct LoadedPicture {
+    pub natural: wf.core.media_crop.PixelSize
+    pub preview: image.Image
+}
+
+/// El rectangulo de la superficie de la vista previa, en pixeles de pantalla.
+@derive(Copy)
+pub struct SurfaceBounds {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+// ---------------------------------------------------------------------------
+// Helpers numericos con la semantica de Rust
+// ---------------------------------------------------------------------------
+
+priv fn fmin(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) {
+        return b
+    }
+    if std.f64.is_nan(b) {
+        return a
+    }
+    if a < b { a } else { b }
+}
+
+priv fn fmax(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) {
+        return b
+    }
+    if std.f64.is_nan(b) {
+        return a
+    }
+    if a > b { a } else { b }
+}
+
+/// Rust `f64::round`: los empates van hacia afuera del cero.
+pub fn round_half_away(value: f64) -> f64 {
+    if value >= 0.0 {
+        std.f64.floor(value + 0.5)
+    } else {
+        std.f64.ceil(value - 0.5)
+    }
+}
+
+/// Rust `f64 as u32`: satura en 0 y en u32::MAX.
+pub fn sat_u32(v: f64) -> u32 {
+    if std.f64.is_nan(v) || v <= 0.0 {
+        return 0u32
+    }
+    if v >= 4_294_967_295.0 {
+        return 4_294_967_295u32
+    }
+    v.to_u32()
+}
+
+/// Rust `f64 as u64`: satura en 0 y en u64::MAX.
+pub fn sat_u64(v: f64) -> u64 {
+    if std.f64.is_nan(v) || v <= 0.0 {
+        return 0u64
+    }
+    if v >= 18_446_744_073_709_551_615.0 {
+        return 18_446_744_073_709_551_615u64
+    }
+    v.to_u64()
+}
+
+/// Rust `f64 as i64`: satura en los limites de i64.
+pub fn sat_i64(v: f64) -> i64 {
+    if std.f64.is_nan(v) {
+        return 0i64
+    }
+    if v <= -9_223_372_036_854_775_808.0 {
+        return -9_223_372_036_854_775_808i64
+    }
+    if v >= 9_223_372_036_854_775_807.0 {
+        return 9_223_372_036_854_775_807i64
+    }
+    v.to_i64()
+}
+
+priv fn fmin32(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) {
+        return b
+    }
+    if std.f32.is_nan(b) {
+        return a
+    }
+    if a < b { a } else { b }
+}
+
+priv fn fmax32(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) {
+        return b
+    }
+    if std.f32.is_nan(b) {
+        return a
+    }
+    if a > b { a } else { b }
+}
+
+priv fn sub_u8(a: u8, b: u8) -> u8 {
+    if a > b { a - b } else { 0u8 }
+}
+
+priv fn lower_ascii(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for i in 0..bytes.len {
+        let c = bytes[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(std.u8.saturating_add(c, 32u8))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    let owned = try {
+        std.bytes.Bytes.to_str(out)?
+    } catch {
+        _ => text.clone(),
+    }
+    owned
+}
+
+/// Extension del destino en minusculas, o `None` cuando no tiene.
+pub fn extension_lower(path: str) -> Option<str> {
+    let ext = try {
+        std.path.extension_in(std.path.host_flavor(), path)?
+    } catch {
+        _ => return Option.None,
+    }
+    Option.Some(lower_ascii(ext))
+}
+
+// ---------------------------------------------------------------------------
+// Operaciones puras de imagen
+// ---------------------------------------------------------------------------
+
+/// Aplica un filtro de color a un buffer RGBA en el lugar.
+pub fn apply_filter_to_image(mut img: image.Image, filter: ImageFilter) {
+    let count = img.pixels.len() / 4u64
+    match filter {
+        .Normal => {}
+        .HighContrast => {
+            let i = 0u64
+            while i < count {
+                let at = i * 4u64
+                let channel = 0u64
+                while channel < 3u64 {
+                    let v = img.pixels[at + channel].to_f32()
+                    let adj = ((v - 128.0f32) * 1.35f32 + 128.0f32).clamp(0.0f32, 255.0f32)
+                    img.pixels[at + channel] = adj.to_u8()
+                    channel += 1u64
+                }
+                i += 1u64
+            }
+        }
+        .Grayscale => {
+            let i = 0u64
+            while i < count {
+                let at = i * 4u64
+                let lum = (0.299f32 * img.pixels[at].to_f32()
+                    + 0.587f32 * img.pixels[at + 1u64].to_f32()
+                    + 0.114f32 * img.pixels[at + 2u64].to_f32()).to_u8()
+                img.pixels[at] = lum
+                img.pixels[at + 1u64] = lum
+                img.pixels[at + 2u64] = lum
+                i += 1u64
+            }
+        }
+        .Warm => {
+            let i = 0u64
+            while i < count {
+                let at = i * 4u64
+                img.pixels[at] = std.u8.saturating_add(img.pixels[at], 28u8)
+                img.pixels[at + 1u64] = std.u8.saturating_add(img.pixels[at + 1u64], 12u8)
+                img.pixels[at + 2u64] = sub_u8(img.pixels[at + 2u64], 18u8)
+                i += 1u64
+            }
+        }
+        .Cool => {
+            let i = 0u64
+            while i < count {
+                let at = i * 4u64
+                img.pixels[at] = sub_u8(img.pixels[at], 18u8)
+                img.pixels[at + 1u64] = std.u8.saturating_add(img.pixels[at + 1u64], 8u8)
+                img.pixels[at + 2u64] = std.u8.saturating_add(img.pixels[at + 2u64], 32u8)
+                i += 1u64
+            }
+        }
+        .Sepia => {
+            let i = 0u64
+            while i < count {
+                let at = i * 4u64
+                let r = img.pixels[at].to_f32()
+                let g = img.pixels[at + 1u64].to_f32()
+                let b = img.pixels[at + 2u64].to_f32()
+                let tr = fmin32(0.393f32 * r + 0.769f32 * g + 0.189f32 * b, 255.0f32)
+                let tg = fmin32(0.349f32 * r + 0.686f32 * g + 0.168f32 * b, 255.0f32)
+                let tb = fmin32(0.272f32 * r + 0.534f32 * g + 0.131f32 * b, 255.0f32)
+                img.pixels[at] = tr.to_u8()
+                img.pixels[at + 1u64] = tg.to_u8()
+                img.pixels[at + 2u64] = tb.to_u8()
+                i += 1u64
+            }
+        }
+    }
+}
+
+/// Aplica pixelado mosaico a la region indicada.
+pub fn apply_mosaic_to_image(
+    mut img: image.Image,
+    rect: wf.core.media_crop.CropRect,
+    block_size: u32,
+) {
+    let img_w = img.w
+    let img_h = img.h
+    let rx_raw = sat_u32(round_half_away(rect.x))
+    let rx = if rx_raw < img_w { rx_raw } else { img_w }
+    let ry_raw = sat_u32(round_half_away(rect.y))
+    let ry = if ry_raw < img_h { ry_raw } else { img_h }
+    let rem_w = img_w.saturating_sub(rx)
+    let rem_h = img_h.saturating_sub(ry)
+    let rw_raw = sat_u32(round_half_away(rect.width))
+    let rw = if rw_raw < rem_w { rw_raw } else { rem_w }
+    let rh_raw = sat_u32(round_half_away(rect.height))
+    let rh = if rh_raw < rem_h { rh_raw } else { rem_h }
+    let b = if block_size < 4u32 { 4u32 } else { block_size }
+
+    let end_y = ry + rh
+    let end_x = rx + rw
+    let by = ry
+    while by < end_y {
+        let bh = if b < end_y - by { b } else { end_y - by }
+        let bx = rx
+        while bx < end_x {
+            let bw = if b < end_x - bx { b } else { end_x - bx }
+            let count = bw.to_u64() * bh.to_u64()
+            let sum_r: u64 = 0u64
+            let sum_g: u64 = 0u64
+            let sum_b: u64 = 0u64
+            let sum_a: u64 = 0u64
+            let y = by
+            while y < by + bh {
+                let x = bx
+                while x < bx + bw {
+                    let at = (y.to_u64() * img_w.to_u64() + x.to_u64()) * 4u64
+                    sum_r += img.pixels[at].to_u64()
+                    sum_g += img.pixels[at + 1u64].to_u64()
+                    sum_b += img.pixels[at + 2u64].to_u64()
+                    sum_a += img.pixels[at + 3u64].to_u64()
+                    x += 1u32
+                }
+                y += 1u32
+            }
+            if count > 0u64 {
+                let avg_r = (sum_r / count).to_u8()
+                let avg_g = (sum_g / count).to_u8()
+                let avg_b = (sum_b / count).to_u8()
+                let avg_a = (sum_a / count).to_u8()
+                let fill_y = by
+                while fill_y < by + bh {
+                    let fill_x = bx
+                    while fill_x < bx + bw {
+                        let at = (fill_y.to_u64() * img_w.to_u64() + fill_x.to_u64()) * 4u64
+                        img.pixels[at] = avg_r
+                        img.pixels[at + 1u64] = avg_g
+                        img.pixels[at + 2u64] = avg_b
+                        img.pixels[at + 3u64] = avg_a
+                        fill_x += 1u32
+                    }
+                    fill_y += 1u32
+                }
+            }
+            bx += bw
+        }
+        by += bh
+    }
+}
+
+/// Pinta un pixel RGBA solido, sin mezcla.
+priv fn put_pixel(mut img: image.Image, x: u32, y: u32, color: [u8; 4]) {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64
+    img.pixels[at] = color[0]
+    img.pixels[at + 1u64] = color[1]
+    img.pixels[at + 2u64] = color[2]
+    img.pixels[at + 3u64] = color[3]
+}
+
+/// Aplica un trazo del lapiz (secuencia de segmentos) al buffer de imagen.
+pub fn apply_stroke_to_image(mut img: image.Image, stroke: DrawStroke) {
+    if stroke.points.len() < 2u64 {
+        return
+    }
+    let radius = fmax(stroke.width / 2.0, 1.0)
+    let color = stroke.color
+    let len = stroke.points.len()
+    let i = 0u64
+    while i + 1u64 < len {
+        let p0 = stroke.points[i]
+        let p1 = stroke.points[i + 1u64]
+        draw_line_on_image(mut img, p0.0, p0.1, p1.0, p1.1, color, radius)
+        i += 1u64
+    }
+}
+
+/// Dibuja un segmento grueso con pincel redondo sobre la imagen.
+pub fn draw_line_on_image(
+    mut img: image.Image,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    color: [u8; 4],
+    radius: f64,
+) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let dist = std.f64.hypot(dx, dy)
+    let steps = sat_u64(fmax(std.f64.ceil(dist * 2.0), 1.0))
+    let r_sq = radius * radius
+    let w = img.w.to_i64()
+    let h = img.h.to_i64()
+    let r_int = sat_i64(std.f64.ceil(radius))
+    let s = 0u64
+    while s <= steps {
+        let t = s.to_f64() / steps.to_f64()
+        let cx = sat_i64(round_half_away(x0 + t * dx))
+        let cy = sat_i64(round_half_away(y0 + t * dy))
+        let dy_i = -r_int
+        while dy_i <= r_int {
+            let dx_i = -r_int
+            while dx_i <= r_int {
+                let ddx = dx_i.to_f64()
+                let ddy = dy_i.to_f64()
+                if ddx * ddx + ddy * ddy <= r_sq {
+                    let px = cx + dx_i
+                    let py = cy + dy_i
+                    if px >= 0i64 && px < w && py >= 0i64 && py < h {
+                        put_pixel(mut img, px.to_u32(), py.to_u32(), color)
+                    }
+                }
+                dx_i += 1i64
+            }
+            dy_i += 1i64
+        }
+        s += 1u64
+    }
+}
+
+/// Copia una imagen RGBA.
+pub fn copy_image(source: view image.Image) -> image.Image {
+    image.Image {
+        w: source.w
+        h: source.h
+        pixels: source.pixels.clone()
+    }
+}
+
+priv fn rotate_quarter(source: view image.Image, clockwise: bool) -> image.Image {
+    let sw = source.w
+    let sh = source.h
+    let dw = sh
+    let dh = sw
+    let out: Vec<u8> = Vec.filled<u8>(dw.to_u64() * dh.to_u64() * 4u64, 0u8)
+    let y = 0u32
+    while y < sh {
+        let x = 0u32
+        while x < sw {
+            let nx = if clockwise { sh - 1u32 - y } else { y }
+            let ny = if clockwise { x } else { sw - 1u32 - x }
+            let src_at = (y.to_u64() * sw.to_u64() + x.to_u64()) * 4u64
+            let dst_at = (ny.to_u64() * dw.to_u64() + nx.to_u64()) * 4u64
+            out[dst_at] = source.pixels[src_at]
+            out[dst_at + 1u64] = source.pixels[src_at + 1u64]
+            out[dst_at + 2u64] = source.pixels[src_at + 2u64]
+            out[dst_at + 3u64] = source.pixels[src_at + 3u64]
+            x += 1u32
+        }
+        y += 1u32
+    }
+    image.Image { w: dw, h: dh, pixels: out }
+}
+
+/// Rota una imagen 90, 180 o 270 grados en sentido horario.
+pub fn rotate_picture(picture: view image.Image, rotation: wf.core.media_crop.Rotation) -> image.Image {
+    match rotation {
+        .Deg0 => copy_image(picture),
+        .Deg90 => rotate_quarter(picture, true),
+        .Deg180 => {
+            let sw = picture.w
+            let sh = picture.h
+            let out: Vec<u8> = Vec.filled<u8>(sw.to_u64() * sh.to_u64() * 4u64, 0u8)
+            let y = 0u32
+            while y < sh {
+                let x = 0u32
+                while x < sw {
+                    let nx = sw - 1u32 - x
+                    let ny = sh - 1u32 - y
+                    let src_at = (y.to_u64() * sw.to_u64() + x.to_u64()) * 4u64
+                    let dst_at = (ny.to_u64() * sw.to_u64() + nx.to_u64()) * 4u64
+                    out[dst_at] = picture.pixels[src_at]
+                    out[dst_at + 1u64] = picture.pixels[src_at + 1u64]
+                    out[dst_at + 2u64] = picture.pixels[src_at + 2u64]
+                    out[dst_at + 3u64] = picture.pixels[src_at + 3u64]
+                    x += 1u32
+                }
+                y += 1u32
+            }
+            image.Image { w: sw, h: sh, pixels: out }
+        }
+        .Deg270 => rotate_quarter(picture, false),
+    }
+}
+
+/// Recorta un rectangulo de la imagen (equivalente a `crop_imm`).
+pub fn crop_image(source: view image.Image, x: u32, y: u32, width: u32, height: u32) -> image.Image {
+    let out: Vec<u8> = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4u64, 0u8)
+    let sy = 0u32
+    while sy < height {
+        let src_y = y + sy
+        if src_y < source.h {
+            let sx = 0u32
+            while sx < width {
+                let src_x = x + sx
+                if src_x < source.w {
+                    let src_at = (src_y.to_u64() * source.w.to_u64() + src_x.to_u64()) * 4u64
+                    let dst_at = (sy.to_u64() * width.to_u64() + sx.to_u64()) * 4u64
+                    out[dst_at] = source.pixels[src_at]
+                    out[dst_at + 1u64] = source.pixels[src_at + 1u64]
+                    out[dst_at + 2u64] = source.pixels[src_at + 2u64]
+                    out[dst_at + 3u64] = source.pixels[src_at + 3u64]
+                }
+                sx += 1u32
+            }
+        }
+        sy += 1u32
+    }
+    image.Image { w: width, h: height, pixels: out }
+}
+
+/// Port de `to_render_image`: clona los pixeles y cambia R por B (BGRA).
+///
+/// En Rust devolvia un `gpui::RenderImage`; en Blood el buffer es un dato
+/// `image.Image` con el mismo orden de bytes que espera la GPU.
+pub fn to_render_image(picture: view image.Image) -> image.Image {
+    let pixels = picture.pixels.clone()
+    let len = pixels.len()
+    let at = 0u64
+    while at + 4u64 <= len {
+        let r = pixels[at]
+        pixels[at] = pixels[at + 2u64]
+        pixels[at + 2u64] = r
+        at += 4u64
+    }
+    image.Image { w: picture.w, h: picture.h, pixels: pixels }
+}
+
+// ---------------------------------------------------------------------------
+// Exportacion y recorte
+// ---------------------------------------------------------------------------
+
+/// Decodifica la foto, rota, filtra, pixeliza, pinta trazos y formas y
+/// recorta. Devuelve la imagen final en memoria.
+pub fn render_media_edit(edit: MediaEdit) -> Result<image.Image, str> needs { std.sys.Fs } {
+    let source_bytes = try {
+        std.sys.Fs.read(edit.path.clone())?
+    } catch {
+        _ => return .Err("the picture could not be opened"),
+    }
+    let picture = try {
+        image.decode(source_bytes, image.Caps.default())?
+    } catch {
+        _ => return .Err("the picture could not be opened"),
+    }
+
+    let rotated = rotate_picture(picture, edit.plan.rotation)
+    apply_filter_to_image(mut rotated, edit.filter)
+
+    for blur in edit.blurs {
+        apply_mosaic_to_image(mut rotated, blur.rect, blur.block_size)
+    }
+
+    for stroke in edit.strokes {
+        apply_stroke_to_image(mut rotated, stroke)
+    }
+
+    // Las capas flotantes de la vista previa tambien van al archivo. Se
+    // dibujan antes del recorte, en el mismo espacio de la foto rotada.
+    wf.app.media_overlays.draw(
+        mut rotated,
+        edit.shapes,
+        edit.texts,
+        edit.emojis,
+        edit.overlay_scale,
+    )
+
+    let rot_w = rotated.w
+    let rot_h = rotated.h
+    let x_raw = round_half_away(edit.plan.crop.x)
+    let x = sat_u32(fmin(fmax(x_raw, 0.0), rot_w.to_f64()))
+    let y_raw = round_half_away(edit.plan.crop.y)
+    let y = sat_u32(fmin(fmax(y_raw, 0.0), rot_h.to_f64()))
+    let w_raw = sat_u32(fmax(round_half_away(edit.plan.crop.width), 1.0))
+    let width = if w_raw < rot_w.saturating_sub(x) { w_raw } else { rot_w.saturating_sub(x) }
+    let h_raw = sat_u32(fmax(round_half_away(edit.plan.crop.height), 1.0))
+    let height = if h_raw < rot_h.saturating_sub(y) { h_raw } else { rot_h.saturating_sub(y) }
+    .Ok(crop_image(rotated, x, y, width, height))
+}
+
+/// Aplica un plan completo de edicion (rotacion, filtro, mosaico, trazos,
+/// capas flotantes y recorte) a una foto y la guarda en `destination`.
+pub fn apply_media_edit(edit: MediaEdit, destination: str) -> Result<(), str> needs { std.sys.Fs } {
+    let cropped = match render_media_edit(edit) {
+        .Ok(picture) => picture,
+        .Err(message) => return .Err(message),
+    }
+    let ext_opt = extension_lower(destination)
+    let ext = match ext_opt {
+        .Some(value) => value,
+        .None => "",
+    }
+    let encoded: Vec<u8> = if ext == "jpg" || ext == "jpeg" {
+        let made: Result<Vec<u8>, image.Error> = try {
+            .Ok(image.jpeg_encode(cropped, 75u32)?)
+        } catch {
+            e => .Err(e)
+        }
+        match made {
+            .Ok(bytes) => bytes,
+            .Err(error) => return .Err("the picture could not be saved: ${error}"),
+        }
+    } else if ext == "png" {
+        let made: Result<Vec<u8>, image.Error> = try {
+            .Ok(image.png_encode(cropped)?)
+        } catch {
+            e => .Err(e)
+        }
+        match made {
+            .Ok(bytes) => bytes,
+            .Err(error) => return .Err("the picture could not be saved: ${error}"),
+        }
+    } else if ext == "webp" {
+        let made: Result<Vec<u8>, image.Error> = try {
+            .Ok(image.webp_encode(cropped)?)
+        } catch {
+            e => .Err(e)
+        }
+        match made {
+            .Ok(bytes) => bytes,
+            .Err(error) => return .Err("the picture could not be saved: ${error}"),
+        }
+    } else if ext == "gif" {
+        let made: Result<Vec<u8>, image.Error> = try {
+            .Ok(image.gif_encode(cropped)?)
+        } catch {
+            e => .Err(e)
+        }
+        match made {
+            .Ok(bytes) => bytes,
+            .Err(error) => return .Err("the picture could not be saved: ${error}"),
+        }
+    } else if ext == "bmp" {
+        let made: Result<Vec<u8>, image.Error> = try {
+            .Ok(image.bmp_encode(cropped)?)
+        } catch {
+            e => .Err(e)
+        }
+        match made {
+            .Ok(bytes) => bytes,
+            .Err(error) => return .Err("the picture could not be saved: ${error}"),
+        }
+    } else if ext == "qoi" {
+        let made: Result<Vec<u8>, image.Error> = try {
+            .Ok(image.qoi_encode(cropped)?)
+        } catch {
+            e => .Err(e)
+        }
+        match made {
+            .Ok(bytes) => bytes,
+            .Err(error) => return .Err("the picture could not be saved: ${error}"),
+        }
+    } else if ext == "ppm" {
+        let made: Result<Vec<u8>, image.Error> = try {
+            .Ok(image.ppm_encode(cropped)?)
+        } catch {
+            e => .Err(e)
+        }
+        match made {
+            .Ok(bytes) => bytes,
+            .Err(error) => return .Err("the picture could not be saved: ${error}"),
+        }
+    } else {
+        return .Err("the picture could not be saved: unsupported image format")
+    }
+    let written: bool = try {
+        std.sys.Fs.write(destination.clone(), encoded)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !written {
+        return .Err("the picture could not be saved")
+    }
+    .Ok(())
+}
+
+/// Aplica un recorte y rotacion a una foto y escribe el resultado (helper legacy).
+pub fn apply_edit(
+    source: str,
+    plan: wf.core.media_crop.EditPlan,
+    destination: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let edit = MediaEdit {
+        path: source.clone()
+        plan: plan
+        caption: ""
+        filter: ImageFilter.Normal
+        strokes: Vec.new<DrawStroke>()
+        blurs: Vec.new<BlurRegion>()
+        texts: Vec.new<TextOverlay>()
+        emojis: Vec.new<EmojiOverlay>()
+        shapes: Vec.new<ShapeOverlay>()
+        overlay_scale: 1.0
+        is_hd: false
+    }
+    apply_media_edit(edit, destination)
+}
+
+/// Limpia el fondo del borde de una imagen (inunda desde los bordes con el
+/// color de la esquina `(0, 0)` y deja alfa 0).
+pub fn cutout_border_background(mut img: image.Image, tolerance: i32) {
+    let w = img.w
+    let h = img.h
+    if w == 0u32 || h == 0u32 {
+        return
+    }
+    let bg_r = img.pixels[0u64].to_i32()
+    let bg_g = img.pixels[1u64].to_i32()
+    let bg_b = img.pixels[2u64].to_i32()
+    let tol_sq = tolerance * tolerance * 3
+    let total = w.to_u64() * h.to_u64()
+    let visited: Vec<bool> = Vec.filled<bool>(total, false)
+    let queue: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    let x = 0u32
+    while x < w {
+        queue.push((x, 0u32))
+        queue.push((x, h - 1u32))
+        x += 1u32
+    }
+    let y = 1u32
+    let y_limit = h.saturating_sub(1u32)
+    while y < y_limit {
+        queue.push((0u32, y))
+        queue.push((w - 1u32, y))
+        y += 1u32
+    }
+    let head = 0u64
+    while head < queue.len() {
+        let point = queue[head]
+        head += 1u64
+        let qx = point.0
+        let qy = point.1
+        let idx = qy.to_u64() * w.to_u64() + qx.to_u64()
+        if visited[idx] {
+            continue
+        }
+        visited[idx] = true
+        let at = idx * 4u64
+        let alpha = img.pixels[at + 3u64]
+        let matches = if alpha < 16u8 {
+            true
+        } else {
+            let dr = img.pixels[at].to_i32() - bg_r
+            let dg = img.pixels[at + 1u64].to_i32() - bg_g
+            let db = img.pixels[at + 2u64].to_i32() - bg_b
+            dr * dr + dg * dg + db * db <= tol_sq
+        }
+        if !matches {
+            continue
+        }
+        img.pixels[at] = 0u8
+        img.pixels[at + 1u64] = 0u8
+        img.pixels[at + 2u64] = 0u8
+        img.pixels[at + 3u64] = 0u8
+        if qx > 0u32 {
+            queue.push((qx - 1u32, qy))
+        }
+        if qx + 1u32 < w {
+            queue.push((qx + 1u32, qy))
+        }
+        if qy > 0u32 {
+            queue.push((qx, qy - 1u32))
+        }
+        if qy + 1u32 < h {
+            queue.push((qx, qy + 1u32))
+        }
+    }
+}
+
+/// Construye el sticker WebP 512x512 con el fondo del borde recortado.
+pub fn build_sticker_cutout_webp(edit: MediaEdit) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let rgba = match render_media_edit(edit) {
+        .Ok(picture) => picture,
+        .Err(message) => return .Err(message),
+    }
+    cutout_border_background(mut rgba, 42)
+    let w = rgba.w
+    let h = rgba.h
+    let max_dim = if w > h { w } else { h }
+    let max_dim_f = fmax32(max_dim.to_f32(), 1.0f32)
+    let tw_raw = round_half_away((w.to_f32() / max_dim_f * 512.0f32).to_f64())
+    let target_w = sat_u32(fmin(fmax(tw_raw, 1.0), 512.0))
+    let th_raw = round_half_away((h.to_f32() / max_dim_f * 512.0f32).to_f64())
+    let target_h = sat_u32(fmin(fmax(th_raw, 1.0), 512.0))
+    let resized = try {
+        image.resize(rgba, target_w, target_h)?
+    } catch {
+        e => return .Err("Failed to encode WebP sticker: ${e}"),
+    }
+    let canvas: Vec<u8> = Vec.filled<u8>(512u64 * 512u64 * 4u64, 0u8)
+    let canvas_img = image.Image { w: 512u32, h: 512u32, pixels: canvas }
+    let offset_x = (512u32 - target_w) / 2u32
+    let offset_y = (512u32 - target_h) / 2u32
+    let sy = 0u32
+    while sy < target_h {
+        let sx = 0u32
+        while sx < target_w {
+            let src_at = (sy.to_u64() * target_w.to_u64() + sx.to_u64()) * 4u64
+            let dst_at = ((offset_y + sy).to_u64() * 512u64 + (offset_x + sx).to_u64()) * 4u64
+            canvas_img.pixels[dst_at] = resized.pixels[src_at]
+            canvas_img.pixels[dst_at + 1u64] = resized.pixels[src_at + 1u64]
+            canvas_img.pixels[dst_at + 2u64] = resized.pixels[src_at + 2u64]
+            canvas_img.pixels[dst_at + 3u64] = resized.pixels[src_at + 3u64]
+            sx += 1u32
+        }
+        sy += 1u32
+    }
+    let encoded: Result<Vec<u8>, image.Error> = try {
+        .Ok(image.webp_encode(canvas_img)?)
+    } catch {
+        e => .Err(e)
+    }
+    match encoded {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(error) => .Err("Failed to encode WebP sticker: ${error}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Escalas y utilidades de recorte
+// ---------------------------------------------------------------------------
+
+/// Escala dinamica para que la imagen entre comoda en el lienzo (920x580).
+pub fn display_scale(rotated: wf.core.media_crop.PixelSize) -> f64 {
+    if rotated.width <= 0.0 || rotated.height <= 0.0 {
+        return 1.0
+    }
+    let max_w = 900.0
+    let max_h = 580.0
+    let scale_w = max_w / rotated.width
+    let scale_h = max_h / rotated.height
+    std.f64.clamp(fmin(scale_w, scale_h), 0.05, 2.5)
+}
+
+/// La escala de la vista previa: reduce hasta que el borde mas largo sea PREVIEW_EDGE.
+pub fn preview_scale(natural: wf.core.media_crop.PixelSize) -> f64 {
+    if natural.width <= 0.0 || natural.height <= 0.0 {
+        return 0.0
+    }
+    let longest = fmax(natural.width, natural.height)
+    fmin(PREVIEW_EDGE / longest, 1.0)
+}
+
+priv fn left_edge(right: f64, point_x: f64, min_edge: f64) -> (f64, f64) {
+    let left = fmin(point_x, right - min_edge)
+    (left, right - left)
+}
+
+priv fn right_edge(start: wf.core.media_crop.CropRect, point_x: f64, min_edge: f64, frame_width: f64) -> f64 {
+    fmin(fmax(point_x - start.x, min_edge), frame_width - start.x)
+}
+
+priv fn top_edge(bottom: f64, point_y: f64, min_edge: f64) -> (f64, f64) {
+    let top = fmin(point_y, bottom - min_edge)
+    (top, bottom - top)
+}
+
+priv fn bottom_edge(start: wf.core.media_crop.CropRect, point_y: f64, min_edge: f64, frame_height: f64) -> f64 {
+    fmin(fmax(point_y - start.y, min_edge), frame_height - start.y)
+}
+
+pub fn inverse_rotation(rotation: wf.core.media_crop.Rotation) -> wf.core.media_crop.Rotation {
+    match rotation {
+        .Deg0 => wf.core.media_crop.Rotation.Deg0,
+        .Deg90 => wf.core.media_crop.Rotation.Deg270,
+        .Deg180 => wf.core.media_crop.Rotation.Deg180,
+        .Deg270 => wf.core.media_crop.Rotation.Deg90,
+    }
+}
+
+/// Convierte pasos de 90 grados en una rotacion normalizada.
+pub fn steps_of(steps: u32) -> wf.core.media_crop.Rotation {
+    wf.core.media_crop.parse_rotation(steps.to_f64())
+}
+
+/// Lleva un recorte del espacio actual al espacio despues de rotar `steps`.
+pub fn carried_crop(
+    crop: wf.core.media_crop.CropRect,
+    frame: wf.core.media_crop.PixelSize,
+    steps: u32,
+) -> Option<wf.core.media_crop.CropRect> {
+    try {
+        Option.Some(wf.core.media_crop.crop_in_rotated_space(crop, frame, steps_of(steps))?)
+    } catch {
+        _ => Option.None
+    }
+}
+
+/// Si la ruta tiene una extension de foto que el editor puede abrir.
+pub fn is_editable_picture(path: str) -> bool {
+    let ext_opt = extension_lower(path)
+    let ext = match ext_opt {
+        .Some(value) => value,
+        .None => return false,
+    }
+    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp"
+        || ext == "gif" || ext == "bmp"
+}
+
+/// Lee una foto y arma la vista previa reducida (borde mas largo PREVIEW_EDGE).
+pub fn load_picture(path: str) -> Result<LoadedPicture, str> needs { std.sys.Fs } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => return .Err("the photo could not be read"),
+    }
+    let decoded = try {
+        image.decode(bytes, image.Caps.default())?
+    } catch {
+        _ => return .Err("the photo could not be read"),
+    }
+    let width = decoded.w
+    let height = decoded.h
+    let natural = wf.core.media_crop.PixelSize {
+        width: width.to_f64()
+        height: height.to_f64()
+    }
+    let scale = preview_scale(natural)
+    let preview_width_raw = sat_u32(round_half_away(natural.width * scale))
+    let preview_height_raw = sat_u32(round_half_away(natural.height * scale))
+    let preview_width = if preview_width_raw < 1u32 { 1u32 } else { preview_width_raw }
+    let preview_height = if preview_height_raw < 1u32 { 1u32 } else { preview_height_raw }
+    let preview = try {
+        image.resample(decoded, preview_width, preview_height, .Bilinear)?
+    } catch {
+        _ => return .Err("the photo could not be read"),
+    }
+    .Ok(LoadedPicture { natural: natural, preview: preview })
+}
+
+// ---------------------------------------------------------------------------
+// MediaItem
+// ---------------------------------------------------------------------------
+
+pub fn MediaItem.new(path: str) -> MediaItem {
+    let file_name = match wf.platform.path_file_name(path) {
+        .Some(name) => name,
+        .None => "photo",
+    }
+    MediaItem {
+        path: path.clone()
+        file_name: file_name
+        natural: wf.core.media_crop.PixelSize { width: 0.0, height: 0.0 }
+        rotation: wf.core.media_crop.Rotation.Deg0
+        crop: Option<wf.core.media_crop.CropRect>.None
+        filter: ImageFilter.Normal
+        strokes: Vec.new<DrawStroke>()
+        blurs: Vec.new<BlurRegion>()
+        texts: Vec.new<TextOverlay>()
+        emojis: Vec.new<EmojiOverlay>()
+        shapes: Vec.new<ShapeOverlay>()
+        caption: ""
+        is_hd: false
+        preview_base: Option<image.Image>.None
+        preview_baked: Option<image.Image>.None
+        rendered: Option<image.Image>.None
+        rendered_version: 0u64
+    }
+}
+
+pub fn MediaItem.snapshot(item: MediaItem) -> ItemStateSnapshot {
+    ItemStateSnapshot {
+        rotation: item.rotation
+        crop: item.crop
+        filter: item.filter
+        strokes: item.strokes.clone()
+        blurs: item.blurs.clone()
+        texts: item.texts.clone()
+        emojis: item.emojis.clone()
+        shapes: item.shapes.clone()
+    }
+}
+
+pub fn MediaItem.restore(mut item: MediaItem, move snapshot: ItemStateSnapshot) {
+    item.rotation = snapshot.rotation
+    item.crop = snapshot.crop
+    item.filter = snapshot.filter
+    item.strokes = snapshot.strokes
+    item.blurs = snapshot.blurs
+    item.texts = snapshot.texts
+    item.emojis = snapshot.emojis
+    item.shapes = snapshot.shapes
+    item.rebake_preview()
+}
+
+pub fn MediaItem.rotated_size(item: MediaItem) -> wf.core.media_crop.PixelSize {
+    let size = try {
+        wf.core.media_crop.rotated_size(item.natural, item.rotation)?
+    } catch {
+        _ => wf.core.media_crop.PixelSize { width: 0.0, height: 0.0 }
+    }
+    size
+}
+
+pub fn MediaItem.crop_rect(item: MediaItem) -> wf.core.media_crop.CropRect {
+    match item.crop {
+        .Some(crop) => crop,
+        .None => {
+            let size = item.rotated_size()
+            wf.core.media_crop.CropRect {
+                x: 0.0
+                y: 0.0
+                width: size.width
+                height: size.height
+            }
+        }
+    }
+}
+
+pub fn MediaItem.rebake_preview(mut item: MediaItem) {
+    let base_opt = match item.preview_base {
+        .Some(image_value) => Option<image.Image>.Some(image_value.clone()),
+        .None => Option<image.Image>.None,
+    }
+    let .Some(base) = base_opt else {
+        return
+    }
+    let rotated = rotate_picture(base, item.rotation)
+    apply_filter_to_image(mut rotated, item.filter)
+
+    let base_w = rotated.w.to_f64()
+    let base_h = rotated.h.to_f64()
+    let rot_size = item.rotated_size()
+    let scale_x = if rot_size.width > 0.0 { base_w / rot_size.width } else { 1.0 }
+    let scale_y = if rot_size.height > 0.0 { base_h / rot_size.height } else { 1.0 }
+
+    for blur in item.blurs {
+        let scaled_rect = wf.core.media_crop.CropRect {
+            x: blur.rect.x * scale_x
+            y: blur.rect.y * scale_y
+            width: blur.rect.width * scale_x
+            height: blur.rect.height * scale_y
+        }
+        apply_mosaic_to_image(mut rotated, scaled_rect, blur.block_size)
+    }
+
+    for stroke in item.strokes {
+        let scaled_points: Vec<(f64, f64)> = Vec.new<(f64, f64)>()
+        for point in stroke.points {
+            scaled_points.push((point.0 * scale_x, point.1 * scale_y))
+        }
+        let scaled_stroke = DrawStroke {
+            points: scaled_points
+            color: stroke.color
+            width: fmax(stroke.width * (scale_x + scale_y) / 2.0, 1.0)
+        }
+        apply_stroke_to_image(mut rotated, scaled_stroke)
+    }
+
+    item.preview_baked = Option<image.Image>.Some(rotated.clone())
+    item.rendered = Option<image.Image>.Some(to_render_image(rotated))
+    item.rendered_version = std.u64.wrapping_add(item.rendered_version, 1u64)
+}
+
+/// Arma una `MediaEdit` con los datos del item y su plan.
+pub fn build_edit_from_item(
+    item: MediaItem,
+    plan: wf.core.media_crop.EditPlan,
+    overlay_scale: f64,
+) -> MediaEdit {
+    MediaEdit {
+        path: item.path.clone()
+        plan: plan
+        caption: item.caption.clone()
+        filter: item.filter
+        strokes: item.strokes.clone()
+        blurs: item.blurs.clone()
+        texts: item.texts.clone()
+        emojis: item.emojis.clone()
+        shapes: item.shapes.clone()
+        overlay_scale: overlay_scale
+        is_hd: item.is_hd
+    }
+}
+
+/// Arma el plan de edicion de un item.
+pub fn plan_for_item(item: MediaItem) -> Result<wf.core.media_crop.EditPlan, MediaEditError> {
+    let natural = item.natural
+    if natural.width <= 0.0 || natural.height <= 0.0 {
+        return .Err(MediaEditError.NoPicture)
+    }
+    let rotation = item.rotation
+    let rotated = try {
+        wf.core.media_crop.rotated_size(natural, rotation)?
+    } catch {
+        e => return .Err(MediaEditError.Geometry(e.message.clone())),
+    }
+    let source_crop = try {
+        wf.core.media_crop.crop_in_rotated_space(
+            item.crop_rect(),
+            rotated,
+            inverse_rotation(rotation),
+        )?
+    } catch {
+        e => return .Err(MediaEditError.Geometry(e.message.clone())),
+    }
+    let plan = try {
+        wf.core.media_crop.plan_edit(natural, source_crop, rotation)?
+    } catch {
+        e => return .Err(MediaEditError.Geometry(e.message.clone())),
+    }
+    .Ok(plan)
+}
+
+// ---------------------------------------------------------------------------
+// MediaEditor
+// ---------------------------------------------------------------------------
+
+/// El editor de media / estados a pantalla completa de WhatsApp.
+pub struct MediaEditor {
+    pub items: Vec<MediaItem>
+    pub active_index: u64
+    pub active_tool: EditorTool
+    pub pen_color: [u8; 4]
+    pub pen_width: f64
+    pub blur_block_size: u32
+    pub text_color: [u8; 4]
+    pub text_has_bg: bool
+    pub shape_color: [u8; 4]
+    pub active_stroke: Option<DrawStroke>
+    pub active_blur_start: Option<(f64, f64)>
+    pub active_blur_rect: Option<wf.core.media_crop.CropRect>
+    pub drag: Option<DragState>
+    /// La herramienta que empezo el gesto actual. La barra superior puede
+    /// cambiar `active_tool` antes de soltar el mouse; `move_drag` y
+    /// `end_drag` deben cerrar el gesto que realmente esta en curso.
+    pub active_gesture: Option<EditorTool>
+    pub working: bool
+    pub error: Option<str>
+    pub undo_stack: Vec<ItemStateSnapshot>
+    pub redo_stack: Vec<ItemStateSnapshot>
+    /// Port: en Rust era `Rc<Cell<Option<Bounds<Pixels>>>>`; aca son limites
+    /// de pantalla en puntos.
+    pub surface: Option<SurfaceBounds>
+    /// Port de los `InputState` de GPUI: el valor del campo de comentario.
+    pub caption: str
+    /// Port del campo de texto flotante.
+    pub text_input: str
+    pub caption_emoji_open: bool
+    pub status_privacy_open: bool
+    pub status_privacy_mode: str
+    pub save_notice: Option<str>
+}
+
+pub fn MediaEditor.default_colors() -> ([u8; 4], [u8; 4]) {
+    ([0u8, 168u8, 132u8, 255u8], [255u8, 255u8, 255u8, 255u8])
+}
+
+pub fn MediaEditor.new(path: str, c: wf.i18n.Catalog) -> MediaEditor needs { std.sys.Fs } {
+    let initial_item = MediaItem.new(path)
+    let items: Vec<MediaItem> = Vec.new<MediaItem>()
+    items.push(initial_item)
+    let status_mode = c.t("Status (Excluded)")
+    let editor = MediaEditor {
+        items: items
+        active_index: 0u64
+        active_tool: EditorTool.None
+        pen_color: [0u8, 168u8, 132u8, 255u8] // WhatsApp green
+        pen_width: 5.0
+        blur_block_size: 14u32
+        text_color: [255u8, 255u8, 255u8, 255u8] // White
+        text_has_bg: true
+        shape_color: [0u8, 168u8, 132u8, 255u8] // WhatsApp green
+        active_stroke: Option<DrawStroke>.None
+        active_blur_start: Option<(f64, f64)>.None
+        active_blur_rect: Option<wf.core.media_crop.CropRect>.None
+        drag: Option<DragState>.None
+        active_gesture: Option<EditorTool>.None
+        working: false
+        error: Option<str>.None
+        undo_stack: Vec.new<ItemStateSnapshot>()
+        redo_stack: Vec.new<ItemStateSnapshot>()
+        surface: Option<SurfaceBounds>.None
+        caption: ""
+        text_input: ""
+        caption_emoji_open: false
+        status_privacy_open: false
+        status_privacy_mode: status_mode
+        save_notice: Option<str>.None
+    }
+    editor.load_item(0u64)
+    editor
+}
+
+priv fn active_index_clamped(editor: MediaEditor) -> u64 {
+    let len = editor.items.len()
+    if len == 0u64 {
+        return 0u64
+    }
+    let last = len - 1u64
+    if editor.active_index < len { editor.active_index } else { last }
+}
+
+/// Indice del item activo (siempre dentro de rango cuando hay items).
+pub fn MediaEditor.active_index(editor: MediaEditor) -> u64 {
+    active_index_clamped(editor)
+}
+
+pub fn MediaEditor.path(editor: MediaEditor) -> str {
+    let idx = active_index_clamped(editor)
+    editor.items[idx].path.clone()
+}
+
+pub fn MediaEditor.file_name(editor: MediaEditor) -> str {
+    let idx = active_index_clamped(editor)
+    editor.items[idx].file_name.clone()
+}
+
+pub fn MediaEditor.is_working(editor: MediaEditor) -> bool {
+    editor.working
+}
+
+pub fn MediaEditor.rotation(editor: MediaEditor) -> wf.core.media_crop.Rotation {
+    let idx = active_index_clamped(editor)
+    editor.items[idx].rotation
+}
+
+pub fn MediaEditor.crop(editor: MediaEditor) -> wf.core.media_crop.CropRect {
+    let idx = active_index_clamped(editor)
+    editor.items[idx].crop_rect()
+}
+
+pub fn MediaEditor.rotated_size(editor: MediaEditor) -> wf.core.media_crop.PixelSize {
+    let idx = active_index_clamped(editor)
+    editor.items[idx].rotated_size()
+}
+
+priv fn MediaEditor.push_undo(mut editor: MediaEditor) {
+    let idx = active_index_clamped(editor)
+    let snap = editor.items[idx].snapshot()
+    editor.undo_stack.push(snap)
+    editor.redo_stack.clear()
+}
+
+pub fn MediaEditor.undo(mut editor: MediaEditor) {
+    let len = editor.undo_stack.len()
+    if len == 0u64 {
+        return
+    }
+    let prev = editor.undo_stack[len - 1u64].clone()
+    editor.undo_stack.truncate(len - 1u64)
+    let idx = active_index_clamped(editor)
+    let curr = editor.items[idx].snapshot()
+    editor.redo_stack.push(curr)
+    editor.items[idx].restore(move prev)
+}
+
+pub fn MediaEditor.redo(mut editor: MediaEditor) {
+    let len = editor.redo_stack.len()
+    if len == 0u64 {
+        return
+    }
+    let next = editor.redo_stack[len - 1u64].clone()
+    editor.redo_stack.truncate(len - 1u64)
+    let idx = active_index_clamped(editor)
+    let curr = editor.items[idx].snapshot()
+    editor.undo_stack.push(curr)
+    editor.items[idx].restore(move next)
+}
+
+pub fn MediaEditor.rotate_left(mut editor: MediaEditor) {
+    editor.push_undo()
+    editor.rotate(270u32)
+}
+
+pub fn MediaEditor.rotate_right(mut editor: MediaEditor) {
+    editor.push_undo()
+    editor.rotate(90u32)
+}
+
+pub fn MediaEditor.reset_crop(mut editor: MediaEditor) {
+    editor.push_undo()
+    let idx = active_index_clamped(editor)
+    editor.items[idx].crop = Option<wf.core.media_crop.CropRect>.None
+}
+
+pub fn MediaEditor.set_aspect_ratio(mut editor: MediaEditor, ratio: f64) {
+    editor.push_undo()
+    let frame = editor.rotated_size()
+    if frame.width <= 0.0 || frame.height <= 0.0 {
+        return
+    }
+    let crop_size: (f64, f64) = if frame.width / frame.height > ratio {
+        (frame.height * ratio, frame.height)
+    } else {
+        (frame.width, frame.width / ratio)
+    }
+    let crop_w = crop_size.0
+    let crop_h = crop_size.1
+    let crop_x = (frame.width - crop_w) / 2.0
+    let crop_y = (frame.height - crop_h) / 2.0
+    let idx = active_index_clamped(editor)
+    editor.items[idx].crop = Option<wf.core.media_crop.CropRect>.Some(
+        wf.core.media_crop.CropRect {
+            x: fmax(crop_x, 0.0)
+            y: fmax(crop_y, 0.0)
+            width: fmin(crop_w, frame.width)
+            height: fmin(crop_h, frame.height)
+        },
+    )
+}
+
+pub fn MediaEditor.set_filter(mut editor: MediaEditor, filter: ImageFilter) {
+    let idx = active_index_clamped(editor)
+    if editor.items[idx].filter != filter {
+        editor.push_undo()
+        editor.items[idx].filter = filter
+        editor.items[idx].rebake_preview()
+    }
+}
+
+pub fn MediaEditor.toggle_hd(mut editor: MediaEditor, c: wf.i18n.Catalog) {
+    let idx = active_index_clamped(editor)
+    let was_hd = editor.items[idx].is_hd
+    editor.items[idx].is_hd = !was_hd
+    let message = if !was_hd {
+        c.t("HD quality on")
+    } else {
+        c.t("Standard quality on")
+    }
+    editor.save_notice = Option<str>.Some(message)
+}
+
+pub fn MediaEditor.add_text_from_input(mut editor: MediaEditor, c: wf.i18n.Catalog) {
+    let text = editor.text_input.trim().clone()
+    if text.is_empty() {
+        return
+    }
+    editor.push_undo()
+    let center = editor.rotated_size()
+    let color = editor.text_color
+    let has_bg = editor.text_has_bg
+    let idx = active_index_clamped(editor)
+    editor.items[idx].texts.push(TextOverlay {
+        text: text.clone()
+        x: fmax(center.width / 2.0, 30.0)
+        y: fmax(center.height / 2.0, 30.0)
+        color: color
+        has_bg: has_bg
+    })
+    editor.text_input = ""
+    editor.save_notice = Option<str>.Some(c.t("Text added"))
+}
+
+pub fn MediaEditor.add_shape(mut editor: MediaEditor, kind: ShapeKind) {
+    editor.push_undo()
+    let center = editor.rotated_size()
+    let sw = fmin(140.0, center.width * 0.5)
+    let sh = fmin(90.0, center.height * 0.5)
+    let color = editor.shape_color
+    let idx = active_index_clamped(editor)
+    editor.items[idx].shapes.push(ShapeOverlay {
+        kind: kind
+        x: fmax((center.width - sw) / 2.0, 10.0)
+        y: fmax((center.height - sh) / 2.0, 10.0)
+        width: sw
+        height: sh
+        color: color
+    })
+}
+
+pub fn MediaEditor.add_emoji(mut editor: MediaEditor, emoji: str) {
+    editor.push_undo()
+    let center = editor.rotated_size()
+    let idx = active_index_clamped(editor)
+    editor.items[idx].emojis.push(EmojiOverlay {
+        emoji: emoji.clone()
+        x: fmax(center.width / 2.0, 20.0)
+        y: fmax(center.height / 2.0, 20.0)
+        size: 40.0f32
+    })
+}
+
+pub fn MediaEditor.add_auto_blur(mut editor: MediaEditor) {
+    editor.push_undo()
+    let center = editor.rotated_size()
+    let bw = fmin(160.0, center.width * 0.6)
+    let bh = fmin(80.0, center.height * 0.4)
+    let bx = fmax((center.width - bw) / 2.0, 0.0)
+    let by = fmax((center.height - bh) / 2.0, 0.0)
+    let block = editor.blur_block_size
+    let idx = active_index_clamped(editor)
+    editor.items[idx].blurs.push(BlurRegion {
+        rect: wf.core.media_crop.CropRect { x: bx, y: by, width: bw, height: bh }
+        block_size: block
+    })
+    editor.items[idx].rebake_preview()
+}
+
+pub fn MediaEditor.toggle_tool(mut editor: MediaEditor, tool: EditorTool) {
+    if editor.active_tool == tool {
+        editor.active_tool = EditorTool.None
+    } else {
+        editor.active_tool = tool
+    }
+}
+
+pub fn MediaEditor.clear_strokes(mut editor: MediaEditor) {
+    editor.push_undo()
+    let idx = active_index_clamped(editor)
+    editor.items[idx].strokes.clear()
+    editor.items[idx].rebake_preview()
+}
+
+pub fn MediaEditor.clear_texts(mut editor: MediaEditor) {
+    editor.push_undo()
+    let idx = active_index_clamped(editor)
+    editor.items[idx].texts.clear()
+}
+
+pub fn MediaEditor.clear_shapes(mut editor: MediaEditor) {
+    editor.push_undo()
+    let idx = active_index_clamped(editor)
+    editor.items[idx].shapes.clear()
+}
+
+pub fn MediaEditor.clear_blurs(mut editor: MediaEditor) {
+    editor.push_undo()
+    let idx = active_index_clamped(editor)
+    editor.items[idx].blurs.clear()
+    editor.items[idx].rebake_preview()
+}
+
+pub fn MediaEditor.clear_emojis(mut editor: MediaEditor) {
+    editor.push_undo()
+    let idx = active_index_clamped(editor)
+    editor.items[idx].emojis.clear()
+}
+
+pub fn MediaEditor.append_caption_emoji(mut editor: MediaEditor, emoji: str) {
+    editor.caption.push(emoji)
+    editor.caption_emoji_open = false
+}
+
+pub fn MediaEditor.cancel(editor: MediaEditor) -> MediaEditorEvent {
+    MediaEditorEvent.Cancelled
+}
+
+pub fn MediaEditor.sync_current_caption(mut editor: MediaEditor) {
+    let value = editor.caption.trim().clone()
+    let idx = active_index_clamped(editor)
+    editor.items[idx].caption = value
+}
+
+pub fn MediaEditor.select_item(mut editor: MediaEditor, index: u64) needs { std.sys.Fs } {
+    if index >= editor.items.len() || index == editor.active_index {
+        return
+    }
+    editor.sync_current_caption()
+    editor.active_index = index
+    editor.undo_stack.clear()
+    editor.redo_stack.clear()
+    let item_caption = editor.items[index].caption.clone()
+    editor.caption = item_caption
+    if editor.items[index].preview_base.is_none() {
+        editor.load_item(index)
+    }
+}
+
+pub fn MediaEditor.add_items_from_paths(
+    mut editor: MediaEditor,
+    paths: Vec<str>,
+    c: wf.i18n.Catalog,
+) needs { std.sys.Fs } {
+    let skipped: u64 = 0u64
+    for path in paths {
+        if !is_editable_picture(path) {
+            skipped += 1u64
+            continue
+        }
+        let item = MediaItem.new(path)
+        editor.items.push(item)
+        let idx = editor.items.len() - 1u64
+        editor.load_item(idx)
+        editor.active_index = idx
+    }
+    if skipped > 0u64 {
+        editor.error = Option<str>.Some(c.t("Only photos can be added to the editor."))
+    }
+}
+
+pub fn MediaEditor.remove_item(mut editor: MediaEditor, index: u64) {
+    let len = editor.items.len()
+    if len <= 1u64 || index >= len {
+        return
+    }
+    let kept: Vec<MediaItem> = Vec.with_capacity<MediaItem>(len - 1u64)
+    let i = 0u64
+    while i < len {
+        if i != index {
+            kept.push(editor.items[i].clone())
+        }
+        i += 1u64
+    }
+    editor.items = kept
+    let new_len = editor.items.len()
+    let next_idx = if editor.active_index < new_len {
+        editor.active_index
+    } else {
+        new_len.saturating_sub(1u64)
+    }
+    editor.active_index = next_idx
+    let item_caption = editor.items[next_idx].caption.clone()
+    editor.caption = item_caption
+}
+
+pub fn MediaEditor.plan(editor: MediaEditor) -> Result<wf.core.media_crop.EditPlan, MediaEditError> {
+    let idx = active_index_clamped(editor)
+    plan_for_item(editor.items[idx])
+}
+
+pub fn MediaEditor.load_item(mut editor: MediaEditor, index: u64) needs { std.sys.Fs } {
+    if index >= editor.items.len() {
+        return
+    }
+    editor.working = true
+    editor.error = Option<str>.None
+    let path = editor.items[index].path.clone()
+    let loaded = load_picture(path)
+    editor.working = false
+    match loaded {
+        .Ok(picture) => {
+            if index < editor.items.len() {
+                editor.items[index].natural = picture.natural
+                editor.items[index].preview_base = Option<image.Image>.Some(picture.preview.clone())
+                editor.items[index].rebake_preview()
+            }
+        }
+        .Err(message) => {
+            editor.error = Option<str>.Some(message)
+        }
+    }
+}
+
+priv fn MediaEditor.rotate(mut editor: MediaEditor, steps: u32) {
+    let idx = active_index_clamped(editor)
+    let current = editor.items[idx].rotation
+    let next = wf.core.media_crop.parse_rotation(
+        current.degrees().to_f64() + steps.to_f64(),
+    )
+    let crop_opt = editor.items[idx].crop
+    if crop_opt.is_some() {
+        let crop = match crop_opt {
+            .Some(value) => value,
+            .None => return,
+        }
+        let frame = editor.items[idx].rotated_size()
+        editor.items[idx].crop = carried_crop(crop, frame, steps)
+    }
+    editor.items[idx].rotation = next
+    editor.items[idx].rebake_preview()
+}
+
+/// Tamano del lienzo de la vista previa en pantalla.
+pub fn MediaEditor.drawn_size(editor: MediaEditor) -> wf.core.media_crop.PixelSize {
+    let rotated = editor.rotated_size()
+    if rotated.width <= 0.0 || rotated.height <= 0.0 {
+        return wf.core.media_crop.PixelSize { width: 460.0, height: 320.0 }
+    }
+    let scale = display_scale(rotated)
+    wf.core.media_crop.PixelSize {
+        width: fmax(round_half_away(rotated.width * scale), 40.0)
+        height: fmax(round_half_away(rotated.height * scale), 40.0)
+    }
+}
+
+/// Pixeles de pantalla por pixel de una foto concreta.
+pub fn MediaEditor.overlay_scale_for(editor: MediaEditor, item: MediaItem) -> f64 {
+    match editor.surface {
+        .Some(bounds) => {
+            let width = bounds.width
+            let rotated = item.rotated_size()
+            if width > 0.0 && rotated.width > 0.0 {
+                return width / rotated.width
+            }
+        }
+        .None => {}
+    }
+    1.0
+}
+
+pub fn MediaEditor.window_per_picture(editor: MediaEditor) -> (f64, f64) {
+    match editor.surface {
+        .Some(bounds) => {
+            let rotated = editor.rotated_size()
+            let bw = bounds.width
+            let bh = bounds.height
+            if bw > 0.0 && bh > 0.0 && rotated.width > 0.0 && rotated.height > 0.0 {
+                return (bw / rotated.width, bh / rotated.height)
+            }
+        }
+        .None => {}
+    }
+    let drawn = editor.drawn_size()
+    let rotated = editor.rotated_size()
+    let sx = if drawn.width > 0.0 && rotated.width > 0.0 {
+        drawn.width / rotated.width
+    } else {
+        1.0
+    }
+    let sy = if drawn.height > 0.0 && rotated.height > 0.0 {
+        drawn.height / rotated.height
+    } else {
+        1.0
+    }
+    (sx, sy)
+}
+
+pub fn MediaEditor.min_edge(editor: MediaEditor) -> f64 {
+    let scales = editor.window_per_picture()
+    MIN_CROP_EDGE * (scales.0 + scales.1) / 2.0
+}
+
+pub fn MediaEditor.handle_radius(editor: MediaEditor) -> f64 {
+    let scales = editor.window_per_picture()
+    HANDLE_RADIUS * (scales.0 + scales.1) / 2.0
+}
+
+pub fn MediaEditor.picture_point(editor: MediaEditor, px: f64, py: f64) -> Option<(f64, f64)> {
+    let bounds = match editor.surface {
+        .Some(value) => value,
+        .None => return Option<(f64, f64)>.None,
+    }
+    let scales = editor.window_per_picture()
+    let scale_x = scales.0
+    let scale_y = scales.1
+    if scale_x <= 0.0 || scale_y <= 0.0 {
+        return Option<(f64, f64)>.None
+    }
+    Option.Some(((px - bounds.x) / scale_x, (py - bounds.y) / scale_y))
+}
+
+pub fn MediaEditor.handle_under(
+    editor: MediaEditor,
+    x: f64,
+    y: f64,
+    crop: wf.core.media_crop.CropRect,
+) -> DragMode {
+    let radius = editor.handle_radius()
+    let right = crop.x + crop.width
+    let bottom = crop.y + crop.height
+    let middle_x = crop.x + crop.width / 2.0
+    let middle_y = crop.y + crop.height / 2.0
+    let handles: [(DragMode, f64, f64); 8] = [
+        (DragMode.NorthWest, crop.x, crop.y),
+        (DragMode.North, middle_x, crop.y),
+        (DragMode.NorthEast, right, crop.y),
+        (DragMode.East, right, middle_y),
+        (DragMode.SouthEast, right, bottom),
+        (DragMode.South, middle_x, bottom),
+        (DragMode.SouthWest, crop.x, bottom),
+        (DragMode.West, crop.x, middle_y),
+    ]
+    let has_closest = false
+    let closest_mode: DragMode = DragMode.Create
+    let closest_distance: f64 = 0.0
+    for handle in handles {
+        let mode = handle.0
+        let handle_x = handle.1
+        let handle_y = handle.2
+        let distance = std.f64.hypot(x - handle_x, y - handle_y)
+        if distance > radius {
+            continue
+        }
+        if !has_closest || distance < closest_distance {
+            has_closest = true
+            closest_mode = mode
+            closest_distance = distance
+        }
+    }
+    if has_closest {
+        return closest_mode
+    }
+    if x >= crop.x && x <= right && y >= crop.y && y <= bottom {
+        return DragMode.Move
+    }
+    DragMode.Create
+}
+
+pub fn MediaEditor.begin_drag(mut editor: MediaEditor, px: f64, py: f64) {
+    // Un gesto nuevo cierra el anterior; si no, un trazo o un desenfoque
+    // empezado con otra herramienta queda pendiente para siempre.
+    editor.end_drag()
+    let point = match editor.picture_point(px, py) {
+        .Some(value) => value,
+        .None => return,
+    }
+    let x = point.0
+    let y = point.1
+    let gesture = match editor.active_tool {
+        .Pen | .Blur | .Crop | .None => editor.active_tool,
+        _ => return,
+    }
+    editor.active_gesture = Option<EditorTool>.Some(gesture)
+    match gesture {
+        .Pen => {
+            editor.push_undo()
+            let points: Vec<(f64, f64)> = Vec.new<(f64, f64)>()
+            points.push((x, y))
+            editor.active_stroke = Option<DrawStroke>.Some(DrawStroke {
+                points: points
+                color: editor.pen_color
+                width: editor.pen_width
+            })
+        }
+        .Blur => {
+            editor.push_undo()
+            editor.active_blur_start = Option<(f64, f64)>.Some((x, y))
+            editor.active_blur_rect = Option<wf.core.media_crop.CropRect>.Some(
+                wf.core.media_crop.CropRect { x: x, y: y, width: 0.0, height: 0.0 },
+            )
+        }
+        .Crop | .None => {
+            let crop = editor.crop()
+            let mode = editor.handle_under(x, y, crop)
+            editor.drag = Option<DragState>.Some(DragState {
+                mode: mode
+                origin_x: x
+                origin_y: y
+                start: crop
+            })
+        }
+        _ => {}
+    }
+}
+
+pub fn MediaEditor.move_drag(mut editor: MediaEditor, px: f64, py: f64) {
+    let point = match editor.picture_point(px, py) {
+        .Some(value) => value,
+        .None => return,
+    }
+    let x = point.0
+    let y = point.1
+    let gesture = match editor.active_gesture {
+        .Some(value) => value,
+        .None => editor.active_tool,
+    }
+    match gesture {
+        .Pen => {
+            if editor.active_stroke.is_some() {
+                let .Some(stroke) = editor.active_stroke.take() else {
+                    return
+                }
+                stroke.points.push((x, y))
+                editor.active_stroke = Option<DrawStroke>.Some(stroke)
+            }
+        }
+        .Blur => {
+            match editor.active_blur_start {
+                .Some(start) => {
+                    let sx = start.0
+                    let sy = start.1
+                    let rx = fmin(sx, x)
+                    let ry = fmin(sy, y)
+                    let rw = std.f64.abs(x - sx)
+                    let rh = std.f64.abs(y - sy)
+                    editor.active_blur_rect = Option<wf.core.media_crop.CropRect>.Some(
+                        wf.core.media_crop.CropRect { x: rx, y: ry, width: rw, height: rh },
+                    )
+                }
+                .None => {}
+            }
+        }
+        .Crop | .None => {
+            let drag = match editor.drag {
+                .Some(value) => value,
+                .None => return,
+            }
+            let frame = editor.rotated_size()
+            let min_edge = editor.min_edge()
+            let start = drag.start
+            let point_x = std.f64.clamp(x, 0.0, frame.width)
+            let point_y = std.f64.clamp(y, 0.0, frame.height)
+            let right = start.x + start.width
+            let bottom = start.y + start.height
+            let crop: wf.core.media_crop.CropRect = match drag.mode {
+                .Create => {
+                    let origin_x = drag.origin_x
+                    let origin_y = drag.origin_y
+                    let left = fmin(origin_x, point_x)
+                    let top = fmin(origin_y, point_y)
+                    wf.core.media_crop.CropRect {
+                        x: left
+                        y: top
+                        width: std.f64.abs(point_x - origin_x)
+                        height: std.f64.abs(point_y - origin_y)
+                    }
+                }
+                .Move => {
+                    let width = fmin(start.width, frame.width)
+                    let height = fmin(start.height, frame.height)
+                    let nx = std.f64.clamp(
+                        start.x + (point_x - drag.origin_x),
+                        0.0,
+                        fmax(frame.width - width, 0.0),
+                    )
+                    let ny = std.f64.clamp(
+                        start.y + (point_y - drag.origin_y),
+                        0.0,
+                        fmax(frame.height - height, 0.0),
+                    )
+                    wf.core.media_crop.CropRect { x: nx, y: ny, width: width, height: height }
+                }
+                .NorthWest => {
+                    let edges_x = left_edge(right, point_x, min_edge)
+                    let edges_y = top_edge(bottom, point_y, min_edge)
+                    wf.core.media_crop.CropRect {
+                        x: edges_x.0
+                        y: edges_y.0
+                        width: edges_x.1
+                        height: edges_y.1
+                    }
+                }
+                .North => {
+                    let edges_y = top_edge(bottom, point_y, min_edge)
+                    wf.core.media_crop.CropRect {
+                        x: start.x
+                        y: edges_y.0
+                        width: start.width
+                        height: edges_y.1
+                    }
+                }
+                .NorthEast => {
+                    let width = right_edge(start, point_x, min_edge, frame.width)
+                    let edges_y = top_edge(bottom, point_y, min_edge)
+                    wf.core.media_crop.CropRect {
+                        x: start.x
+                        y: edges_y.0
+                        width: width
+                        height: edges_y.1
+                    }
+                }
+                .East => {
+                    let width = right_edge(start, point_x, min_edge, frame.width)
+                    wf.core.media_crop.CropRect {
+                        x: start.x
+                        y: start.y
+                        width: width
+                        height: start.height
+                    }
+                }
+                .SouthEast => {
+                    let width = right_edge(start, point_x, min_edge, frame.width)
+                    let height = bottom_edge(start, point_y, min_edge, frame.height)
+                    wf.core.media_crop.CropRect {
+                        x: start.x
+                        y: start.y
+                        width: width
+                        height: height
+                    }
+                }
+                .South => {
+                    let height = bottom_edge(start, point_y, min_edge, frame.height)
+                    wf.core.media_crop.CropRect {
+                        x: start.x
+                        y: start.y
+                        width: start.width
+                        height: height
+                    }
+                }
+                .SouthWest => {
+                    let edges_x = left_edge(right, point_x, min_edge)
+                    let height = bottom_edge(start, point_y, min_edge, frame.height)
+                    wf.core.media_crop.CropRect {
+                        x: edges_x.0
+                        y: start.y
+                        width: edges_x.1
+                        height: height
+                    }
+                }
+                .West => {
+                    let edges_x = left_edge(right, point_x, min_edge)
+                    wf.core.media_crop.CropRect {
+                        x: edges_x.0
+                        y: start.y
+                        width: edges_x.1
+                        height: start.height
+                    }
+                }
+            }
+            let idx = active_index_clamped(editor)
+            editor.items[idx].crop = Option<wf.core.media_crop.CropRect>.Some(crop)
+        }
+        _ => {}
+    }
+}
+
+pub fn MediaEditor.end_drag(mut editor: MediaEditor) {
+    let gesture = match editor.active_gesture.take() {
+        .Some(value) => value,
+        .None => editor.active_tool,
+    }
+    match gesture {
+        .Pen => {
+            if editor.active_stroke.is_some() {
+                let .Some(stroke) = editor.active_stroke.take() else {
+                    return
+                }
+                if stroke.points.len() > 1u64 {
+                    let idx = active_index_clamped(editor)
+                    editor.items[idx].strokes.push(stroke)
+                    editor.items[idx].rebake_preview()
+                }
+            }
+        }
+        .Blur => {
+            editor.active_blur_start = Option<(f64, f64)>.None
+            if editor.active_blur_rect.is_some() {
+                let rect_opt = editor.active_blur_rect.take()
+                let rect = match rect_opt {
+                    .Some(value) => value,
+                    .None => return,
+                }
+                if rect.width > 5.0 && rect.height > 5.0 {
+                    let block = editor.blur_block_size
+                    let idx = active_index_clamped(editor)
+                    editor.items[idx].blurs.push(BlurRegion { rect: rect, block_size: block })
+                    editor.items[idx].rebake_preview()
+                }
+            }
+        }
+        .Crop | .None => {
+            if editor.drag.take().is_none() {
+                return
+            }
+            let frame = editor.rotated_size()
+            let min_edge = editor.min_edge()
+            let current = editor.crop()
+            let width = fmin(fmax(current.width, min_edge), frame.width)
+            let height = fmin(fmax(current.height, min_edge), frame.height)
+            let idx = active_index_clamped(editor)
+            editor.items[idx].crop = Option<wf.core.media_crop.CropRect>.Some(
+                wf.core.media_crop.CropRect {
+                    x: fmin(current.x, frame.width - width)
+                    y: fmin(current.y, frame.height - height)
+                    width: width
+                    height: height
+                },
+            )
+        }
+        _ => {}
+    }
+}
+
+/// Port de `rendered_preview`: devuelve la vista previa en BGRA como dato.
+pub fn MediaEditor.rendered_preview(editor: MediaEditor) -> Option<image.Image> {
+    let idx = active_index_clamped(editor)
+    match editor.items[idx].rendered {
+        .Some(value) => Option<image.Image>.Some(value.clone()),
+        .None => Option<image.Image>.None,
+    }
+}
+
+pub fn MediaEditor.save_to_disk(
+    mut editor: MediaEditor,
+    c: wf.i18n.Catalog,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    editor.sync_current_caption()
+    let idx = active_index_clamped(editor)
+    let scale = editor.overlay_scale_for(editor.items[idx])
+    let plan = match editor.plan() {
+        .Ok(value) => value,
+        .Err(error) => {
+            editor.error = Option<str>.Some(error.to_text())
+            return
+        }
+    }
+    let edit = build_edit_from_item(editor.items[idx], plan, scale)
+    let downloads_dir = match std.sys.Env.var("USERPROFILE") {
+        .Some(home) => wf.model.join_path(home, "Downloads"),
+        .None => match std.sys.Env.var("HOME") {
+            .Some(home) => wf.model.join_path(home, "Downloads"),
+            .None => ".".clone(),
+        },
+    }
+    let raw_ts = std.time.wall_ns() / 1_000_000_000i64
+    let ts = if raw_ts < 0i64 { 0i64 } else { raw_ts }
+    let dest = wf.model.join_path(downloads_dir, "whatfast_edit_${ts}.jpg")
+    match apply_media_edit(edit, dest) {
+        .Ok(()) => {
+            editor.save_notice = Option<str>.Some(c.t("Photo saved to Downloads"))
+        }
+        .Err(error) => {
+            editor.error = Option<str>.Some("Error al guardar: ${error}")
+        }
+    }
+}
+
+pub fn MediaEditor.export_sticker_cutout(
+    mut editor: MediaEditor,
+) -> Option<MediaEditorEvent> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    editor.sync_current_caption()
+    let idx = active_index_clamped(editor)
+    let scale = editor.overlay_scale_for(editor.items[idx])
+    let plan = match editor.plan() {
+        .Ok(value) => value,
+        .Err(error) => {
+            editor.error = Option<str>.Some(error.to_text())
+            return Option<MediaEditorEvent>.None
+        }
+    }
+    let edit = build_edit_from_item(editor.items[idx], plan, scale)
+    match build_sticker_cutout_webp(edit) {
+        .Ok(webp_data) => {
+            let stickers_dir = wf.model.join_path(wf.model.data_dir(), "stickers")
+            let _created = try {
+                std.sys.Fs.make_dir_all(stickers_dir.clone())?
+                true
+            } catch {
+                _ => false,
+            }
+            let raw_ts = std.time.wall_ns() / 1_000_000_000i64
+            let ts = if raw_ts < 0i64 { 0i64 } else { raw_ts }
+            let path = wf.model.join_path(stickers_dir, "custom-${ts}.webp")
+            let _written = try {
+                std.sys.Fs.write(path.clone(), webp_data.clone())?
+                true
+            } catch {
+                _ => false,
+            }
+            Option<MediaEditorEvent>.Some(MediaEditorEvent.SendSticker(webp_data))
+        }
+        .Err(error) => {
+            editor.error = Option<str>.Some(error)
+            Option<MediaEditorEvent>.None
+        }
+    }
+}
+
+pub fn MediaEditor.apply(
+    mut editor: MediaEditor,
+    c: wf.i18n.Catalog,
+) -> Option<MediaEditorEvent> {
+    if editor.is_working() {
+        return Option<MediaEditorEvent>.None
+    }
+    editor.sync_current_caption()
+    let edits: Vec<MediaEdit> = Vec.new<MediaEdit>()
+    let skipped: u64 = 0u64
+    let count = editor.items.len()
+    let i = 0u64
+    while i < count {
+        let plan_result = plan_for_item(editor.items[i])
+        match plan_result {
+            .Ok(plan) => {
+                let scale = editor.overlay_scale_for(editor.items[i])
+                edits.push(build_edit_from_item(editor.items[i], plan, scale))
+            }
+            .Err(error) => {
+                let no_picture = match error {
+                    .NoPicture => true,
+                    .Geometry(_) => false,
+                }
+                if no_picture {
+                    skipped += 1u64
+                } else {
+                    editor.error = Option<str>.Some(error.to_text())
+                    return Option<MediaEditorEvent>.None
+                }
+            }
+        }
+        i += 1u64
+    }
+    if edits.is_empty() {
+        editor.error = Option<str>.Some(c.t("The photo could not be edited"))
+        return Option<MediaEditorEvent>.None
+    }
+    if skipped > 0u64 {
+        editor.save_notice = Option<str>.Some(c.t("The files that are not photos were skipped."))
+    }
+    Option<MediaEditorEvent>.Some(MediaEditorEvent.Applied(edits))
+}

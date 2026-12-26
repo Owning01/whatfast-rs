@@ -1,0 +1,383 @@
+// Tests of the pure state logic of the shell (wf.app.shell): fake backend
+// bootstrap, chat selection, search/archive filtering, row building, message
+// bubbles, sending text and the Msg transitions.
+namespace wf.app.shell_tests
+
+priv const TEST_NOW_MS: i64 = 1_770_000_000_000i64
+
+priv fn make_app() -> wf.app.shell.App {
+    let backend = wf.protocol.FakeBackend.new(wf.protocol.FakeConfig {
+        profile_dir: ""
+        pairing: false
+        performance_fixture: false
+        live_events: false
+        now_ms: TEST_NOW_MS
+    })
+    wf.app.shell.App.new(backend, wf.i18n.Catalog.fallback(), "", 0i32)
+}
+
+priv fn loaded_app() -> wf.app.shell.App needs { std.sys.Fs } {
+    let app = make_app()
+    let _ = app.bootstrap()
+    app
+}
+
+test "shell: bootstrap loads fake chats and selects the first one" {
+    provide { std.sys.MemFs } {
+        let app = make_app()
+        assert app.store.chats.is_empty()
+        assert app.bootstrap()
+        assert app.store.chats.len() == wf.app.shell.LOADED_CHATS.to_u64()
+        assert app.total_chats == wf.protocol.TOTAL_CHATS
+        assert app.next_request_id == 4u64
+        let first = app.store.chats[0u64].clone()
+        match app.store.selected_chat_id.clone() {
+            .Some(id) => assert id == first.id,
+            .None => assert false,
+        }
+        assert app.loaded_chat == first.id
+        let messages = app.store.messages_for(first.id.clone())
+        assert messages.len() == wf.app.shell.MESSAGE_LIMIT.to_u64()
+        assert messages[0u64].chat_id == first.id
+        let last = messages[messages.len() - 1u64].clone()
+        assert last.id == "message-999"
+        // The fake reply of ListChats is paged: chat-1 is a known direct chat.
+        match app.store.chat_by_id("chat-1") {
+            .Some(bruno) => {
+                assert bruno.title == "Bruno Salazar"
+                assert bruno.phone_number == "+54 9 381 550-102"
+                assert bruno.pinned
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "shell: clock_time formats HH:MM in the requested offset" {
+    assert wf.app.shell.clock_time(0i64, 0i32) == "00:00"
+    assert wf.app.shell.clock_time(3_600_000i64 + 5i64 * 60_000i64, 0i32) == "01:05"
+    assert wf.app.shell.clock_time(-60_000i64, 0i32) == "23:59"
+    assert wf.app.shell.clock_time(0i64, -180i32) == "21:00"
+    assert wf.app.shell.clock_time(0i64, 330i32) == "05:30"
+    assert wf.app.shell.clock_time(12i64 * 3_600_000i64 + 34i64 * 60_000i64, 0i32) == "12:34"
+}
+
+test "shell: chat_title and chat_status fallbacks" {
+    let catalog = wf.i18n.Catalog.fallback()
+    let title_chat = wf.protocol.Chat { id: "x@s.whatsapp.net", title: "", push_name: "Push Name" }
+    assert wf.app.shell.chat_title(title_chat.clone()) == "Push Name"
+    let phone_chat = wf.protocol.Chat { id: "y@s.whatsapp.net", phone_number: "+54 9 381 550-124" }
+    assert wf.app.shell.chat_title(phone_chat.clone()) == "+54 9 381 550-124"
+    let bare = wf.protocol.Chat { id: "z@s.whatsapp.net" }
+    assert wf.app.shell.chat_title(bare.clone()) == "z@s.whatsapp.net"
+    let group = wf.protocol.Chat { id: "g@g.us", kind: .Group }
+    assert wf.app.shell.chat_status(group.clone(), catalog) == catalog.t("Group")
+    let direct = wf.protocol.Chat { id: "d@s.whatsapp.net", kind: .Direct }
+    assert wf.app.shell.chat_status(direct.clone(), catalog) == catalog.t("online")
+}
+
+test "shell: chat rows reflect search, selection and archive nav" {
+    provide { std.sys.MemFs } {
+        let app = loaded_app()
+        let all_rows = wf.app.shell.chat_rows(app)
+        assert !all_rows.is_empty()
+        assert all_rows.len() <= wf.app.shell.LOADED_CHATS.to_u64()
+        let selected_id = match app.store.selected_chat_id.clone() {
+            .Some(id) => id,
+            .None => "",
+        }
+        let selected_rows = 0u64
+        for i in 0..all_rows.len() {
+            if all_rows[i].selected {
+                selected_rows += 1u64
+                assert all_rows[i].id == selected_id
+            }
+            // Archived chats never appear in the Chats section.
+            match app.store.chat_by_id(all_rows[i].id.clone()) {
+                .Some(chat) => assert !chat.archived,
+                .None => assert false,
+            }
+            assert all_rows[i].time.len() == 5u64
+        }
+        assert selected_rows == 1u64
+
+        // Search is case-insensitive and matches titles (a group also has "Bruno").
+        app.query = "bruno"
+        let filtered = wf.app.shell.chat_rows(app)
+        assert !filtered.is_empty()
+        assert filtered.len() < all_rows.len()
+        let found_bruno = false
+        for i in 0..filtered.len() {
+            if filtered[i].title == "Bruno Salazar" {
+                found_bruno = true
+                assert !filtered[i].selected
+            }
+        }
+        assert found_bruno
+        app.query = "SALAZAR"
+        let single = wf.app.shell.chat_rows(app)
+        assert single.len() == 1u64
+        assert single[0u64].title == "Bruno Salazar"
+
+        // A query with no hits returns no rows.
+        app.query = "zzzz-no-such-chat"
+        assert wf.app.shell.chat_rows(app).is_empty()
+
+        // Archive section shows only the archived chats.
+        app.query = ""
+        app.nav = .Archive
+        let archived = wf.app.shell.chat_rows(app)
+        assert !archived.is_empty()
+        assert archived.len() < all_rows.len()
+        for i in 0..archived.len() {
+            match app.store.chat_by_id(archived[i].id.clone()) {
+                .Some(chat) => assert chat.archived,
+                .None => assert false,
+            }
+        }
+        // Query composes with the section.
+        app.query = "zzzz-no-such-chat"
+        assert wf.app.shell.chat_rows(app).is_empty()
+    }
+}
+
+test "shell: row preview prefixes own messages and shows unread count" {
+    provide { std.sys.MemFs } {
+        let catalog = wf.i18n.Catalog.fallback()
+        let chat = wf.protocol.Chat {
+            id: "chat-7"
+            title: "Martina Ferreyra"
+            last_message_preview: "Hola\ncomo estas"
+            last_message_timestamp_ms: 3_600_000i64 + 5i64 * 60_000i64
+            last_message_from_me: true
+            unread_count: 3u32
+            pinned: false
+        }
+        let row = wf.app.shell.build_chat_row(chat.clone(), catalog, 0i32, true)
+        assert row.id == "chat-7"
+        assert row.title == "Martina Ferreyra"
+        assert row.preview == catalog.t_args("You: {preview}", [("preview", "Hola como estas")])
+        assert row.time == "01:05"
+        assert row.unread == 3u32
+        assert row.selected
+        assert !row.pinned
+
+        let incoming = wf.protocol.Chat {
+            id: "chat-8"
+            title: "Bruno Salazar"
+            last_message_preview: "Buenas"
+            last_message_timestamp_ms: 1_500i64
+            last_message_from_me: false
+        }
+        let row2 = wf.app.shell.build_chat_row(incoming.clone(), catalog, 0i32, false)
+        assert row2.preview == "Buenas"
+        assert row2.time == "00:00"
+        assert row2.unread == 0u32
+        assert !row2.selected
+
+        let empty_chat = wf.protocol.Chat { id: "chat-9", title: "Sin mensajes" }
+        let row3 = wf.app.shell.build_chat_row(empty_chat.clone(), catalog, 0i32, false)
+        assert row3.preview == catalog.t("No messages yet")
+        assert row3.time == ""
+    }
+}
+
+test "shell: selecting a chat loads its messages and clears unread" {
+    provide { std.sys.MemFs } {
+        let app = loaded_app()
+        let initial = match app.store.selected_chat_id.clone() {
+            .Some(id) => id,
+            .None => "",
+        }
+        // Find another conversation with unread messages.
+        let target_id = ""
+        let target_unread = 0u32
+        for i in 0..app.store.chats.len() {
+            let chat = app.store.chats[i].clone()
+            if chat.id != initial && chat.unread_count > 0u32 && target_id.is_empty() {
+                target_id = chat.id.clone()
+                target_unread = chat.unread_count
+            }
+        }
+        assert !target_id.is_empty()
+        assert target_unread > 0u32
+
+        assert app.select_chat(target_id.clone())
+        match app.store.selected_chat_id.clone() {
+            .Some(id) => assert id == target_id,
+            .None => assert false,
+        }
+        assert app.loaded_chat == target_id
+        let messages = app.store.messages_for(target_id.clone())
+        assert messages.len() == wf.app.shell.MESSAGE_LIMIT.to_u64()
+        match app.store.chat_by_id(target_id.clone()) {
+            .Some(chat) => assert chat.unread_count == 0u32,
+            .None => assert false,
+        }
+        // In the row list the selected row moved to the new chat.
+        let rows = wf.app.shell.chat_rows(app)
+        let selected_rows = 0u64
+        for i in 0..rows.len() {
+            if rows[i].selected {
+                selected_rows += 1u64
+                assert rows[i].id == target_id
+            }
+        }
+        assert selected_rows == 1u64
+
+        // Switching back reloads the original thread.
+        assert app.select_chat(initial.clone())
+        assert app.loaded_chat == initial
+        assert app.store.messages_for(initial.clone()).len() == wf.app.shell.MESSAGE_LIMIT.to_u64()
+
+        // Unknown chat ids are rejected.
+        assert !app.select_chat("chat-does-not-exist")
+    }
+}
+
+test "shell: message items describe the selected thread" {
+    provide { std.sys.MemFs } {
+        let app = loaded_app()
+        let items = wf.app.shell.message_items(app)
+        assert items.len() == wf.app.shell.MESSAGE_LIMIT.to_u64()
+        let own = 0u64
+        let other = 0u64
+        for i in 0..items.len() {
+            assert items[i].time.len() == 5u64
+            assert !items[i].id.is_empty()
+            if items[i].own { own += 1u64 } else { other += 1u64 }
+        }
+        assert own > 0u64
+        assert other > 0u64
+        // Fake messages alternate from_me; the first is the oldest one.
+        let first = items[0u64].clone()
+        assert first.id == "message-988"
+        // A revoked message reads as the deleted label.
+        let catalog = wf.i18n.Catalog.fallback()
+        let revoked = wf.protocol.Message { id: "m1", chat_id: "c", revoked: true }
+        assert wf.app.shell.bubble_text(revoked.clone(), catalog) == catalog.t("This message was deleted")
+        let photo = wf.protocol.Message {
+            id: "m2"
+            chat_id: "c"
+            content: .Some(wf.protocol.Message_Content.Image(wf.protocol.ImageContent { caption: "" }))
+        }
+        assert wf.app.shell.bubble_text(photo.clone(), catalog) == catalog.t("Media message")
+        // With no selected chat there are no items.
+        let empty = make_app()
+        assert wf.app.shell.message_items(empty).is_empty()
+    }
+}
+
+test "shell: sending text appends the bubble and updates the row" {
+    provide { std.sys.MemFs } {
+        let app = loaded_app()
+        let selected_id = match app.store.selected_chat_id.clone() {
+            .Some(id) => id,
+            .None => "",
+        }
+        let before_items = wf.app.shell.message_items(app)
+
+        // Blank drafts are ignored.
+        app.draft = "   "
+        assert !app.send()
+        assert app.draft == "   "
+        assert wf.app.shell.message_items(app).len() == before_items.len()
+
+        // A real draft becomes a bubble from me and clears the composer.
+        app.draft = "Hola desde Blood"
+        assert app.send()
+        assert app.draft.is_empty()
+        let after_items = wf.app.shell.message_items(app)
+        assert after_items.len() == before_items.len() + 1u64
+        let sent = after_items[after_items.len() - 1u64].clone()
+        assert sent.own
+        assert sent.text == "Hola desde Blood"
+        assert sent.id.starts_with("blood-")
+        assert sent.time.len() == 5u64
+
+        match app.store.chat_by_id(selected_id.clone()) {
+            .Some(chat) => {
+                assert chat.last_message_from_me
+                assert chat.last_message_preview == "Hola desde Blood"
+                assert chat.last_message_timestamp_ms == TEST_NOW_MS
+            },
+            .None => assert false,
+        }
+
+        let after_rows = wf.app.shell.chat_rows(app)
+        let own_row = match after_rows.get_cloned(0u64) {
+            .Some(row) => row,
+            .None => wf.app.shell.ChatRow {},
+        }
+        assert own_row.id == selected_id
+        assert own_row.preview.contains("Hola desde Blood")
+        assert own_row.preview.starts_with("You:")
+
+        // A chat keeps its local sent message when clicked again.
+        let count_with_sent = app.store.messages_for(selected_id.clone()).len()
+        assert app.select_chat(selected_id.clone())
+        assert app.store.messages_for(selected_id.clone()).len() == count_with_sent
+
+        // Without a selected chat nothing is sent.
+        let cold = make_app()
+        cold.draft = "x"
+        assert !cold.send()
+        assert cold.draft == "x"
+        assert wf.app.shell.message_items(cold).is_empty()
+    }
+}
+
+test "shell: Msg transitions update the state" {
+    provide { std.sys.MemFs } {
+        let app = loaded_app()
+        assert app.nav == .Chats
+        assert !app.light
+        assert app.query.is_empty()
+        assert app.draft.is_empty()
+        app.apply(wf.app.shell.Msg.NavClick { nav: .Archive })
+        assert app.nav == .Archive
+        app.apply(wf.app.shell.Msg.ToggleTheme)
+        assert app.light
+        app.apply(wf.app.shell.Msg.ToggleTheme)
+        assert !app.light
+        app.apply(wf.app.shell.Msg.SearchChanged { text: "hola" })
+        assert app.query == "hola"
+        app.apply(wf.app.shell.Msg.DraftChanged { text: "abc" })
+        assert app.draft == "abc"
+        app.apply(wf.app.shell.Msg.Noop)
+        assert app.draft == "abc"
+        // SelectChat through Msg selects and loads.
+        app.apply(wf.app.shell.Msg.SelectChat { id: "chat-1" })
+        match app.store.selected_chat_id.clone() {
+            .Some(id) => assert id == "chat-1",
+            .None => assert false,
+        }
+        // Send through Msg consumes the draft.
+        app.apply(wf.app.shell.Msg.Send)
+        assert app.draft.is_empty()
+    }
+}
+
+test "shell: draw builds the full window view" {
+    provide { std.sys.MemFs } {
+        let app = loaded_app()
+        let v = ui.View.new<wf.app.shell.Msg>(512u64, wf.app.shell.WINDOW_W, wf.app.shell.WINDOW_H)
+        wf.app.shell.draw(app, mut v)
+        assert v.node_count() > 30u64
+
+        // The light theme and the archive/empty states also draw.
+        let light_app = loaded_app()
+        light_app.light = true
+        light_app.query = "zzzz-no-such-chat"
+        light_app.nav = .Archive
+        let v2 = ui.View.new<wf.app.shell.Msg>(512u64, wf.app.shell.WINDOW_W, wf.app.shell.WINDOW_H)
+        wf.app.shell.draw(light_app, mut v2)
+        assert v2.node_count() > 5u64
+
+        // An app without a selected chat draws the empty conversation.
+        let cold = make_app()
+        let v3 = ui.View.new<wf.app.shell.Msg>(512u64, wf.app.shell.WINDOW_W, wf.app.shell.WINDOW_H)
+        wf.app.shell.draw(cold, mut v3)
+        assert v3.node_count() > 5u64
+    }
+}

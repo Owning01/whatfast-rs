@@ -1,8 +1,10 @@
 namespace wf.app
 
 pub fn main() -> u8 {
-    provide { wf.platform.WinPlatform } {
-        let _ = wf.platform.current_pid()
-        0u8
+    provide { ui.WindowHost, std.sys.Host, wf.platform.WinPlatform } {
+        let app = wf.app.shell.App.start()
+        ui.app.run("Whatfast", wf.app.shell.WINDOW_W, wf.app.shell.WINDOW_H, move app, wf.app.shell.draw, |mut s, move msg, mut cmds| {
+            wf.app.shell.update(mut s, move msg, mut cmds)
+        })
     }
 }

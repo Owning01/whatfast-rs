@@ -1,0 +1,343 @@
+namespace wf.app.media_overlays
+
+// Capas flotantes del editor dibujadas sobre la foto final.
+//
+// Port 1:1 de `crates/whatfast-ui/src/media_overlays.rs`. En Rust la vista
+// previa pinta textos, emojis y formas como `div` flotantes; al exportar la
+// foto esas capas se rasterizan sobre la imagen antes del recorte.
+//
+// Las coordenadas de las capas estan en pixeles de la foto rotada. Los
+// tamanos (letra, emoji, borde) estan en pixeles de pantalla; `scale`
+// (`screen_per_pixel`) los lleva a pixeles de la foto.
+//
+// Adaptacion: Blood no tiene un rasterizador de fuentes TTF equivalente a
+// fontdue/ttf-parser, asi que las capas de texto y emoji se omiten (ver el
+// reporte). Las formas (rectangulo, circulo y flecha), las lineas, los
+// rectangulos, la mezcla alfa y el volcado de imagenes RGBA son puros y
+// quedan portados exactos.
+
+/// El tamano de la letra del texto flotante, en pixeles de pantalla: el mismo
+/// `text_lg` que usa la vista previa.
+pub const TEXT_SIZE: f32 = 18.0
+
+/// El aire horizontal de la caja del texto (`px_2p5`).
+pub const TEXT_PAD_X: f64 = 10.0
+
+/// El aire vertical de la caja del texto (`py_1`).
+pub const TEXT_PAD_Y: f64 = 4.0
+
+/// El borde de una forma (`border_3`).
+pub const SHAPE_BORDER: f64 = 3.0
+
+priv fn fmin(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) {
+        return b
+    }
+    if std.f64.is_nan(b) {
+        return a
+    }
+    if a < b { a } else { b }
+}
+
+priv fn fmax(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) {
+        return b
+    }
+    if std.f64.is_nan(b) {
+        return a
+    }
+    if a > b { a } else { b }
+}
+
+/// Rust `f64 as u32`: saturates to 0 below zero and to u32::MAX above.
+priv fn sat_u32(v: f64) -> u32 {
+    if std.f64.is_nan(v) || v <= 0.0 {
+        return 0u32
+    }
+    if v >= 4_294_967_295.0 {
+        return 4_294_967_295u32
+    }
+    v.to_u32()
+}
+
+/// Rust `f64 as i64`: saturates at the i64 bounds.
+priv fn sat_i64(v: f64) -> i64 {
+    if std.f64.is_nan(v) {
+        return 0i64
+    }
+    if v <= -9_223_372_036_854_775_808.0 {
+        return -9_223_372_036_854_775_808i64
+    }
+    if v >= 9_223_372_036_854_775_807.0 {
+        return 9_223_372_036_854_775_807i64
+    }
+    v.to_i64()
+}
+
+priv fn pixel_at(image: view image.Image, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let at = (y.to_u64() * image.w.to_u64() + x.to_u64()) * 4u64
+    let p = image.pixels
+    (p[at], p[at + 1u64], p[at + 2u64], p[at + 3u64])
+}
+
+/// Dibuja las capas sobre la imagen en el orden en que las apila la vista
+/// previa: formas, textos y emojis.
+///
+/// port: las capas de texto y emoji no se rasterizan en Blood (no hay
+/// fontdue/ttf-parser); las formas se dibujan exactas. Los parametros de texto
+/// y emoji se conservan para mantener la firma del oracle.
+pub fn draw(
+    mut image: image.Image,
+    shapes: [wf.app.media_editor.ShapeOverlay],
+    _texts: [wf.app.media_editor.TextOverlay],
+    _emojis: [wf.app.media_editor.EmojiOverlay],
+    screen_per_pixel: f64,
+) {
+    let scale = if std.f64.is_finite(screen_per_pixel) && screen_per_pixel > 0.0 {
+        screen_per_pixel
+    } else {
+        1.0
+    }
+    for shape in shapes {
+        draw_shape(mut image, shape, scale)
+    }
+}
+
+/// Dibuja una forma flotante: rectangulo, circulo o flecha.
+pub fn draw_shape(
+    mut image: image.Image,
+    shape: wf.app.media_editor.ShapeOverlay,
+    scale: f64,
+) {
+    let border = fmax(SHAPE_BORDER / scale, 1.0)
+    match shape.kind {
+        .Rectangle => {
+            stroke_rect(mut image, shape.x, shape.y, shape.width, shape.height, border, shape.color)
+        }
+        .Circle => {
+            stroke_ellipse(mut image, shape.x, shape.y, shape.width, shape.height, border, shape.color)
+        }
+        .Arrow => {
+            // La vista previa dibuja un glifo en la esquina. El archivo dibuja
+            // la flecha sobre la caja entera: es la forma que el usuario
+            // espera cuando arrastra el trazo de una punta a la otra.
+            let x0 = shape.x
+            let y0 = shape.y
+            let x1 = shape.x + shape.width
+            let y1 = shape.y + shape.height
+            draw_line(mut image, x0, y0, x1, y1, border, shape.color)
+            let angle = std.f64.atan2(y1 - y0, x1 - x0)
+            let head = fmax(std.f64.hypot(shape.width, shape.height) * 0.18, border * 4.0)
+            let offsets: [f64; 2] = [2.5, -2.5]
+            for offset in offsets {
+                let end = angle + offset
+                draw_line(
+                    mut image,
+                    x1,
+                    y1,
+                    x1 - head * std.f64.cos(end),
+                    y1 - head * std.f64.sin(end),
+                    border,
+                    shape.color,
+                )
+            }
+        }
+    }
+}
+
+/// Contorno de un rectangulo de cuatro lados con grosor `thickness`.
+pub fn stroke_rect(
+    mut image: image.Image,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    thickness: f64,
+    color: [u8; 4],
+) {
+    fill_rect(mut image, x, y, width, thickness, color)
+    fill_rect(mut image, x, y + height - thickness, width, thickness, color)
+    fill_rect(mut image, x, y, thickness, height, color)
+    fill_rect(mut image, x + width - thickness, y, thickness, height, color)
+}
+
+/// Contorno de una elipse dentro de la caja `x, y, width, height`.
+pub fn stroke_ellipse(
+    mut image: image.Image,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    thickness: f64,
+    color: [u8; 4],
+) {
+    let radius_x = width / 2.0
+    let radius_y = height / 2.0
+    if radius_x <= 0.0 || radius_y <= 0.0 {
+        return
+    }
+    let center_x = x + radius_x
+    let center_y = y + radius_y
+    let half = thickness / 2.0
+    let min_x = sat_u32(fmax(std.f64.floor(x - half), 0.0))
+    let max_x = sat_u32(fmin(std.f64.ceil(x + width + half), image.w.to_f64()))
+    let min_y = sat_u32(fmax(std.f64.floor(y - half), 0.0))
+    let max_y = sat_u32(fmin(std.f64.ceil(y + height + half), image.h.to_f64()))
+    let alpha = color[3].to_f32() / 255.0f32
+    let min_radius = fmin(radius_x, radius_y)
+    let pixel_y = min_y
+    while pixel_y < max_y {
+        let pixel_x = min_x
+        while pixel_x < max_x {
+            let dx = (pixel_x.to_f64() + 0.5 - center_x) / radius_x
+            let dy = (pixel_y.to_f64() + 0.5 - center_y) / radius_y
+            let distance = std.f64.hypot(dx, dy)
+            let ring = std.f64.abs(distance - 1.0) * min_radius
+            if ring <= half {
+                blend(mut image, pixel_x.to_i64(), pixel_y.to_i64(), color, alpha)
+            }
+            pixel_x += 1u32
+        }
+        pixel_y += 1u32
+    }
+}
+
+/// Rellena un rectangulo con mezcla alfa.
+pub fn fill_rect(
+    mut image: image.Image,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    color: [u8; 4],
+) {
+    if width <= 0.0 || height <= 0.0 {
+        return
+    }
+    let min_x = sat_u32(fmax(std.f64.floor(x), 0.0))
+    let max_x = sat_u32(fmin(std.f64.ceil(x + width), image.w.to_f64()))
+    let min_y = sat_u32(fmax(std.f64.floor(y), 0.0))
+    let max_y = sat_u32(fmin(std.f64.ceil(y + height), image.h.to_f64()))
+    let alpha = color[3].to_f32() / 255.0f32
+    let pixel_y = min_y
+    while pixel_y < max_y {
+        let pixel_x = min_x
+        while pixel_x < max_x {
+            blend(mut image, pixel_x.to_i64(), pixel_y.to_i64(), color, alpha)
+            pixel_x += 1u32
+        }
+        pixel_y += 1u32
+    }
+}
+
+/// Dibuja una linea de grosor `thickness` entre dos puntos.
+pub fn draw_line(
+    mut image: image.Image,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    thickness: f64,
+    color: [u8; 4],
+) {
+    let half = thickness / 2.0
+    let min_x = sat_u32(fmax(std.f64.floor(fmin(x0, x1)), 0.0))
+    let max_x = sat_u32(fmin(std.f64.ceil(fmax(x0, x1)), image.w.to_f64()))
+    let min_y = sat_u32(fmax(std.f64.floor(fmin(y0, y1)), 0.0))
+    let max_y = sat_u32(fmin(std.f64.ceil(fmax(y0, y1)), image.h.to_f64()))
+    let alpha = color[3].to_f32() / 255.0f32
+    let pixel_y = min_y
+    while pixel_y < max_y {
+        let pixel_x = min_x
+        while pixel_x < max_x {
+            let point_x = pixel_x.to_f64() + 0.5
+            let point_y = pixel_y.to_f64() + 0.5
+            if distance_to_segment(point_x, point_y, x0, y0, x1, y1) <= half {
+                blend(mut image, pixel_x.to_i64(), pixel_y.to_i64(), color, alpha)
+            }
+            pixel_x += 1u32
+        }
+        pixel_y += 1u32
+    }
+}
+
+/// Distancia de un punto al segmento `(x0, y0)-(x1, y1)`.
+pub fn distance_to_segment(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let length = dx * dx + dy * dy
+    if length <= std.f64.EPSILON {
+        return std.f64.hypot(px - x0, py - y0)
+    }
+    let t = std.f64.clamp(
+        ((px - x0) * dx + (py - y0) * dy) / length,
+        0.0,
+        1.0,
+    )
+    std.f64.hypot(px - (x0 + t * dx), py - (y0 + t * dy))
+}
+
+/// Copia una imagen RGBA ya rasterizada sobre otra con mezcla alfa.
+pub fn draw_rgba(mut image: image.Image, source: view image.Image, x: f64, y: f64) {
+    let left = sat_i64(round_half_away(x))
+    let top = sat_i64(round_half_away(y))
+    let source_y = 0u32
+    while source_y < source.h {
+        let source_x = 0u32
+        while source_x < source.w {
+            let (r, g, b, a) = pixel_at(source, source_x, source_y)
+            let alpha = a.to_f32() / 255.0f32
+            if alpha != 0.0f32 {
+                blend(
+                    mut image,
+                    left + source_x.to_i64(),
+                    top + source_y.to_i64(),
+                    [r, g, b, 255u8],
+                    alpha,
+                )
+            }
+            source_x += 1u32
+        }
+        source_y += 1u32
+    }
+}
+
+/// Rust `f64::round`: empates hacia afuera del cero.
+priv fn round_half_away(value: f64) -> f64 {
+    if value >= 0.0 {
+        std.f64.floor(value + 0.5)
+    } else {
+        std.f64.ceil(value - 0.5)
+    }
+}
+
+/// Mezcla `color` con la opacidad `alpha` sobre el pixel `(x, y)`.
+pub fn blend(mut image: image.Image, x: i64, y: i64, color: [u8; 4], alpha_in: f32) {
+    if alpha_in <= 0.0f32 || x < 0i64 || y < 0i64
+        || x >= image.w.to_i64() || y >= image.h.to_i64() {
+        return
+    }
+    let alpha = if alpha_in > 1.0f32 {
+        1.0f32
+    } else if alpha_in < 0.0f32 {
+        0.0f32
+    } else {
+        alpha_in
+    }
+    let at = (y.to_u64() * image.w.to_u64() + x.to_u64()) * 4u64
+    let channel: u64 = 0u64
+    while channel < 3u64 {
+        let mixed = color[channel].to_f32() * alpha
+            + image.pixels[at + channel].to_f32() * (1.0f32 - alpha)
+        let clamped = if mixed < 0.0f32 {
+            0.0f32
+        } else if mixed > 255.0f32 {
+            255.0f32
+        } else {
+            mixed
+        }
+        image.pixels[at + channel] = clamped.to_u8()
+        channel += 1u64
+    }
+    image.pixels[at + 3u64] = 255u8
+}
