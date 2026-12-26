@@ -1,0 +1,226 @@
+/// The starred messages of the profile (port of
+/// `crates/whatfast-model/src/starred.rs` to JSON).
+///
+/// The file is a JSON object `{ "chat_id": ["message_id", ...] }`, with the
+/// chat keys and the message ids sorted, replaced atomically. The pair keeps
+/// a message id that repeats in another conversation from being confused.
+namespace wf.model
+
+/// Reads the starred messages of the active profile.
+pub fn load_starred() -> Map<str, Set<str>> needs { std.sys.Env, std.sys.Fs } {
+    load_starred_from(starred_path())
+}
+
+/// Reads a starred file; a missing or broken file gives an empty map.
+pub fn load_starred_from(path: str) -> Map<str, Set<str>> needs { std.sys.Fs } {
+    let result: Map<str, Set<str>> = Map.new()
+    if star_read_opt(path) is .Some(text) {
+        let cleaned = star_trim_bom(text)
+        let decoded = try {
+            std.json.decode<Map<str, Vec<str>>>(cleaned)?
+        } catch {
+            std.json.Bad { .. } => Map<str, Vec<str>>.new(),
+        }
+        let keys = decoded.keys()
+        for i in 0..keys.len() {
+            let key = keys[i].trim()
+            if key.is_empty() {
+                continue
+            }
+            let set: Set<str> = Set.new()
+            let ids = decoded.lookup_str(keys[i]) ?? []
+            for j in 0..ids.len() {
+                let id = ids[j].trim()
+                if !id.is_empty() {
+                    set.insert(id.clone())
+                }
+            }
+            if set.len() > 0 {
+                result.insert(key.clone(), set)
+            }
+        }
+    }
+    result
+}
+
+/// Stores the starred messages of the active profile atomically.
+pub fn save_starred(starred: Map<str, Set<str>>) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    save_starred_to(starred_path(), starred)?
+}
+
+/// Stores a starred file atomically: one JSON object with sorted keys/ids.
+pub fn save_starred_to(path: str, starred: Map<str, Set<str>>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let keys: Vec<str> = []
+    let raw_keys = starred.keys()
+    for i in 0..raw_keys.len() {
+        if starred.lookup_str(raw_keys[i]) is .Some(set) {
+            if set.len() > 0 {
+                keys.push(raw_keys[i].clone())
+            }
+        }
+    }
+    star_sort_ids(mut keys)
+    let wire: Map<str, Vec<str>> = Map.new()
+    for i in 0..keys.len() {
+        let ids: Vec<str> = []
+        let set = starred.lookup_str(keys[i]) ?? Set.new()
+        let items = set.items_view()
+        for j in 0..items.len() {
+            ids.push(items[j].clone())
+        }
+        star_sort_ids(mut ids)
+        wire.insert(keys[i].clone(), ids)
+    }
+    let text = std.json.encode<Map<str, Vec<str>>>(wire)
+    star_ensure_parent(path)?
+    std.sys.Fs.write_atomic(path, star_utf8(text))?
+}
+
+/// The sorted `(chat_id, message_id)` pairs of the starred messages.
+pub fn starred_entries_sorted(starred: Map<str, Set<str>>) -> Vec<(str, str)> {
+    let entries: Vec<(str, str)> = []
+    let keys = starred.keys()
+    for i in 0..keys.len() {
+        let set = starred.lookup_str(keys[i]) ?? Set.new()
+        let ids: Vec<str> = []
+        let items = set.items_view()
+        for j in 0..items.len() {
+            ids.push(items[j].clone())
+        }
+        star_sort_ids(mut ids)
+        for j in 0..ids.len() {
+            entries.push((keys[i].clone(), ids[j].clone()))
+        }
+    }
+    entries
+}
+
+/// Whether a message is starred.
+pub fn is_starred(starred: Map<str, Set<str>>, chat_id: str, message_id: str) -> bool {
+    match starred.lookup_str(chat_id) {
+        .Some(set) => set.contains_str(message_id),
+        .None => false,
+    }
+}
+
+/// The message ids starred in one conversation.
+pub fn starred_for_chat(starred: Map<str, Set<str>>, chat_id: str) -> Set<str> {
+    match starred.lookup_str(chat_id) {
+        .Some(set) => set,
+        .None => Set.new(),
+    }
+}
+
+/// Stars or unstars a message; returns whether it is starred after the change.
+pub fn toggle_starred(mut starred: Map<str, Set<str>>, chat_id: str, message_id: str) -> bool {
+    let set = match starred.remove(chat_id) {
+        .Some(existing) => existing,
+        .None => Set.new(),
+    }
+    let now = if set.contains_str(message_id) {
+        let _ = set.remove(message_id)
+        false
+    } else {
+        set.insert(message_id.clone())
+        true
+    }
+    if set.len() > 0 {
+        starred.insert(chat_id.clone(), set)
+    }
+    now
+}
+
+/// Stars a message (idempotent). Returns whether it was already starred.
+pub fn star_message(mut starred: Map<str, Set<str>>, chat_id: str, message_id: str) -> bool {
+    if is_starred(starred, chat_id, message_id) {
+        return true
+    }
+    let _ = toggle_starred(mut starred, chat_id, message_id)
+    true
+}
+
+/// Unstars a message. Returns whether it was starred before.
+pub fn unstar_message(mut starred: Map<str, Set<str>>, chat_id: str, message_id: str) -> bool {
+    if !is_starred(starred, chat_id, message_id) {
+        return false
+    }
+    let _ = toggle_starred(mut starred, chat_id, message_id)
+    true
+}
+
+/// Drops the stars of a conversation (when the chat is removed).
+pub fn clear_starred_chat(mut starred: Map<str, Set<str>>, chat_id: str) -> bool {
+    match starred.remove(chat_id) {
+        .Some(set) => set.len() > 0,
+        .None => false,
+    }
+}
+
+priv fn star_str_less(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0..n {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+    }
+    ab.len < bb.len
+}
+
+priv fn star_sort_ids(mut ids: Vec<str>) {
+    let i: u64 = 1
+    while i < ids.len() {
+        let j: u64 = i
+        while j > 0 {
+            if !star_str_less(ids[j], ids[j - 1]) {
+                break
+            }
+            ids.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn star_trim_bom(text: str) -> str {
+    let bytes: [u8] = text
+    if bytes.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return text[3..].clone()
+    }
+    text.clone()
+}
+
+priv fn star_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }
+}
+
+priv fn star_utf8(text: str) -> Vec<u8> {
+    let buffer = std.bytes.Bytes.with_capacity(text.len)
+    buffer.push_str(text)
+    std.bytes.Bytes.into_vec(move buffer)
+}
+
+priv fn star_ensure_parent(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: [u8] = path
+    let last: i64 = -1
+    for i in 0..bytes.len {
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            last = i.to_i64()
+        }
+    }
+    if last <= 0 {
+        return
+    }
+    let cut = last.to_u64()
+    if cut == 2u64 && bytes.len > 1 && bytes[1] == ':' {
+        return
+    }
+    std.sys.Fs.make_dir_all(path[..cut].clone())?
+}

@@ -1,0 +1,243 @@
+/// Pure logic tests for wf.platform: semver, manifest JSON, PIN hash,
+/// deeplinks, local time offsets, data dirs and process quoting.
+namespace wf.platform.tests
+
+test "semver comparison follows the oracle" {
+    assert wf.platform.update.is_newer("0.2.33", "0.2.32")
+    assert wf.platform.update.is_newer("0.3.0", "0.2.32")
+    assert wf.platform.update.is_newer("1.0", "0.9.9")
+    assert wf.platform.update.is_newer("v0.2.33", "0.2.32")
+    assert wf.platform.update.is_newer("0.2.32.1", "0.2.32")
+    assert !wf.platform.update.is_newer("0.2.32", "0.2.32")
+    assert !wf.platform.update.is_newer("0.2.31", "0.2.32")
+    assert !wf.platform.update.is_newer("0.2.32", "0.2.33")
+    assert !wf.platform.update.is_newer("0.2.33-beta", "0.2.32")
+    assert !wf.platform.update.is_newer("not-a-version", "0.2.32")
+    assert !wf.platform.update.is_newer("0.2.33", "also bad")
+
+    let parts = wf.platform.update.version_parts("v1.02.3") ?? []
+    assert parts.len() == 3 && parts[0] == 1 && parts[1] == 2 && parts[2] == 3
+    assert wf.platform.update.version_parts("") is Option.None
+    assert wf.platform.update.version_parts("1.2-rc") is Option.None
+    assert wf.platform.update.version_parts("1..2") is Option.None
+}
+
+test "asset names stay single safe components" {
+    assert wf.platform.update.safe_name("whatfast.exe")
+    assert wf.platform.update.safe_name("whatfast-backend_0.2.32.exe")
+    assert !wf.platform.update.safe_name("")
+    assert !wf.platform.update.safe_name(".hidden")
+    assert !wf.platform.update.safe_name("../whatfast.exe")
+    assert !wf.platform.update.safe_name("a/b")
+    assert !wf.platform.update.safe_name("a b")
+    assert !wf.platform.update.safe_name("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+}
+
+test "parse_manifest reads version and both assets" {
+    let text = "{\"version\":\" v0.3.0 \",\"app\":{\"asset\":\"whatfast.exe\",\"sha256\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"},\"backend\":{\"asset\":\"whatfast-backend.exe\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}"
+    let manifest = match wf.platform.update.parse_manifest(text) {
+        Result.Ok(value) => value,
+        Result.Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert manifest.version == "0.3.0"
+    assert manifest.app.name == "whatfast.exe"
+    assert manifest.app.sha256 == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert manifest.backend.name == "whatfast-backend.exe"
+    assert manifest.backend.sha256 == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+    match wf.platform.update.parse_manifest("not json") {
+        Result.Ok(_) => assert false,
+        Result.Err(message) => assert message == "the manifest is not JSON",
+    }
+    let missing_app = "{\"version\":\"0.3.0\",\"backend\":{\"asset\":\"b.exe\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}"
+    match wf.platform.update.parse_manifest(missing_app) {
+        Result.Ok(_) => assert false,
+        Result.Err(message) => assert message == "app: missing",
+    }
+    let unsafe = "{\"version\":\"0.3.0\",\"app\":{\"asset\":\"../evil.exe\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"backend\":{\"asset\":\"b.exe\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}"
+    match wf.platform.update.parse_manifest(unsafe) {
+        Result.Ok(_) => assert false,
+        Result.Err(message) => assert message == "app: missing or unsafe name",
+    }
+    let short_hash = "{\"version\":\"0.3.0\",\"app\":{\"asset\":\"a.exe\",\"sha256\":\"abcd\"},\"backend\":{\"asset\":\"b.exe\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}"
+    match wf.platform.update.parse_manifest(short_hash) {
+        Result.Ok(_) => assert false,
+        Result.Err(message) => assert message == "app: missing or invalid sha256",
+    }
+    let bad_version = "{\"version\":\"1.0-rc\",\"app\":{\"asset\":\"a.exe\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"backend\":{\"asset\":\"b.exe\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}"
+    match wf.platform.update.parse_manifest(bad_version) {
+        Result.Ok(_) => assert false,
+        Result.Err(message) => assert message == "the manifest has no version",
+    }
+}
+
+test "app lock PIN rules and PBKDF2 verification" {
+    assert wf.platform.app_lock.is_valid_pin("1234")
+    assert wf.platform.app_lock.is_valid_pin("12345678")
+    assert !wf.platform.app_lock.is_valid_pin("123")
+    assert !wf.platform.app_lock.is_valid_pin("123456789")
+    assert !wf.platform.app_lock.is_valid_pin("12a4")
+    assert !wf.platform.app_lock.is_valid_pin("")
+
+    let hash = wf.platform.app_lock.hash_pin_with("1234", "pepper", 2)
+    assert hash.len == 64
+    assert hash == wf.platform.app_lock.hash_pin_with("1234", "pepper", 2)
+    assert hash != wf.platform.app_lock.hash_pin_with("1235", "pepper", 2)
+    assert hash != wf.platform.app_lock.hash_pin_with("1234", "other", 2)
+    assert wf.platform.app_lock.verify_with("1234", "pepper", hash, 2)
+    assert !wf.platform.app_lock.verify_with("9999", "pepper", hash, 2)
+    assert !wf.platform.app_lock.verify_with("1234", "pepper", "bad", 2)
+    assert !wf.platform.app_lock.verify_with("1234", "", hash, 2)
+    assert wf.platform.app_lock.hash_pin_with("1234", "pepper", 0) == ""
+    assert wf.platform.app_lock.constant_time_eq([1, 2, 3], [1, 2, 3])
+    assert !wf.platform.app_lock.constant_time_eq([1, 2, 3], [1, 2, 4])
+    assert !wf.platform.app_lock.constant_time_eq([1, 2], [1, 2, 3])
+}
+
+test "auto lock triggers only after the configured idle minutes" {
+    assert !wf.platform.app_lock.should_auto_lock(1_000, 2_000, 0)
+    assert !wf.platform.app_lock.should_auto_lock(1_000, 500, 5)
+    assert !wf.platform.app_lock.should_auto_lock(0, 299_999, 5)
+    assert wf.platform.app_lock.should_auto_lock(0, 300_000, 5)
+    assert wf.platform.app_lock.should_auto_lock(10_000, 310_000, 5)
+}
+
+test "deeplink classifies wa.me and whatsapp scheme links" {
+    let chat = wf.platform.deeplink.parse("https://wa.me/5491122334455?text=hola%20mundo") ?? return
+    assert chat.kind == wf.platform.deeplink.LinkKind.Chat
+    assert chat.phone == "5491122334455"
+    assert chat.text == "hola mundo"
+    assert chat.code == ""
+
+    let share = wf.platform.deeplink.parse("https://wa.me/?text=hello+there") ?? return
+    assert share.kind == wf.platform.deeplink.LinkKind.Share
+    assert share.phone == ""
+    assert share.text == "hello there"
+
+    let send = wf.platform.deeplink.parse("whatsapp://send?phone=5491122334455&text=hi") ?? return
+    assert send.kind == wf.platform.deeplink.LinkKind.Chat
+    assert send.phone == "5491122334455"
+    assert send.text == "hi"
+
+    let send_share = wf.platform.deeplink.parse("whatsapp://send?text=hola") ?? return
+    assert send_share.kind == wf.platform.deeplink.LinkKind.Share
+    assert send_share.text == "hola"
+
+    let number_only = wf.platform.deeplink.parse("whatsapp://5491122334455?text=hey") ?? return
+    assert number_only.kind == wf.platform.deeplink.LinkKind.Chat
+    assert number_only.phone == "5491122334455"
+    assert number_only.text == "hey"
+
+    let web_send = wf.platform.deeplink.parse("https://web.whatsapp.com/send?phone=5491122334455&text=web") ?? return
+    assert web_send.kind == wf.platform.deeplink.LinkKind.Chat
+    assert web_send.text == "web"
+
+    let api = wf.platform.deeplink.parse("https://api.whatsapp.com/send?phone=5491122334455&text=api%21") ?? return
+    assert api.kind == wf.platform.deeplink.LinkKind.Chat
+    assert api.text == "api!"
+}
+
+test "deeplink classifies groups, channels and resolve codes" {
+    let group = wf.platform.deeplink.parse("https://chat.whatsapp.com/ABCDEFGHIJK") ?? return
+    assert group.kind == wf.platform.deeplink.LinkKind.GroupInvite
+    assert group.code == "ABCDEFGHIJK"
+
+    assert wf.platform.deeplink.parse("https://chat.whatsapp.com/short") is Option.None
+
+    let group_scheme = wf.platform.deeplink.parse("whatsapp://chat?code=ABCDEFGHIJK") ?? return
+    assert group_scheme.kind == wf.platform.deeplink.LinkKind.GroupInvite
+    assert group_scheme.code == "ABCDEFGHIJK"
+    assert wf.platform.deeplink.parse("whatsapp://chat?code=abc") is Option.None
+
+    let channel = wf.platform.deeplink.parse("https://whatsapp.com/channel/0029Vabc") ?? return
+    assert channel.kind == wf.platform.deeplink.LinkKind.Channel
+    assert channel.code == "0029Vabc"
+
+    let wa_channel = wf.platform.deeplink.parse("https://wa.me/channel/xyz") ?? return
+    assert wa_channel.kind == wf.platform.deeplink.LinkKind.Channel
+    assert wa_channel.code == "xyz"
+
+    let scheme_channel = wf.platform.deeplink.parse("whatsapp://channel/XYZ") ?? return
+    assert scheme_channel.kind == wf.platform.deeplink.LinkKind.Channel
+    assert scheme_channel.code == "XYZ"
+
+    let resolved = wf.platform.deeplink.parse("https://wa.me/message/CODE123") ?? return
+    assert resolved.kind == wf.platform.deeplink.LinkKind.Resolve
+    assert resolved.code == "CODE123"
+
+    let qr = wf.platform.deeplink.parse("https://wa.me/qr/QRCODE") ?? return
+    assert qr.kind == wf.platform.deeplink.LinkKind.Resolve
+    assert qr.code == "QRCODE"
+
+    let scheme_message = wf.platform.deeplink.parse("whatsapp://message/XYZ") ?? return
+    assert scheme_message.kind == wf.platform.deeplink.LinkKind.Resolve
+    assert scheme_message.code == "XYZ"
+
+    assert wf.platform.deeplink.parse("https://example.com/foo") is Option.None
+    assert wf.platform.deeplink.parse("ftp://wa.me/5491122334455") is Option.None
+    assert wf.platform.deeplink.parse("https://wa.me/123?text=") is Option.None
+    assert wf.platform.deeplink.parse("not a url") is Option.None
+}
+
+test "local time formatting and offset application" {
+    assert wf.platform.local_time.format_offset(-180) == "-03:00"
+    assert wf.platform.local_time.format_offset(0) == "+00:00"
+    assert wf.platform.local_time.format_offset(330) == "+05:30"
+    assert wf.platform.local_time.format_offset(-30) == "-00:30"
+    assert wf.platform.local_time.format_offset(120) == "+02:00"
+    assert wf.platform.local_time.apply_offset_ms(1_000, -180) == 1_000 - 180 * 60_000
+    assert wf.platform.local_time.apply_offset_ms(1_000, 60) == 1_000 + 60 * 60_000
+    assert wf.platform.local_time.HOUR_MS == 3_600_000
+}
+
+test "data dir resolution follows whatfast-model paths" {
+    assert wf.platform.resolve_data_dir(
+        Option.Some("C:/fixed"),
+        Option.Some("C:/Users/u/AppData/Local"),
+        Option.None,
+        Option.Some("work"),
+    ) == "C:/fixed"
+    let base = wf.platform.resolve_data_dir(
+        Option.None,
+        Option.Some("C:/Users/u/AppData/Local"),
+        Option.None,
+        Option.None,
+    )
+    assert std.text.ends_with(base.clone(), "whatfast")
+    let profile = wf.platform.resolve_data_dir(
+        Option.None,
+        Option.Some("C:/Users/u/AppData/Local"),
+        Option.None,
+        Option.Some("  work  "),
+    )
+    assert std.text.ends_with(profile.clone(), "work")
+    assert std.text.contains(profile.clone(), "profiles")
+    let blank = wf.platform.resolve_data_dir(
+        Option.None,
+        Option.Some("C:/Users/u/AppData/Local"),
+        Option.None,
+        Option.Some("   "),
+    )
+    assert blank == base
+    let fallback = wf.platform.resolve_data_dir(Option.None, Option.None, Option.Some("C:/Temp"), Option.None)
+    assert std.text.ends_with(fallback, "whatfast")
+}
+
+test "process argument quoting and namespace paths" {
+    assert wf.platform.proc.quote_arg("abc") == "abc"
+    assert wf.platform.proc.quote_arg("") == "\"\""
+    assert wf.platform.proc.quote_arg("a b") == "\"a b\""
+    assert wf.platform.proc.quote_arg("a\"b") == "\"a\\\"b\""
+    let args: Vec<str> = ["-i", "my file.mp4", "out.png"]
+    assert wf.platform.proc.join_args(args) == "-i \"my file.mp4\" out.png"
+    assert std.text.ends_with(wf.platform.instance.lock_path("prof"), "whatfast.lock")
+    let locks = wf.platform.backend_kill.lock_paths("prof")
+    assert locks.len() == 2
+    assert std.text.ends_with(locks[0].clone(), "backend.lock")
+    assert std.text.ends_with(locks[1].clone(), ".profile.lock")
+    assert wf.platform.path_parent("C:\\Users\\x\\whatfast.exe") == Option.Some("C:\\Users\\x")
+    assert wf.platform.path_file_name("C:\\Users\\x\\whatfast.exe") == Option.Some("whatfast.exe")
+}

@@ -1,0 +1,546 @@
+namespace wf.platform.update
+
+/// Version of this build, compared against the published manifest.
+pub const VERSION: str = "0.2.32"
+
+/// Where the latest release of the project lives.
+pub const DEFAULT_BASE: str = "https://github.com/Owning01/whatfast-rs/releases/latest/download"
+
+pub const WINDOWS_MANIFEST: str = "whatfast-windows-x86_64.json"
+pub const LINUX_MANIFEST: str = "whatfast-linux-x86_64.json"
+
+/// Marker left by a finished download.
+pub const READY: str = "ready.json"
+
+/// The largest manifest the check accepts.
+pub const MANIFEST_LIMIT: u64 = 64 * 1024
+
+/// The largest file the download accepts (the two binaries are ~30 MiB).
+pub const ASSET_LIMIT: u64 = 256 * 1024 * 1024
+
+@derive(Eq)
+pub struct Asset {
+    pub name: str,
+    pub sha256: str,
+}
+
+@derive(Eq)
+pub struct Manifest {
+    pub version: str,
+    pub app: Asset,
+    pub backend: Asset,
+}
+
+/// What the update check and download tell the interface.
+pub enum Event {
+    Found(Manifest),
+    Current,
+    Failed(str),
+    Progress { received: u64, total: u64 },
+    Downloaded(str),
+}
+
+/// The address of the releases, overridable with WHATFAST_UPDATE_URL.
+pub fn base_url() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("WHATFAST_UPDATE_URL") {
+        Option.Some(value) => {
+            let trimmed = wf.platform.strip_trailing_slashes(value.trim())
+            if trimmed.is_empty() {
+                DEFAULT_BASE
+            } else {
+                trimmed
+            }
+        }
+        Option.None => DEFAULT_BASE,
+    }
+}
+
+/// The manifest of this platform, or None when the release has none.
+pub fn platform_manifest() -> Option<str> {
+    if std.os.target() is .Windows {
+        Option.Some(WINDOWS_MANIFEST)
+    } else if std.os.target() is .Linux {
+        Option.Some(LINUX_MANIFEST)
+    } else {
+        Option.None
+    }
+}
+
+/// Whether the interface may replace its own files (WHATFAST_NO_UPDATE=1 disables).
+pub fn enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("WHATFAST_NO_UPDATE") {
+        Option.Some(value) => {
+            let t = value.trim()
+            !(t == "1" || t == "true" || t == "yes")
+        }
+        Option.None => true,
+    }
+}
+
+/// The numbers of a dotted version; a suffix after a '-' is not a release.
+pub fn version_parts(text: str) -> Option<Vec<u64>> {
+    let t = text.trim()
+    while std.text.starts_with(t, "v") {
+        t = t[1u64..t.len].clone()
+    }
+    if t.is_empty() || std.text.contains(t, "-") {
+        return Option.None
+    }
+    let out: Vec<u64> = []
+    for part in std.text.split(t, ".") {
+        let value: Option<u64> = try { Option.Some(std.text.parse_u64(part)?) } catch { _ => Option.None }
+        match value {
+            Option.Some(number) => out.push(number),
+            Option.None => return Option.None,
+        }
+    }
+    Option.Some(out)
+}
+
+/// Whether the published version is newer than the current one.
+pub fn is_newer(published: str, current: str) -> bool {
+    let newer = match version_parts(published) {
+        Option.Some(parts) => parts,
+        Option.None => return false,
+    }
+    let older = match version_parts(current) {
+        Option.Some(parts) => parts,
+        Option.None => return false,
+    }
+    let length: u64 = if newer.len() > older.len() { newer.len() } else { older.len() }
+    for index in 0..length {
+        let p: u64 = if index < newer.len() { newer[index] } else { 0u64 }
+        let c: u64 = if index < older.len() { older[index] } else { 0u64 }
+        if p != c {
+            return p > c
+        }
+    }
+    false
+}
+
+/// A name of an asset, never a path.
+pub fn safe_name(name: str) -> bool {
+    if name.is_empty() || name.len > 128u64 || std.text.starts_with(name, ".") {
+        return false
+    }
+    for i in 0..name.len {
+        let b: u8 = std.text.byte(name, i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+                 (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn is_hex_char(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+fn parse_asset(cursor: std.json.Cursor, key: str) -> Result<Asset, str> fails { std.json.Bad } {
+    let child = match cursor.opt_field(key)? {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("missing"),
+    }
+    let raw_name = match child.opt_str("asset")? {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("missing or unsafe name"),
+    }
+    let name = raw_name.trim()
+    if !safe_name(name) {
+        return Result.Err("missing or unsafe name")
+    }
+    let raw_hash = match child.opt_str("sha256")? {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("missing or invalid sha256"),
+    }
+    let hash = std.text.ascii_lower_str(raw_hash.trim())
+    if hash.len != 64u64 {
+        return Result.Err("missing or invalid sha256")
+    }
+    for i in 0..hash.len {
+        if !is_hex_char(std.text.byte(hash, i)) {
+            return Result.Err("missing or invalid sha256")
+        }
+    }
+    Result.Ok(Asset { name: name.clone(), sha256: hash })
+}
+
+fn parse_manifest_inner(cursor: std.json.Cursor) -> Result<Manifest, str> fails { std.json.Bad } {
+    let raw_version = match cursor.opt_str("version")? {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("the manifest has no version"),
+    }
+    let trimmed = raw_version.trim()
+    match version_parts(trimmed) {
+        Option.None => return Result.Err("the manifest has no version"),
+        Option.Some(_) => (),
+    }
+    let version = trimmed.clone()
+    while std.text.starts_with(version, "v") {
+        version = version[1u64..version.len].clone()
+    }
+    let app = match parse_asset(cursor, "app")? {
+        Result.Ok(value) => value,
+        Result.Err(error) => return Result.Err("app: ${error}"),
+    }
+    let backend = match parse_asset(cursor, "backend")? {
+        Result.Ok(value) => value,
+        Result.Err(error) => return Result.Err("backend: ${error}"),
+    }
+    Result.Ok(Manifest { version, app, backend })
+}
+
+/// Reads one manifest and checks the fields the download needs.
+pub fn parse_manifest(text: str) -> Result<Manifest, str> {
+    let bytes = std.bytes.of_str(text)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    try { parse_manifest_inner(cursor)? } catch { std.json.Bad { .. } => Result.Err("the manifest is not JSON") }
+}
+
+/// Folder where a download waits for the restart.
+pub fn staging_root() -> str needs { std.sys.Env } {
+    wf.platform.path_join(wf.platform.data_dir(), "update")
+}
+
+fn get_text(url: str) -> Result<str, str> needs { wf.platform.WinPlatform } {
+    let buf = std.bytes.Bytes.zeroed(MANIFEST_LIMIT)
+    let url_b = std.bytes.of_str(url.clone())
+    let sl = buf.slice_mut(0, MANIFEST_LIMIT)
+    let n = wf.platform.WinPlatform.wf_win_http_get(url_b.view_of(), mut sl)
+    if n < 0 {
+        let reason = wf.platform.http_last_error()
+        if n == -3 {
+            return Result.Err("${url}: the manifest is too large")
+        }
+        return Result.Err("${url}: ${reason}")
+    }
+    let body = std.text.from_utf8_lossy(buf.view_range(0, n.to_u64()))
+    Result.Ok(body)
+}
+
+/// Asks the release for the manifest and says whether it is newer.
+pub fn check(base: str, manifest_name: str) -> Result<Option<Manifest>, str> needs { wf.platform.WinPlatform } {
+    let trimmed = wf.platform.strip_trailing_slashes(base)
+    let url = "${trimmed}/${manifest_name}"
+    let text = match get_text(url) {
+        Result.Ok(value) => value,
+        Result.Err(error) => return Result.Err(error),
+    }
+    let manifest = match parse_manifest(text) {
+        Result.Ok(value) => value,
+        Result.Err(error) => return Result.Err(error),
+    }
+    if is_newer(manifest.version.clone(), VERSION) {
+        Result.Ok(Option.Some(manifest))
+    } else {
+        Result.Ok(Option.None)
+    }
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn sha256_hex(bytes: [u8]) -> str {
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(bytes)
+    std.enc.hex_32(hasher.finish())
+}
+
+fn download_asset(
+    base: str,
+    name: str,
+    sha256: str,
+    destination: str,
+) -> Result<(), str> needs { wf.platform.WinPlatform, std.sys.Fs } {
+    let url = "${base}/${name}"
+    let partial = "${destination}.part"
+    let url_b = std.bytes.of_str(url.clone())
+    let partial_b = std.bytes.of_str(partial.clone())
+    let max_bytes: i64 = 268435456
+    let received = wf.platform.WinPlatform.wf_win_http_to_file(
+        url_b.view_of(),
+        partial_b.view_of(),
+        max_bytes,
+    )
+    if received < 0 {
+        let reason = wf.platform.http_last_error()
+        remove_quiet(partial)
+        if received == -3 {
+            return Result.Err("${url}: the file is too large")
+        }
+        return Result.Err("${url}: ${reason}")
+    }
+    let loaded: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(partial.clone())?) } catch { _ => Option.None }
+    let data = match loaded {
+        Option.Some(value) => value,
+        Option.None => {
+            remove_quiet(partial)
+            return Result.Err("${url}: the download could not be read")
+        }
+    }
+    let digest = sha256_hex(data.view_of())
+    if digest != sha256 {
+        remove_quiet(partial)
+        return Result.Err("${name}: the SHA-256 is ${digest}, not ${sha256}")
+    }
+    let renamed: bool = try { std.sys.Fs.rename(partial.clone(), destination.clone())?; true } catch { _ => false }
+    if !renamed {
+        remove_quiet(partial)
+        return Result.Err("renaming ${partial} failed")
+    }
+    Result.Ok(())
+}
+
+/// Downloads the two files of the manifest into `staging_root/version`, checks
+/// their SHA-256 and leaves a ready.json beside them.
+pub fn download(
+    manifest: Manifest,
+    base: str,
+    staging_root: str,
+) -> Result<str, str> needs { wf.platform.WinPlatform, std.sys.Fs } {
+    let folder = wf.platform.path_join(staging_root, manifest.version.clone())
+    remove_tree_quiet(folder.clone())
+    let created: bool = try { std.sys.Fs.make_dir_all(folder.clone())?; true } catch { _ => false }
+    if !created {
+        return Result.Err("creating ${folder} failed")
+    }
+    let trimmed_base = wf.platform.strip_trailing_slashes(base)
+
+    let app_destination = wf.platform.path_join(folder.clone(), manifest.app.name.clone())
+    match download_asset(
+        trimmed_base.clone(),
+        manifest.app.name.clone(),
+        manifest.app.sha256.clone(),
+        app_destination,
+    ) {
+        Result.Ok(_) => (),
+        Result.Err(error) => return Result.Err(error),
+    }
+    let backend_destination = wf.platform.path_join(folder.clone(), manifest.backend.name.clone())
+    match download_asset(
+        trimmed_base,
+        manifest.backend.name.clone(),
+        manifest.backend.sha256.clone(),
+        backend_destination,
+    ) {
+        Result.Ok(_) => (),
+        Result.Err(error) => return Result.Err(error),
+    }
+
+    let ready_text = "{\n  \"version\": \"${manifest.version}\",\n  \"app\": {\n    \"asset\": \"${manifest.app.name}\",\n    \"sha256\": \"${manifest.app.sha256}\"\n  },\n  \"backend\": {\n    \"asset\": \"${manifest.backend.name}\",\n    \"sha256\": \"${manifest.backend.sha256}\"\n  }\n}\n"
+    let ready_path = wf.platform.path_join(folder.clone(), READY)
+    let written: bool = try { std.sys.Fs.write(ready_path.clone(), std.bytes.of_str(ready_text))?; true } catch { _ => false }
+    if !written {
+        return Result.Err("writing the marker of the download failed")
+    }
+    Result.Ok(folder)
+}
+
+/// The download of a newer version that waits for a restart, if any.
+pub fn ready() -> Option<(Manifest, str)> needs { std.sys.Env, std.sys.Fs } {
+    ready_in(staging_root())
+}
+
+pub fn ready_in(root: str) -> Option<(Manifest, str)> needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(root.clone())?) } catch { _ => Option.None }
+    let entries = match listed {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    let best: Option<(Manifest, str)> = Option.None
+    for entry in entries {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let folder = wf.platform.path_join(root.clone(), entry.name.clone())
+        let ready_path = wf.platform.path_join(folder.clone(), READY)
+        let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(ready_path)?) } catch { _ => Option.None }
+        let text = match text {
+            Option.Some(value) => value,
+            Option.None => continue,
+        }
+        let manifest = match parse_manifest(text) {
+            Result.Ok(value) => value,
+            Result.Err(_) => continue,
+        }
+        if !is_newer(manifest.version.clone(), VERSION) {
+            continue
+        }
+        let app_path = wf.platform.path_join(folder.clone(), manifest.app.name.clone())
+        let backend_path = wf.platform.path_join(folder.clone(), manifest.backend.name.clone())
+        if !wf.platform.is_file(app_path) || !wf.platform.is_file(backend_path) {
+            continue
+        }
+        let better = match best {
+            Option.None => true,
+            Option.Some((current, _)) => is_newer(manifest.version.clone(), current.version.clone()),
+        }
+        if better {
+            best = Option.Some((manifest, folder))
+        }
+    }
+    best
+}
+
+fn prepare_copy(source: str, destination: str) -> Result<(), str> needs { std.sys.Fs } {
+    let copied: bool = try { std.sys.Fs.copy_file(source.clone(), destination.clone())?; true } catch { _ => false }
+    if !copied {
+        return Result.Err("copying ${source} failed")
+    }
+    Result.Ok(())
+}
+
+fn unique_old(target: str, stamp: u64) -> str {
+    let name: str = match wf.platform.path_file_name(target.clone()) {
+        Option.Some(value) => value,
+        Option.None => "whatfast",
+    }
+    let folder: str = match wf.platform.path_parent(target) {
+        Option.Some(value) => value,
+        Option.None => ".",
+    }
+    wf.platform.path_join(folder, "${name}.old-${stamp}")
+}
+
+fn replace_file(target: str, prepared: str, old: str) -> Result<(), str> needs { std.sys.Fs } {
+    if wf.platform.path_exists(target.clone()) {
+        let moved: bool = try { std.sys.Fs.rename(target.clone(), old.clone())?; true } catch { _ => false }
+        if !moved {
+            return Result.Err("moving ${target} aside failed. The folder may need a permission.")
+        }
+    }
+    let installed: bool = try { std.sys.Fs.rename(prepared.clone(), target.clone())?; true } catch { _ => false }
+    if !installed {
+        if wf.platform.path_exists(old.clone()) {
+            let _ = try { std.sys.Fs.rename(old, target.clone())?; true } catch { _ => false }
+        }
+        return Result.Err("installing ${target} failed")
+    }
+    Result.Ok(())
+}
+
+/// Replaces the two executables next to `exe` with the ones of `staging`.
+pub fn install(
+    manifest: Manifest,
+    staging: str,
+    exe: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let folder: str = match wf.platform.path_parent(exe.clone()) {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("the executable has no folder"),
+    }
+    let app_name: str = match wf.platform.path_file_name(exe) {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("the executable has no name"),
+    }
+    let backend_name: str = if std.os.target() is .Windows {
+        "whatfast-backend.exe"
+    } else {
+        "whatfast-backend"
+    }
+    let app_source = wf.platform.path_join(staging.clone(), manifest.app.name.clone())
+    let backend_source = wf.platform.path_join(staging.clone(), manifest.backend.name.clone())
+    if !wf.platform.is_file(app_source.clone()) {
+        return Result.Err("the update is missing ${app_source}")
+    }
+    if !wf.platform.is_file(backend_source.clone()) {
+        return Result.Err("the update is missing ${backend_source}")
+    }
+    let app_new = wf.platform.path_join(folder.clone(), ".${app_name}.new")
+    let backend_new = wf.platform.path_join(folder.clone(), ".${backend_name}.new")
+    let app_target = wf.platform.path_join(folder.clone(), app_name)
+    let backend_target = wf.platform.path_join(folder.clone(), backend_name)
+
+    match prepare_copy(app_source, app_new.clone()) {
+        Result.Ok(_) => (),
+        Result.Err(error) => return Result.Err(error),
+    }
+    match prepare_copy(backend_source, backend_new.clone()) {
+        Result.Ok(_) => (),
+        Result.Err(error) => {
+            remove_quiet(app_new)
+            return Result.Err(error)
+        }
+    }
+    let now_ns: i64 = std.time.wall_ns()
+    let stamp: u64 = if now_ns < 0 { 0u64 } else { (now_ns / 1_000_000_000).to_u64() }
+    let app_old = unique_old(app_target.clone(), stamp)
+    remove_quiet(app_old.clone())
+    let backend_old = unique_old(backend_target.clone(), stamp)
+    remove_quiet(backend_old.clone())
+
+    match replace_file(app_target.clone(), app_new.clone(), app_old.clone()) {
+        Result.Ok(_) => (),
+        Result.Err(error) => {
+            remove_quiet(app_new)
+            remove_quiet(backend_new)
+            return Result.Err(error)
+        }
+    }
+    match replace_file(backend_target.clone(), backend_new, backend_old) {
+        Result.Ok(_) => Result.Ok(app_target),
+        Result.Err(error) => {
+            let _ = try { std.sys.Fs.rename(app_old, app_target.clone())?; true } catch { std.sys.IoError { .. } => false }
+            Result.Err(error)
+        }
+    }
+}
+
+/// Removes files a finished update left around and stale staging folders.
+pub fn cleanup() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match wf.platform.exe_dir() {
+        Option.Some(folder) => {
+            let listed: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(folder.clone())?) } catch { _ => Option.None }
+            match listed {
+                Option.Some(entries) => {
+                    for entry in entries {
+                        let is_old = std.text.starts_with(entry.name.clone(), "whatfast") &&
+                                     std.text.contains(entry.name.clone(), ".old-")
+                        if is_old {
+                            remove_quiet(wf.platform.path_join(folder.clone(), entry.name.clone()))
+                        }
+                    }
+                }
+                Option.None => (),
+            }
+        }
+        Option.None => (),
+    }
+    prune_staging()
+}
+
+/// Keeps only the folder of the download that waits for a restart.
+pub fn prune_staging() needs { std.sys.Env, std.sys.Fs } {
+    let root = staging_root()
+    let keep: Option<str> = match ready() {
+        Option.Some((_, folder)) => Option.Some(folder),
+        Option.None => Option.None,
+    }
+    let listed: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(root.clone())?) } catch { _ => Option.None }
+    let entries = match listed {
+        Option.Some(value) => value,
+        Option.None => return,
+    }
+    for entry in entries {
+        let path = wf.platform.path_join(root.clone(), entry.name.clone())
+        let is_keep = match keep.clone() {
+            Option.Some(folder) => folder == path,
+            Option.None => false,
+        }
+        if is_keep {
+            continue
+        }
+        if entry.kind is .Dir {
+            remove_tree_quiet(path)
+        } else {
+            remove_quiet(path)
+        }
+    }
+}

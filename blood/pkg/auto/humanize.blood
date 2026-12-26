@@ -1,0 +1,215 @@
+namespace wf.auto
+
+/// How long a person takes to write, and how a long text is broken.
+@derive(Copy, Eq)
+pub struct Pace {
+    /// Milliseconds of writing per character.
+    pub per_char_ms: u64,
+    /// The shortest wait, for a message of two words.
+    pub min_ms: u64,
+    /// The longest wait, whatever the length.
+    pub max_ms: u64,
+    /// The shortest gap between two parts.
+    pub gap_min_ms: u64,
+    /// The longest gap between two parts.
+    pub gap_max_ms: u64,
+    /// The length a part is split at.
+    pub chunk_chars: u64,
+}
+
+/// The prudent profile: 1,5 s at the shortest, 6 s at the longest.
+pub fn Pace.prudent() -> Pace {
+    Pace {
+        per_char_ms: 45u64,
+        min_ms: 1_500u64,
+        max_ms: 6_000u64,
+        gap_min_ms: 800u64,
+        gap_max_ms: 1_800u64,
+        chunk_chars: 4_096u64,
+    }
+}
+
+/// No wait at all, for the tests and for a user who turns it off.
+pub fn Pace.instant() -> Pace {
+    Pace {
+        per_char_ms: 0u64,
+        min_ms: 0u64,
+        max_ms: 0u64,
+        gap_min_ms: 0u64,
+        gap_max_ms: 0u64,
+        chunk_chars: 4_096u64,
+    }
+}
+
+/// The sensible default pace.
+pub fn Pace.default() -> Pace {
+    Pace.prudent()
+}
+
+/// The wait for a text of this many characters, before the random gap.
+pub fn typing_ms_chars(chars: u64, pace: Pace) -> u64 {
+    let written = std.u64.saturating_mul(pace.per_char_ms, chars)
+    let high = if pace.max_ms > pace.min_ms { pace.max_ms } else { pace.min_ms }
+    if written < pace.min_ms { pace.min_ms } else if written > high { high } else { written }
+}
+
+/// The wait for a text before the random gap.
+pub fn typing_ms(text: str, pace: Pace) -> u64 {
+    typing_ms_chars(std.text.char_count(text), pace)
+}
+
+/// One part of a text and how long to wait before sending it.
+pub struct PlanStep {
+    pub text: str,
+    pub wait_ms: u64,
+}
+
+/// What to send, and how long to wait before each part.
+pub struct Plan {
+    pub steps: Vec<PlanStep>,
+}
+
+/// Whether there is nothing to send.
+pub fn Plan.is_empty(plan: Plan) -> bool {
+    for step in plan.steps {
+        if !step.text.trim().is_empty() { return false }
+    }
+    true
+}
+
+/// How many parts the plan has.
+pub fn Plan.len(plan: Plan) -> u64 {
+    plan.steps.len()
+}
+
+/// The texts of the plan, in order.
+pub fn Plan.parts(plan: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for step in plan.steps {
+        out.push(step.text.clone())
+    }
+    out
+}
+
+/// The waits of the plan, in order.
+pub fn Plan.waits_ms(plan: Plan) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for step in plan.steps {
+        out.push(step.wait_ms)
+    }
+    out
+}
+
+/// A small deterministic source of change, so two sends never look alike and a
+/// test still knows the answer.
+pub struct Jitter {
+    state: u64,
+}
+
+/// Seeds the source. Zero is replaced: xorshift never leaves it.
+pub fn Jitter.new(seed: u64) -> Jitter {
+    Jitter { state: if seed == 0 { 0x9e37_79b9_7f4a_7c15u64 } else { seed } }
+}
+
+/// The next number of the sequence.
+@overflow(wrap)
+pub fn Jitter.next_u64(mut jitter: Jitter) -> u64 {
+    let state = jitter.state
+    state ^= state << 13u64
+    state ^= state >> 7u64
+    state ^= state << 17u64
+    jitter.state = state
+    state
+}
+
+/// A number between the two bounds, both included.
+pub fn Jitter.between(mut jitter: Jitter, low: u64, high: u64) -> u64 {
+    if high <= low { return low }
+    low + jitter.next_u64() % (high - low + 1u64)
+}
+
+/// Plans one text: the parts it goes out in and the wait before each one.
+pub fn plan(text: str, pace: Pace, seed: u64) -> Plan {
+    let parts = humanize_split_with(text, pace.chunk_chars)
+    let jitter = Jitter.new(seed)
+    let steps: Vec<PlanStep> = []
+    let index: u64 = 0
+    while index < parts.len() {
+        let part = parts[index]
+        let gap: u64 = if index == 0 { 0u64 } else { jitter.between(pace.gap_min_ms, pace.gap_max_ms) }
+        let typing: u64 = if pace.per_char_ms == 0 {
+            0u64
+        } else {
+            let written = typing_ms(part, pace)
+            written + jitter.between(0u64, written / 5u64 + 1u64)
+        }
+        steps.push(PlanStep { text: part.clone(), wait_ms: gap + typing })
+        index += 1
+    }
+    Plan { steps: steps }
+}
+
+/// Cuts a text into the parts a person would send, at the punctuation when it
+/// is close enough, with the standard chunk size.
+pub fn split(text: str) -> Vec<str> {
+    humanize_split_with(text, 4_096u64)
+}
+
+/// Cuts a text into parts of at most `max_chars` characters (at least 80).
+pub fn humanize_split_with(text: str, max_chars: u64) -> Vec<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return [] }
+    let limit = if max_chars < 80u64 { 80u64 } else { max_chars }
+    let parts: Vec<str> = []
+    let rest = trimmed.clone()
+    while true {
+        let chars = std.text.char_count(rest)
+        if chars <= limit {
+            parts.push(rest.trim().clone())
+            break
+        }
+        let cut = humanize_breakpoint(rest, limit)
+        let head = rest[0..cut].trim()
+        if !head.is_empty() { parts.push(head.clone()) }
+        rest = rest[cut..rest.len()].trim_start().clone()
+        if rest.is_empty() { break }
+    }
+    parts
+}
+
+/// The byte offset of a byte-safe cut of at most `limit` characters: the last
+/// sentence end, else the last space, else the character itself.
+priv fn humanize_breakpoint(text: str, limit: u64) -> u64 {
+    let hard = humanize_limit_chars(text, limit)
+    let head = text[0..hard]
+    let sentence = humanize_last_sentence_end(head)
+    if sentence is .Some(offset) {
+        if offset * 2u64 >= hard { return offset }
+    }
+    let space = std.text.rfind(head, " ") ?? 0u64
+    if space > 0u64 { return space }
+    hard
+}
+
+/// The byte offset just past the last `.`, `!`, `?` or newline of the text.
+priv fn humanize_last_sentence_end(head: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for pair in head.char_indices() {
+        let offset = pair.0
+        let character = pair.1
+        if character == '.' || character == '!' || character == '?' || character == '\n' {
+            found = .Some(offset + 1u64)
+        }
+    }
+    found
+}
+
+/// The number of bytes the first `limit` characters of the text take.
+priv fn humanize_limit_chars(text: str, limit: u64) -> u64 {
+    let count: u64 = 0
+    for pair in text.char_indices() {
+        if count == limit { return pair.0 }
+        count += 1
+    }
+    text.len()
+}

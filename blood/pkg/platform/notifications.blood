@@ -1,0 +1,13 @@
+namespace wf.platform.notifications
+
+/// One balloon notification in the Windows notification area.
+pub fn notify(title: str, body: str) -> bool needs { wf.platform.WinPlatform } {
+    let tb = std.bytes.of_str(title)
+    let bb = std.bytes.of_str(body)
+    wf.platform.WinPlatform.wf_win_notify_balloon(tb.view_of(), bb.view_of()) != 0
+}
+
+/// Flashes every visible top-level window of this process in the taskbar.
+pub fn flash_window() -> i32 needs { wf.platform.WinPlatform } {
+    wf.platform.WinPlatform.wf_win_window_flash()
+}

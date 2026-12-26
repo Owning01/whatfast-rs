@@ -1,0 +1,52 @@
+namespace wf.platform.instance
+
+/// Lock file name inside the profile directory.
+pub const LOCK_FILE: str = "whatfast.lock"
+
+/// Path of the single-instance lock inside `profile`.
+pub fn lock_path(profile: str) -> str {
+    std.path.join(profile, LOCK_FILE)
+}
+
+/// The held lock. Call `release(profile)` when done.
+pub struct InstanceLock {
+    pub profile: str
+}
+
+/// Takes the lock of the app. Returns None when another live instance holds it.
+pub fn acquire(profile: str) -> Option<InstanceLock> needs { wf.platform.WinPlatform, std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(profile)?; true } catch { std.sys.IoError { .. } => false }
+    let path = lock_path(profile)
+    let b = std.bytes.of_str(path)
+    if wf.platform.WinPlatform.wf_win_instance_lock(b.view_of()) == 1 {
+        .Some(InstanceLock { profile: profile.clone() })
+    } else {
+        .None
+    }
+}
+
+/// Releases the lock only when this process owns it.
+pub fn release(profile: str) needs { wf.platform.WinPlatform } {
+    let b = std.bytes.of_str(lock_path(profile))
+    let _ = wf.platform.WinPlatform.wf_win_instance_release(b.view_of())
+}
+
+pub fn InstanceLock.release(lock: InstanceLock) needs { wf.platform.WinPlatform } {
+    release(lock.profile)
+}
+
+/// Whether another live instance holds `profile`.
+pub fn is_running(profile: str) -> bool needs { wf.platform.WinPlatform } {
+    let b = std.bytes.of_str(lock_path(profile))
+    wf.platform.WinPlatform.wf_win_instance_is_running(b.view_of()) != 0
+}
+
+/// Brings the running instance's window to the front.
+pub fn show_running_instance(profile: str) -> bool needs { wf.platform.WinPlatform } {
+    let b = std.bytes.of_str(lock_path(profile))
+    wf.platform.WinPlatform.wf_win_show_running_instance(b.view_of()) != 0
+}
+
+pub fn current_pid() -> u32 needs { wf.platform.WinPlatform } {
+    wf.platform.WinPlatform.wf_win_current_pid()
+}

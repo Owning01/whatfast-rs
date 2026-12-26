@@ -1,0 +1,210 @@
+namespace wf.auto
+
+/// The most days a schedule can wait for its next turn: a year plus the leap.
+priv const CRON_HORIZON_DAYS: i64 = 366 * 4
+
+/// A parsed cron of five fields: minute, hour, day of month, month, weekday.
+pub struct Cron {
+    minutes: Vec<u8>,
+    hours: Vec<u8>,
+    days: Vec<u8>,
+    months: Vec<u8>,
+    weekdays: Vec<u8>,
+    /// Whether the day of month field was `*`, which changes the union rule.
+    any_day: bool,
+    /// Whether the weekday field was `*`.
+    any_weekday: bool,
+}
+
+/// Reads "0 20 * * *".
+pub fn Cron.parse(expression: str) -> Option<Cron> {
+    let fields = expression.split_whitespace()
+    if fields.len() != 5 { return .None }
+    let minutes = cron_field(fields[0], 0u8, 59u8)?
+    let hours = cron_field(fields[1], 0u8, 23u8)?
+    let days = cron_field(fields[2], 1u8, 31u8)?
+    let months = cron_field(fields[3], 1u8, 12u8)?
+    let weekdays = cron_weekday_field(fields[4])?
+    .Some(Cron {
+        minutes: minutes,
+        hours: hours,
+        days: days,
+        months: months,
+        weekdays: weekdays,
+        any_day: fields[2].trim() == "*",
+        any_weekday: fields[4].trim() == "*",
+    })
+}
+
+/// The first minute the expression allows after the instant.
+pub fn Cron.next(cron: Cron, after_ms: i64, offset_minutes: i32) -> Option<i64> {
+    let offset_ms: i64 = offset_minutes.to_i64() * 60_000
+    let local = std.i64.saturating_add(after_ms, offset_ms)
+    let day = std.i64.div_floor(local, 86_400_000)
+    let minute_of_day = std.i64.rem_floor(local, 86_400_000) / 60_000
+    let ahead: i64 = 0
+    while ahead <= CRON_HORIZON_DAYS {
+        let this_day = day + ahead
+        let parts = cron_civil_from_days(this_day)
+        let month = parts.1
+        let day_of_month = parts.2
+        let weekday = cron_weekday_of(this_day)
+        if cron.matches_day(month, day_of_month, weekday) {
+            let hi: u64 = 0
+            while hi < cron.hours.len() {
+                let hour = cron.hours[hi]
+                let mi: u64 = 0
+                while mi < cron.minutes.len() {
+                    let minute = cron.minutes[mi]
+                    let candidate = hour.to_u64() * 60u64 + minute.to_u64()
+                    if !(ahead == 0 && candidate <= minute_of_day.to_u64()) {
+                        let local_ms = this_day * 86_400_000 + candidate.to_i64() * 60_000
+                        return .Some(local_ms - offset_ms)
+                    }
+                    mi += 1
+                }
+                hi += 1
+            }
+        }
+        ahead += 1
+    }
+    .None
+}
+
+/// Whether the date is one the expression allows. When both the day of the
+/// month and the weekday are restricted, either one matching is enough.
+fn Cron.matches_day(cron: Cron, month: i64, day_of_month: i64, weekday: i64) -> bool {
+    let month_ok = false
+    let m: u8 = month.to_u8()
+    for value in cron.months {
+        if value == m { month_ok = true; break }
+    }
+    if !month_ok { return false }
+    let d: u8 = day_of_month.to_u8()
+    let day_ok = false
+    for value in cron.days {
+        if value == d { day_ok = true; break }
+    }
+    let w: u8 = weekday.to_u8()
+    let weekday_ok = false
+    for value in cron.weekdays {
+        if value == w { weekday_ok = true; break }
+    }
+    if cron.any_day && cron.any_weekday { return true }
+    if cron.any_day { return weekday_ok }
+    if cron.any_weekday { return day_ok }
+    day_ok || weekday_ok
+}
+
+/// Moves a due instant into the working window: it stays where it is when the
+/// window is open, and it waits for the opening when it is not.
+pub fn defer_to_window(due_ms: i64, window: Option<Window>, offset_minutes: i32) -> i64 {
+    let window = match window {
+        .Some(window) => window,
+        .None => return due_ms,
+    }
+    let offset_ms: i64 = offset_minutes.to_i64() * 60_000
+    let local = std.i64.saturating_add(due_ms, offset_ms)
+    let minute_of_day = (std.i64.rem_floor(local, 86_400_000) / 60_000).to_u16()
+    if window.contains(minute_of_day) {
+        return due_ms
+    }
+    let wait_minutes: i64 = window.opens_in(minute_of_day).to_i64()
+    due_ms + wait_minutes * 60_000
+}
+
+/// The next turn of an expression, or `None` when it never comes again.
+pub fn next_at(expression: str, after_ms: i64, offset_minutes: i32 = 0) -> Option<i64> {
+    let cron = Cron.parse(expression)?
+    cron.next(after_ms, offset_minutes)
+}
+
+/// The next turn in Unix seconds, for callers that keep timestamps in seconds.
+pub fn next_at_secs(expression: str, from_unix_secs: i64, offset_minutes: i32) -> Option<i64> {
+    let after_ms = from_unix_secs * 1000
+    let next_ms = next_at(expression, after_ms, offset_minutes)?
+    .Some(std.i64.div_floor(next_ms, 1000))
+}
+
+/// One field, with `*`, `a`, `a-b`, `*/n`, `a-b/n` and comma separated lists.
+priv fn cron_field(text: str, low: u8, high: u8) -> Option<Vec<u8>> {
+    let values: Vec<u8> = []
+    for raw_part in text.split(",") {
+        let part = raw_part.trim()
+        if part.is_empty() { return .None }
+        let slash_parts = part.split("/")
+        if slash_parts.len() > 2 { return .None }
+        let has_slash = slash_parts.len() == 2
+        let range = slash_parts[0].trim()
+        let step: u64 = if has_slash {
+            let parsed_step = try { std.num.parse_u64(slash_parts[1].trim())? } catch { _ => return .None }
+            if parsed_step == 0 { return .None }
+            parsed_step
+        } else {
+            1u64
+        }
+        let low_u: u64 = low.to_u64()
+        let high_u: u64 = high.to_u64()
+        let start: u64 = 0
+        let end: u64 = 0
+        if range == "*" {
+            start = low_u
+            end = high_u
+        } else {
+            let dash_parts = range.split("-")
+            if dash_parts.len() == 2 {
+                start = try { std.num.parse_u64(dash_parts[0].trim())? } catch { _ => return .None }
+                end = try { std.num.parse_u64(dash_parts[1].trim())? } catch { _ => return .None }
+            } else if dash_parts.len() == 1 {
+                let value = try { std.num.parse_u64(range)? } catch { _ => return .None }
+                start = value
+                end = if has_slash { high_u } else { value }
+            } else {
+                return .None
+            }
+        }
+        if start < low_u || end > high_u || start > end { return .None }
+        let value = start
+        while value <= end {
+            let byte = value.to_u8()
+            if !values.contains(byte) { values.push(byte) }
+            if step > end - value { break }
+            value += step
+        }
+    }
+    if values.is_empty() { return .None }
+    values.sort()
+    .Some(values)
+}
+
+/// The weekday field: `0` and `7` are both Sunday.
+priv fn cron_weekday_field(text: str) -> Option<Vec<u8>> {
+    let raw = cron_field(text, 0u8, 7u8)?
+    let mapped: Vec<u8> = []
+    for value in raw {
+        let normalized: u8 = if value == 7 { 0u8 } else { value }
+        if !mapped.contains(normalized) { mapped.push(normalized) }
+    }
+    mapped.sort()
+    .Some(mapped)
+}
+
+/// The year, month and day of a count of days since 1970-01-01.
+priv fn cron_civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let day_of_era = z - era * 146_097
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365
+    let year = year_of_era + era * 400
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let shifted = (5 * day_of_year + 2) / 153
+    let day = day_of_year - (153 * shifted + 2) / 5 + 1
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 }
+    let year = if month <= 2 { year + 1 } else { year }
+    (year, month, day)
+}
+
+/// The weekday of a count of days since 1970-01-01, Sunday as `0`.
+priv fn cron_weekday_of(days: i64) -> i64 {
+    std.i64.rem_floor(days + 4, 7)
+}

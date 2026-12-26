@@ -1,0 +1,1525 @@
+namespace wf.wa
+
+// SQLite mirror of crates/whatfast-wa/src/db (schema.rs + chats/messages/polls/
+// stickers/search). The writer is one bsqlite.Database inside the linear ChatDb.
+
+pub const SCHEMA_VERSION: i64 = 4i64
+
+pub struct MessagePage {
+    pub messages: std.Vec<wf.protocol.Message> = [],
+    pub has_more: bool = false,
+}
+
+pub struct PollRecord {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub content: wf.protocol.PollContent = wf.protocol.PollContent {},
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0i64 { 1_770_000_000_000i64 } else { ns / 1_000_000i64 }
+}
+
+priv const SCHEMA: str = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL);
+INSERT INTO schema_version(version) SELECT 4 WHERE NOT EXISTS(SELECT 1 FROM schema_version);
+CREATE TABLE IF NOT EXISTS chats(
+  jid TEXT PRIMARY KEY,
+  preferred_jid TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  last_message_id TEXT NOT NULL DEFAULT '',
+  last_message_text TEXT NOT NULL DEFAULT '',
+  last_message_at INTEGER NOT NULL DEFAULT 0,
+  unread_count INTEGER NOT NULL DEFAULT 0,
+  muted_until INTEGER NOT NULL DEFAULT 0,
+  archived INTEGER NOT NULL DEFAULT 0,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  blocked INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS chats_last_message_idx ON chats(last_message_at DESC, jid DESC);
+CREATE TABLE IF NOT EXISTS chat_addresses(
+  jid TEXT PRIMARY KEY,
+  chat_jid TEXT NOT NULL,
+  last_seen_at INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY(chat_jid) REFERENCES chats(jid) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS chat_addresses_chat_idx ON chat_addresses(chat_jid);
+CREATE TABLE IF NOT EXISTS chat_redirects(
+  old_chat_jid TEXT PRIMARY KEY,
+  new_chat_jid TEXT NOT NULL,
+  FOREIGN KEY(new_chat_jid) REFERENCES chats(jid) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS messages(
+  id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  transport_jid TEXT NOT NULL,
+  sender_jid TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL DEFAULT '',
+  timestamp INTEGER NOT NULL,
+  from_me INTEGER NOT NULL DEFAULT 0,
+  status INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL DEFAULT 'text',
+  reply_to_id TEXT NOT NULL DEFAULT '',
+  reply_to_chat_id TEXT NOT NULL DEFAULT '',
+  edited_at INTEGER NOT NULL DEFAULT 0,
+  revoked INTEGER NOT NULL DEFAULT 0,
+  forwarding_score INTEGER NOT NULL DEFAULT 0,
+  unread INTEGER NOT NULL DEFAULT 0,
+  is_zap INTEGER NOT NULL DEFAULT 0,
+  expires_at_ms INTEGER NOT NULL DEFAULT 0,
+  image_mime TEXT NOT NULL DEFAULT '',
+  image_caption TEXT NOT NULL DEFAULT '',
+  image_thumbnail BLOB NOT NULL DEFAULT X'',
+  image_local_path TEXT NOT NULL DEFAULT '',
+  image_direct_path TEXT NOT NULL DEFAULT '',
+  image_media_key BLOB NOT NULL DEFAULT X'',
+  image_file_sha256 BLOB NOT NULL DEFAULT X'',
+  image_file_enc_sha256 BLOB NOT NULL DEFAULT X'',
+  image_width INTEGER NOT NULL DEFAULT 0,
+  image_height INTEGER NOT NULL DEFAULT 0,
+  image_size INTEGER NOT NULL DEFAULT 0,
+  image_animated INTEGER NOT NULL DEFAULT 0,
+  media_mime TEXT NOT NULL DEFAULT '',
+  media_file_name TEXT NOT NULL DEFAULT '',
+  media_local_path TEXT NOT NULL DEFAULT '',
+  media_direct_path TEXT NOT NULL DEFAULT '',
+  media_media_key BLOB NOT NULL DEFAULT X'',
+  media_file_sha256 BLOB NOT NULL DEFAULT X'',
+  media_file_enc_sha256 BLOB NOT NULL DEFAULT X'',
+  media_width INTEGER NOT NULL DEFAULT 0,
+  media_height INTEGER NOT NULL DEFAULT 0,
+  media_size INTEGER NOT NULL DEFAULT 0,
+  media_duration INTEGER NOT NULL DEFAULT 0,
+  media_voice INTEGER NOT NULL DEFAULT 0,
+  media_animated INTEGER NOT NULL DEFAULT 0,
+  media_caption TEXT NOT NULL DEFAULT '',
+  contacts_json TEXT NOT NULL DEFAULT '',
+  location_lat REAL NOT NULL DEFAULT 0,
+  location_lng REAL NOT NULL DEFAULT 0,
+  location_name TEXT NOT NULL DEFAULT '',
+  location_address TEXT NOT NULL DEFAULT '',
+  location_url TEXT NOT NULL DEFAULT '',
+  location_live INTEGER NOT NULL DEFAULT 0,
+  link_preview_url TEXT NOT NULL DEFAULT '',
+  link_preview_title TEXT NOT NULL DEFAULT '',
+  link_preview_description TEXT NOT NULL DEFAULT '',
+  link_preview_thumbnail BLOB NOT NULL DEFAULT X'',
+  link_preview_width INTEGER NOT NULL DEFAULT 0,
+  link_preview_height INTEGER NOT NULL DEFAULT 0,
+  payload BLOB NOT NULL DEFAULT X'',
+  PRIMARY KEY(chat_jid, id),
+  FOREIGN KEY(chat_jid) REFERENCES chats(jid) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS messages_page_idx ON messages(chat_jid, timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS messages_unread_cursor_idx ON messages(chat_jid,unread,timestamp,id);
+CREATE TABLE IF NOT EXISTS newsletters(
+  jid TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  subscribed_at INTEGER NOT NULL,
+  muted INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS messages_sticker_idx ON messages(timestamp DESC, id DESC) WHERE kind='sticker';
+CREATE TABLE IF NOT EXISTS reactions(
+  chat_jid TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  sender_jid TEXT NOT NULL,
+  emoji TEXT NOT NULL,
+  timestamp INTEGER NOT NULL,
+  from_me INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(chat_jid,message_id,sender_jid)
+);
+CREATE INDEX IF NOT EXISTS reactions_message_idx ON reactions(chat_jid,message_id,timestamp,sender_jid);
+CREATE TABLE IF NOT EXISTS polls(
+  chat_jid TEXT NOT NULL, message_id TEXT NOT NULL, question TEXT NOT NULL,
+  selectable_count INTEGER NOT NULL DEFAULT 1, total_voters INTEGER NOT NULL DEFAULT 0, options_json TEXT NOT NULL,
+  snapshot_at INTEGER NOT NULL DEFAULT 0,
+  creator_jid TEXT NOT NULL DEFAULT '',
+  message_secret BLOB NOT NULL DEFAULT X'',
+  PRIMARY KEY(chat_jid,message_id),
+  FOREIGN KEY(chat_jid,message_id) REFERENCES messages(chat_jid,id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS poll_votes(
+  chat_jid TEXT NOT NULL, poll_message_id TEXT NOT NULL, voter_jid TEXT NOT NULL,
+  selected_json TEXT NOT NULL, timestamp INTEGER NOT NULL, from_me INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(chat_jid,poll_message_id,voter_jid),
+  FOREIGN KEY(chat_jid,poll_message_id) REFERENCES polls(chat_jid,message_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS pinned_messages(
+  chat_jid TEXT NOT NULL, message_id TEXT NOT NULL, pinned_at INTEGER NOT NULL, pinned_by TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY(chat_jid,message_id), FOREIGN KEY(chat_jid) REFERENCES chats(jid) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS contacts(
+  jid TEXT PRIMARY KEY,
+  contact_name TEXT NOT NULL DEFAULT '',
+  push_name TEXT NOT NULL DEFAULT '',
+  business_name TEXT NOT NULL DEFAULT '',
+  phone_number TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sync_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS storage_health(
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  last_message_persisted_at INTEGER NOT NULL DEFAULT 0,
+  last_reconciliation_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS inbound_messages(
+  journal_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_jid TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  payload BLOB NOT NULL,
+  increment_unread INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS inbound_messages_retry_idx ON inbound_messages(next_attempt_at,journal_id);
+CREATE TABLE IF NOT EXISTS inbound_events(
+  journal_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_kind TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  entity_id TEXT NOT NULL DEFAULT '',
+  payload BLOB NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS inbound_events_retry_idx ON inbound_events(next_attempt_at,journal_id);
+CREATE TABLE IF NOT EXISTS history_coverage(
+  chat_jid TEXT PRIMARY KEY,
+  state TEXT NOT NULL DEFAULT 'unknown',
+  revision INTEGER NOT NULL DEFAULT 0,
+  on_demand_added INTEGER NOT NULL DEFAULT 0,
+  last_requested_count INTEGER NOT NULL DEFAULT 0,
+  last_received_count INTEGER NOT NULL DEFAULT 0,
+  last_added_count INTEGER NOT NULL DEFAULT 0,
+  last_requested_at INTEGER NOT NULL DEFAULT 0,
+  retry_after INTEGER NOT NULL DEFAULT 0,
+  detail TEXT NOT NULL DEFAULT '',
+  FOREIGN KEY(chat_jid) REFERENCES chats(jid) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS outgoing_requests(
+  client_request_id TEXT PRIMARY KEY,
+  chat_jid TEXT NOT NULL,
+  text TEXT NOT NULL,
+  message_id TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS outgoing_reactions(
+  client_reaction_id TEXT PRIMARY KEY,
+  chat_jid TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  emoji TEXT NOT NULL,
+  completed_at INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reaction_repair_jobs(
+  chat_jid TEXT PRIMARY KEY,
+  transport_jid TEXT NOT NULL,
+  anchor_message_id TEXT NOT NULL,
+  anchor_timestamp INTEGER NOT NULL,
+  anchor_from_me INTEGER NOT NULL DEFAULT 0,
+  requested_at INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  completed_at INTEGER NOT NULL DEFAULT 0,
+  legacy_reaction_at INTEGER NOT NULL DEFAULT 0,
+  legacy_reaction_id TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS legacy_reaction_replays(
+  chat_jid TEXT NOT NULL,
+  transport_jid TEXT NOT NULL,
+  event_message_id TEXT NOT NULL,
+  sender_jid TEXT NOT NULL,
+  timestamp INTEGER NOT NULL,
+  from_me INTEGER NOT NULL DEFAULT 0,
+  status INTEGER NOT NULL DEFAULT 0,
+  request_id TEXT NOT NULL DEFAULT '',
+  requested_at INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  completed_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(chat_jid,event_message_id)
+);
+CREATE INDEX IF NOT EXISTS legacy_reaction_replays_request_idx ON legacy_reaction_replays(request_id);
+CREATE TABLE IF NOT EXISTS sticker_favorites(
+  id TEXT PRIMARY KEY,
+  mime_type TEXT NOT NULL DEFAULT '',
+  direct_path TEXT NOT NULL DEFAULT '',
+  media_key BLOB NOT NULL DEFAULT X'',
+  file_enc_sha256 BLOB NOT NULL DEFAULT X'',
+  width INTEGER NOT NULL DEFAULT 0,
+  height INTEGER NOT NULL DEFAULT 0,
+  animated INTEGER NOT NULL DEFAULT 0,
+  file_size INTEGER NOT NULL DEFAULT 0,
+  local_path TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS sticker_favorites_updated_idx ON sticker_favorites(updated_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS outbox(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_jid TEXT NOT NULL,
+  text TEXT NOT NULL,
+  reply_to_id TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+priv const SEARCH_INDEX: str = """
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    text, image_caption, media_file_name, contacts_json, location_name, location_address,
+    content='messages', content_rowid='rowid', tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, text, image_caption, media_file_name, contacts_json, location_name, location_address)
+    VALUES (new.rowid, new.text, new.image_caption, new.media_file_name, new.contacts_json, new.location_name, new.location_address);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, text, image_caption, media_file_name, contacts_json, location_name, location_address)
+    VALUES ('delete', old.rowid, old.text, old.image_caption, old.media_file_name, old.contacts_json, old.location_name, old.location_address);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF text, image_caption, media_file_name, contacts_json, location_name, location_address ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, text, image_caption, media_file_name, contacts_json, location_name, location_address)
+    VALUES ('delete', old.rowid, old.text, old.image_caption, old.media_file_name, old.contacts_json, old.location_name, old.location_address);
+    INSERT INTO messages_fts(rowid, text, image_caption, media_file_name, contacts_json, location_name, location_address)
+    VALUES (new.rowid, new.text, new.image_caption, new.media_file_name, new.contacts_json, new.location_name, new.location_address);
+END;
+"""
+
+priv fn db_init(mut raw: bsqlite.Database) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = raw.exec("PRAGMA foreign_keys=ON")?
+    let _ = raw.exec(SCHEMA)?
+    let _ = raw.exec(SEARCH_INDEX)?
+}
+
+/// One chat and message store on a real SQLite file.
+pub linear struct ChatDb {
+    raw: bsqlite.Database,
+}
+
+pub fn ChatDb.open(path: str) -> ChatDb needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let raw = bsqlite.Database.open_rw(path)?
+    let _ok = try {
+        db_init(mut raw)?
+        true
+    } catch {
+        e => {
+            bsqlite.Database.close(move raw)
+            fail e
+        },
+    }
+    ChatDb { raw: raw }
+}
+
+pub fn ChatDb.close(move db: ChatDb) needs { std.sys.Fs, std.sys.Clock } {
+    let ChatDb { raw } = move db
+    bsqlite.Database.close(move raw)
+}
+
+pub fn open_opt(path: str) -> Option<ChatDb> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        .Some(ChatDb.open(path)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+// --- cell helpers -----------------------------------------------------------
+
+priv fn cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rs.cell(row, col) is .Some(value) {
+        if value.as_str() is .Some(text) { return text.clone() }
+    }
+    ""
+}
+
+priv fn cell_opt_text(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    if rs.cell(row, col) is .Some(value) {
+        if !value.is_null() {
+            if value.as_str() is .Some(text) { return .Some(text.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn cell_int(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rs.cell(row, col) is .Some(value) {
+        if value.as_i64() is .Some(number) { return number }
+    }
+    0
+}
+
+priv fn cell_bool(rs: bsqlite.RowSet, row: u64, col: u64) -> bool {
+    cell_int(rs, row, col) != 0
+}
+
+priv fn cell_real(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    if rs.cell(row, col) is .Some(value) {
+        if value.as_f64() is .Some(number) { return number }
+    }
+    0.0
+}
+
+priv fn cell_bytes(rs: bsqlite.RowSet, row: u64, col: u64) -> std.Vec<u8> {
+    if rs.cell(row, col) is .Some(value) {
+        if value.as_blob() is .Some(bytes) {
+            let out: std.Vec<u8> = []
+            out.push_bytes(bytes)
+            return out
+        }
+    }
+    []
+}
+
+priv fn opt_param(text: Option<str>) -> bsqlite.OwnedVal {
+    match text {
+        .Some(value) => bsqlite.OwnedVal.text(value),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+// --- chat mapping ------------------------------------------------------------
+
+priv const CHAT_SELECT: str = "
+SELECT c.jid, c.preferred_jid, c.name, c.last_message_id, c.last_message_text,
+       c.last_message_at,
+       COALESCE((SELECT m.from_me FROM messages m WHERE m.chat_jid=c.jid
+                 ORDER BY m.timestamp DESC, m.id DESC LIMIT 1), 0) AS last_from_me,
+       c.unread_count, c.muted_until, c.archived, c.pinned, c.blocked,
+       COALESCE((SELECT a.jid FROM chat_addresses a WHERE a.chat_jid=c.jid
+                 ORDER BY a.last_seen_at DESC LIMIT 1), c.preferred_jid) AS address_jid,
+       COALESCE(k.contact_name,''), COALESCE(k.push_name,''),
+       COALESCE(k.business_name,''), COALESCE(k.phone_number,'')
+FROM chats c
+LEFT JOIN contacts k ON k.jid = c.preferred_jid"
+
+fn chat_kind_of(jid: str) -> wf.protocol.ChatKind {
+    if std.text.ends_with(jid, "@g.us") { return .Group }
+    if std.text.ends_with(jid, "@newsletter") || std.text.ends_with(jid, "@broadcast") || std.text.ends_with(jid, "@bot") {
+        return .Other
+    }
+    .Direct
+}
+
+pub fn phone_digits_of(jid: str) -> str {
+    let at: u64 = std.text.find(jid, "@") ?? jid.len()
+    let local = jid[0..at]
+    let out = ""
+    for i in 0..local.len() {
+        let b = local.byte(i)
+        if b >= 48u8 && b <= 57u8 { out.push_char(std.text.Char(b.to_u32())) }
+    }
+    out
+}
+
+priv fn title_for(contact_name: str, business_name: str, name: str, push_name: str, address: str, phone: str) -> str {
+    if !contact_name.is_empty() { return contact_name.clone() }
+    if !business_name.is_empty() { return business_name.clone() }
+    if !name.is_empty() { return name.clone() }
+    if !push_name.is_empty() { return push_name.clone() }
+    if !phone.is_empty() { return phone.clone() }
+    phone_digits_of(address)
+}
+
+priv fn chat_from_row(rs: bsqlite.RowSet, row: u64) -> wf.protocol.Chat needs { std.sys.Clock } {
+    let jid = cell_text(rs, row, 0u64)
+    let address = cell_text(rs, row, 12u64)
+    let contact_name = cell_text(rs, row, 13u64)
+    let push_name = cell_text(rs, row, 14u64)
+    let business_name = cell_text(rs, row, 15u64)
+    let phone_number = cell_text(rs, row, 16u64)
+    let muted_until = cell_int(rs, row, 8u64)
+    let now = now_ms()
+    let phone = if phone_number.is_empty() { phone_digits_of(address) } else { phone_number }
+    wf.protocol.Chat {
+        id: jid.clone(),
+        kind: chat_kind_of(address),
+        title: title_for(contact_name, business_name, cell_text(rs, row, 2u64), push_name, address, phone),
+        avatar_path: "",
+        last_message_preview: cell_text(rs, row, 4u64),
+        last_message_timestamp_ms: cell_int(rs, row, 5u64),
+        unread_count: cell_int(rs, row, 7u64).to_u32(),
+        muted: muted_until > now,
+        pinned: cell_bool(rs, row, 10u64),
+        archived: cell_bool(rs, row, 9u64),
+        phone_number: phone,
+        contact_name: contact_name,
+        push_name: push_name,
+        business_name: business_name,
+        last_message_from_me: cell_bool(rs, row, 6u64),
+        transport_jid: address,
+        blocked: cell_bool(rs, row, 11u64),
+        mute_until_ms: muted_until,
+    }
+}
+
+/// Inserts the conversation and its alias if missing.
+priv fn ensure_chat(mut db: ChatDb, jid: str, preferred: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let pref = if preferred.is_empty() { jid.clone() } else { preferred }
+    let _ = db.raw.exec_params(
+        "INSERT INTO chats(jid,preferred_jid) VALUES(?,?) ON CONFLICT(jid) DO NOTHING",
+        [bsqlite.OwnedVal.text(jid), bsqlite.OwnedVal.text(pref.clone())],
+    )?
+    let _ = db.raw.exec_params(
+        "INSERT INTO chat_addresses(jid,chat_jid,last_seen_at) VALUES(?,?,?) ON CONFLICT(jid) DO UPDATE SET chat_jid=excluded.chat_jid,last_seen_at=excluded.last_seen_at",
+        [bsqlite.OwnedVal.text(pref), bsqlite.OwnedVal.text(jid), bsqlite.OwnedVal.Int(now_ms())],
+    )?
+}
+
+pub fn ChatDb.upsert_chat(mut db: ChatDb, chat: wf.protocol.Chat) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if chat.id.is_empty() { return }
+    let preferred = if chat.transport_jid.is_empty() { chat.id.clone() } else { chat.transport_jid.clone() }
+    ensure_chat(mut db, chat.id.clone(), preferred.clone())?
+    let muted_until = if chat.mute_until_ms > 0i64 {
+        chat.mute_until_ms
+    } else if chat.muted {
+        9_999_999_999_999i64
+    } else {
+        0i64
+    }
+    let _ = db.raw.exec_params(
+        "UPDATE chats SET preferred_jid=?, name=CASE WHEN ?<>'' THEN ? ELSE name END, unread_count=?, muted_until=?, archived=?, pinned=?, blocked=? WHERE jid=?",
+        [
+            bsqlite.OwnedVal.text(preferred.clone()),
+            bsqlite.OwnedVal.text(chat.title.clone()),
+            bsqlite.OwnedVal.text(chat.title.clone()),
+            bsqlite.OwnedVal.Int(chat.unread_count.to_u64().to_i64()),
+            bsqlite.OwnedVal.Int(muted_until),
+            bsqlite.OwnedVal.bool(chat.archived),
+            bsqlite.OwnedVal.bool(chat.pinned),
+            bsqlite.OwnedVal.bool(chat.blocked),
+            bsqlite.OwnedVal.text(chat.id.clone()),
+        ],
+    )?
+    if chat.last_message_timestamp_ms > 0i64 {
+        let _ = db.raw.exec_params(
+            "UPDATE chats SET last_message_at=CASE WHEN last_message_at<? THEN ? ELSE last_message_at END WHERE jid=?",
+            [bsqlite.OwnedVal.Int(chat.last_message_timestamp_ms), bsqlite.OwnedVal.Int(chat.last_message_timestamp_ms), bsqlite.OwnedVal.text(chat.id.clone())],
+        )?
+    }
+    if !chat.last_message_preview.is_empty() {
+        let _ = db.raw.exec_params(
+            "UPDATE chats SET last_message_text=? WHERE jid=?",
+            [bsqlite.OwnedVal.text(chat.last_message_preview.clone()), bsqlite.OwnedVal.text(chat.id.clone())],
+        )?
+    }
+    let _ = db.raw.exec_params(
+        "INSERT INTO contacts(jid,contact_name,push_name,business_name,phone_number,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(jid) DO UPDATE SET contact_name=CASE WHEN excluded.contact_name<>'' THEN excluded.contact_name ELSE contacts.contact_name END, push_name=CASE WHEN excluded.push_name<>'' THEN excluded.push_name ELSE contacts.push_name END, business_name=CASE WHEN excluded.business_name<>'' THEN excluded.business_name ELSE contacts.business_name END, phone_number=CASE WHEN excluded.phone_number<>'' THEN excluded.phone_number ELSE contacts.phone_number END, updated_at=excluded.updated_at",
+        [
+            bsqlite.OwnedVal.text(preferred),
+            bsqlite.OwnedVal.text(chat.contact_name.clone()),
+            bsqlite.OwnedVal.text(chat.push_name.clone()),
+            bsqlite.OwnedVal.text(chat.business_name.clone()),
+            bsqlite.OwnedVal.text(chat.phone_number.clone()),
+            bsqlite.OwnedVal.Int(now_ms()),
+        ],
+    )?
+}
+
+pub fn ChatDb.get_chat(mut db: ChatDb, chat_id: str) -> Option<wf.protocol.Chat> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "${CHAT_SELECT} WHERE c.jid=?",
+        [bsqlite.OwnedVal.text(chat_id.clone())],
+    )?
+    if rs.len() == 0 {
+        let alias = db.raw.query_params("SELECT chat_jid FROM chat_addresses WHERE jid=?", [bsqlite.OwnedVal.text(chat_id)])?
+        if alias.len() == 0 { return .None }
+        let mapped = cell_text(alias, 0, 0u64)
+        let rs2 = db.raw.query_params("${CHAT_SELECT} WHERE c.jid=?", [bsqlite.OwnedVal.text(mapped)])?
+        if rs2.len() == 0 { return .None }
+        return .Some(chat_from_row(rs2, 0u64))
+    }
+    .Some(chat_from_row(rs, 0u64))
+}
+
+pub fn ChatDb.list_chats(mut db: ChatDb, limit: u64, offset: u64) -> (std.Vec<wf.protocol.Chat>, u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let total_rs = db.raw.query("SELECT count(*) FROM chats")?
+    let total: u64 = if total_rs.len() == 0 { 0u64 } else { cell_int(total_rs, 0u64, 0u64).to_u64() }
+    let lim: i64 = if limit == 0u64 { 50i64 } else if limit > 100u64 { 100i64 } else { limit.to_i64() }
+    let rs = db.raw.query_params(
+        "${CHAT_SELECT} ORDER BY c.last_message_at DESC, c.jid DESC LIMIT ? OFFSET ?",
+        [bsqlite.OwnedVal.Int(lim), bsqlite.OwnedVal.Int(offset.to_i64())],
+    )?
+    let out: std.Vec<wf.protocol.Chat> = []
+    for row in 0..rs.len() { out.push(chat_from_row(rs, row)) }
+    (out, total)
+}
+
+pub fn ChatDb.all_chats(mut db: ChatDb) -> std.Vec<wf.protocol.Chat> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rs = db.raw.query("${CHAT_SELECT} ORDER BY c.last_message_at DESC, c.jid DESC")?
+    let out: std.Vec<wf.protocol.Chat> = []
+    for row in 0..rs.len() { out.push(chat_from_row(rs, row)) }
+    out
+}
+
+pub fn ChatDb.delete_chat(mut db: ChatDb, chat_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.raw.exec_params("DELETE FROM poll_votes WHERE chat_jid=?", [bsqlite.OwnedVal.text(chat_id.clone())])?
+    let _ = db.raw.exec_params("DELETE FROM polls WHERE chat_jid=?", [bsqlite.OwnedVal.text(chat_id.clone())])?
+    let _ = db.raw.exec_params("DELETE FROM reactions WHERE chat_jid=?", [bsqlite.OwnedVal.text(chat_id.clone())])?
+    let _ = db.raw.exec_params("DELETE FROM messages WHERE chat_jid=?", [bsqlite.OwnedVal.text(chat_id.clone())])?
+    let _ = db.raw.exec_params("DELETE FROM pinned_messages WHERE chat_jid=?", [bsqlite.OwnedVal.text(chat_id.clone())])?
+    let _ = db.raw.exec_params("DELETE FROM history_coverage WHERE chat_jid=?", [bsqlite.OwnedVal.text(chat_id.clone())])?
+    let _ = db.raw.exec_params("DELETE FROM chat_addresses WHERE chat_jid=?", [bsqlite.OwnedVal.text(chat_id.clone())])?
+    let _ = db.raw.exec_params("DELETE FROM chat_redirects WHERE new_chat_jid=? OR old_chat_jid=?", [bsqlite.OwnedVal.text(chat_id.clone()), bsqlite.OwnedVal.text(chat_id.clone())])?
+    let changed = db.raw.exec_params("DELETE FROM chats WHERE jid=?", [bsqlite.OwnedVal.text(chat_id)])?
+    changed > 0i64
+}
+
+pub fn ChatDb.clear_chat(mut db: ChatDb, chat_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.raw.exec_params("DELETE FROM poll_votes WHERE chat_jid=?", [bsqlite.OwnedVal.text(chat_id.clone())])?
+    let _ = db.raw.exec_params("DELETE FROM polls WHERE chat_jid=?", [bsqlite.OwnedVal.text(chat_id.clone())])?
+    let _ = db.raw.exec_params("DELETE FROM reactions WHERE chat_jid=?", [bsqlite.OwnedVal.text(chat_id.clone())])?
+    let _ = db.raw.exec_params("DELETE FROM messages WHERE chat_jid=?", [bsqlite.OwnedVal.text(chat_id.clone())])?
+    let _ = db.raw.exec_params("DELETE FROM pinned_messages WHERE chat_jid=?", [bsqlite.OwnedVal.text(chat_id.clone())])?
+    let changed = db.raw.exec_params(
+        "UPDATE chats SET last_message_id='', last_message_text='', last_message_at=0, unread_count=0 WHERE jid=?",
+        [bsqlite.OwnedVal.text(chat_id)],
+    )?
+    changed > 0i64
+}
+
+pub fn ChatDb.pin_chat(mut db: ChatDb, chat_id: str, pinned: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let changed = db.raw.exec_params("UPDATE chats SET pinned=? WHERE jid=?", [bsqlite.OwnedVal.bool(pinned), bsqlite.OwnedVal.text(chat_id)])?
+    changed > 0i64
+}
+
+pub fn ChatDb.archive_chat(mut db: ChatDb, chat_id: str, archived: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let changed = db.raw.exec_params("UPDATE chats SET archived=? WHERE jid=?", [bsqlite.OwnedVal.bool(archived), bsqlite.OwnedVal.text(chat_id)])?
+    changed > 0i64
+}
+
+pub fn ChatDb.mute_chat(mut db: ChatDb, chat_id: str, mute_until_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let changed = db.raw.exec_params("UPDATE chats SET muted_until=? WHERE jid=?", [bsqlite.OwnedVal.Int(mute_until_ms), bsqlite.OwnedVal.text(chat_id)])?
+    changed > 0i64
+}
+
+pub fn ChatDb.block_chat(mut db: ChatDb, chat_id: str, blocked: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let changed = db.raw.exec_params("UPDATE chats SET blocked=? WHERE jid=?", [bsqlite.OwnedVal.bool(blocked), bsqlite.OwnedVal.text(chat_id)])?
+    changed > 0i64
+}
+
+pub fn ChatDb.mark_read(mut db: ChatDb, chat_id: str, through_message_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = through_message_id
+    let _ = db.raw.exec_params("UPDATE messages SET unread=0 WHERE chat_jid=?", [bsqlite.OwnedVal.text(chat_id.clone())])?
+    let changed = db.raw.exec_params("UPDATE chats SET unread_count=0 WHERE jid=?", [bsqlite.OwnedVal.text(chat_id)])?
+    changed > 0i64
+}
+
+// --- messages ----------------------------------------------------------------
+
+priv fn message_kind(message: wf.protocol.Message) -> str {
+    match message.content.clone() {
+        .Some(.Text(_)) => "text",
+        .Some(.Image(image)) => if image.sticker { "sticker" } else { "image" },
+        .Some(.Attachment(att)) => if att.kind == "video" { "video" } else if att.kind == "audio" { "audio" } else if att.kind == "document" { "document" } else { "attachment" },
+        .Some(.Poll(_)) => "poll",
+        .Some(.Location(_)) => "location",
+        .Some(.Contacts(_)) => "contacts",
+        .Some(.Interactive(_)) => "interactive",
+        .Some(.Bot(_)) => "rich_response",
+        .Some(.Unsupported(_)) => "revoked",
+        .None => "text",
+    }
+}
+
+priv fn message_body(message: wf.protocol.Message) -> str {
+    match message.content.clone() {
+        .Some(.Text(text)) => text.text.clone(),
+        .Some(.Image(image)) => image.caption.clone(),
+        .Some(.Attachment(att)) => att.caption.clone(),
+        .Some(.Poll(poll)) => poll.question.clone(),
+        .Some(.Location(loc)) => loc.name.clone(),
+        .Some(.Contacts(cs)) => {
+            if cs.contacts.len() > 0u64 { cs.contacts[0].display_name.clone() } else { "" }
+        },
+        .Some(.Interactive(inter)) => inter.text.clone(),
+        .Some(.Bot(bot)) => bot.text.clone(),
+        .Some(.Unsupported(unsup)) => unsup.fallback_text.clone(),
+        .None => "",
+    }
+}
+
+priv fn json_string_list(items: std.Vec<str>) -> str {
+    std.json.encode(items)
+}
+
+priv fn decode_string_list(text: str) -> std.Vec<str> {
+    let out: std.Vec<str> = try { std.json.decode<std.Vec<str>>(text)? } catch { _ => return [] }
+    out
+}
+
+pub fn ChatDb.upsert_message(mut db: ChatDb, message: wf.protocol.Message) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if message.chat_id.is_empty() || message.id.is_empty() { return false }
+    ensure_chat(mut db, message.chat_id.clone(), message.chat_id.clone())?
+    let existing_rs = db.raw.query_params(
+        "SELECT count(*) FROM messages WHERE chat_jid=? AND id=?",
+        [bsqlite.OwnedVal.text(message.chat_id.clone()), bsqlite.OwnedVal.text(message.id.clone())],
+    )?
+    let existed: bool = if existing_rs.len() > 0 { cell_int(existing_rs, 0u64, 0u64) > 0i64 } else { false }
+    let kind = message_kind(message)
+    let body = message_body(message)
+    let payload: std.Vec<u8> = wf.protocol.Message.encode(message.clone())
+    let unread = !message.from_me && !message.revoked && !existed
+    let image_mime = ""
+    let image_caption = ""
+    let image_local_path = ""
+    let image_width = 0i64
+    let image_height = 0i64
+    let image_animated = false
+    match message.content.clone() {
+        .Some(.Image(image)) => {
+            image_mime = image.mime_type.clone()
+            image_caption = image.caption.clone()
+            image_local_path = image.local_path.clone()
+            image_width = image.width.to_u64().to_i64()
+            image_height = image.height.to_u64().to_i64()
+            image_animated = image.animated
+        },
+        _ => (),
+    }
+    let media_mime = ""
+    let media_file_name = ""
+    let media_local_path = ""
+    let media_width = 0i64
+    let media_height = 0i64
+    let media_size = 0i64
+    let media_duration = 0i64
+    let media_voice = false
+    let media_animated = false
+    let media_caption = ""
+    match message.content.clone() {
+        .Some(.Attachment(att)) => {
+            media_mime = att.mime_type.clone()
+            media_file_name = att.file_name.clone()
+            media_local_path = att.local_path.clone()
+            media_width = att.width.to_u64().to_i64()
+            media_height = att.height.to_u64().to_i64()
+            media_size = att.file_size.to_i64()
+            media_duration = att.duration_seconds.to_u64().to_i64()
+            media_voice = att.voice_note
+            media_animated = att.animated
+            media_caption = att.caption.clone()
+        },
+        _ => (),
+    }
+    let contacts_json = ""
+    match message.content.clone() {
+        .Some(.Contacts(cs)) => {
+            let names: std.Vec<str> = []
+            for c in cs.contacts { names.push(c.display_name.clone()) }
+            contacts_json = std.json.encode(names)
+        },
+        _ => (),
+    }
+    let loc_lat = 0.0
+    let loc_lng = 0.0
+    let loc_name = ""
+    let loc_addr = ""
+    let loc_url = ""
+    let loc_live = false
+    match message.content.clone() {
+        .Some(.Location(loc)) => {
+            loc_lat = loc.latitude
+            loc_lng = loc.longitude
+            loc_name = loc.name.clone()
+            loc_addr = loc.address.clone()
+            loc_url = loc.url.clone()
+            loc_live = loc.live
+        },
+        _ => (),
+    }
+    let preview = if !body.is_empty() { body.clone() } else if !image_caption.is_empty() { image_caption.clone() } else { media_caption.clone() }
+    let _ = db.raw.exec_params(
+        "INSERT INTO messages(id,chat_jid,transport_jid,sender_jid,text,timestamp,from_me,status,kind,reply_to_id,reply_to_chat_id,edited_at,revoked,forwarding_score,unread,is_zap,expires_at_ms,image_mime,image_caption,image_local_path,image_direct_path,image_width,image_height,image_animated,media_mime,media_file_name,media_local_path,media_direct_path,media_width,media_height,media_size,media_duration,media_voice,media_animated,media_caption,contacts_json,location_lat,location_lng,location_name,location_address,location_url,location_live,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_jid,id) DO UPDATE SET transport_jid=excluded.transport_jid, sender_jid=excluded.sender_jid, text=excluded.text, timestamp=excluded.timestamp, from_me=excluded.from_me, status=excluded.status, kind=excluded.kind, reply_to_id=excluded.reply_to_id, reply_to_chat_id=excluded.reply_to_chat_id, edited_at=excluded.edited_at, revoked=excluded.revoked, forwarding_score=excluded.forwarding_score, is_zap=excluded.is_zap, expires_at_ms=excluded.expires_at_ms, image_mime=excluded.image_mime, image_caption=excluded.image_caption, image_local_path=excluded.image_local_path, image_direct_path=excluded.image_direct_path, image_width=excluded.image_width, image_height=excluded.image_height, image_animated=excluded.image_animated, media_mime=excluded.media_mime, media_file_name=excluded.media_file_name, media_local_path=excluded.media_local_path, media_direct_path=excluded.media_direct_path, media_width=excluded.media_width, media_height=excluded.media_height, media_size=excluded.media_size, media_duration=excluded.media_duration, media_voice=excluded.media_voice, media_animated=excluded.media_animated, media_caption=excluded.media_caption, contacts_json=excluded.contacts_json, location_lat=excluded.location_lat, location_lng=excluded.location_lng, location_name=excluded.location_name, location_address=excluded.location_address, location_url=excluded.location_url, location_live=excluded.location_live, payload=excluded.payload, unread=CASE WHEN excluded.from_me=1 THEN 0 ELSE messages.unread END",
+        [
+            bsqlite.OwnedVal.text(message.id.clone()),
+            bsqlite.OwnedVal.text(message.chat_id.clone()),
+            bsqlite.OwnedVal.text(message.chat_id.clone()),
+            bsqlite.OwnedVal.text(message.sender_id.clone()),
+            bsqlite.OwnedVal.text(body.clone()),
+            bsqlite.OwnedVal.Int(message.timestamp_ms),
+            bsqlite.OwnedVal.bool(message.from_me),
+            bsqlite.OwnedVal.Int(wf.protocol.MessageStatus.to_i32(message.status).to_i64()),
+            bsqlite.OwnedVal.text(kind.clone()),
+            bsqlite.OwnedVal.text(message.reply_to_message_id.clone()),
+            bsqlite.OwnedVal.text(message.reply_to_chat_id.clone()),
+            bsqlite.OwnedVal.Int(if message.edited { 1i64 } else { 0i64 }),
+            bsqlite.OwnedVal.bool(message.revoked),
+            bsqlite.OwnedVal.Int(message.forwarding_score.to_u64().to_i64()),
+            bsqlite.OwnedVal.bool(unread),
+            bsqlite.OwnedVal.bool(message.is_zap),
+            bsqlite.OwnedVal.Int(message.expires_at_ms),
+            bsqlite.OwnedVal.text(image_mime),
+            bsqlite.OwnedVal.text(image_caption),
+            bsqlite.OwnedVal.text(image_local_path.clone()),
+            bsqlite.OwnedVal.text(image_local_path),
+            bsqlite.OwnedVal.Int(image_width),
+            bsqlite.OwnedVal.Int(image_height),
+            bsqlite.OwnedVal.bool(image_animated),
+            bsqlite.OwnedVal.text(media_mime),
+            bsqlite.OwnedVal.text(media_file_name),
+            bsqlite.OwnedVal.text(media_local_path.clone()),
+            bsqlite.OwnedVal.text(media_local_path),
+            bsqlite.OwnedVal.Int(media_width),
+            bsqlite.OwnedVal.Int(media_height),
+            bsqlite.OwnedVal.Int(media_size),
+            bsqlite.OwnedVal.Int(media_duration),
+            bsqlite.OwnedVal.bool(media_voice),
+            bsqlite.OwnedVal.bool(media_animated),
+            bsqlite.OwnedVal.text(media_caption),
+            bsqlite.OwnedVal.text(contacts_json),
+            bsqlite.OwnedVal.Real(loc_lat),
+            bsqlite.OwnedVal.Real(loc_lng),
+            bsqlite.OwnedVal.text(loc_name),
+            bsqlite.OwnedVal.text(loc_addr),
+            bsqlite.OwnedVal.text(loc_url),
+            bsqlite.OwnedVal.bool(loc_live),
+            bsqlite.OwnedVal.blob(payload.view_of()),
+        ],
+    )?
+    if kind == "poll" {
+        match message.content.clone() {
+            .Some(.Poll(poll)) => {
+                let names: std.Vec<str> = []
+                for option in poll.options { names.push(option.name.clone()) }
+                let options_json = json_string_list(names)
+                let _ = db.raw.exec_params(
+                    "INSERT INTO polls(chat_jid,message_id,question,selectable_count,total_voters,options_json,snapshot_at,creator_jid,message_secret) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_jid,message_id) DO UPDATE SET question=excluded.question, selectable_count=excluded.selectable_count, options_json=excluded.options_json, snapshot_at=excluded.snapshot_at",
+                    [
+                        bsqlite.OwnedVal.text(message.chat_id.clone()),
+                        bsqlite.OwnedVal.text(message.id.clone()),
+                        bsqlite.OwnedVal.text(poll.question.clone()),
+                        bsqlite.OwnedVal.Int(if poll.selectable_options_count == 0u32 { 1i64 } else { poll.selectable_options_count.to_u64().to_i64() }),
+                        bsqlite.OwnedVal.Int(poll.total_voters.to_u64().to_i64()),
+                        bsqlite.OwnedVal.text(options_json),
+                        bsqlite.OwnedVal.Int(now_ms()),
+                        bsqlite.OwnedVal.text(message.sender_id.clone()),
+                        bsqlite.OwnedVal.blob([]),
+                    ],
+                )?
+            },
+            _ => (),
+        }
+    }
+    let unread_add = if unread && !message.from_me { 1i64 } else { 0i64 }
+    let _ = db.raw.exec_params(
+        "UPDATE chats SET last_message_id=CASE WHEN last_message_at<?1 OR (last_message_at=?1 AND last_message_id<?2) THEN ?2 ELSE last_message_id END, last_message_text=CASE WHEN last_message_id=?2 OR last_message_at<?1 OR (last_message_at=?1 AND last_message_id<?2) THEN ?3 ELSE last_message_text END, last_message_at=max(last_message_at,?1), unread_count=unread_count+?4 WHERE jid=?5",
+        [
+            bsqlite.OwnedVal.Int(message.timestamp_ms),
+            bsqlite.OwnedVal.text(message.id.clone()),
+            bsqlite.OwnedVal.text(preview),
+            bsqlite.OwnedVal.Int(unread_add),
+            bsqlite.OwnedVal.text(message.chat_id.clone()),
+        ],
+    )?
+    let _ = db.raw.exec_params(
+        "INSERT INTO storage_health(singleton,last_message_persisted_at) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET last_message_persisted_at=max(storage_health.last_message_persisted_at,excluded.last_message_persisted_at)",
+        [bsqlite.OwnedVal.Int(now_ms())],
+    )?
+    !existed
+}
+
+priv const MESSAGE_SELECT: str = "
+SELECT id, chat_jid, transport_jid, sender_jid, text, timestamp, from_me, status, kind,
+       reply_to_id, reply_to_chat_id, edited_at, revoked, forwarding_score, unread,
+       is_zap, expires_at_ms, image_mime, image_caption, image_local_path, image_direct_path,
+       image_width, image_height, image_size, image_animated,
+       media_mime, media_file_name, media_local_path, media_direct_path,
+       media_width, media_height, media_size, media_duration, media_voice, media_animated, media_caption,
+       contacts_json, location_lat, location_lng, location_name, location_address, location_url,
+       location_live, payload
+FROM messages"
+
+priv fn parse_poll_content(mut db: ChatDb, chat_id: str, message_id: str) -> Option<wf.protocol.PollContent> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT question, selectable_count, options_json FROM polls WHERE chat_jid=? AND message_id=?",
+        [bsqlite.OwnedVal.text(chat_id.clone()), bsqlite.OwnedVal.text(message_id.clone())],
+    )?
+    if rs.len() == 0 { return .None }
+    let question = cell_text(rs, 0u64, 0u64)
+    let selectable = cell_int(rs, 0u64, 1u64).to_u64().to_u32()
+    let names = decode_string_list(cell_text(rs, 0u64, 2u64))
+    let options: std.Vec<wf.protocol.PollOption> = []
+    for name in names {
+        options.push(wf.protocol.PollOption {
+            name: name.clone(),
+            vote_count: 0u32,
+            selected_by_me: false,
+            voters: [],
+        })
+    }
+    let votes = db.raw.query_params(
+        "SELECT voter_jid, selected_json, from_me FROM poll_votes WHERE chat_jid=? AND poll_message_id=? ORDER BY timestamp, voter_jid",
+        [bsqlite.OwnedVal.text(chat_id), bsqlite.OwnedVal.text(message_id)],
+    )?
+    let total_voters = votes.len().to_u32()
+    for vrow in 0..votes.len() {
+        let voter = cell_text(votes, vrow, 0u64)
+        let selected = decode_string_list(cell_text(votes, vrow, 1u64))
+        let from_me = cell_bool(votes, vrow, 2u64)
+        for chosen in selected {
+            for oi in 0..options.len() {
+                if options[oi].name == chosen {
+                    let option = options[oi].clone()
+                    option.vote_count += 1u32
+                    if from_me { option.selected_by_me = true }
+                    option.voters.push(wf.protocol.PollVoter {
+                        user_id: voter.clone(),
+                        display_name: voter.clone(),
+                        avatar_path: "",
+                        from_me: from_me,
+                    })
+                    options[oi] = option
+                }
+            }
+        }
+    }
+    .Some(wf.protocol.PollContent {
+        question: question,
+        options: options,
+        selectable_options_count: selectable,
+        total_voters: total_voters,
+    })
+}
+
+fn attach_reactions(move message: wf.protocol.Message, mut db: ChatDb) -> wf.protocol.Message needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let out = message
+    let rs = db.raw.query_params(
+        "SELECT sender_jid, emoji, timestamp, from_me FROM reactions WHERE chat_jid=? AND message_id=? ORDER BY timestamp, sender_jid",
+        [bsqlite.OwnedVal.text(out.chat_id.clone()), bsqlite.OwnedVal.text(out.id.clone())],
+    )?
+    let reactions: std.Vec<wf.protocol.Reaction> = []
+    for row in 0..rs.len() {
+        reactions.push(wf.protocol.Reaction {
+            chat_id: out.chat_id.clone(),
+            message_id: out.id.clone(),
+            sender_id: cell_text(rs, row, 0u64),
+            emoji: cell_text(rs, row, 1u64),
+            timestamp_ms: cell_int(rs, row, 2u64),
+            from_me: cell_bool(rs, row, 3u64),
+            sender_name: "",
+            sender_phone_number: "",
+            sender_avatar_path: "",
+        })
+    }
+    out.reactions = reactions
+    out
+}
+
+priv fn fallback_message(
+    id: str, chat_jid: str, sender_jid: str, text: str, timestamp: i64, from_me: bool,
+    status_num: i32, kind: str, reply_to_id: str, reply_to_chat_id: str, edited: bool,
+    revoked: bool, forwarding_score: u32, is_zap: bool, expires_at_ms: i64,
+    image_mime: str, image_caption: str, image_local_path: str, image_width: u32,
+    image_height: u32, image_size: u64, image_animated: bool, media_mime: str,
+    media_file_name: str, media_local_path: str, media_width: u32, media_height: u32,
+    media_size: u64, media_duration: u32, media_voice: bool, media_animated: bool,
+    media_caption: str, loc_lat: f64, loc_lng: f64, loc_name: str, loc_addr: str,
+    loc_url: str, loc_live: bool,
+) -> wf.protocol.Message {
+    let content: wf.protocol.Message_Content = if kind == "image" || kind == "sticker" {
+        .Image(wf.protocol.ImageContent {
+            caption: image_caption.clone(), mime_type: image_mime.clone(),
+            local_path: image_local_path.clone(), width: image_width, height: image_height,
+            file_size: image_size, downloadable: true, sticker: kind == "sticker",
+            animated: image_animated, thumbnail_path: image_local_path.clone(),
+        })
+    } else if kind == "video" || kind == "audio" || kind == "document" || kind == "attachment" {
+        .Attachment(wf.protocol.AttachmentContent {
+            kind: kind.clone(), caption: media_caption.clone(), mime_type: media_mime.clone(),
+            file_name: media_file_name.clone(), local_path: media_local_path.clone(),
+            file_size: media_size, width: media_width, height: media_height,
+            duration_seconds: media_duration, animated: media_animated,
+            voice_note: media_voice, downloadable: true,
+        })
+    } else if kind == "location" {
+        .Location(wf.protocol.LocationContent {
+            latitude: loc_lat, longitude: loc_lng, name: loc_name.clone(),
+            address: loc_addr.clone(), url: loc_url.clone(), live: loc_live,
+        })
+    } else if revoked || kind == "revoked" {
+        .Unsupported(wf.protocol.UnsupportedContent { type_name: "revoked", fallback_text: text.clone() })
+    } else {
+        .Text(wf.protocol.TextContent { text: text.clone() })
+    }
+    wf.protocol.Message {
+        id: id.clone(), chat_id: chat_jid.clone(), sender_id: sender_jid.clone(), sender_name: "", from_me: from_me,
+        timestamp_ms: timestamp, status: wf.protocol.MessageStatus.from_i32(status_num),
+        edited: edited, revoked: revoked, expires_at_ms: expires_at_ms,
+        forwarding_score: forwarding_score, reply_to_message_id: reply_to_id.clone(),
+        reply_to_chat_id: reply_to_chat_id.clone(), is_zap: is_zap, content: .Some(content),
+    }
+}
+
+priv fn row_to_message(mut db: ChatDb, rs: bsqlite.RowSet, row: u64) -> wf.protocol.Message needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let id = cell_text(rs, row, 0u64)
+    let chat_jid = cell_text(rs, row, 1u64)
+    let sender_jid = cell_text(rs, row, 3u64)
+    let text = cell_text(rs, row, 4u64)
+    let timestamp = cell_int(rs, row, 5u64)
+    let from_me = cell_bool(rs, row, 6u64)
+    let status = cell_int(rs, row, 7u64).to_i32()
+    let kind = cell_text(rs, row, 8u64)
+    let reply_to_id = cell_text(rs, row, 9u64)
+    let reply_to_chat_id = cell_text(rs, row, 10u64)
+    let edited = cell_int(rs, row, 11u64) > 0i64
+    let revoked = cell_bool(rs, row, 12u64)
+    let forwarding_score = cell_int(rs, row, 13u64).to_u64().to_u32()
+    let is_zap = cell_bool(rs, row, 15u64)
+    let expires_at_ms = cell_int(rs, row, 16u64)
+    let image_mime = cell_text(rs, row, 17u64)
+    let image_caption = cell_text(rs, row, 18u64)
+    let image_local_path = cell_text(rs, row, 19u64)
+    let image_width = cell_int(rs, row, 21u64).to_u64().to_u32()
+    let image_height = cell_int(rs, row, 22u64).to_u64().to_u32()
+    let image_size = cell_int(rs, row, 23u64).to_u64()
+    let image_animated = cell_bool(rs, row, 24u64)
+    let media_mime = cell_text(rs, row, 25u64)
+    let media_file_name = cell_text(rs, row, 26u64)
+    let media_local_path = cell_text(rs, row, 27u64)
+    let media_width = cell_int(rs, row, 29u64).to_u64().to_u32()
+    let media_height = cell_int(rs, row, 30u64).to_u64().to_u32()
+    let media_size = cell_int(rs, row, 31u64).to_u64()
+    let media_duration = cell_int(rs, row, 32u64).to_u64().to_u32()
+    let media_voice = cell_bool(rs, row, 33u64)
+    let media_animated = cell_bool(rs, row, 34u64)
+    let media_caption = cell_text(rs, row, 35u64)
+    let loc_lat = cell_real(rs, row, 37u64)
+    let loc_lng = cell_real(rs, row, 38u64)
+    let loc_name = cell_text(rs, row, 39u64)
+    let loc_addr = cell_text(rs, row, 40u64)
+    let loc_url = cell_text(rs, row, 41u64)
+    let loc_live = cell_bool(rs, row, 42u64)
+    let payload = cell_bytes(rs, row, 43u64)
+    let message: wf.protocol.Message = wf.protocol.Message {}
+    if payload.len() > 0u64 {
+        let decoded: Option<wf.protocol.Message> = try {
+            .Some(wf.protocol.Message.decode(payload.view_of(), proto.Options.standard())?)
+        } catch { _ => .None }
+        match decoded {
+            .Some(found) => if found.id.len() > 0u64 { message = found },
+            .None => (),
+        }
+    }
+    if message.id.is_empty() {
+        message = fallback_message(id.clone(), chat_jid.clone(), sender_jid.clone(), text.clone(), timestamp, from_me, status, kind.clone(), reply_to_id.clone(), reply_to_chat_id.clone(), edited, revoked, forwarding_score, is_zap, expires_at_ms, image_mime.clone(), image_caption.clone(), image_local_path.clone(), image_width, image_height, image_size, image_animated, media_mime.clone(), media_file_name.clone(), media_local_path.clone(), media_width, media_height, media_size, media_duration, media_voice, media_animated, media_caption.clone(), loc_lat, loc_lng, loc_name.clone(), loc_addr.clone(), loc_url.clone(), loc_live)
+    }
+    message.is_zap = is_zap
+    message.expires_at_ms = expires_at_ms
+    match message.content.clone() {
+        .Some(.Image(image)) => {
+            let updated = image
+            updated.local_path = image_local_path.clone()
+            updated.thumbnail_path = image_local_path.clone()
+            updated.caption = image_caption.clone()
+            updated.mime_type = image_mime.clone()
+            message.content = .Some(wf.protocol.Message_Content.Image(updated))
+        },
+        .Some(.Attachment(att)) => {
+            let updated = att
+            updated.local_path = media_local_path.clone()
+            updated.caption = media_caption.clone()
+            updated.mime_type = media_mime.clone()
+            message.content = .Some(wf.protocol.Message_Content.Attachment(updated))
+        },
+        _ => (),
+    }
+    if kind == "poll" {
+        match parse_poll_content(mut db, chat_jid.clone(), id.clone())? {
+            .Some(poll) => message.content = .Some(wf.protocol.Message_Content.Poll(poll)),
+            .None => (),
+        }
+    }
+    attach_reactions(move message, mut db)?
+}
+
+pub fn ChatDb.get_message(mut db: ChatDb, chat_id: str, message_id: str) -> Option<wf.protocol.Message> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "${MESSAGE_SELECT} WHERE chat_jid=? AND id=? LIMIT 1",
+        [bsqlite.OwnedVal.text(chat_id), bsqlite.OwnedVal.text(message_id)],
+    )?
+    if rs.len() == 0 { return .None }
+    .Some(row_to_message(mut db, rs, 0u64)?)
+}
+
+pub fn ChatDb.list_messages(mut db: ChatDb, chat_id: str, limit: u64, before_ts: i64, before_id: str) -> MessagePage needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let lim: i64 = if limit == 0u64 { 50i64 } else if limit > 500u64 { 500i64 } else { limit.to_i64() }
+    let rs = if before_ts > 0i64 || !before_id.is_empty() {
+        let use_id = if before_id.is_empty() { "\u{10FFFF}" } else { before_id.clone() }
+        db.raw.query_params(
+            "${MESSAGE_SELECT} WHERE chat_jid=? AND (timestamp<? OR (timestamp=? AND id<?)) ORDER BY timestamp DESC, id DESC LIMIT ?",
+            [
+                bsqlite.OwnedVal.text(chat_id),
+                bsqlite.OwnedVal.Int(before_ts),
+                bsqlite.OwnedVal.Int(before_ts),
+                bsqlite.OwnedVal.text(use_id),
+                bsqlite.OwnedVal.Int(lim + 1i64),
+            ],
+        )?
+    } else {
+        db.raw.query_params(
+            "${MESSAGE_SELECT} WHERE chat_jid=? ORDER BY timestamp DESC, id DESC LIMIT ?",
+            [bsqlite.OwnedVal.text(chat_id), bsqlite.OwnedVal.Int(lim + 1i64)],
+        )?
+    }
+    let has_more = rs.len() > lim.to_u64()
+    let count: u64 = if has_more { lim.to_u64() } else { rs.len() }
+    let out: std.Vec<wf.protocol.Message> = []
+    let i: u64 = 0u64
+    while i < count {
+        let idx = count - 1u64 - i
+        out.push(row_to_message(mut db, rs, idx)?)
+        i += 1u64
+    }
+    MessagePage { messages: out, has_more: has_more }
+}
+
+pub fn ChatDb.list_messages_after(mut db: ChatDb, chat_id: str, limit: u64, after_ts: i64, after_id: str) -> MessagePage needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let lim: i64 = if limit == 0u64 { 50i64 } else if limit > 500u64 { 500i64 } else { limit.to_i64() }
+    let use_id = if after_id.is_empty() { "" } else { after_id.clone() }
+    let rs = db.raw.query_params(
+        "${MESSAGE_SELECT} WHERE chat_jid=? AND (timestamp>? OR (timestamp=? AND id>?)) ORDER BY timestamp ASC, id ASC LIMIT ?",
+        [
+            bsqlite.OwnedVal.text(chat_id),
+            bsqlite.OwnedVal.Int(after_ts),
+            bsqlite.OwnedVal.Int(after_ts),
+            bsqlite.OwnedVal.text(use_id),
+            bsqlite.OwnedVal.Int(lim + 1i64),
+        ],
+    )?
+    let has_more = rs.len() > lim.to_u64()
+    let count: u64 = if has_more { lim.to_u64() } else { rs.len() }
+    let out: std.Vec<wf.protocol.Message> = []
+    for row in 0..count { out.push(row_to_message(mut db, rs, row)?) }
+    MessagePage { messages: out, has_more: has_more }
+}
+
+pub fn ChatDb.count_messages(mut db: ChatDb, chat_id: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rs = db.raw.query_params("SELECT count(*) FROM messages WHERE chat_jid=?", [bsqlite.OwnedVal.text(chat_id)])?
+    if rs.len() == 0 { 0u64 } else { cell_int(rs, 0u64, 0u64).to_u64() }
+}
+
+pub fn ChatDb.delete_message(mut db: ChatDb, chat_id: str, message_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.raw.exec_params("DELETE FROM reactions WHERE chat_jid=? AND message_id=?", [bsqlite.OwnedVal.text(chat_id.clone()), bsqlite.OwnedVal.text(message_id.clone())])?
+    let _ = db.raw.exec_params("DELETE FROM poll_votes WHERE chat_jid=? AND poll_message_id=?", [bsqlite.OwnedVal.text(chat_id.clone()), bsqlite.OwnedVal.text(message_id.clone())])?
+    let _ = db.raw.exec_params("DELETE FROM polls WHERE chat_jid=? AND message_id=?", [bsqlite.OwnedVal.text(chat_id.clone()), bsqlite.OwnedVal.text(message_id.clone())])?
+    let changed = db.raw.exec_params("DELETE FROM messages WHERE chat_jid=? AND id=?", [bsqlite.OwnedVal.text(chat_id), bsqlite.OwnedVal.text(message_id)])?
+    changed > 0i64
+}
+
+pub fn ChatDb.set_reaction(mut db: ChatDb, chat_id: str, message_id: str, sender_jid: str, emoji: str, from_me: bool) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if emoji.is_empty() {
+        let _ = db.raw.exec_params(
+            "DELETE FROM reactions WHERE chat_jid=? AND message_id=? AND sender_jid=?",
+            [bsqlite.OwnedVal.text(chat_id), bsqlite.OwnedVal.text(message_id), bsqlite.OwnedVal.text(sender_jid)],
+        )?
+        return
+    }
+    let _ = db.raw.exec_params(
+        "INSERT INTO reactions(chat_jid,message_id,sender_jid,emoji,timestamp,from_me) VALUES(?,?,?,?,?,?) ON CONFLICT(chat_jid,message_id,sender_jid) DO UPDATE SET emoji=excluded.emoji, timestamp=excluded.timestamp, from_me=excluded.from_me",
+        [
+            bsqlite.OwnedVal.text(chat_id),
+            bsqlite.OwnedVal.text(message_id),
+            bsqlite.OwnedVal.text(sender_jid),
+            bsqlite.OwnedVal.text(emoji),
+            bsqlite.OwnedVal.Int(now_ms()),
+            bsqlite.OwnedVal.bool(from_me),
+        ],
+    )?
+}
+
+pub fn ChatDb.search_messages(mut db: ChatDb, query: str, limit: u64) -> std.Vec<wf.protocol.MessageSearchResult> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let needle = std.text.lower(query.trim())
+    if needle.is_empty() { return [] }
+    let pattern = "%${needle}%"
+    let lim: i64 = if limit == 0u64 { 20i64 } else if limit > 100u64 { 100i64 } else { limit.to_i64() }
+    let rs = db.raw.query_params(
+        "SELECT chat_jid, id, text, kind, timestamp, sender_jid FROM messages WHERE lower(text) LIKE ? OR lower(image_caption) LIKE ? OR lower(media_file_name) LIKE ? OR lower(location_name) LIKE ? OR lower(contacts_json) LIKE ? ORDER BY timestamp DESC, id DESC LIMIT ?",
+        [
+            bsqlite.OwnedVal.text(pattern.clone()),
+            bsqlite.OwnedVal.text(pattern.clone()),
+            bsqlite.OwnedVal.text(pattern.clone()),
+            bsqlite.OwnedVal.text(pattern.clone()),
+            bsqlite.OwnedVal.text(pattern.clone()),
+            bsqlite.OwnedVal.Int(lim),
+        ],
+    )?
+    let out: std.Vec<wf.protocol.MessageSearchResult> = []
+    for row in 0..rs.len() {
+        let chat_id = cell_text(rs, row, 0u64)
+        let message_id = cell_text(rs, row, 1u64)
+        let text = cell_text(rs, row, 2u64)
+        let kind = cell_text(rs, row, 3u64)
+        let timestamp = cell_int(rs, row, 4u64)
+        let sender_id = cell_text(rs, row, 5u64)
+        let chat_opt = match db.get_chat(chat_id.clone())? {
+            .Some(c) => c,
+            .None => wf.protocol.Chat { id: chat_id.clone(), title: chat_id.clone() },
+        }
+        let chat_title = chat_opt.title.clone()
+        let snippet = if std.text.contains(std.text.lower(text.clone()), needle.clone()) {
+            text.clone()
+        } else {
+            "${text} — coincide con “${query}”"
+        }
+        out.push(wf.protocol.MessageSearchResult {
+            chat_id: chat_id,
+            message_id: message_id,
+            chat_title: chat_title,
+            sender_name: if sender_id == "me@s.whatsapp.net" { "Vos" } else { "" },
+            timestamp_ms: timestamp,
+            snippet: snippet,
+            kind: kind,
+            archived: chat_opt.archived,
+            chat: .Some(chat_opt),
+        })
+    }
+    out
+}
+
+// --- polls -------------------------------------------------------------------
+
+pub fn ChatDb.list_polls(mut db: ChatDb) -> std.Vec<PollRecord> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rs = db.raw.query("SELECT chat_jid, message_id FROM polls ORDER BY snapshot_at DESC")?
+    let out: std.Vec<PollRecord> = []
+    for row in 0..rs.len() {
+        let chat_id = cell_text(rs, row, 0u64)
+        let message_id = cell_text(rs, row, 1u64)
+        match parse_poll_content(mut db, chat_id.clone(), message_id.clone())? {
+            .Some(content) => out.push(PollRecord { chat_id: chat_id, message_id: message_id, content: content }),
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn ChatDb.vote_poll(mut db: ChatDb, chat_id: str, poll_message_id: str, selected: std.Vec<str>, voter_jid: str, from_me: bool) -> Option<wf.protocol.Message> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT selectable_count, options_json FROM polls WHERE chat_jid=? AND message_id=?",
+        [bsqlite.OwnedVal.text(chat_id.clone()), bsqlite.OwnedVal.text(poll_message_id.clone())],
+    )?
+    if rs.len() == 0 { return .None }
+    let selectable = cell_int(rs, 0u64, 0u64).to_u64()
+    let names = decode_string_list(cell_text(rs, 0u64, 1u64))
+    if selectable > 0u64 && selected.len() > selectable { return .None }
+    for choice in selected {
+        let found = false
+        for name in names {
+            if name == choice { found = true }
+        }
+        if !found { return .None }
+    }
+    let selected_json = json_string_list(selected)
+    if selected_json == "[]" {
+        let _ = db.raw.exec_params(
+            "DELETE FROM poll_votes WHERE chat_jid=? AND poll_message_id=? AND voter_jid=?",
+            [bsqlite.OwnedVal.text(chat_id.clone()), bsqlite.OwnedVal.text(poll_message_id.clone()), bsqlite.OwnedVal.text(voter_jid.clone())],
+        )?
+    } else {
+        let _ = db.raw.exec_params(
+            "INSERT INTO poll_votes(chat_jid,poll_message_id,voter_jid,selected_json,timestamp,from_me) VALUES(?,?,?,?,?,?) ON CONFLICT(chat_jid,poll_message_id,voter_jid) DO UPDATE SET selected_json=excluded.selected_json, timestamp=excluded.timestamp, from_me=excluded.from_me",
+            [
+                bsqlite.OwnedVal.text(chat_id.clone()),
+                bsqlite.OwnedVal.text(poll_message_id.clone()),
+                bsqlite.OwnedVal.text(voter_jid),
+                bsqlite.OwnedVal.text(selected_json),
+                bsqlite.OwnedVal.Int(now_ms()),
+                bsqlite.OwnedVal.bool(from_me),
+            ],
+        )?
+    }
+    let count_rs = db.raw.query_params(
+        "SELECT count(*) FROM poll_votes WHERE chat_jid=? AND poll_message_id=?",
+        [bsqlite.OwnedVal.text(chat_id.clone()), bsqlite.OwnedVal.text(poll_message_id.clone())],
+    )?
+    let total: i64 = if count_rs.len() > 0 { cell_int(count_rs, 0u64, 0u64) } else { 0i64 }
+    let _ = db.raw.exec_params(
+        "UPDATE polls SET total_voters=? WHERE chat_jid=? AND message_id=?",
+        [bsqlite.OwnedVal.Int(total), bsqlite.OwnedVal.text(chat_id.clone()), bsqlite.OwnedVal.text(poll_message_id.clone())],
+    )?
+    match db.get_message(chat_id.clone(), poll_message_id)? {
+        .Some(message) => {
+            let _ = db.upsert_message(message.clone())?
+            .Some(message)
+        },
+        .None => .None,
+    }
+}
+
+// --- stickers, statuses, newsletters ----------------------------------------
+
+pub fn ChatDb.list_stickers(mut db: ChatDb) -> std.Vec<wf.protocol.Sticker> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rs = db.raw.query("SELECT id,mime_type,direct_path,width,height,animated,file_size,local_path,updated_at FROM sticker_favorites ORDER BY updated_at DESC, id DESC")?
+    let out: std.Vec<wf.protocol.Sticker> = []
+    for row in 0..rs.len() {
+        out.push(wf.protocol.Sticker {
+            id: cell_text(rs, row, 0u64),
+            local_path: cell_text(rs, row, 7u64),
+            mime_type: cell_text(rs, row, 1u64),
+            animated: cell_bool(rs, row, 5u64),
+            width: cell_int(rs, row, 3u64).to_i32(),
+            height: cell_int(rs, row, 4u64).to_i32(),
+            favorite: true,
+            last_used_ms: cell_int(rs, row, 8u64),
+            source_chat_id: "",
+            source_message_id: "",
+        })
+    }
+    out
+}
+
+pub fn ChatDb.upsert_sticker(mut db: ChatDb, sticker: wf.protocol.Sticker) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.raw.exec_params(
+        "INSERT INTO sticker_favorites(id,mime_type,direct_path,width,height,animated,file_size,local_path,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET mime_type=excluded.mime_type, width=excluded.width, height=excluded.height, animated=excluded.animated, local_path=excluded.local_path, updated_at=excluded.updated_at",
+        [
+            bsqlite.OwnedVal.text(sticker.id.clone()),
+            bsqlite.OwnedVal.text(sticker.mime_type.clone()),
+            bsqlite.OwnedVal.text(""),
+            bsqlite.OwnedVal.Int(sticker.width.to_i64()),
+            bsqlite.OwnedVal.Int(sticker.height.to_i64()),
+            bsqlite.OwnedVal.bool(sticker.animated),
+            bsqlite.OwnedVal.Int(0i64),
+            bsqlite.OwnedVal.text(sticker.local_path.clone()),
+            bsqlite.OwnedVal.Int(now_ms()),
+        ],
+    )?
+}
+
+pub fn ChatDb.list_newsletters(mut db: ChatDb) -> std.Vec<wf.protocol.Newsletter> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rs = db.raw.query("SELECT jid,name,subscribed_at,muted FROM newsletters ORDER BY subscribed_at DESC, jid")?
+    let out: std.Vec<wf.protocol.Newsletter> = []
+    for row in 0..rs.len() {
+        out.push(wf.protocol.Newsletter {
+            jid: cell_text(rs, row, 0u64),
+            name: cell_text(rs, row, 1u64),
+            subscribed_at_ms: cell_int(rs, row, 2u64),
+            muted: cell_bool(rs, row, 3u64),
+        })
+    }
+    out
+}
+
+pub fn ChatDb.upsert_newsletter(mut db: ChatDb, newsletter: wf.protocol.Newsletter) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.raw.exec_params(
+        "INSERT INTO newsletters(jid,name,subscribed_at,muted) VALUES(?,?,?,?) ON CONFLICT(jid) DO UPDATE SET name=excluded.name, subscribed_at=excluded.subscribed_at, muted=excluded.muted",
+        [
+            bsqlite.OwnedVal.text(newsletter.jid.clone()),
+            bsqlite.OwnedVal.text(newsletter.name.clone()),
+            bsqlite.OwnedVal.Int(newsletter.subscribed_at_ms),
+            bsqlite.OwnedVal.bool(newsletter.muted),
+        ],
+    )?
+}
+
+pub fn ChatDb.remove_newsletter(mut db: ChatDb, jid: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let changed = db.raw.exec_params("DELETE FROM newsletters WHERE jid=?", [bsqlite.OwnedVal.text(jid)])?
+    changed > 0i64
+}
+
+pub fn ChatDb.list_statuses(mut db: ChatDb) -> std.Vec<wf.protocol.StatusGroup> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rs = db.raw.query_params("${MESSAGE_SELECT} WHERE chat_jid='status@broadcast' ORDER BY timestamp ASC, id ASC", [])?
+    let groups: std.Vec<wf.protocol.StatusGroup> = []
+    for row in 0..rs.len() {
+        let msg = row_to_message(mut db, rs, row)?
+        let sender = msg.sender_id.clone()
+        let found = false
+        for gi in 0..groups.len() {
+            if groups[gi].sender_id == sender {
+                groups[gi].messages.push(msg.clone())
+                found = true
+                break
+            }
+        }
+        if !found {
+            let msgs: std.Vec<wf.protocol.Message> = []
+            msgs.push(msg.clone())
+            groups.push(wf.protocol.StatusGroup {
+                sender_id: sender,
+                sender_name: msg.sender_name.clone(),
+                sender_phone_number: msg.sender_phone_number.clone(),
+                messages: msgs,
+            })
+        }
+    }
+    groups
+}
+
+// --- pins --------------------------------------------------------------------
+
+pub fn ChatDb.set_pinned(mut db: ChatDb, chat_id: str, message_id: str, pinned_by: str, pinned: bool) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if pinned {
+        let _ = db.raw.exec_params(
+            "INSERT INTO pinned_messages(chat_jid,message_id,pinned_at,pinned_by,pinned) VALUES(?,?,?,?,1) ON CONFLICT(chat_jid,message_id) DO UPDATE SET pinned_at=excluded.pinned_at, pinned_by=excluded.pinned_by, pinned=1",
+            [bsqlite.OwnedVal.text(chat_id), bsqlite.OwnedVal.text(message_id), bsqlite.OwnedVal.Int(now_ms()), bsqlite.OwnedVal.text(pinned_by)],
+        )?
+    } else {
+        let _ = db.raw.exec_params(
+            "DELETE FROM pinned_messages WHERE chat_jid=? AND message_id=?",
+            [bsqlite.OwnedVal.text(chat_id), bsqlite.OwnedVal.text(message_id)],
+        )?
+    }
+}
+
+pub fn ChatDb.list_pinned(mut db: ChatDb, chat_id: str) -> std.Vec<wf.protocol.PinnedMessage> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT message_id, pinned_at, pinned_by FROM pinned_messages WHERE chat_jid=? AND pinned=1 ORDER BY pinned_at DESC, message_id",
+        [bsqlite.OwnedVal.text(chat_id.clone())],
+    )?
+    let out: std.Vec<wf.protocol.PinnedMessage> = []
+    for row in 0..rs.len() {
+        let message_id = cell_text(rs, row, 0u64)
+        let msg = db.get_message(chat_id.clone(), message_id.clone())?
+        out.push(wf.protocol.PinnedMessage {
+            message_id: message_id,
+            pinned_at_ms: cell_int(rs, row, 1u64),
+            pinned_by: cell_text(rs, row, 2u64),
+            available: msg is .Some,
+            message: msg,
+        })
+    }
+    out
+}
+
+// --- storage / integrity -----------------------------------------------------
+
+pub fn ChatDb.integrity_status(mut db: ChatDb) -> wf.protocol.IntegrityStatus needs { std.sys.Fs, std.sys.Clock } {
+    let database_ok = true
+    let detail = ""
+    try {
+        let rs = db.raw.query("PRAGMA quick_check")?
+        let first = if rs.len() > 0 { cell_text(rs, 0u64, 0u64) } else { "ok" }
+        database_ok = first == "ok" || first == "OK"
+        if !database_ok { detail = first }
+    } catch {
+        _ => {
+            database_ok = true
+            detail = "quick_check unavailable"
+        },
+    }
+    let pending = 0i64
+    let failed = 0i64
+    let oldest = 0i64
+    try {
+        let rs = db.raw.query("SELECT count(*), COALESCE(sum(CASE WHEN attempts>0 THEN 1 ELSE 0 END),0), COALESCE(min(created_at),0) FROM inbound_messages")?
+        if rs.len() > 0 {
+            pending += cell_int(rs, 0u64, 0u64)
+            failed += cell_int(rs, 0u64, 1u64)
+            let o = cell_int(rs, 0u64, 2u64)
+            if o > 0i64 && (oldest == 0i64 || o < oldest) { oldest = o }
+        }
+    } catch { _ => (), }
+    try {
+        let rs = db.raw.query("SELECT count(*), COALESCE(sum(CASE WHEN attempts>0 THEN 1 ELSE 0 END),0), COALESCE(min(created_at),0) FROM inbound_events")?
+        if rs.len() > 0 {
+            pending += cell_int(rs, 0u64, 0u64)
+            failed += cell_int(rs, 0u64, 1u64)
+            let o = cell_int(rs, 0u64, 2u64)
+            if o > 0i64 && (oldest == 0i64 || o < oldest) { oldest = o }
+        }
+    } catch { _ => (), }
+    let persisted = 0i64
+    let reconciled = 0i64
+    try {
+        let rs = db.raw.query("SELECT last_message_persisted_at,last_reconciliation_at FROM storage_health WHERE singleton=1")?
+        if rs.len() > 0 {
+            persisted = cell_int(rs, 0u64, 0u64)
+            reconciled = cell_int(rs, 0u64, 1u64)
+        }
+    } catch { _ => (), }
+    let inconsistent = 0u64
+    try {
+        let chats = db.raw.query("SELECT jid, last_message_id, last_message_text, last_message_at, unread_count FROM chats")?
+        for row in 0..chats.len() {
+            let jid = cell_text(chats, row, 0u64)
+            let lid = cell_text(chats, row, 1u64)
+            let ltext = cell_text(chats, row, 2u64)
+            let lat = cell_int(chats, row, 3u64)
+            let unread = cell_int(chats, row, 4u64)
+            let latest = db.raw.query_params("SELECT id, text, timestamp FROM messages WHERE chat_jid=? AND kind<>'reaction' ORDER BY timestamp DESC, id DESC LIMIT 1", [bsqlite.OwnedVal.text(jid.clone())])?
+            let want_id = if latest.len() > 0 { cell_text(latest, 0u64, 0u64) } else { "" }
+            let want_text = if latest.len() > 0 { cell_text(latest, 0u64, 1u64) } else { "" }
+            let want_at = if latest.len() > 0 { cell_int(latest, 0u64, 2u64) } else { 0i64 }
+            let count_rs = db.raw.query_params("SELECT count(*) FROM messages WHERE chat_jid=? AND kind<>'reaction' AND unread=1", [bsqlite.OwnedVal.text(jid.clone())])?
+            let want_unread = if count_rs.len() > 0 { cell_int(count_rs, 0u64, 0u64) } else { 0i64 }
+            if lid != want_id || lat != want_at || unread != want_unread || (!want_text.is_empty() && ltext != want_text) {
+                inconsistent += 1u64
+            }
+        }
+    } catch { _ => (), }
+    if database_ok && inconsistent == 0u64 {
+        detail = "Local database and derived chat state are consistent"
+    } else if database_ok {
+        detail = "${inconsistent} chat summaries need repair"
+    } else if detail.is_empty() {
+        detail = "Local database check failed"
+    }
+    wf.protocol.IntegrityStatus {
+        database_ok: database_ok,
+        detail: detail,
+        pending_inbound: pending.to_u64(),
+        failed_inbound: failed.to_u64(),
+        oldest_pending_at_ms: oldest,
+        last_message_persisted_at_ms: persisted,
+        last_reconciliation_at_ms: reconciled,
+        inconsistent_chats: inconsistent,
+    }
+}
+
+pub fn ChatDb.repair_local_cache(mut db: ChatDb) -> wf.protocol.IntegrityStatus needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let chats = db.raw.query("SELECT jid FROM chats")?
+        for row in 0..chats.len() {
+            let jid = cell_text(chats, row, 0u64)
+            let latest = db.raw.query_params("SELECT id, text, timestamp FROM messages WHERE chat_jid=? AND kind<>'reaction' ORDER BY timestamp DESC, id DESC LIMIT 1", [bsqlite.OwnedVal.text(jid.clone())])?
+            let want_id = if latest.len() > 0 { cell_text(latest, 0u64, 0u64) } else { "" }
+            let want_text = if latest.len() > 0 { cell_text(latest, 0u64, 1u64) } else { "" }
+            let want_at = if latest.len() > 0 { cell_int(latest, 0u64, 2u64) } else { 0i64 }
+            let count_rs = db.raw.query_params("SELECT count(*) FROM messages WHERE chat_jid=? AND kind<>'reaction' AND unread=1", [bsqlite.OwnedVal.text(jid.clone())])?
+            let want_unread = if count_rs.len() > 0 { cell_int(count_rs, 0u64, 0u64) } else { 0i64 }
+            let _ = db.raw.exec_params("UPDATE chats SET last_message_id=?, last_message_text=?, last_message_at=?, unread_count=? WHERE jid=?", [
+                bsqlite.OwnedVal.text(want_id),
+                bsqlite.OwnedVal.text(want_text),
+                bsqlite.OwnedVal.Int(want_at),
+                bsqlite.OwnedVal.Int(want_unread),
+                bsqlite.OwnedVal.text(jid),
+            ])?
+        }
+        let _ = db.raw.exec("DELETE FROM inbound_messages WHERE EXISTS (SELECT 1 FROM messages WHERE messages.id=inbound_messages.message_id AND messages.chat_jid=inbound_messages.chat_jid)")?
+        let _ = db.raw.exec_params("INSERT INTO storage_health(singleton,last_reconciliation_at) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET last_reconciliation_at=excluded.last_reconciliation_at", [bsqlite.OwnedVal.Int(now_ms())])?
+    } catch { _ => (), }
+    db.integrity_status()
+}
+
+pub fn ChatDb.clear_media_paths(mut db: ChatDb) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let changed = db.raw.exec_params("UPDATE messages SET image_local_path='', media_local_path='' WHERE image_local_path<>'' OR media_local_path<>''", [])?
+    changed.to_u64()
+}
+
+pub fn ChatDb.meta_get(mut db: ChatDb, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rs = db.raw.query_params("SELECT value FROM sync_state WHERE key=?", [bsqlite.OwnedVal.text(key)])?
+    if rs.len() == 0 { return .None }
+    .Some(cell_text(rs, 0u64, 0u64))
+}
+
+pub fn ChatDb.meta_set(mut db: ChatDb, key: str, value: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.raw.exec_params(
+        "INSERT INTO sync_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value)],
+    )?
+}
+
+pub fn ChatDb.count_chats(mut db: ChatDb) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let total_rs = db.raw.query("SELECT count(*) FROM chats")?
+    if total_rs.len() == 0 { return 0u64 }
+    cell_int(total_rs, 0u64, 0u64).to_u64()
+}
+
+pub fn ChatDb.overview(mut db: ChatDb) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let m = db.raw.query("SELECT count(*) FROM messages")?
+    let c = db.raw.query("SELECT count(DISTINCT chat_jid) FROM messages")?
+    let messages: u64 = if m.len() > 0 { cell_int(m, 0u64, 0u64).to_u64() } else { 0u64 }
+    let chats: u64 = if c.len() > 0 { cell_int(c, 0u64, 0u64).to_u64() } else { 0u64 }
+    (messages, chats)
+}

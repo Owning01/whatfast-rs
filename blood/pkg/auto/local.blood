@@ -1,0 +1,60 @@
+namespace wf.auto
+
+/// The offset of the local zone at an instant, in minutes east of UTC.
+pub fn offset_minutes(epoch_ms: i64) -> i32 needs { std.sys.Clock } {
+    let seconds = std.i64.div_floor(epoch_ms, 1_000)
+    let text = local_rfc3339(seconds)
+    let stamp = try { std.time.parse_rfc3339(text)? } catch { _ => return 0 }
+    let offset_secs: i64 = std.sys.Clock.zone_offset(stamp) ?? 0
+    (offset_secs / 60).to_i32()
+}
+
+/// The offset now, which is the one of the schedules running today.
+pub fn offset_now() -> i32 needs { std.sys.Clock } {
+    let stamp = std.sys.Clock.wall()
+    let offset_secs: i64 = std.sys.Clock.zone_offset(stamp) ?? 0
+    (offset_secs / 60).to_i32()
+}
+
+/// Formats a UTC instant in Unix seconds as an RFC 3339 string.
+fn local_rfc3339(seconds: i64) -> str {
+    let day = std.i64.div_floor(seconds, 86_400)
+    let sod = std.i64.rem_floor(seconds, 86_400)
+    let parts = local_civil_from_days(day)
+    let year = parts.0
+    let month = parts.1
+    let day_of_month = parts.2
+    let hour = sod / 3_600
+    let minute = (sod % 3_600) / 60
+    let second = sod % 60
+    let y = local_pad(year, 4u64)
+    let mo = local_pad(month, 2u64)
+    let d = local_pad(day_of_month, 2u64)
+    let h = local_pad(hour, 2u64)
+    let mi = local_pad(minute, 2u64)
+    let s = local_pad(second, 2u64)
+    "$y-$mo-${d}T$h:${mi}:${s}Z"
+}
+
+fn local_pad(value: i64, width: u64) -> str {
+    let digits = if value < 0 { (-value).to_u64() } else { value.to_u64() }
+    let out: str = std.text.show(digits)
+    while out.len() < width {
+        out = "0$out"
+    }
+    out
+}
+
+fn local_civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let day_of_era = z - era * 146_097
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365
+    let year = year_of_era + era * 400
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let shifted = (5 * day_of_year + 2) / 153
+    let day = day_of_year - (153 * shifted + 2) / 5 + 1
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 }
+    let year = if month <= 2 { year + 1 } else { year }
+    (year, month, day)
+}

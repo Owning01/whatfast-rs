@@ -1,0 +1,162 @@
+namespace wf.wa
+
+// Media cache accounting and cleanup under <data-dir>/media.
+
+pub enum MediaKind {
+    Photo,
+    Video,
+    Audio,
+    Document,
+    Avatar,
+    Other,
+}
+
+pub fn MediaKind.id(kind: MediaKind) -> str {
+    match kind {
+        .Photo => "photo",
+        .Video => "video",
+        .Audio => "audio",
+        .Document => "document",
+        .Avatar => "avatar",
+        .Other => "other",
+    }
+}
+
+priv fn basename_of(path: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b == 47u8 || b == 92u8 { start = i + 1u64 }
+    }
+    path[start..].clone()
+}
+
+priv fn extension_of(path: str) -> str {
+    let name: str = basename_of(path.clone())
+    let dot: u64 = name.len()
+    let has: bool = false
+    for i in 0..name.len() {
+        if name.byte(i) == 46u8 { dot = i; has = true }
+    }
+    if !has || dot >= name.len() { return "" }
+    std.text.ascii_lower_str(name[dot + 1u64..].clone())
+}
+
+pub fn media_kind_of(path: str) -> MediaKind {
+    let name: str = basename_of(path.clone())
+    if std.text.starts_with(name.clone(), "avatar-") { return .Avatar }
+    let ext: str = extension_of(path)
+    if ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" || ext == "gif" || ext == "heic" || ext == "bmp" || ext == "tif" || ext == "tiff" {
+        return .Photo
+    }
+    if ext == "mp4" || ext == "mov" || ext == "m4v" || ext == "webm" || ext == "mkv" || ext == "3gp" || ext == "3gpp" || ext == "avi" {
+        return .Video
+    }
+    if ext == "ogg" || ext == "oga" || ext == "opus" || ext == "mp3" || ext == "m4a" || ext == "aac" || ext == "wav" || ext == "flac" || ext == "amr" {
+        return .Audio
+    }
+    if ext == "pdf" || ext == "doc" || ext == "docx" || ext == "xls" || ext == "xlsx" || ext == "ppt" || ext == "pptx" || ext == "txt" || ext == "csv" || ext == "zip" || ext == "rar" || ext == "7z" || ext == "apk" {
+        return .Document
+    }
+    .Other
+}
+
+priv fn collect_files(dir: str) -> std.Vec<str> needs { std.sys.Fs } {
+    let out: std.Vec<str> = []
+    match try std.sys.Fs.list(dir) {
+        .Ok(entries) => {
+            for entry in entries {
+                let path: str = std.path.join(dir.clone(), entry.name.clone())
+                if entry.kind == std.sys.FileKind.Dir {
+                    let nested: std.Vec<str> = collect_files(path.clone())
+                    for item in nested { out.push(item.clone()) }
+                } else if entry.kind == std.sys.FileKind.File {
+                    out.push(path.clone())
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    out
+}
+
+pub fn storage_scan(media_dir: str) -> wf.protocol.StorageUsageResponse needs { std.sys.Fs } {
+    let files: std.Vec<str> = collect_files(media_dir.clone())
+    let photo_b: u64 = 0u64
+    let video_b: u64 = 0u64
+    let audio_b: u64 = 0u64
+    let doc_b: u64 = 0u64
+    let avatar_b: u64 = 0u64
+    let other_b: u64 = 0u64
+    let photo_f: u32 = 0u32
+    let video_f: u32 = 0u32
+    let audio_f: u32 = 0u32
+    let doc_f: u32 = 0u32
+    let avatar_f: u32 = 0u32
+    let other_f: u32 = 0u32
+    let total_bytes: u64 = 0u64
+    let total_files: u32 = 0u32
+    for path in files {
+        let size: u64 = match try std.sys.Fs.stat(path.clone()) {
+            .Ok(st) => st.len,
+            .Err(_) => 0u64,
+        }
+        total_bytes += size
+        total_files += 1u32
+        match media_kind_of(path) {
+            .Photo => { photo_b += size; photo_f += 1u32 },
+            .Video => { video_b += size; video_f += 1u32 },
+            .Audio => { audio_b += size; audio_f += 1u32 },
+            .Document => { doc_b += size; doc_f += 1u32 },
+            .Avatar => { avatar_b += size; avatar_f += 1u32 },
+            .Other => { other_b += size; other_f += 1u32 },
+        }
+    }
+    let buckets: std.Vec<wf.protocol.StorageBucket> = []
+    buckets.push(wf.protocol.StorageBucket { kind: "photo", bytes: photo_b, files: photo_f })
+    buckets.push(wf.protocol.StorageBucket { kind: "video", bytes: video_b, files: video_f })
+    buckets.push(wf.protocol.StorageBucket { kind: "audio", bytes: audio_b, files: audio_f })
+    buckets.push(wf.protocol.StorageBucket { kind: "document", bytes: doc_b, files: doc_f })
+    buckets.push(wf.protocol.StorageBucket { kind: "avatar", bytes: avatar_b, files: avatar_f })
+    buckets.push(wf.protocol.StorageBucket { kind: "other", bytes: other_b, files: other_f })
+    wf.protocol.StorageUsageResponse {
+        total_bytes: total_bytes,
+        total_files: total_files,
+        buckets: buckets,
+        folder: media_dir.clone(),
+    }
+}
+
+pub fn storage_clear(media_dir: str) -> (u64, u32) needs { std.sys.Fs } {
+    let files: std.Vec<str> = collect_files(media_dir.clone())
+    let bytes: u64 = 0u64
+    let deleted: u32 = 0u32
+    for path in files {
+        let size: u64 = match try std.sys.Fs.stat(path.clone()) {
+            .Ok(st) => st.len,
+            .Err(_) => 0u64,
+        }
+        match try std.sys.Fs.remove(path.clone()) {
+            .Ok(_) => {
+                bytes += size
+                deleted += 1u32
+            },
+            .Err(_) => (),
+        }
+    }
+    (bytes, deleted)
+}
+
+pub fn storage_clear_cache(media_dir: str) -> wf.protocol.ClearMediaCacheResponse needs { std.sys.Fs } {
+    let before: wf.protocol.StorageUsageResponse = storage_scan(media_dir.clone())
+    let removed = storage_clear(media_dir.clone())
+    let freed: u64 = removed.0
+    let deleted: u32 = removed.1
+    let after: wf.protocol.StorageUsageResponse = storage_scan(media_dir.clone())
+    let _ = before
+    wf.protocol.ClearMediaCacheResponse {
+        freed_bytes: freed,
+        deleted_files: deleted,
+        usage: .Some(after),
+    }
+}

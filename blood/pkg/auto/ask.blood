@@ -1,0 +1,51 @@
+namespace wf.auto
+
+/// The most of the conversation that travels with the question, in characters.
+pub const MAX_CONTEXT: u64 = 6_000u64
+
+/// The deadline of a question typed by a person, who is waiting for it.
+pub const QUESTION_TIMEOUT_MS: u64 = 90_000u64
+
+/// The prompt of a question, with the tail of the conversation.
+///
+/// The messages arrive oldest first, already written as `who: text`, and the
+/// oldest ones are cut first: the question is about what was just said.
+pub fn question_prompt(chat_name: str, history: [str], question: str) -> str {
+    let first: u64 = history.len()
+    let used: u64 = 0
+    while first > 0 {
+        let index = first - 1u64
+        let line = history[index]
+        if used + line.len() > MAX_CONTEXT { break }
+        used += line.len() + 1u64
+        first = index
+    }
+    let context = ""
+    let i = first
+    while i < history.len() {
+        context.push(history[i])
+        context.push_char(std.text.Char('\n'))
+        i += 1
+    }
+    let context_text = context.trim().clone()
+    let prompt = ""
+    if !context_text.is_empty() {
+        prompt.push("Mensajes recientes del chat:\n")
+        prompt.push(context_text)
+        prompt.push("\n\n")
+    }
+    prompt.push("Chat: $chat_name\n")
+    prompt.push("Pedido del usuario: ${question.trim()}\n\n")
+    prompt.push("Respondé corto y en el idioma del chat. Lo que escribas va al cuadro de texto del usuario, no se manda solo.")
+    prompt
+}
+
+/// Asks one harness a prompt and waits for the answer.
+pub fn ask(
+    program: str,
+    args: [str],
+    prompt: str,
+    timeout_ms: u64 = QUESTION_TIMEOUT_MS,
+) -> Answer needs { std.sys.Process } fails { RunError } {
+    run_command(program, args, prompt, timeout_ms)?
+}

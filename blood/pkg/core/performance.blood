@@ -1,0 +1,92 @@
+namespace wf.core.performance
+
+/// The height of a row of the roster, in pixels.
+pub const PARTICIPANT_ROW_HEIGHT: u32 = 54
+
+/// The height of the header of a section of the roster, in pixels.
+pub const PARTICIPANT_HEADER_HEIGHT: u32 = 30
+
+/// A member of the roster of a group.
+pub struct ChatParticipant {
+    pub participant_id: str
+    pub display_name: str
+    pub phone_number: str
+    pub is_admin: bool
+    pub is_super_admin: bool
+    pub is_me: bool
+}
+
+/// A row of the roster of a group.
+pub enum ParticipantRosterRow {
+    Header { key: str, label: str }
+    Participant { key: str, participant: ChatParticipant, position: u32 }
+}
+
+/// The rows of the roster of a group, with the sections when asked for.
+pub fn participant_roster_rows(
+    participants: [ChatParticipant],
+    sectioned: bool,
+) -> Vec<ParticipantRosterRow> {
+    let result: Vec<ParticipantRosterRow> = []
+    if !sectioned {
+        let i: u64 = 0
+        while i < participants.len() {
+            let participant = participants[i]
+            result.push(ParticipantRosterRow.Participant {
+                key: participant.participant_id.clone()
+                participant: participant.clone()
+                position: (i + 1).to_u32()
+            })
+            i += 1
+        }
+        return result
+    }
+    let admins: Vec<ChatParticipant> = []
+    let members: Vec<ChatParticipant> = []
+    let i: u64 = 0
+    while i < participants.len() {
+        let participant = participants[i]
+        if participant.is_admin || participant.is_super_admin {
+            admins.push(participant.clone())
+        } else {
+            members.push(participant.clone())
+        }
+        i += 1
+    }
+    let position: u32 = 0
+    if admins.len() > 0 {
+        result.push(ParticipantRosterRow.Header {
+            key: "admins"
+            label: "ADMINS — ${admins.len()}"
+        })
+        let a: u64 = 0
+        while a < admins.len() {
+            position += 1
+            let participant = admins[a]
+            result.push(ParticipantRosterRow.Participant {
+                key: participant.participant_id.clone()
+                participant: participant.clone()
+                position
+            })
+            a += 1
+        }
+    }
+    if members.len() > 0 {
+        result.push(ParticipantRosterRow.Header {
+            key: "members"
+            label: "MEMBERS — ${members.len()}"
+        })
+        let m: u64 = 0
+        while m < members.len() {
+            position += 1
+            let participant = members[m]
+            result.push(ParticipantRosterRow.Participant {
+                key: participant.participant_id.clone()
+                participant: participant.clone()
+                position
+            })
+            m += 1
+        }
+    }
+    result
+}

@@ -1,0 +1,135 @@
+namespace wf.auto
+
+/// The longest a harness may take before it is killed.
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000u64
+
+/// What a harness answered.
+pub struct Answer {
+    /// The text of standard output, trimmed.
+    pub text: str,
+    /// The exit code, when the system reported one.
+    pub code: Option<i32>,
+    /// How long it took.
+    pub ms: i64,
+}
+
+/// Why a harness did not answer.
+pub enum RunError {
+    /// This harness has no headless mode: it cannot be asked anything.
+    NoHeadless,
+    /// The program could not start at all.
+    Start(str),
+    /// It ran past the deadline and was killed.
+    Timeout(u64),
+    /// It ended with a failure, and said why on standard error.
+    Failed {
+        code: Option<i32>,
+        detail: str,
+    },
+    /// It ended well but wrote nothing the user could read.
+    Empty,
+}
+
+/// The human message of a failure.
+pub fn RunError.message(error: RunError) -> str {
+    match error {
+        .NoHeadless => "this harness has no headless mode to ask it anything",
+        .Start(detail) => "the harness did not start: $detail",
+        .Timeout(limit_ms) => "the harness ran past ${limit_ms} ms and was killed",
+        .Failed { code, detail } => {
+            match code {
+                .Some(value) if detail.is_empty() => "the harness ended with code ${value}",
+                .Some(value) => "the harness ended with code ${value}: $detail",
+                .None => "the harness ended without a code: $detail",
+            }
+        },
+        .Empty => "the harness answered nothing",
+    }
+}
+
+/// Reads a buffer to its end; a failure counts as empty.
+priv fn runner_one_line(text: str) -> str {
+    let line = ""
+    let found = false
+    for candidate in text.lines() {
+        let trimmed = candidate.trim()
+        if !trimmed.is_empty() {
+            line = trimmed.clone()
+            found = true
+            break
+        }
+    }
+    if !found { return "" }
+    let out = ""
+    let count: u64 = 0
+    for character in line.chars() {
+        if count >= 300u64 { break }
+        out.push_char(character)
+        count += 1
+    }
+    out
+}
+
+/// The same, over a command the caller already built.
+pub fn run_command(
+    program: str,
+    args: [str],
+    prompt: str,
+    timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
+) -> Answer needs { std.sys.Process } fails { RunError } {
+    if program.is_empty() {
+        fail RunError.Start("empty program")
+    }
+    let cmd = std.sys.command(program)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.timeout(mut cmd, std.u64.saturating_mul(timeout_ms, 1_000_000u64))
+    let child = try {
+        std.sys.spawn_stdin(cmd)?
+    } catch {
+        e => fail RunError.Start("${e}"),
+    }
+    let payload = std.bytes.of_str(prompt)
+    // A child that exits before reading its prompt is not an error of the run:
+    // the exit status and stderr are the answer.
+    try {
+        child.write_all(payload.view_of())?
+    } catch {
+        _ => {},
+    }
+    let output = try {
+        child.close()?
+    } catch {
+        e => fail RunError.Start("${e}"),
+    }
+    let code: Option<i32> = match output.status {
+        .Code { code } => .Some(code.to_i32()),
+        .Signal { .. } => .None,
+        .Unknown => .None,
+    }
+    let success = false
+    if code is .Some(value) { success = value == 0 }
+    let text = output.stdout.trim().clone()
+    if !success {
+        fail RunError.Failed { code: code, detail: runner_one_line(output.stderr) }
+    }
+    if text.is_empty() {
+        fail RunError.Empty
+    }
+    Answer {
+        text: text,
+        code: code,
+        ms: output.elapsed_ms.to_i64(),
+    }
+}
+
+/// Asks one harness a prompt and waits for its answer.
+pub fn run(
+    program: str,
+    args: [str],
+    prompt: str,
+    timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
+) -> Answer needs { std.sys.Process } fails { RunError } {
+    run_command(program, args, prompt, timeout_ms)?
+}

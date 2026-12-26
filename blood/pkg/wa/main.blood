@@ -1,0 +1,255 @@
+namespace wf.wa
+
+// whatfast-backend-blood: CLI entry with framed stdio bridge, demo/fake modes,
+// and the same flag surface as the Rust sidecar.
+
+pub const VERSION: str = "whatfast-backend-blood 0.2.32"
+
+struct CliArgs {
+    stdio: bool = false,
+    serve: bool = false,
+    fake_backend: bool = false,
+    demo: bool = false,
+    idle_exit_secs: u64 = 0u64,
+    has_idle_exit: bool = false,
+    data_dir: str = "",
+    log_file: str = "",
+    proxy: str = "",
+    version: bool = false,
+    help: bool = false,
+}
+
+fn usage() -> str {
+    "${VERSION}\nUsage: whatfast-backend-blood --stdio|--serve --data-dir <dir> [options]\n  --stdio               speak the framed bridge protocol on stdin/stdout\n  --serve               run without desktop pipes\n  --fake-backend        answer every RPC with the fixture backend\n  --demo                seed demo chats when the local store is empty\n  --idle-exit <secs>    exit after being idle for N seconds\n  --data-dir <dir>      profile data directory (chats.db, agents.db, media)\n  --log-file <file>     append diagnostics to a file\n  --proxy <path>        optional whatfast-backend.exe proxy path\n  --version             print the version and exit\n  --help                print this help and exit\n"
+}
+
+fn parse_u64(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let value: u64 = 0u64
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        value = value * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(value)
+}
+
+fn parse_cli(args: std.Vec<str>) -> (CliArgs, str) {
+    let parsed = CliArgs {}
+    let error = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i].clone()
+        let eq: u64 = std.text.find(raw.clone(), "=") ?? raw.len()
+        let flag = raw[0..eq].clone()
+        let has_inline: bool = eq < raw.len()
+        let inline = if has_inline { raw[eq + 1u64..].clone() } else { "" }
+        match flag.clone() {
+            "--stdio" => {
+                if has_inline { error = "--stdio takes no value"; break }
+                parsed.stdio = true
+            },
+            "--serve" => {
+                if has_inline { error = "--serve takes no value"; break }
+                parsed.serve = true
+            },
+            "--fake-backend" => {
+                if has_inline { error = "--fake-backend takes no value"; break }
+                parsed.fake_backend = true
+            },
+            "--demo" => {
+                if has_inline { error = "--demo takes no value"; break }
+                parsed.demo = true
+            },
+            "--version" => { parsed.version = true },
+            "-version" => { parsed.version = true },
+            "-v" => { parsed.version = true },
+            "--help" => { parsed.help = true },
+            "-help" => { parsed.help = true },
+            "-h" => { parsed.help = true },
+            "--idle-exit" => {
+                let value: str = if has_inline {
+                    inline.clone()
+                } else {
+                    i += 1u64
+                    if i >= args.len() { error = "--idle-exit needs a value"; break }
+                    args[i].clone()
+                }
+                match parse_u64(value) {
+                    .Some(seconds) => {
+                        parsed.idle_exit_secs = seconds
+                        parsed.has_idle_exit = true
+                    },
+                    .None => { error = "--idle-exit takes seconds"; break },
+                }
+            },
+            "--data-dir" => {
+                if has_inline {
+                    parsed.data_dir = inline.clone()
+                } else {
+                    i += 1u64
+                    if i >= args.len() { error = "--data-dir needs a value"; break }
+                    parsed.data_dir = args[i].clone()
+                }
+            },
+            "--log-file" => {
+                if has_inline {
+                    parsed.log_file = inline.clone()
+                } else {
+                    i += 1u64
+                    if i >= args.len() { error = "--log-file needs a value"; break }
+                    parsed.log_file = args[i].clone()
+                }
+            },
+            "--proxy" => {
+                if has_inline {
+                    parsed.proxy = inline.clone()
+                } else {
+                    i += 1u64
+                    if i >= args.len() { error = "--proxy needs a value"; break }
+                    parsed.proxy = args[i].clone()
+                }
+            },
+            other => {
+                error = "unknown argument ${other}"
+                break
+            },
+        }
+        i += 1u64
+    }
+    (parsed, error)
+}
+
+fn log_line(log_file: str, text: str) needs { std.sys.Fs, std.sys.Clock } {
+    if log_file.is_empty() { return }
+    let stamp = now_ms()
+    let line = "[${stamp}] ${text}\n"
+    let old = try { std.sys.Fs.read_text(log_file.clone())? } catch { _ => "" }
+    let combined = "${old}${line}"
+    let _ = try { std.sys.Fs.write(log_file.clone(), std.bytes.of_str(combined))? } catch { _ => () }
+}
+
+fn say(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text.clone())
+    let _ = try { std.sys.Stdio.write_out(bytes.view_of())? } catch { _ => () }
+}
+
+fn err_say(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text.clone())
+    let _ = try { std.sys.Stdio.write_err_bytes(bytes.view_of())? } catch { _ => () }
+}
+
+fn run_stdio(mut srv: Server, log_file: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    loop {
+        let incoming: Option<wf.protocol.Envelope> = try {
+            .Some(read_frame()?)
+        } catch {
+            err => {
+                match err {
+                    .Closed => {
+                        log_line(log_file.clone(), "stdin closed")
+                        return 0u8
+                    },
+                    other => {
+                        log_line(log_file.clone(), "framing error: ${other}")
+                        return 1u8
+                    },
+                }
+            },
+        }
+        match incoming {
+            .None => return 0u8,
+            .Some(envelope) => {
+                let outgoing = srv.handle(envelope)
+                for reply in outgoing {
+                    match try write_frame(reply.clone()) {
+                        .Ok(_) => (),
+                        .Err(_) => {
+                            log_line(log_file.clone(), "stdout write failed")
+                            return 1u8
+                        },
+                    }
+                }
+                if srv.shutdown {
+                    return 0u8
+                }
+            },
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let args = std.os.args()
+        let pair = parse_cli(args)
+        let cli = pair.0
+        let parse_error = pair.1
+        if cli.help {
+            say(usage())
+            return 0u8
+        }
+        if cli.version {
+            say("${VERSION}\n")
+            return 0u8
+        }
+        if !parse_error.is_empty() {
+            err_say("${parse_error}\n")
+            say(usage())
+            return 2u8
+        }
+        if !cli.stdio && !cli.serve {
+            err_say("--stdio is required\n")
+            return 1u8
+        }
+        if cli.data_dir.trim().is_empty() {
+            err_say("--data-dir is required\n")
+            return 1u8
+        }
+        let data_dir = cli.data_dir.clone()
+        match try std.sys.Fs.make_dir_all(data_dir.clone()) {
+            .Ok(_) => (),
+            .Err(_) => {
+                err_say("creating the data directory ${data_dir}\n")
+                return 1u8
+            },
+        }
+        log_line(cli.log_file.clone(), "starting ${VERSION} data_dir=${data_dir} stdio=${cli.stdio} serve=${cli.serve} fake=${cli.fake_backend} demo=${cli.demo}")
+        if !cli.proxy.trim().is_empty() {
+            log_line(cli.log_file.clone(), "proxy=${cli.proxy}")
+        }
+        if cli.fake_backend {
+            log_line(cli.log_file.clone(), "mode=fake-backend")
+            match try Server.open_fake(data_dir.clone()) {
+                .Ok(srv) => {
+                    if cli.stdio { return run_stdio(mut srv, cli.log_file.clone()) }
+                    log_line(cli.log_file.clone(), "fake-backend ready (no stdio transport)")
+                    Server.close(srv)
+                    return 0u8
+                },
+                .Err(_) => {
+                    err_say("could not open the fake backend\n")
+                    return 1u8
+                },
+            }
+        }
+        match try Server.open(data_dir.clone(), cli.demo) {
+            .Err(_) => {
+                err_say("could not open ${data_dir}/chats.db\n")
+                return 1u8
+            },
+            .Ok(srv) => {
+                if cli.stdio {
+                    return run_stdio(mut srv, cli.log_file.clone())
+                }
+                log_line(cli.log_file.clone(), "serving in background mode")
+                if cli.has_idle_exit {
+                    log_line(cli.log_file.clone(), "idle exit after ${cli.idle_exit_secs}s")
+                    std.time.sleep(std.time.seconds(cli.idle_exit_secs.to_i64()))
+                }
+                Server.close(srv)
+                0u8
+            },
+        }
+    }
+}

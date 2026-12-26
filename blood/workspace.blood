@@ -1,0 +1,16 @@
+Workspace {
+    members: [
+        "pkg/i18n"
+        "pkg/assets"
+        "pkg/core"
+        "pkg/protocol"
+        "pkg/model"
+        "pkg/agents"
+        "pkg/auto"
+        "pkg/platform"
+        "pkg/media"
+        "pkg/mcp"
+        "pkg/wa"
+        "pkg/app"
+    ]
+}

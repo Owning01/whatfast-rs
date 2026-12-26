@@ -1,0 +1,213 @@
+// The JSON-RPC side of the server: one message per line, on stdin and
+// stdout (port of crates/whatfast-mcp/src/server.rs).
+//
+// The MCP stdio transport is newline-delimited JSON. Nothing else may be
+// written to stdout: the logs go to stderr, where the harness shows them.
+
+namespace wf.mcp
+
+/// The protocol revisions this server speaks, newest first.
+pub const PROTOCOL_VERSION_LATEST: str = "2025-06-18"
+
+/// What the harness loads into the model as soon as it connects.
+pub const INSTRUCTIONS: str = r#"Whatfast connects you to the WhatsApp account of the user, through the desktop app.
+
+Read before you write: chats_list gives you the chat_id of every conversation, messages_read gives you what was said.
+Every message says who wrote it: direction "in" is the other person and "out" is this device, and author carries the name, the phone and the jid.
+bot_guide has the shape of a message and the loop of a bot; call it once before writing one.
+messages_search looks only at the cache of this device. messages_wait blocks until a new message arrives: use it instead of polling.
+message_send sends one text message to one chat, as the linked device. Keep it short, in the language of the chat, and never broadcast.
+In a chat the user did not enable for sending, message_send leaves the text as a draft instead: draft_propose does the same on purpose,
+drafts_list shows what is waiting and draft_decide approves or discards it. Approving is not sending: the user's turn sends it.
+Ids are opaque strings: use the ones a tool returned, never invent one.
+The user sees everything you send. Do not send links, files or money requests without asking first."#
+
+/// A protocol failure to report in a JSON-RPC error envelope.
+priv struct RpcFault {
+    pub code: i64,
+    pub message: str,
+}
+
+/// Runs the server until the harness closes stdin.
+pub fn serve(options: Options) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    wf.platform.WinPlatform,
+} {
+    std.sys.Stdio.eprintln("whatfast mcp ${VERSION} ready for ${options.agent}")
+    let client = Client.new(options.data_dir.clone(), options.backend.clone(), options.agent.clone())
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    while true {
+        let next: Option<str> = try {
+            reader.next_line()?
+        } catch {
+            _ => .None,
+        }
+        let .Some(raw) = next else { break }
+        let line: str = raw.trim().clone()
+        if line.is_empty() {
+            continue
+        }
+        let message: Result<std.json.Value, str> = parse_json_line(line)
+        match message {
+            .Err(text) => {
+                let response = jsonrpc_failure(.Null, -32700, text)
+                write_json_line(response)
+            },
+            .Ok(value) => match serve_handle_message(mut client, value) {
+                .Some(response) => write_json_line(response),
+                .None => (),
+            },
+        }
+    }
+    // A backend this server started has nobody left to serve: closing it here
+    // keeps a second window from finding the profile taken. A backend that was
+    // already running belongs to the application and stays.
+    client.shutdown()
+    0
+}
+
+/// Handles one parsed JSON-RPC message; notifications and answers carry no
+/// response.
+pub fn serve_handle_message(
+    mut client: Client,
+    message: std.json.Value,
+) -> Option<std.json.Value> needs {
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    wf.platform.WinPlatform,
+} {
+    let id_present: bool = message.get_view("id") is .Some(_)
+    let id: std.json.Value = match message.get_view("id") {
+        .Some(value) => value.to_owned(),
+        .None => .Null,
+    }
+    let method: str = match message.get_view("method") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => text,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let params: std.json.Value = match message.get_view("params") {
+        .Some(value) => value.to_owned(),
+        .None => .Null,
+    }
+    let outcome: Option<Result<std.json.Value, RpcFault>> = if method == "initialize" {
+        .Some(.Ok(initialize(params)))
+    } else if method == "ping" {
+        .Some(.Ok(empty_object()))
+    } else if method == "tools/list" {
+        let o = jobj()
+        o.put("tools", jlist(definitions()))
+        .Some(.Ok(o.finish()))
+    } else if method == "tools/call" {
+        .Some(.Ok(tools_call(mut client, params)))
+    } else if method == "resources/list" {
+        let o = jobj()
+        o.put("resources", jlist([]))
+        .Some(.Ok(o.finish()))
+    } else if method == "prompts/list" {
+        let o = jobj()
+        o.put("prompts", jlist([]))
+        .Some(.Ok(o.finish()))
+    } else if method == "notifications/initialized"
+        || method == "notifications/cancelled"
+        || method == "notifications/roots/list_changed"
+    {
+        .None
+    } else if method.starts_with("notifications/") {
+        .None
+    } else {
+        .Some(.Err(RpcFault { code: -32601, message: "unknown method ${method}" }))
+    }
+    match outcome {
+        .Some(.Ok(result)) => if id_present { .Some(jsonrpc_success(id, result)) } else { .None },
+        .Some(.Err(fault)) => if id_present {
+            .Some(jsonrpc_failure(id, fault.code, fault.message))
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+/// Builds the initialize result, negotiating the protocol revision.
+pub fn initialize(params: std.json.Value) -> std.json.Value {
+    let offered: str = match params.get_view("protocolVersion") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => text,
+            .None => "",
+        },
+        .None => "",
+    }
+    let version: str = if offered == "2025-06-18"
+        || offered == "2025-03-26"
+        || offered == "2024-11-05"
+    {
+        offered
+    } else {
+        PROTOCOL_VERSION_LATEST
+    }
+    let tools = jobj()
+    tools.put_bool("listChanged", false)
+    let capabilities = jobj()
+    capabilities.put("tools", tools.finish())
+    let info = jobj()
+    info.put_str("name", "whatfast")
+    info.put_str("version", VERSION)
+    let o = jobj()
+    o.put_str("protocolVersion", version)
+    o.put("capabilities", capabilities.finish())
+    o.put("serverInfo", info.finish())
+    o.put_str("instructions", INSTRUCTIONS)
+    o.finish()
+}
+
+/// Runs one tools/call request. Every failure is reported inside the result.
+pub fn tools_call(
+    mut client: Client,
+    params: std.json.Value,
+) -> std.json.Value needs {
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    wf.platform.WinPlatform,
+} {
+    let name: str = match params.get_view("name") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => text,
+            .None => {
+                return jsonrpc_error_object(-32602, "tools/call needs a name")
+            },
+        },
+        .None => return jsonrpc_error_object(-32602, "tools/call needs a name"),
+    }
+    let arguments: std.json.Value = match params.get_view("arguments") {
+        .Some(value) => value.to_owned(),
+        .None => empty_object(),
+    }
+    let item = jobj()
+    item.put_str("type", "text")
+    let failed: bool = match call(mut client, name, arguments) {
+        .Ok(value) => {
+            item.put_str("text", value.encode())
+            false
+        },
+        .Err(message) => {
+            item.put_str("text", message)
+            true
+        },
+    }
+    let content: Vec<std.json.Value> = []
+    content.push(item.finish())
+    let o = jobj()
+    o.put("content", jlist(content))
+    o.put_bool("isError", failed)
+    o.finish()
+}

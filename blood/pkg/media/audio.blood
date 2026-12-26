@@ -1,0 +1,350 @@
+namespace wf.media.audio
+
+/// WAV metadata read from a RIFF container.
+@derive(Eq)
+pub struct WavInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub data_bytes: u32,
+    pub duration_ms: u64,
+}
+
+/// How a media file reaches the WinMM WAV player.
+@derive(Eq)
+pub struct PlaybackPlan {
+    /// True when the file is already a PCM WAV that PlaySound reads directly.
+    pub direct: bool,
+    /// The file the caller asked to play.
+    pub source: str,
+    /// The WAV file that PlaySound should open (source when direct).
+    pub wav_path: str,
+}
+
+/// Lowercased extension without the dot ("" when there is none).
+pub fn extension_of(path: str) -> str {
+    let last_dot: u64 = 0
+    let has_dot = false
+    for i in 0..path.len() {
+        let b: u8 = std.text.byte(path, i)
+        if b == '/' || b == '\\' {
+            has_dot = false
+        } else if b == '.' {
+            last_dot = i
+            has_dot = true
+        }
+    }
+    if !has_dot || last_dot + 1u64 >= path.len() {
+        return ""
+    }
+    std.text.ascii_lower_str(path[last_dot + 1u64..path.len].clone())
+}
+
+pub fn is_wav(path: str) -> bool {
+    extension_of(path) == "wav"
+}
+
+/// The 44-byte canonical RIFF/WAVE PCM header for `data_bytes` of samples.
+pub fn wav_header(sample_rate: u32, channels: u16, bits_per_sample: u16, data_bytes: u32) -> Vec<u8> {
+    let bytes_per_sample: u16 = bits_per_sample / 8u16
+    let block_align: u16 = channels * bytes_per_sample
+    let byte_rate: u32 = sample_rate * block_align.to_u32()
+    let out = std.bytes.Bytes.with_capacity(44u64)
+    let riff = std.bytes.of_str("RIFF")
+    out.push_bytes(riff.view_of())
+    out.push_u32_le(36u32 + data_bytes)
+    let wave = std.bytes.of_str("WAVE")
+    out.push_bytes(wave.view_of())
+    let fmt = std.bytes.of_str("fmt ")
+    out.push_bytes(fmt.view_of())
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(channels)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(bits_per_sample)
+    let data = std.bytes.of_str("data")
+    out.push_bytes(data.view_of())
+    out.push_u32_le(data_bytes)
+    out.into_vec()
+}
+
+/// Builds a complete 16-bit PCM WAV file from interleaved samples.
+pub fn pcm_wav_bytes(sample_rate: u32, channels: u16, samples: [i16]) -> Vec<u8> {
+    let data_bytes: u32 = (samples.len() * 2u64).to_u32()
+    let out = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+    out.push_bytes(wav_header(sample_rate, channels, 16u16, data_bytes).view_of())
+    for sample in samples {
+        out.push_u16_le(sample.to_u16())
+    }
+    out.into_vec()
+}
+
+fn u16_le(bytes: [u8], at: u64) -> u16 {
+    let lo: u16 = bytes[at].to_u16()
+    let hi: u16 = bytes[at + 1u64].to_u16()
+    lo | (hi << 8u16)
+}
+
+fn u32_le(bytes: [u8], at: u64) -> u32 {
+    let b0: u32 = bytes[at].to_u32()
+    let b1: u32 = bytes[at + 1u64].to_u32()
+    let b2: u32 = bytes[at + 2u64].to_u32()
+    let b3: u32 = bytes[at + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+fn tag_is(bytes: [u8], at: u64, tag: str) -> bool {
+    if at + 4u64 > bytes.len() {
+        return false
+    }
+    for i in 0..4u64 {
+        if bytes[at + i] != std.text.byte(tag, i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads the RIFF fmt/data chunks of a PCM WAV. Tolerates trailing bytes and
+/// reports only the data actually present in the file.
+pub fn parse_wav_info(bytes: [u8]) -> Option<WavInfo> {
+    if bytes.len() < 44u64 || !tag_is(bytes, 0u64, "RIFF") || !tag_is(bytes, 8u64, "WAVE") {
+        return Option.None
+    }
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let bits: u16 = 0u16
+    let found_fmt = false
+    let found_data = false
+    let data_bytes: u32 = 0u32
+    let pos: u64 = 12u64
+    while pos + 8u64 <= bytes.len() {
+        let size: u32 = u32_le(bytes, pos + 4u64)
+        let payload: u64 = pos + 8u64
+        if tag_is(bytes, pos, "fmt ") && size >= 16u32 && payload + 16u64 <= bytes.len() {
+            let format: u16 = u16_le(bytes, payload)
+            if format != 1u16 {
+                return Option.None
+            }
+            channels = u16_le(bytes, payload + 2u64)
+            sample_rate = u32_le(bytes, payload + 4u64)
+            bits = u16_le(bytes, payload + 14u64)
+            found_fmt = true
+        } else if tag_is(bytes, pos, "data") {
+            let available: u64 = bytes.len() - payload
+            let declared: u64 = size.to_u64()
+            data_bytes = if declared > available { available.to_u32() } else { declared.to_u32() }
+            found_data = true
+        }
+        if found_fmt && found_data {
+            break
+        }
+        let advance: u64 = size.to_u64() + (size % 2u32).to_u64()
+        let next: u64 = payload + advance
+        if next <= pos {
+            break
+        }
+        pos = next
+    }
+    if !found_fmt || !found_data || channels == 0u16 || sample_rate == 0u32 ||
+       bits < 8u16 || bits % 8u16 != 0u16 {
+        return Option.None
+    }
+    let bytes_per_frame: u64 = channels.to_u64() * (bits / 8u16).to_u64()
+    if bytes_per_frame == 0u64 {
+        return Option.None
+    }
+    let duration_ms: u64 = data_bytes.to_u64() * 1000u64 / (sample_rate.to_u64() * bytes_per_frame)
+    Option.Some(WavInfo {
+        sample_rate,
+        channels,
+        bits_per_sample: bits,
+        data_bytes,
+        duration_ms,
+    })
+}
+
+/// Decides whether a file can go straight to PlaySound or needs a WAV copy.
+pub fn playback_plan(path: str, cache_dir: str) -> PlaybackPlan {
+    if is_wav(path.clone()) {
+        PlaybackPlan { direct: true, source: path.clone(), wav_path: path.clone() }
+    } else {
+        PlaybackPlan {
+            direct: false,
+            source: path.clone(),
+            wav_path: wf.platform.path_join(cache_dir, "playback.wav"),
+        }
+    }
+}
+
+/// ffmpeg arguments that turn any media file into 44.1 kHz mono PCM WAV.
+pub fn transcode_args(input: str, output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("-hide_banner")
+    out.push("-loglevel")
+    out.push("error")
+    out.push("-y")
+    out.push("-i")
+    out.push(input.clone())
+    out.push("-vn")
+    out.push("-ac")
+    out.push("1")
+    out.push("-ar")
+    out.push("44100")
+    out.push("-c:a")
+    out.push("pcm_s16le")
+    out.push(output.clone())
+    out
+}
+
+pub fn ensure_dir(path: str) -> bool needs { std.sys.Fs } {
+    if wf.platform.path_exists(path.clone()) {
+        return true
+    }
+    try { std.sys.Fs.make_dir_all(path)?; true } catch { _ => false }
+}
+
+/// Extracts the uncompressed mono WAV of a note, sticker or notification.
+pub fn transcode(input: str, output: str) -> bool needs {
+    wf.platform.WinPlatform,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let tool = match wf.media.ffmpeg.ffmpeg() {
+        Option.Some(value) => value,
+        Option.None => return false,
+    }
+    match wf.platform.path_parent(output.clone()) {
+        Option.Some(dir) => {
+            if !ensure_dir(dir) {
+                return false
+            }
+        }
+        Option.None => (),
+    }
+    match wf.media.ffmpeg.run_args(tool, transcode_args(input, output.clone()), 30_000u64) {
+        Option.Some(out) => out.code == 0 && !out.timed_out && wf.platform.is_file(output),
+        Option.None => false,
+    }
+}
+
+/// Returns the WAV path that can be handed to PlaySound.
+pub fn prepare(path: str, cache_dir: str) -> Option<str> needs {
+    wf.platform.WinPlatform,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let plan = playback_plan(path, cache_dir)
+    if plan.direct {
+        if wf.platform.is_file(plan.wav_path.clone()) {
+            return Option.Some(plan.wav_path)
+        }
+        return Option.None
+    }
+    if transcode(plan.source.clone(), plan.wav_path.clone()) {
+        Option.Some(plan.wav_path)
+    } else {
+        Option.None
+    }
+}
+
+/// Plays a WAV file asynchronously through the platform mixer.
+pub fn play_wav_async(path: str) -> bool needs { wf.platform.WinPlatform } {
+    wf.platform.play_sound(path, 1)
+}
+
+/// Plays a WAV file and returns when it finishes.
+pub fn play_wav_blocking(path: str) -> bool needs { wf.platform.WinPlatform } {
+    wf.platform.play_sound(path, 0)
+}
+
+/// Stops whatever PlaySound is playing.
+pub fn stop() -> bool needs { wf.platform.WinPlatform } {
+    wf.platform.play_sound("", 2)
+}
+
+/// Plays a voice note, sticker or notification; non-WAV files are converted
+/// into the playback cache first.
+pub fn play_media(path: str) -> bool needs {
+    wf.platform.WinPlatform,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let cache = wf.platform.path_join(wf.platform.data_dir(), "playback-cache")
+    if !ensure_dir(cache.clone()) {
+        return false
+    }
+    match prepare(path, cache) {
+        Option.Some(wav) => play_wav_async(wav),
+        Option.None => false,
+    }
+}
+
+/// Duration of a PCM WAV on disk, in milliseconds.
+pub fn wav_duration_ms(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { _ => Option.None }
+    match bytes {
+        Option.Some(value) => match parse_wav_info(value.view_of()) {
+            Option.Some(info) => Option.Some(info.duration_ms),
+            Option.None => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+/// Lists the DirectShow audio capture devices (ffmpeg -list_devices).
+pub fn devices_of(ffmpeg_path: str) -> Vec<str> needs { wf.platform.WinPlatform, std.sys.Clock } {
+    let tail = wf.platform.proc.join_args(wf.media.video.dshow_list_args())
+    match wf.media.ffmpeg.run_process(ffmpeg_path, tail, 15_000u64) {
+        Option.Some(out) => {
+            let text = std.text.from_utf8_lossy(out.stderr.view_of())
+            wf.media.video.parse_audio_devices(text)
+        }
+        Option.None => [],
+    }
+}
+
+/// Lists the DirectShow audio capture devices of the machine.
+pub fn devices() -> Vec<str> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+    std.sys.Clock,
+} {
+    match wf.media.ffmpeg.ffmpeg() {
+        Option.Some(tool) => devices_of(tool),
+        Option.None => [],
+    }
+}
+
+/// The first DirectShow microphone, when there is one.
+pub fn default_device() -> Option<str> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+    std.sys.Clock,
+} {
+    let list = devices()
+    if list.len() == 0u64 {
+        Option.None
+    } else {
+        Option.Some(list[0].clone())
+    }
+}
+
+/// Writes 16-bit PCM samples as a complete WAV file.
+pub fn write_pcm_wav(path: str, sample_rate: u32, channels: u16, samples: [i16]) -> bool needs { std.sys.Fs } {
+    let bytes = pcm_wav_bytes(sample_rate, channels, samples)
+    let written: bool = try { std.sys.Fs.write(path, bytes)?; true } catch { _ => false }
+    written
+}

@@ -1,0 +1,643 @@
+﻿namespace wf.core.workspace
+
+/// Session history caps at this many chats.
+pub const MAX_RECENT_CHATS: u64 = 10
+
+/// sessionStorage key holding the workspace snapshot.
+pub const WORKSPACE_STORAGE_KEY: str = "whatfast-workspace"
+
+/// A pane of the split view.
+pub struct Pane {
+    pub id: str
+    pub tab_chat_ids: Vec<str>
+    pub active_chat_id: str
+}
+
+/// The Ctrl+Tab switcher state.
+pub struct Switcher {
+    pub chat_ids: Vec<str>
+    pub highlighted: u64
+}
+
+/// The persisted shape of the workspace.
+pub struct WorkspaceSnapshot {
+    pub panes: Vec<Pane>
+    pub focused_pane_id: str
+}
+
+/// The outcome of closing a tab inside the workspace.
+pub struct CloseTabResult {
+    pub panes: Vec<Pane>
+    pub removed_pane_id: Option<str>
+}
+
+/// A pane with no tabs.
+pub fn empty_pane(id: str) -> Pane {
+    Pane {
+        id: id.clone()
+        tab_chat_ids: []
+        active_chat_id: ""
+    }
+}
+
+fn vec_contains_str(items: [str], value: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == value {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn vec_index_of_str(items: [str], value: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == value {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn vec_remove_str(items: [str], value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] != value {
+            out.push(items[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+fn insert_at_str(items: [str], index: u64, value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = if index > items.len() { items.len() } else { index }
+    let i: u64 = 0
+    while i < items.len() {
+        if i == at {
+            out.push(value.clone())
+        }
+        out.push(items[i].clone())
+        i += 1
+    }
+    if at == items.len() {
+        out.push(value.clone())
+    }
+    out
+}
+
+/// The pane that owns the viewport of a chat.
+pub fn pane_containing_chat(panes: [Pane], chat_id: str) -> Option<Pane> {
+    let i: u64 = 0
+    while i < panes.len() {
+        if vec_contains_str(panes[i].tab_chat_ids, chat_id) {
+            return .Some(panes[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Repair legacy or merged workspaces so one chat cannot drive two
+/// independent pane viewports. First pane wins.
+pub fn unique_chat_panes(panes: [Pane]) -> Vec<Pane> {
+    let seen: Vec<str> = []
+    let out: Vec<Pane> = []
+    let p: u64 = 0
+    while p < panes.len() {
+        let pane = panes[p]
+        let tabs: Vec<str> = []
+        let i: u64 = 0
+        while i < pane.tab_chat_ids.len() {
+            let chat_id = pane.tab_chat_ids[i].clone()
+            if !vec_contains_str(seen, chat_id) {
+                seen.push(chat_id.clone())
+                tabs.push(chat_id)
+            }
+            i += 1
+        }
+        let active = if vec_contains_str(tabs, pane.active_chat_id) {
+            pane.active_chat_id.clone()
+        } else if tabs.len() > 0 {
+            tabs[0].clone()
+        } else {
+            ""
+        }
+        out.push(Pane {
+            id: pane.id.clone()
+            tab_chat_ids: tabs
+            active_chat_id: active
+        })
+        p += 1
+    }
+    out
+}
+
+/// Load a chat into a pane's currently active tab slot.
+pub fn select_tab(pane: Pane, chat_id: str) -> Pane {
+    if vec_contains_str(pane.tab_chat_ids, chat_id) {
+        return Pane {
+            id: pane.id.clone()
+            tab_chat_ids: pane.tab_chat_ids.clone()
+            active_chat_id: chat_id.clone()
+        }
+    }
+    if vec_index_of_str(pane.tab_chat_ids, pane.active_chat_id) is .Some(index) {
+        let tabs = pane.tab_chat_ids.clone()
+        tabs[index] = chat_id.clone()
+        return Pane {
+            id: pane.id.clone()
+            tab_chat_ids: tabs
+            active_chat_id: chat_id.clone()
+        }
+    }
+    let tabs = pane.tab_chat_ids.clone()
+    tabs.push(chat_id.clone())
+    Pane {
+        id: pane.id.clone()
+        tab_chat_ids: tabs
+        active_chat_id: chat_id.clone()
+    }
+}
+
+/// Open a chat as its own tab: focuses an existing tab rather than
+/// duplicating it.
+pub fn open_tab(pane: Pane, chat_id: str) -> Pane {
+    if vec_contains_str(pane.tab_chat_ids, chat_id) {
+        return Pane {
+            id: pane.id.clone()
+            tab_chat_ids: pane.tab_chat_ids.clone()
+            active_chat_id: chat_id.clone()
+        }
+    }
+    let tabs = pane.tab_chat_ids.clone()
+    tabs.push(chat_id.clone())
+    Pane {
+        id: pane.id.clone()
+        tab_chat_ids: tabs
+        active_chat_id: chat_id.clone()
+    }
+}
+
+/// Close a tab.
+pub fn close_tab(pane: Pane, chat_id: str) -> Pane {
+    let index = vec_index_of_str(pane.tab_chat_ids, chat_id)
+    if index is .None {
+        return pane.clone()
+    }
+    let at = index ?? 0
+    let tabs = vec_remove_str(pane.tab_chat_ids, chat_id)
+    if pane.active_chat_id != chat_id {
+        return Pane {
+            id: pane.id.clone()
+            tab_chat_ids: tabs
+            active_chat_id: pane.active_chat_id.clone()
+        }
+    }
+    let active = if at < tabs.len() {
+        tabs[at].clone()
+    } else if at > 0 && at - 1 < tabs.len() {
+        tabs[at - 1].clone()
+    } else {
+        ""
+    }
+    Pane {
+        id: pane.id.clone()
+        tab_chat_ids: tabs
+        active_chat_id: active
+    }
+}
+
+/// Insert (or relocate) a tab at a specific index, then activate it.
+fn place_tab(pane: Pane, chat_id: str, index: i64) -> Pane {
+    let without_chat = vec_remove_str(pane.tab_chat_ids, chat_id)
+    let length = without_chat.len().to_i64()
+    let clamped_i64 = if index < 0 {
+        0
+    } else if index > length {
+        length
+    } else {
+        index
+    }
+    let clamped = clamped_i64.to_u64()
+    let tabs = insert_at_str(without_chat, clamped, chat_id.clone())
+    Pane {
+        id: pane.id.clone()
+        tab_chat_ids: tabs
+        active_chat_id: chat_id.clone()
+    }
+}
+
+/// Move a tab between panes (or reorder it within the same pane) to a
+/// target index.
+pub fn move_tab_between_panes(
+    panes: [Pane],
+    chat_id: str,
+    from_pane_id: str,
+    to_pane_id: str,
+    index: i64,
+) -> Vec<Pane> {
+    let out: Vec<Pane> = []
+    let i: u64 = 0
+    while i < panes.len() {
+        let pane = panes[i]
+        if from_pane_id == to_pane_id {
+            if pane.id == from_pane_id {
+                out.push(place_tab(pane, chat_id, index))
+            } else {
+                out.push(pane.clone())
+            }
+        } else if pane.id == from_pane_id {
+            out.push(close_tab(pane, chat_id))
+        } else if pane.id == to_pane_id {
+            out.push(place_tab(pane, chat_id, index))
+        } else {
+            out.push(pane.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Convert a DOM drop boundary into the insertion index after removing the
+/// dragged tab.
+pub fn same_pane_drop_index(tab_chat_ids: [str], chat_id: str, drop_boundary: i64) -> i64 {
+    if vec_index_of_str(tab_chat_ids, chat_id) is .Some(index) {
+        if index.to_i64() < drop_boundary {
+            return drop_boundary - 1
+        }
+    }
+    drop_boundary
+}
+
+/// Close a tab within a specific pane and drop that pane when it was the
+/// last tab and another pane still exists.
+pub fn close_tab_in_workspace(panes: [Pane], chat_id: str, pane_id: str) -> CloseTabResult {
+    let pane_index: Option<u64> = .None
+    let p: u64 = 0
+    while p < panes.len() {
+        if panes[p].id == pane_id {
+            pane_index = .Some(p)
+            break
+        }
+        p += 1
+    }
+    if pane_index is .None {
+        return CloseTabResult { panes: panes.to_vec(), removed_pane_id: .None }
+    }
+    let at = pane_index ?? 0
+    if !vec_contains_str(panes[at].tab_chat_ids, chat_id) {
+        return CloseTabResult { panes: panes.to_vec(), removed_pane_id: .None }
+    }
+    let closed = close_tab(panes[at], chat_id)
+    if closed.tab_chat_ids.len() == 0 && panes.len() > 1 {
+        let kept: Vec<Pane> = []
+        let i: u64 = 0
+        while i < panes.len() {
+            if panes[i].id != pane_id {
+                kept.push(panes[i].clone())
+            }
+            i += 1
+        }
+        return CloseTabResult { panes: kept, removed_pane_id: .Some(pane_id.clone()) }
+    }
+    let updated: Vec<Pane> = []
+    let i: u64 = 0
+    while i < panes.len() {
+        if panes[i].id == pane_id {
+            updated.push(closed.clone())
+        } else {
+            updated.push(panes[i].clone())
+        }
+        i += 1
+    }
+    CloseTabResult { panes: updated, removed_pane_id: .None }
+}
+
+/// Remap a chat id inside one pane's tabs.
+pub fn remap_pane_chat_id(pane: Pane, old_id: str, new_id: str) -> Pane {
+    if !vec_contains_str(pane.tab_chat_ids, old_id) {
+        return pane.clone()
+    }
+    let has_new = vec_contains_str(pane.tab_chat_ids, new_id)
+    let tabs: Vec<str> = []
+    let i: u64 = 0
+    while i < pane.tab_chat_ids.len() {
+        let id = pane.tab_chat_ids[i]
+        if has_new {
+            if id != old_id {
+                tabs.push(id.clone())
+            }
+        } else if id == old_id {
+            tabs.push(new_id.clone())
+        } else {
+            tabs.push(id.clone())
+        }
+        i += 1
+    }
+    let active = if pane.active_chat_id == old_id {
+        new_id.clone()
+    } else {
+        pane.active_chat_id.clone()
+    }
+    Pane {
+        id: pane.id.clone()
+        tab_chat_ids: tabs
+        active_chat_id: active
+    }
+}
+
+/// Session-recency candidates for the Ctrl+Tab switcher.
+pub fn recent_chat_candidates(
+    recent_chat_ids: [str],
+    chat_exists: str -> bool,
+    visible_chat_ids: [str],
+    selected_chat_id: str,
+) -> Vec<str> {
+    let candidates: Vec<str> = []
+    let i: u64 = 0
+    while i < recent_chat_ids.len() {
+        let id = recent_chat_ids[i]
+        if chat_exists(id) {
+            candidates.push(id.clone())
+        }
+        i += 1
+    }
+    if candidates.len() < 2 {
+        let j: u64 = 0
+        while j < visible_chat_ids.len() {
+            let chat_id = visible_chat_ids[j]
+            if !vec_contains_str(candidates, chat_id) {
+                candidates.push(chat_id.clone())
+            }
+            if candidates.len() >= MAX_RECENT_CHATS {
+                break
+            }
+            j += 1
+        }
+    }
+    if !selected_chat_id.is_empty() {
+        if vec_index_of_str(candidates, selected_chat_id) is .Some(index) {
+            candidates.swap(0, index)
+        } else if chat_exists(selected_chat_id) {
+            candidates = insert_at_str(candidates, 0, selected_chat_id.clone())
+        }
+    }
+    candidates.truncate(MAX_RECENT_CHATS)
+    candidates
+}
+
+/// Build the switcher's initial state, or None when there is nothing to
+/// switch to.
+pub fn open_switcher(
+    candidate_chat_ids: [str],
+    reverse: bool,
+    selected_is_first: bool,
+) -> Option<Switcher> {
+    if candidate_chat_ids.len() < 2 {
+        return .None
+    }
+    let highlighted = if reverse {
+        candidate_chat_ids.len() - 1
+    } else if selected_is_first {
+        1
+    } else {
+        0
+    }
+    .Some(Switcher { chat_ids: candidate_chat_ids.to_vec(), highlighted })
+}
+
+/// Move the switcher's highlight only.
+pub fn cycle_switcher(switcher: Switcher, reverse: bool) -> Switcher {
+    let length = switcher.chat_ids.len()
+    if length == 0 {
+        return switcher.clone()
+    }
+    let highlighted = if reverse {
+        ((switcher.highlighted % length) + length - 1) % length
+    } else {
+        (switcher.highlighted + 1) % length
+    }
+    Switcher { chat_ids: switcher.chat_ids.clone(), highlighted }
+}
+
+fn focus_of(last_focused_at: Map<str, i64>, chat_id: str) -> i64 {
+    last_focused_at.lookup_str(chat_id) ?? 0
+}
+
+/// Choose which hydrated conversations to drop after a pane/tab mutation.
+pub fn conversations_to_evict(
+    hydrated_chat_ids: [str],
+    open_chat_ids: Set<str>,
+    last_focused_at: Map<str, i64>,
+    max_hydrated: u64,
+    protected_chat_ids: Set<str>,
+) -> Vec<str> {
+    let evicted: Vec<str> = []
+    let survivors: Vec<str> = []
+    let i: u64 = 0
+    while i < hydrated_chat_ids.len() {
+        let chat_id = hydrated_chat_ids[i]
+        if open_chat_ids.contains_str(chat_id) {
+            survivors.push(chat_id.clone())
+        } else {
+            evicted.push(chat_id.clone())
+        }
+        i += 1
+    }
+    if survivors.len() > max_hydrated {
+        let ordered: Vec<str> = []
+        let k: u64 = 0
+        while k < survivors.len() {
+            let chat_id = survivors[k]
+            if !protected_chat_ids.contains_str(chat_id) {
+                ordered.push(chat_id.clone())
+            }
+            k += 1
+        }
+        // Stable insertion sort by focus time.
+        let s: u64 = 1
+        while s < ordered.len() {
+            let current = ordered[s].clone()
+            let current_focus = focus_of(last_focused_at, current)
+            let j = s
+            while j > 0 && focus_of(last_focused_at, ordered[j - 1]) > current_focus {
+                ordered[j] = ordered[j - 1].clone()
+                j -= 1
+            }
+            ordered[j] = current
+            s += 1
+        }
+        let count = survivors.len() - max_hydrated
+        let take = if count > ordered.len() { ordered.len() } else { count }
+        let t: u64 = 0
+        while t < take {
+            evicted.push(ordered[t].clone())
+            t += 1
+        }
+    }
+    evicted
+}
+
+/// Validate an untrusted parsed value read back from sessionStorage into a
+/// usable workspace snapshot, or None when it cannot be trusted.
+pub fn normalize_workspace_snapshot(value: view std.json.Value) -> Option<WorkspaceSnapshot> {
+    if !value.is_object() {
+        return .None
+    }
+    if value.get_view("panes") is .None {
+        return .None
+    }
+    let panes_value = value.get_view("panes") ?? return .None
+    if !panes_value.is_array() {
+        return .None
+    }
+    if panes_value.len() == 0 || panes_value.len() > 2 {
+        return .None
+    }
+    let panes: Vec<Pane> = []
+    let seen_ids: Vec<str> = []
+    let i: u64 = 0
+    while i < panes_value.len() {
+        let raw_pane = panes_value.at_view(i)
+        if raw_pane is .None {
+            return .None
+        }
+        let pane = normalize_pane(raw_pane ?? return .None)
+        if pane is .None {
+            return .None
+        }
+        let valid_pane = pane ?? return .None
+        if vec_contains_str(seen_ids, valid_pane.id) {
+            return .None
+        }
+        seen_ids.push(valid_pane.id.clone())
+        panes.push(valid_pane)
+        i += 1
+    }
+    let unique_panes = unique_chat_panes(panes)
+    let focused = ""
+    if value.get_view("focusedPaneId") is .Some(focused_value) {
+        if focused_value.as_str() is .Some(focused_text) {
+            let p: u64 = 0
+            while p < unique_panes.len() {
+                if unique_panes[p].id == focused_text {
+                    focused = focused_text.clone()
+                    break
+                }
+                p += 1
+            }
+        }
+    }
+    if focused.is_empty() && unique_panes.len() > 0 {
+        focused = unique_panes[0].id.clone()
+    }
+    .Some(WorkspaceSnapshot { panes: unique_panes, focused_pane_id: focused })
+}
+
+/// Validate one pane of an untrusted snapshot.
+fn normalize_pane(value: view std.json.Value) -> Option<Pane> {
+    if !value.is_object() {
+        return .None
+    }
+    if value.get_view("id") is .None {
+        return .None
+    }
+    let id_value = value.get_view("id") ?? return .None
+    let id = id_value.as_str() ?? return .None
+    if id.is_empty() {
+        return .None
+    }
+    if value.get_view("tabChatIds") is .None {
+        return .None
+    }
+    let tabs_value = value.get_view("tabChatIds") ?? return .None
+    if !tabs_value.is_array() {
+        return .None
+    }
+    let tabs: Vec<str> = []
+    let i: u64 = 0
+    while i < tabs_value.len() {
+        if tabs_value.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(item_id) {
+                if !item_id.is_empty() && !vec_contains_str(tabs, item_id) {
+                    tabs.push(item_id.clone())
+                }
+            }
+        }
+        i += 1
+    }
+    let active = ""
+    if value.get_view("activeChatId") is .Some(active_value) {
+        if active_value.as_str() is .Some(active_text) {
+            if vec_contains_str(tabs, active_text) {
+                active = active_text.clone()
+            }
+        }
+    }
+    if active.is_empty() && tabs.len() > 0 {
+        active = tabs[0].clone()
+    }
+    .Some(Pane { id: id.clone(), tab_chat_ids: tabs, active_chat_id: active })
+}
+
+/// Read a workspace snapshot out of the raw JSON stored in sessionStorage.
+pub fn parse_workspace_snapshot(raw: str) -> Option<WorkspaceSnapshot> {
+    let parsed = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        _ => return .None
+    }
+    normalize_workspace_snapshot(parsed)
+}
+
+fn push_json_text(mut out: str, value: str) {
+    out.push("\"")
+    for character in value.chars() {
+        match character {
+            '"' => { out.push("\\\"") }
+            '\\' => { out.push("\\\\") }
+            '\n' => { out.push("\\n") }
+            '\r' => { out.push("\\r") }
+            '\t' => { out.push("\\t") }
+            other => { out.push_char(std.text.Char(other)) }
+        }
+    }
+    out.push("\"")
+}
+
+/// Serialize a workspace snapshot for sessionStorage.
+pub fn serialize_workspace_snapshot(snapshot: WorkspaceSnapshot) -> str {
+    let out: str = "{\"panes\":["
+    let i: u64 = 0
+    while i < snapshot.panes.len() {
+        let pane = snapshot.panes[i]
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("{\"id\":")
+        push_json_text(mut out, pane.id)
+        out.push(",\"tabChatIds\":[")
+        let t: u64 = 0
+        while t < pane.tab_chat_ids.len() {
+            if t > 0 {
+                out.push(",")
+            }
+            push_json_text(mut out, pane.tab_chat_ids[t])
+            t += 1
+        }
+        out.push("],\"activeChatId\":")
+        push_json_text(mut out, pane.active_chat_id)
+        out.push("}")
+        i += 1
+    }
+    out.push("],\"focusedPaneId\":")
+    push_json_text(mut out, snapshot.focused_pane_id)
+    out.push("}")
+    out
+}

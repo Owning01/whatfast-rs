@@ -1,0 +1,1200 @@
+namespace wf.wa.tests
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn result_of(out: std.Vec<wf.protocol.Envelope>) -> Option<wf.protocol.RpcResponse_Result> {
+    for i in 0..out.len() {
+        match out[i].body.clone() {
+            .Some(.Response(rpc)) => match rpc.result.clone() {
+                .Some(result) => return .Some(result),
+                .None => (),
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn error_code_of(out: std.Vec<wf.protocol.Envelope>) -> str {
+    match result_of(out) {
+        .Some(.Error(err)) => err.code.clone(),
+        _ => "",
+    }
+}
+
+fn event_count_of(out: std.Vec<wf.protocol.Envelope>) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..out.len() {
+        match out[i].body.clone() {
+            .Some(.Event(_)) => count += 1u64,
+            _ => (),
+        }
+    }
+    count
+}
+
+fn request_env(id: u64, request: wf.protocol.RpcRequest_Request) -> wf.protocol.Envelope {
+    wf.protocol.Envelope {
+        protocol_version: wf.protocol.PROTOCOL_VERSION,
+        request_id: id,
+        body: .Some(wf.protocol.Envelope_Body.Request(wf.protocol.RpcRequest {
+            request: .Some(request.clone()),
+        })),
+    }
+}
+
+fn sample_chat(id: str, title: str) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone(),
+        kind: .Direct,
+        title: title.clone(),
+        transport_jid: id.clone(),
+    }
+}
+
+fn text_message(chat_id: str, id: str, text: str, timestamp_ms: i64, from_me: bool) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone(),
+        chat_id: chat_id.clone(),
+        sender_id: if from_me { wf.wa.ME_JID.clone() } else { "ana@s.whatsapp.net".clone() },
+        sender_name: if from_me { "Vos".clone() } else { "Ana".clone() },
+        from_me: from_me,
+        timestamp_ms: timestamp_ms,
+        status: .Sent,
+        content: .Some(wf.protocol.Message_Content.Text(wf.protocol.TextContent {
+            text: text.clone(),
+            link_preview: .None,
+        })),
+    }
+}
+
+fn message_text(message: wf.protocol.Message) -> str {
+    match message.content.clone() {
+        .Some(.Text(text)) => text.text.clone(),
+        _ => "",
+    }
+}
+
+
+fn find_message(out: std.Vec<wf.protocol.Envelope>) -> Option<wf.protocol.Message> {
+    match result_of(out) {
+        .Some(.SendText(resp)) => resp.message.clone(),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SQLite store
+// ---------------------------------------------------------------------------
+
+test "chat db persists chats messages zaps polls reactions and search" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-wa-db")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.r#test.TempDir.path(tmp), "chats.db")
+        let chat_id = "ana@s.whatsapp.net"
+        {
+            let db = wf.wa.ChatDb.open(path.clone())?
+            defer wf.wa.ChatDb.close(move db)
+            db.upsert_chat(sample_chat(chat_id.clone(), "Ana"))?
+            db.upsert_chat(sample_chat("grupo@g.us", "Grupo"))?
+            let page = db.list_chats(10u64, 0u64)?
+            assert page.0.len() == 2u64
+            assert page.1 == 2u64
+            match db.get_chat(chat_id.clone())? {
+                .Some(chat) => assert chat.title == "Ana",
+                .None => assert false,
+            }
+            let first = text_message(chat_id.clone(), "m1", "Hola precio", 1_000i64, false)
+            let second = text_message(chat_id.clone(), "m2", "Sale 100", 2_000i64, true)
+            assert db.upsert_message(first.clone())?
+            assert db.upsert_message(second.clone())?
+            let messages = db.list_messages(chat_id.clone(), 50u64, 0i64, "")?
+            assert messages.messages.len() == 2u64
+            assert messages.messages[0].id == "m1" && messages.messages[1].id == "m2"
+            assert message_text(messages.messages[0].clone()) == "Hola precio"
+            assert db.count_messages(chat_id.clone())? == 2u64
+
+            // Reactions
+            db.set_reaction(chat_id.clone(), "m1".clone(), wf.wa.ME_JID.clone(), "👍".clone(), true)?
+            match db.get_message(chat_id.clone(), "m1".clone())? {
+                .Some(loaded) => {
+                    assert loaded.reactions.len() == 1u64
+                    assert loaded.reactions[0].emoji == "👍"
+                },
+                .None => assert false,
+            }
+            db.set_reaction(chat_id.clone(), "m1".clone(), wf.wa.ME_JID.clone(), "".clone(), true)?
+            match db.get_message(chat_id.clone(), "m1".clone())? {
+                .Some(loaded) => assert loaded.reactions.len() == 0u64,
+                .None => assert false,
+            }
+
+            // Search
+            let hits = db.search_messages("precio".clone(), 10u64)?
+            assert hits.len() >= 1u64
+            assert hits[0].message_id == "m1"
+
+            // Zaps
+            let zap = wf.protocol.Message {
+                id: "zap1".clone(),
+                chat_id: chat_id.clone(),
+                sender_id: wf.wa.ME_JID.clone(),
+                from_me: true,
+                timestamp_ms: 3_000i64,
+                status: .Sent,
+                is_zap: true,
+                expires_at_ms: 3_000i64 + wf.wa.ZAP_TTL_MS,
+                content: .Some(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {
+                    local_path: "/media/pic.jpg".clone(),
+                    thumbnail_path: "/media/pic.jpg".clone(),
+                    mime_type: "image/jpeg".clone(),
+                })),
+            }
+            assert db.upsert_message(zap.clone())?
+            match db.get_message(chat_id.clone(), "zap1".clone())? {
+                .Some(loaded) => {
+                    assert loaded.is_zap
+                    assert loaded.expires_at_ms == 3_000i64 + wf.wa.ZAP_TTL_MS
+                },
+                .None => assert false,
+            }
+
+            // Polls
+            let poll = wf.protocol.Message {
+                id: "poll1".clone(),
+                chat_id: chat_id.clone(),
+                sender_id: wf.wa.ME_JID.clone(),
+                from_me: true,
+                timestamp_ms: 4_000i64,
+                status: .Sent,
+                content: .Some(wf.protocol.Message_Content.Poll(wf.protocol.PollContent {
+                    question: "¿Vamos?".clone(),
+                    options: [wf.protocol.PollOption { name: "Sí".clone() }, wf.protocol.PollOption { name: "No".clone() }],
+                    selectable_options_count: 1u32,
+                    total_voters: 0u32,
+                })),
+            }
+            assert db.upsert_message(poll.clone())?
+            let polls = db.list_polls()?
+            assert polls.len() == 1u64
+            let voted = db.vote_poll(chat_id.clone(), "poll1".clone(), ["Sí".clone()], wf.wa.ME_JID.clone(), true)?
+            match voted {
+                .Some(updated) => match updated.content.clone() {
+                    .Some(.Poll(content)) => {
+                        assert content.total_voters == 1u32
+                        assert content.options[0].selected_by_me
+                    },
+                    _ => assert false,
+                },
+                .None => assert false,
+            }
+
+            // Pinned messages
+            db.set_pinned(chat_id.clone(), "m1".clone(), wf.wa.ME_JID.clone(), true)?
+            let pins = db.list_pinned(chat_id.clone())?
+            assert pins.len() == 1u64
+            assert pins[0].message_id == "m1"
+            db.set_pinned(chat_id.clone(), "m1".clone(), wf.wa.ME_JID.clone(), false)?
+            assert db.list_pinned(chat_id.clone())?.len() == 0u64
+
+            // Chat flags and read marker
+            assert db.pin_chat(chat_id.clone(), true)?
+            assert db.archive_chat(chat_id.clone(), true)?
+            assert db.mute_chat(chat_id.clone(), wf.wa.now_ms() + 60_000i64)?
+            let _ = db.mark_read(chat_id.clone(), "m2".clone())?
+            match db.get_chat(chat_id.clone())? {
+                .Some(chat) => {
+                    assert chat.pinned
+                    assert chat.archived
+                    assert chat.muted
+                    assert chat.unread_count == 0u32
+                },
+                .None => assert false,
+            }
+
+            // Meta, integrity and repair
+            db.meta_set("sync".clone(), "ok".clone())?
+            match db.meta_get("sync".clone())? {
+                .Some(value) => assert value == "ok",
+                .None => assert false,
+            }
+            let integrity = db.integrity_status()
+            assert integrity.database_ok
+            let repaired = db.repair_local_cache()
+            assert repaired.database_ok
+
+            // Clear media paths
+            let cleared = db.clear_media_paths()?
+            assert cleared >= 1u64
+            match db.get_message(chat_id.clone(), "zap1".clone())? {
+                .Some(loaded) => match loaded.content.clone() {
+                    .Some(.Image(image)) => assert image.local_path == "",
+                    _ => (),
+                },
+                .None => assert false,
+            }
+
+            // Clear and delete chat
+            assert db.clear_chat(chat_id.clone())?
+            assert db.count_messages(chat_id.clone())? == 0u64
+            assert db.delete_chat(chat_id.clone())?
+            match db.get_chat(chat_id.clone())? {
+                .Some(_) => assert false,
+                .None => (),
+            }
+        }
+        // Reopen to prove the data lives on disk.
+        {
+            let db2 = wf.wa.ChatDb.open(path.clone())?
+            defer wf.wa.ChatDb.close(move db2)
+            let page = db2.list_chats(10u64, 0u64)?
+            assert page.1 == 1u64
+            assert page.0[0].id == "grupo@g.us"
+        }
+    }
+}
+
+test "chat db stores stickers statuses newsletters and message pages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-wa-db2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.r#test.TempDir.path(tmp), "chats.db")
+        let db = wf.wa.ChatDb.open(path.clone())?
+        defer wf.wa.ChatDb.close(move db)
+        db.upsert_chat(sample_chat("ana@s.whatsapp.net".clone(), "Ana"))?
+        for i in 0..5u64 {
+            let ts = 1_000i64 + i.to_i64() * 100i64
+            let id = "msg-${i}"
+            assert db.upsert_message(text_message("ana@s.whatsapp.net".clone(), id, "texto ${i}", ts, false))?
+        }
+        let page = db.list_messages("ana@s.whatsapp.net".clone(), 2u64, 0i64, "")?
+        assert page.messages.len() == 2u64
+        assert page.has_more
+        assert page.messages[1].id == "msg-4"
+        let older = db.list_messages("ana@s.whatsapp.net".clone(), 2u64, page.messages[0].timestamp_ms, page.messages[0].id.clone())?
+        assert older.messages.len() == 2u64
+        let after = db.list_messages_after("ana@s.whatsapp.net".clone(), 10u64, 1_200i64, "msg-2".clone())?
+        assert after.messages.len() == 2u64
+        assert after.messages[0].id == "msg-3"
+        assert db.delete_message("ana@s.whatsapp.net".clone(), "msg-1".clone())?
+        assert db.count_messages("ana@s.whatsapp.net".clone())? == 4u64
+
+        db.upsert_sticker(wf.protocol.Sticker { id: "s1".clone() })?
+        assert db.list_stickers()?.len() == 1u64
+
+        db.upsert_newsletter(wf.protocol.Newsletter { jid: "news@newsletter".clone(), name: "Novedades".clone() })?
+        assert db.list_newsletters()?.len() == 1u64
+        assert db.remove_newsletter("news@newsletter".clone())?
+        assert db.list_newsletters()?.len() == 0u64
+
+        let status = wf.protocol.Message {
+            id: "st1".clone(),
+            chat_id: "status@broadcast".clone(),
+            sender_id: "ana@s.whatsapp.net".clone(),
+            sender_name: "Ana".clone(),
+            timestamp_ms: 5_000i64,
+            status: .Sent,
+            content: .Some(.Text(wf.protocol.TextContent { text: "Estado".clone() })),
+        }
+        assert db.upsert_message(status)?
+        assert db.list_statuses()?.len() >= 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Framed bridge
+// ---------------------------------------------------------------------------
+
+test "bridge frames round trip and reject malformed input" {
+    let envelope = request_env(7u64, .Hello(wf.protocol.HelloRequest {
+        desktop_version: "test".clone(),
+        minimum_protocol_version: 1u32,
+        maximum_protocol_version: wf.protocol.PROTOCOL_VERSION,
+    }))
+    let frame = wf.wa.frame_bytes(envelope)?
+    assert frame.len() >= 4u64
+    let decoded = wf.wa.unframe(frame.view_of())?
+    assert decoded.request_id == 7u64
+    match decoded.body.clone() {
+        .Some(.Request(rpc)) => match rpc.request {
+            .Some(.Hello(_)) => (),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let truncated: bool = try {
+        let _ = wf.wa.unframe([1u8, 2u8])?
+        false
+    } catch { err => match err { .Truncated => true, _ => false } }
+    assert truncated
+    let zero_len: bool = try {
+        let _ = wf.wa.unframe([0u8, 0u8, 0u8, 0u8])?
+        false
+    } catch { err => match err { .Length { .. } => true, _ => false } }
+    assert zero_len
+    let short_body: bool = try {
+        let _ = wf.wa.unframe([0u8, 0u8, 0u8, 3u8, 1u8, 2u8])?
+        false
+    } catch { err => match err { .Truncated => true, _ => false } }
+    assert short_body
+    let garbage: bool = try {
+        let _ = wf.wa.unframe([0u8, 0u8, 0u8, 2u8, 0xffu8, 0xffu8])?
+        false
+    } catch { err => match err { .Decode => true, _ => false } }
+    assert garbage
+}
+
+// ---------------------------------------------------------------------------
+// Media cache accounting
+// ---------------------------------------------------------------------------
+
+test "storage scan classifies files and clear cache removes them" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-wa-media")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let media = std.path.join(dir.clone(), "media")
+        let sub = std.path.join(media.clone(), "nested")
+        std.sys.Fs.make_dir_all(sub.clone())?
+        std.sys.Fs.write(std.path.join(media.clone(), "foto.jpg".clone()), std.bytes.of_str("abc"))?
+        std.sys.Fs.write(std.path.join(sub.clone(), "clip.mp4".clone()), std.bytes.of_str("12345"))?
+        std.sys.Fs.write(std.path.join(media.clone(), "nota.ogg".clone()), std.bytes.of_str("12"))?
+        std.sys.Fs.write(std.path.join(media.clone(), "doc.pdf".clone()), std.bytes.of_str("1234"))?
+        std.sys.Fs.write(std.path.join(media.clone(), "avatar-1.png".clone()), std.bytes.of_str("123456"))?
+        std.sys.Fs.write(std.path.join(media.clone(), "blob.bin".clone()), std.bytes.of_str("7"))?
+
+        let usage = wf.wa.storage_scan(media.clone())
+        assert usage.total_files == 6u32
+        assert usage.total_bytes == 21u64
+        assert usage.folder == media
+        assert usage.buckets.len() == 6u64
+        assert usage.buckets[0].kind == "photo" && usage.buckets[0].bytes == 3u64
+        assert usage.buckets[1].kind == "video" && usage.buckets[1].bytes == 5u64
+        assert usage.buckets[2].kind == "audio" && usage.buckets[2].bytes == 2u64
+        assert usage.buckets[3].kind == "document" && usage.buckets[3].bytes == 4u64
+        assert usage.buckets[4].kind == "avatar" && usage.buckets[4].bytes == 6u64
+        assert usage.buckets[5].kind == "other" && usage.buckets[5].bytes == 1u64
+
+        let kind = wf.wa.media_kind_of("x/avatar-1.png".clone())
+        match kind {
+            .Avatar => (),
+            _ => assert false,
+        }
+
+        let cleared = wf.wa.storage_clear_cache(media.clone())
+        assert cleared.freed_bytes == 21u64
+        assert cleared.deleted_files == 6u32
+        match cleared.usage {
+            .Some(after) => {
+                assert after.total_files == 0u32
+                assert after.total_bytes == 0u64
+            },
+            .None => assert false,
+        }
+        let still_there: bool = try { std.sys.Fs.exists(std.path.join(media.clone(), "foto.jpg".clone()))? } catch { _ => true }
+        assert !still_there
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guard, identity, filtering and guides
+// ---------------------------------------------------------------------------
+
+test "guard identifies agents enforces grants and filters lists" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-wa-guard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let agents_path = std.path.join(dir.clone(), "agents.db")
+        let chats: std.Vec<str> = []
+        chats.push("allowed@s.whatsapp.net".clone())
+        let grant = wf.auto.Grant {
+            scope: .Send,
+            chats: wf.auto.ChatFilter.List { chats: chats.clone() },
+            per_hour: 0u16,
+            window: .None,
+            humanize: false,
+        }
+        {
+            let adb = wf.auto.open(agents_path)?
+            defer wf.auto.close(move adb)
+            wf.auto.connect_agent(mut adb, "claude".clone(), "desktop".clone(), grant.clone(), "secret".clone(), 1_000i64)?
+        }
+
+        let guard = wf.wa.Guard.new(dir.clone(), 0i32)
+        let who = match guard.identify("claude".clone(), "secret".clone()) {
+            .Agent { id, .. } => {
+                assert id == "claude"
+                wf.wa.Who.Agent { id: "claude".clone(), grant: grant.clone() }
+            },
+            _ => {
+                assert false
+                wf.wa.Who.Denied("unexpected".clone())
+            },
+        }
+        match guard.identify("claude".clone(), "wrong".clone()) {
+            .Denied(_) => (),
+            _ => assert false,
+        }
+        match guard.identify("".clone(), "".clone()) {
+            .User => (),
+            _ => assert false,
+        }
+        match guard.identify("missing".clone(), "secret".clone()) {
+            .Denied(_) => (),
+            _ => assert false,
+        }
+
+        // Scope Send covers Read/Draft/Send for the allowed chat only.
+        let ok_list = try { guard.check(who.clone(), .ListChats(wf.protocol.ListChatsRequest {}))?; true } catch { _ => false }
+        assert ok_list
+        let ok_send = try {
+            guard.check(who.clone(), .SendText(wf.protocol.SendTextRequest {
+                chat_id: "allowed@s.whatsapp.net".clone(),
+                text: "hola".clone(),
+            }))?
+            true
+        } catch { _ => false }
+        assert ok_send
+        let other_code = try {
+            guard.check(who.clone(), .SendText(wf.protocol.SendTextRequest {
+                chat_id: "other@s.whatsapp.net".clone(),
+                text: "hola".clone(),
+            }))?
+            ""
+        } catch { d => d.code.clone() }
+        assert other_code == "forbidden"
+        let schedule_code = try {
+            guard.check(who.clone(), .ScheduleList(wf.protocol.ScheduleListRequest {}))?
+            ""
+        } catch { d => d.code.clone() }
+        assert schedule_code == "forbidden"
+
+        // Filtering cuts a ListChats response to the grant's chats.
+        let all: std.Vec<wf.protocol.Chat> = []
+        all.push(sample_chat("allowed@s.whatsapp.net".clone(), "Allowed".clone()))
+        all.push(sample_chat("other@s.whatsapp.net".clone(), "Other".clone()))
+        let response = wf.protocol.RpcResponse {
+            result: .Some(wf.protocol.RpcResponse_Result.ListChats(wf.protocol.ListChatsResponse {
+                chats: all.clone(),
+                total_count: 2u64,
+            })),
+        }
+        let filtered = guard.filter(who.clone(), response)
+        match filtered.result.clone() {
+            .Some(.ListChats(list)) => {
+                assert list.chats.len() == 1u64
+                assert list.chats[0].id == "allowed@s.whatsapp.net"
+                assert list.total_count == 1u64
+            },
+            _ => assert false,
+        }
+
+        // Per-hour ceiling counts logged sends of the last hour.
+        {
+            let adb_lim = wf.auto.open(std.path.join(dir.clone(), "agents.db".clone()))?
+            defer wf.auto.close(move adb_lim)
+            let limited = wf.auto.Grant {
+                scope: .Send,
+                chats: wf.auto.ChatFilter.List { chats: chats.clone() },
+                per_hour: 1u16,
+                window: .None,
+                humanize: false,
+            }
+            wf.auto.set_grant(mut adb_lim, "claude".clone(), limited)?
+            wf.auto.log_call(mut adb_lim, wf.auto.Call {
+                agent_id: "claude".clone(),
+                tool: "send_text".clone(),
+                chat_id: .Some("allowed@s.whatsapp.net".clone()),
+                ok: true,
+                ms: 0i64,
+                bytes: 0i64,
+                detail: .None,
+            }, wf.wa.now_ms())?
+        }
+        let limited_code = try {
+            guard.check(who.clone(), .SendText(wf.protocol.SendTextRequest {
+                chat_id: "allowed@s.whatsapp.net".clone(),
+                text: "hola".clone(),
+            }))?
+            ""
+        } catch { d => d.code.clone() }
+        assert limited_code == "rate_limited"
+
+        // Read-only grant refuses sending on the same chat.
+        {
+            let adb2 = wf.auto.open(std.path.join(dir.clone(), "agents.db".clone()))?
+            defer wf.auto.close(move adb2)
+            let read_grant = wf.auto.Grant {
+                scope: .Read,
+                chats: wf.auto.ChatFilter.List { chats: chats.clone() },
+                per_hour: 0u16,
+                window: .None,
+                humanize: false,
+            }
+            wf.auto.set_grant(mut adb2, "claude".clone(), read_grant)?
+        }
+        let read_code = try {
+            guard.check(who.clone(), .SendText(wf.protocol.SendTextRequest {
+                chat_id: "allowed@s.whatsapp.net".clone(),
+                text: "hola".clone(),
+            }))?
+            ""
+        } catch { d => d.code.clone() }
+        assert read_code == "forbidden"
+        let read_list_ok = try { guard.check(who.clone(), .ListChats(wf.protocol.ListChatsRequest {}))?; true } catch { _ => false }
+        assert read_list_ok
+    }
+}
+
+test "guides refuse agents and unknown harnesses" {
+    provide { std.sys.Host } {
+        let code = try {
+            let _ = wf.wa.guides_status(.User, wf.protocol.GuideStatusRequest { agent_id: "missing-harness".clone() })?
+            "".clone()
+        } catch { d => d.code.clone() }
+        assert code == "invalid_argument"
+        let agent = wf.wa.Who.Agent { id: "claude".clone(), grant: wf.auto.Grant.default() }
+        let denied = try {
+            let _ = wf.wa.guides_status(agent, wf.protocol.GuideStatusRequest { agent_id: "claude-code".clone() })?
+            ""
+        } catch { d => d.code.clone() }
+        assert denied == "forbidden"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server RPC surface, drafts and schedules
+// ---------------------------------------------------------------------------
+
+test "server answers core RPCs events drafts schedules and storage" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-wa-server")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let srv = wf.wa.Server.open(dir.clone(), false)?
+        defer wf.wa.Server.close(srv)
+        let chat_id = "ana@s.whatsapp.net"
+        {
+            let db = wf.wa.ChatDb.open(std.path.join(dir.clone(), "chats.db".clone()))?
+            defer wf.wa.ChatDb.close(move db)
+            db.upsert_chat(sample_chat(chat_id.clone(), "Ana".clone()))?
+            db.upsert_chat(sample_chat("otro@s.whatsapp.net".clone(), "Otro".clone()))?
+        }
+        let hello = srv.handle(request_env(1u64, .Hello(wf.protocol.HelloRequest {
+            desktop_version: "test".clone(),
+            minimum_protocol_version: 1u32,
+            maximum_protocol_version: wf.protocol.PROTOCOL_VERSION,
+        })))
+        match result_of(hello) {
+            .Some(.Hello(resp)) => assert resp.protocol_version == wf.protocol.PROTOCOL_VERSION,
+            _ => assert false,
+        }
+        let listed = srv.handle(request_env(2u64, .ListChats(wf.protocol.ListChatsRequest { limit: 10u32 })))
+        match result_of(listed) {
+            .Some(.ListChats(resp)) => {
+                assert resp.chats.len() == 2u64
+                assert resp.total_count == 2u64
+            },
+            _ => assert false,
+        }
+
+        let sent = srv.handle(request_env(3u64, .SendText(wf.protocol.SendTextRequest {
+            client_message_id: "c-1".clone(),
+            chat_id: chat_id.clone(),
+            text: "Hola".clone(),
+        })))
+        assert event_count_of(sent.clone()) == 2u64
+        match find_message(sent) {
+            .Some(message) => {
+                assert message.id == "c-1"
+                assert message.from_me
+                match message.status { .Sent => (), _ => assert false }
+            },
+            .None => assert false,
+        }
+        let page = srv.handle(request_env(4u64, .ListMessages(wf.protocol.ListMessagesRequest {
+            chat_id: chat_id.clone(),
+            limit: 20u32,
+        })))
+        match result_of(page) {
+            .Some(.ListMessages(resp)) => {
+                assert resp.messages.len() == 1u64
+                assert message_text(resp.messages[0].clone()) == "Hola"
+            },
+            _ => assert false,
+        }
+        let window = srv.handle(request_env(5u64, .OpenMessageWindow(wf.protocol.OpenMessageWindowRequest { chat_id: chat_id.clone() })))
+        match result_of(window) {
+            .Some(.OpenMessageWindow(resp)) => assert resp.messages.len() == 1u64,
+            _ => assert false,
+        }
+        let around = srv.handle(request_env(6u64, .ListMessagesAround(wf.protocol.ListMessagesAroundRequest {
+            chat_id: chat_id.clone(),
+            message_id: "c-1".clone(),
+        })))
+        match result_of(around) {
+            .Some(.ListMessagesAround(resp)) => {
+                assert resp.anchor_message_id == "c-1"
+                assert resp.messages.len() >= 1u64
+            },
+            _ => assert false,
+        }
+        let search = srv.handle(request_env(7u64, .SearchLocal(wf.protocol.SearchLocalRequest { query: "hola".clone() })))
+        match result_of(search) {
+            .Some(.SearchLocal(resp)) => assert resp.messages.len() >= 1u64,
+            _ => assert false,
+        }
+        let people = srv.handle(request_env(70u64, .SearchLocal(wf.protocol.SearchLocalRequest { query: "ana".clone() })))
+        match result_of(people) {
+            .Some(.SearchLocal(resp)) => assert resp.contacts.len() >= 1u64,
+            _ => assert false,
+        }
+
+        let reaction = srv.handle(request_env(8u64, .SendReaction(wf.protocol.SendReactionRequest {
+            chat_id: chat_id.clone(),
+            message_id: "c-1".clone(),
+            emoji: "👍".clone(),
+        })))
+        assert event_count_of(reaction.clone()) == 1u64
+        match result_of(reaction) {
+            .Some(.SendReaction(resp)) => {
+                assert !resp.removed
+                match resp.reaction {
+                    .Some(value) => assert value.emoji == "👍",
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+
+        let read = srv.handle(request_env(9u64, .MarkRead(wf.protocol.MarkReadRequest {
+            chat_id: chat_id.clone(),
+            through_message_id: "c-1".clone(),
+        })))
+        assert event_count_of(read.clone()) == 2u64
+        match result_of(read) {
+            .Some(.MarkRead(_)) => (),
+            _ => assert false,
+        }
+
+        let options: std.Vec<str> = []
+        options.push("Sí".clone())
+        options.push("No".clone())
+        let poll = srv.handle(request_env(10u64, .CreatePoll(wf.protocol.CreatePollRequest {
+            client_message_id: "poll-c1".clone(),
+            chat_id: chat_id.clone(),
+            question: "¿Vamos?".clone(),
+            options: options.clone(),
+            selectable_options_count: 1u32,
+        })))
+        match result_of(poll) {
+            .Some(.CreatePoll(resp)) => match resp.message {
+                .Some(message) => assert message.id == "poll-c1",
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        let selected: std.Vec<str> = []
+        selected.push("Sí".clone())
+        let vote = srv.handle(request_env(11u64, .VotePoll(wf.protocol.VotePollRequest {
+            chat_id: chat_id.clone(),
+            poll_message_id: "poll-c1".clone(),
+            selected_options: selected,
+        })))
+        match result_of(vote) {
+            .Some(.VotePoll(resp)) => match resp.message {
+                .Some(message) => match message.content.clone() {
+                    .Some(.Poll(content)) => {
+                        assert content.total_voters == 1u32
+                        assert content.options[0].selected_by_me
+                    },
+                    _ => assert false,
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        let pin = srv.handle(request_env(12u64, .SetMessagePin(wf.protocol.SetMessagePinRequest {
+            chat_id: chat_id.clone(),
+            message_id: "c-1".clone(),
+            pinned: true,
+        })))
+        assert event_count_of(pin.clone()) == 1u64
+        match result_of(pin) {
+            .Some(.SetMessagePin(_)) => (),
+            _ => assert false,
+        }
+        let pins = srv.handle(request_env(13u64, .ListPinnedMessages(wf.protocol.ListPinnedMessagesRequest { chat_id: chat_id.clone() })))
+        match result_of(pins) {
+            .Some(.ListPinnedMessages(resp)) => {
+                assert resp.pins.len() == 1u64
+                assert resp.pins[0].message_id == "c-1"
+            },
+            _ => assert false,
+        }
+
+        let edited = srv.handle(request_env(14u64, .EditMessage(wf.protocol.EditMessageRequest {
+            chat_id: chat_id.clone(),
+            message_id: "c-1".clone(),
+            text: "Hola editado".clone(),
+        })))
+        match result_of(edited) {
+            .Some(.EditMessage(resp)) => match resp.message {
+                .Some(message) => {
+                    assert message.edited
+                    assert message_text(message) == "Hola editado"
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        // Drafts flow
+        let proposed = srv.handle(request_env(15u64, .DraftPropose(wf.protocol.DraftProposeRequest {
+            chat_id: chat_id.clone(),
+            text: "Borrador".clone(),
+            confidence: 0.9f64,
+        })))
+        let draft_id: i64 = match result_of(proposed) {
+            .Some(.DraftPropose(resp)) => {
+                assert resp.state == "proposed"
+                assert resp.draft_id > 0i64
+                resp.draft_id
+            },
+            _ => {
+                assert false
+                0i64
+            },
+        }
+        let drafts = srv.handle(request_env(16u64, .DraftList(wf.protocol.DraftListRequest { state: "".clone(), limit: 10u32 })))
+        match result_of(drafts) {
+            .Some(.DraftList(resp)) => {
+                assert resp.drafts.len() == 1u64
+                assert resp.drafts[0].id == draft_id
+                assert resp.drafts[0].chat_title == "Ana"
+                assert resp.drafts[0].agent_id == "usuario"
+            },
+            _ => assert false,
+        }
+        let decided = srv.handle(request_env(17u64, .DraftDecide(wf.protocol.DraftDecideRequest { draft_id: draft_id, send: true })))
+        match result_of(decided) {
+            .Some(.DraftDecide(resp)) => match resp.draft {
+                .Some(draft) => assert draft.state == "approved",
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        let finished = srv.handle(request_env(18u64, .DraftFinish(wf.protocol.DraftFinishRequest { draft_id: draft_id, sent: true })))
+        match result_of(finished) {
+            .Some(.DraftFinish(resp)) => match resp.draft {
+                .Some(draft) => assert draft.state == "sent",
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        // Schedules flow
+        let now = wf.wa.now_ms()
+        let at_ms = now + 3_600_000i64
+        let placed = srv.handle(request_env(19u64, .SchedulePut(wf.protocol.SchedulePutRequest {
+            agent_id: "__direct__".clone(),
+            chat_id: chat_id.clone(),
+            kind: "once".clone(),
+            at_ms: at_ms,
+            prompt: "Resumime el chat".clone(),
+            output: "draft".clone(),
+        })))
+        let schedule_id: i64 = match result_of(placed) {
+            .Some(.SchedulePut(resp)) => {
+                assert resp.error == ""
+                match resp.schedule {
+                    .Some(schedule) => {
+                        assert schedule.id > 0i64
+                        assert schedule.next_at_ms > 0i64
+                        assert schedule.chat_title == "Ana"
+                        schedule.id
+                    },
+                    .None => {
+                        assert false
+                        0i64
+                    },
+                }
+            },
+            _ => {
+                assert false
+                0i64
+            },
+        }
+        let paused = srv.handle(request_env(20u64, .SchedulePause(wf.protocol.SchedulePauseRequest { id: schedule_id, paused: true })))
+        match result_of(paused) {
+            .Some(.SchedulePause(resp)) => match resp.schedule {
+                .Some(schedule) => assert schedule.paused,
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        let resumed = srv.handle(request_env(21u64, .SchedulePause(wf.protocol.SchedulePauseRequest { id: schedule_id, paused: false })))
+        match result_of(resumed) {
+            .Some(.SchedulePause(resp)) => match resp.schedule {
+                .Some(schedule) => {
+                    assert !schedule.paused
+                    assert schedule.next_at_ms > 0i64
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        let daily = srv.handle(request_env(22u64, .SchedulePut(wf.protocol.SchedulePutRequest {
+            agent_id: "__direct__".clone(),
+            chat_id: chat_id.clone(),
+            kind: "cron".clone(),
+            cron: "0 9 * * *".clone(),
+            prompt: "Buen día".clone(),
+            output: "draft".clone(),
+        })))
+        let daily_id: i64 = match result_of(daily) {
+            .Some(.SchedulePut(resp)) => {
+                assert resp.error == ""
+                match resp.schedule {
+                    .Some(schedule) => {
+                        assert schedule.id > 0i64
+                        assert schedule.next_at_ms > 0i64
+                        schedule.id
+                    },
+                    .None => {
+                        assert false
+                        0i64
+                    },
+                }
+            },
+            _ => {
+                assert false
+                0i64
+            },
+        }
+        let schedules = srv.handle(request_env(23u64, .ScheduleList(wf.protocol.ScheduleListRequest {})))
+        match result_of(schedules) {
+            .Some(.ScheduleList(resp)) => assert resp.schedules.len() == 2u64,
+            _ => assert false,
+        }
+        let removed = srv.handle(request_env(24u64, .ScheduleRemove(wf.protocol.ScheduleRemoveRequest { id: daily_id })))
+        match result_of(removed) {
+            .Some(.ScheduleRemove(resp)) => assert resp.removed,
+            _ => assert false,
+        }
+
+        // Storage and integrity
+        let usage = srv.handle(request_env(25u64, .StorageUsage(wf.protocol.StorageUsageRequest {})))
+        match result_of(usage) {
+            .Some(.StorageUsage(resp)) => assert resp.total_files == 0u32,
+            _ => assert false,
+        }
+        let cleared = srv.handle(request_env(26u64, .ClearMediaCache(wf.protocol.ClearMediaCacheRequest {})))
+        match result_of(cleared) {
+            .Some(.ClearMediaCache(resp)) => assert resp.freed_bytes == 0u64,
+            _ => assert false,
+        }
+        let integrity = srv.handle(request_env(27u64, .GetIntegrityStatus(wf.protocol.GetIntegrityStatusRequest {})))
+        match result_of(integrity) {
+            .Some(.GetIntegrityStatus(resp)) => match resp.status {
+                .Some(status) => assert status.database_ok,
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        let repaired = srv.handle(request_env(28u64, .RepairLocalCache(wf.protocol.RepairLocalCacheRequest {})))
+        match result_of(repaired) {
+            .Some(.RepairLocalCache(resp)) => match resp.status {
+                .Some(status) => assert status.database_ok,
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        // Fake fallback for unhandled RPCs
+        let avatar = srv.handle(request_env(29u64, .GetChatAvatar(wf.protocol.GetChatAvatarRequest { chat_id: chat_id.clone() })))
+        match result_of(avatar) {
+            .Some(.GetChatAvatar(resp)) => assert !resp.avatar_path.is_empty(),
+            _ => assert false,
+        }
+
+        // Chat flags via RPC
+        let pinned_chat = srv.handle(request_env(30u64, .SetChatPin(wf.protocol.SetChatPinRequest { chat_id: chat_id.clone(), pinned: true })))
+        assert event_count_of(pinned_chat.clone()) == 1u64
+        match result_of(pinned_chat) {
+            .Some(.SetChatPin(resp)) => match resp.chat {
+                .Some(chat) => assert chat.pinned,
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        let archived = srv.handle(request_env(31u64, .SetChatArchive(wf.protocol.SetChatArchiveRequest { chat_id: chat_id.clone(), archived: true })))
+        match result_of(archived) {
+            .Some(.SetChatArchive(resp)) => match resp.chat {
+                .Some(chat) => assert chat.archived,
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        let muted = srv.handle(request_env(32u64, .SetChatMute(wf.protocol.SetChatMuteRequest { chat_id: chat_id.clone(), mute_until_ms: wf.wa.now_ms() + 60_000i64 })))
+        match result_of(muted) {
+            .Some(.SetChatMute(resp)) => match resp.chat {
+                .Some(chat) => assert chat.muted,
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        // Clear and delete chat
+        let cleared_chat = srv.handle(request_env(33u64, .ClearChat(wf.protocol.ClearChatRequest { chat_id: chat_id.clone() })))
+        assert event_count_of(cleared_chat.clone()) == 1u64
+        match result_of(cleared_chat) {
+            .Some(.ClearChat(_)) => (),
+            _ => assert false,
+        }
+        let after_clear = srv.handle(request_env(34u64, .ListMessages(wf.protocol.ListMessagesRequest { chat_id: chat_id.clone(), limit: 20u32 })))
+        match result_of(after_clear) {
+            .Some(.ListMessages(resp)) => assert resp.messages.len() == 0u64,
+            _ => assert false,
+        }
+        let deleted = srv.handle(request_env(35u64, .DeleteChat(wf.protocol.DeleteChatRequest { chat_id: "otro@s.whatsapp.net".clone() })))
+        assert event_count_of(deleted.clone()) == 1u64
+        match result_of(deleted) {
+            .Some(.DeleteChat(resp)) => assert resp.chat_id == "otro@s.whatsapp.net",
+            _ => assert false,
+        }
+        let remaining = srv.handle(request_env(36u64, .ListChats(wf.protocol.ListChatsRequest { limit: 10u32 })))
+        match result_of(remaining) {
+            .Some(.ListChats(resp)) => assert resp.chats.len() == 1u64,
+            _ => assert false,
+        }
+
+        let shutdown = srv.handle(request_env(37u64, .Shutdown(wf.protocol.ShutdownRequest {})))
+        match result_of(shutdown) {
+            .Some(.Shutdown(_)) => (),
+            _ => assert false,
+        }
+        assert srv.shutdown
+    }
+}
+
+test "server authenticates agents restricts tools and filters chats" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-wa-agent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let allowed = "allowed@s.whatsapp.net"
+        let chats: std.Vec<str> = []
+        chats.push(allowed.clone())
+        let grant = wf.auto.Grant {
+            scope: .Send,
+            chats: wf.auto.ChatFilter.List { chats: chats },
+            per_hour: 0u16,
+            window: .None,
+            humanize: false,
+        }
+        {
+            let adb = wf.auto.open(std.path.join(dir.clone(), "agents.db".clone()))?
+            defer wf.auto.close(move adb)
+            wf.auto.connect_agent(mut adb, "claude".clone(), "desktop".clone(), grant, "secret".clone(), 1_000i64)?
+        }
+
+        let srv = wf.wa.Server.open(dir.clone(), false)?
+        defer wf.wa.Server.close(srv)
+        {
+            let db = wf.wa.ChatDb.open(std.path.join(dir.clone(), "chats.db".clone()))?
+            defer wf.wa.ChatDb.close(move db)
+            db.upsert_chat(sample_chat(allowed.clone(), "Allowed".clone()))?
+            db.upsert_chat(sample_chat("other@s.whatsapp.net".clone(), "Other".clone()))?
+        }
+        let hello = srv.handle(request_env(1u64, .Hello(wf.protocol.HelloRequest {
+            desktop_version: "test".clone(),
+            minimum_protocol_version: 1u32,
+            maximum_protocol_version: wf.protocol.PROTOCOL_VERSION,
+            agent_id: "claude".clone(),
+            agent_token: "secret".clone(),
+        })))
+        match result_of(hello) {
+            .Some(.Hello(_)) => (),
+            _ => assert false,
+        }
+        let listed = srv.handle(request_env(2u64, .ListChats(wf.protocol.ListChatsRequest { limit: 10u32 })))
+        match result_of(listed) {
+            .Some(.ListChats(resp)) => {
+                assert resp.chats.len() == 1u64
+                assert resp.chats[0].id == allowed
+            },
+            _ => assert false,
+        }
+        let denied = srv.handle(request_env(3u64, .SendText(wf.protocol.SendTextRequest {
+            client_message_id: "x".clone(),
+            chat_id: "other@s.whatsapp.net".clone(),
+            text: "no".clone(),
+        })))
+        assert error_code_of(denied) == "forbidden"
+        let sent = srv.handle(request_env(4u64, .SendText(wf.protocol.SendTextRequest {
+            client_message_id: "ok-1".clone(),
+            chat_id: allowed.clone(),
+            text: "sí".clone(),
+        })))
+        match find_message(sent) {
+            .Some(message) => assert message.id == "ok-1",
+            .None => assert false,
+        }
+        let schedule = srv.handle(request_env(5u64, .ScheduleList(wf.protocol.ScheduleListRequest {})))
+        assert error_code_of(schedule) == "forbidden"
+        let proposed = srv.handle(request_env(6u64, .DraftPropose(wf.protocol.DraftProposeRequest {
+            chat_id: allowed.clone(),
+            text: "borrador del agente".clone(),
+        })))
+        match result_of(proposed) {
+            .Some(.DraftPropose(resp)) => assert resp.draft_id > 0i64,
+            _ => assert false,
+        }
+        let drafts = srv.handle(request_env(7u64, .DraftList(wf.protocol.DraftListRequest { limit: 10u32 })))
+        match result_of(drafts) {
+            .Some(.DraftList(resp)) => {
+                assert resp.drafts.len() == 1u64
+                assert resp.drafts[0].agent_id == "claude"
+            },
+            _ => assert false,
+        }
+
+        // Wrong token turns the connection into an unauthorized caller.
+        let bad = srv.handle(request_env(8u64, .Hello(wf.protocol.HelloRequest {
+            desktop_version: "test".clone(),
+            minimum_protocol_version: 1u32,
+            maximum_protocol_version: wf.protocol.PROTOCOL_VERSION,
+            agent_id: "claude".clone(),
+            agent_token: "wrong".clone(),
+        })))
+        match result_of(bad) {
+            .Some(.Hello(_)) => (),
+            _ => assert false,
+        }
+        let blocked = srv.handle(request_env(9u64, .ListChats(wf.protocol.ListChatsRequest { limit: 10u32 })))
+        assert error_code_of(blocked) == "unauthorized"
+
+        // Plain desktop user sees every chat again.
+        let user_hello = srv.handle(request_env(10u64, .Hello(wf.protocol.HelloRequest {
+            desktop_version: "test".clone(),
+            minimum_protocol_version: 1u32,
+            maximum_protocol_version: wf.protocol.PROTOCOL_VERSION,
+        })))
+        match result_of(user_hello) {
+            .Some(.Hello(_)) => (),
+            _ => assert false,
+        }
+        let all = srv.handle(request_env(11u64, .ListChats(wf.protocol.ListChatsRequest { limit: 10u32 })))
+        match result_of(all) {
+            .Some(.ListChats(resp)) => assert resp.chats.len() == 2u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "fake-only server answers RPCs through the fixture backend" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-wa-fake")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let srv = wf.wa.Server.open_fake(dir.clone())?
+        defer wf.wa.Server.close(srv)
+        let hello = srv.handle(request_env(1u64, .Hello(wf.protocol.HelloRequest {
+            desktop_version: "test".clone(),
+            minimum_protocol_version: 1u32,
+            maximum_protocol_version: wf.protocol.PROTOCOL_VERSION,
+        })))
+        match result_of(hello) {
+            .Some(.Hello(_)) => (),
+            _ => assert false,
+        }
+        let chats = srv.handle(request_env(2u64, .ListChats(wf.protocol.ListChatsRequest { limit: 5u32 })))
+        match result_of(chats) {
+            .Some(.ListChats(resp)) => {
+                assert resp.chats.len() == 5u64
+                assert resp.total_count == 10_000u64
+            },
+            _ => assert false,
+        }
+        let auth = srv.handle(request_env(3u64, .GetAuthState(wf.protocol.GetAuthStateRequest {})))
+        match result_of(auth) {
+            .Some(.AuthState(resp)) => assert resp.paired && resp.logged_in,
+            _ => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incoming messages and autoreply
+// ---------------------------------------------------------------------------
+
+test "server autoreplies incoming messages and respects cooldown" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-wa-ar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        {
+            let adb = wf.auto.open(std.path.join(dir.clone(), "agents.db".clone()))?
+            defer wf.auto.close(move adb)
+            let cfg = wf.auto.AutoReplyConfig {
+                enabled: true,
+                scope: .Direct,
+                away_enabled: false,
+                away_cooldown_secs: 3600i64,
+                delay_secs: 2u8,
+                quote_reply: true,
+            }
+            wf.auto.save_autoreply_config(mut adb, cfg)?
+            let rule = wf.auto.AutoReplyRule {
+                enabled: true,
+                priority: 10i64,
+                name: "Precio".clone(),
+                triggers: "precio".clone(),
+                match_mode: .Contains,
+                reply_text: "Sale 100".clone(),
+                cooldown_secs: 60i64,
+            }
+            let _ = wf.auto.upsert_autoreply_rule(mut adb, rule, 1_000i64)?
+        }
+
+        let srv = wf.wa.Server.open(dir.clone(), false)?
+        defer wf.wa.Server.close(srv)
+        let chat_id = "ana@s.whatsapp.net"
+        {
+            let db = wf.wa.ChatDb.open(std.path.join(dir.clone(), "chats.db".clone()))?
+            defer wf.wa.ChatDb.close(move db)
+            db.upsert_chat(sample_chat(chat_id.clone(), "Ana".clone()))?
+        }
+        let now = wf.wa.now_ms()
+        let incoming = text_message(chat_id.clone(), "in-1".clone(), "¿Cuál es el precio?".clone(), now, false)
+        let events = srv.receive_message(incoming)
+        assert event_count_of(events) == 4u64
+        {
+            let db = wf.wa.ChatDb.open(std.path.join(dir.clone(), "chats.db".clone()))?
+            defer wf.wa.ChatDb.close(move db)
+            assert db.count_messages(chat_id.clone())? == 2u64
+            let page = db.list_messages(chat_id.clone(), 10u64, 0i64, "")?
+            assert page.messages.len() == 2u64
+            assert message_text(page.messages[0].clone()) == "¿Cuál es el precio?"
+            let reply = page.messages[1].clone()
+            assert reply.from_me
+            assert message_text(reply.clone()) == "Sale 100"
+            assert reply.reply_to_message_id == "in-1"
+        }
+        // Second message inside the cooldown window gets stored but not answered.
+        let second = text_message(chat_id.clone(), "in-2".clone(), "precio otra vez".clone(), wf.wa.now_ms(), false)
+        let events2 = srv.receive_message(second)
+        assert event_count_of(events2) == 2u64
+        {
+            let db = wf.wa.ChatDb.open(std.path.join(dir.clone(), "chats.db".clone()))?
+            defer wf.wa.ChatDb.close(move db)
+            assert db.count_messages(chat_id.clone())? == 3u64
+        }
+    }
+}

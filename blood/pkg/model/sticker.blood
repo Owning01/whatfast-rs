@@ -1,0 +1,226 @@
+/// Helpers of the sticker library and of the sound stickers (port of the
+/// pure checks of `crates/whatfast-model/src/sticker.rs` adapted to the
+/// protocol DTOs, without the native WebP encoder).
+namespace wf.model
+
+/// Edge of a WhatsApp sticker, in pixels.
+pub const STICKER_EDGE: u32 = 512u32
+
+/// Largest static sticker accepted by WhatsApp.
+pub const MAX_STATIC_STICKER_BYTES: u64 = 102_400u64
+
+/// Largest animated sticker accepted by WhatsApp.
+pub const MAX_ANIMATED_STICKER_BYTES: u64 = 512_000u64
+
+/// Largest source image accepted before preparing a sticker.
+pub const MAX_SOURCE_BYTES: u64 = 33_554_432u64
+
+/// Largest source image area accepted before preparing a sticker.
+pub const MAX_SOURCE_PIXELS: u64 = 100_000_000u64
+
+/// The metadata of the audio that travels with a sound sticker.
+pub struct StickerSoundMeta {
+    pub chat_id: str
+    pub message_id: str
+    pub local_path: str
+    pub mime_type: str
+    pub file_size: u64
+    pub duration_seconds: u32
+    pub downloadable: bool
+}
+
+/// Whether the dimensions of a source image are valid (non-zero, bounded area).
+pub fn sticker_dimensions_valid(width: u32, height: u32) -> bool {
+    if width == 0u32 || height == 0u32 {
+        return false
+    }
+    width.to_u64() * height.to_u64() <= MAX_SOURCE_PIXELS
+}
+
+/// Whether a source image can enter sticker preparation.
+pub fn sticker_source_valid(width: u32, height: u32, source_bytes: u64) -> bool {
+    source_bytes > 0u64 && source_bytes <= MAX_SOURCE_BYTES && sticker_dimensions_valid(width, height)
+}
+
+/// Whether a static sticker payload fits the 100 KiB limit.
+pub fn sticker_static_fits(bytes: u64) -> bool {
+    bytes <= MAX_STATIC_STICKER_BYTES
+}
+
+/// Whether an animated sticker payload fits the 500 KiB limit.
+pub fn sticker_animated_fits(bytes: u64) -> bool {
+    bytes <= MAX_ANIMATED_STICKER_BYTES
+}
+
+/// Whether a WebP is already 512x512 and can be sent unchanged as an animated sticker.
+pub fn can_keep_animated_webp(data: [u8], width: u32, height: u32) -> bool {
+    width == STICKER_EDGE && height == STICKER_EDGE && data.len <= MAX_ANIMATED_STICKER_BYTES && webp_is_animated(data)
+}
+
+/// Whether a RIFF/WebP payload carries animation (`ANIM`/`ANMF` chunk or the
+/// animated flag of `VP8X`). Port of the Rust parser.
+pub fn webp_is_animated(data: [u8]) -> bool {
+    if data.len < 12u64 {
+        return false
+    }
+    if !(data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F') {
+        return false
+    }
+    if !(data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P') {
+        return false
+    }
+    let offset: u64 = 12u64
+    while offset + 8u64 <= data.len {
+        let is_anim = data[offset] == 'A' && data[offset + 1] == 'N' && data[offset + 2] == 'I' && data[offset + 3] == 'M'
+        let is_anmf = data[offset] == 'A' && data[offset + 1] == 'N' && data[offset + 2] == 'M' && data[offset + 3] == 'F'
+        let is_vp8x = data[offset] == 'V' && data[offset + 1] == 'P' && data[offset + 2] == '8' && data[offset + 3] == 'X'
+        let size: u64 = data[offset + 4].to_u64() | (data[offset + 5].to_u64() << 8) | (data[offset + 6].to_u64() << 16) | (data[offset + 7].to_u64() << 24)
+        let payload_start = offset + 8u64
+        if size > data.len - payload_start {
+            return false
+        }
+        let payload_end = payload_start + size
+        if is_anim || is_anmf {
+            return true
+        }
+        if is_vp8x && size >= 1u64 && (data[payload_start] & 2u8) != 0u8 {
+            return true
+        }
+        let next = payload_end + (size % 2u64)
+        if next > data.len {
+            return false
+        }
+        offset = next
+    }
+    false
+}
+
+/// The pack with that id, when the library has it.
+pub fn find_sticker_pack(packs: Vec<wf.protocol.StickerPack>, pack_id: str) -> Option<wf.protocol.StickerPack> {
+    for i in 0..packs.len() {
+        if packs[i].id == pack_id {
+            return .Some(packs[i].clone())
+        }
+    }
+    Option<wf.protocol.StickerPack>.None
+}
+
+/// One sticker of the library by id, searching every pack.
+pub fn find_sticker(packs: Vec<wf.protocol.StickerPack>, sticker_id: str) -> Option<wf.protocol.Sticker> {
+    for i in 0..packs.len() {
+        let stickers = packs[i].stickers
+        for j in 0..stickers.len() {
+            if stickers[j].id == sticker_id {
+                return .Some(stickers[j].clone())
+            }
+        }
+    }
+    Option<wf.protocol.Sticker>.None
+}
+
+/// How many stickers the library holds across every pack.
+pub fn sticker_pack_count(packs: Vec<wf.protocol.StickerPack>) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..packs.len() {
+        total += packs[i].stickers.len()
+    }
+    total
+}
+
+/// Every favorite sticker of the library, in pack order.
+pub fn favorite_stickers(packs: Vec<wf.protocol.StickerPack>) -> Vec<wf.protocol.Sticker> {
+    let out: Vec<wf.protocol.Sticker> = []
+    for i in 0..packs.len() {
+        let stickers = packs[i].stickers
+        for j in 0..stickers.len() {
+            if stickers[j].favorite {
+                out.push(stickers[j].clone())
+            }
+        }
+    }
+    out
+}
+
+/// The most recently used stickers of the library (newest `last_used_ms`
+/// first, id ascending on ties), limited to `limit` entries.
+pub fn recent_stickers(packs: Vec<wf.protocol.StickerPack>, limit: u64) -> Vec<wf.protocol.Sticker> {
+    if limit == 0u64 {
+        return []
+    }
+    let all: Vec<wf.protocol.Sticker> = []
+    for i in 0..packs.len() {
+        let stickers = packs[i].stickers
+        for j in 0..stickers.len() {
+            if stickers[j].last_used_ms > 0 {
+                all.push(stickers[j].clone())
+            }
+        }
+    }
+    let i: u64 = 1
+    while i < all.len() {
+        let j: u64 = i
+        while j > 0 {
+            if !sticker_recent_before(all[j], all[j - 1]) {
+                break
+            }
+            all.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+    let out: Vec<wf.protocol.Sticker> = []
+    for i in 0..all.len() {
+        if i >= limit {
+            break
+        }
+        out.push(all[i].clone())
+    }
+    out
+}
+
+/// Whether an image content carries the audio of a sound sticker.
+pub fn sticker_has_sound(image: wf.protocol.ImageContent) -> bool {
+    !image.audio_local_path.is_empty() || image.audio_file_size > 0u64
+}
+
+/// The local path of the audio of a sound sticker (empty when silent).
+pub fn sticker_sound_path(image: wf.protocol.ImageContent) -> str {
+    image.audio_local_path.clone()
+}
+
+/// Whether an image content is a sound sticker (sticker flag plus audio data).
+pub fn is_sound_sticker(image: wf.protocol.ImageContent) -> bool {
+    image.sticker && sticker_has_sound(image)
+}
+
+/// The sound-sticker audio metadata of one image message.
+pub fn sticker_sound_metadata(chat_id: str, message_id: str, image: wf.protocol.ImageContent) -> StickerSoundMeta {
+    StickerSoundMeta {
+        chat_id: chat_id.clone(),
+        message_id: message_id.clone(),
+        local_path: image.audio_local_path.clone(),
+        mime_type: image.audio_mime_type.clone(),
+        file_size: image.audio_file_size,
+        duration_seconds: image.audio_duration_seconds,
+        downloadable: image.audio_downloadable,
+    }
+}
+
+priv fn sticker_recent_before(left: wf.protocol.Sticker, right: wf.protocol.Sticker) -> bool {
+    if left.last_used_ms != right.last_used_ms {
+        return left.last_used_ms > right.last_used_ms
+    }
+    sticker_str_less(left.id, right.id)
+}
+
+priv fn sticker_str_less(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0..n {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+    }
+    ab.len < bb.len
+}

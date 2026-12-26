@@ -1,0 +1,8 @@
+Package {
+    name: "wf.model"
+    version: "0.2.32"
+    deps: [
+        Dep { name: "wf.core", source: .Path { path: "../core" } }
+        Dep { name: "wf.protocol", source: .Path { path: "../protocol" } }
+    ]
+}

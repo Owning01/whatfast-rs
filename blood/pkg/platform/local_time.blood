@@ -1,0 +1,35 @@
+namespace wf.platform.local_time
+
+/// Milliseconds in one UTC hour: the cache bucket of `std::local_time`.
+pub const HOUR_MS: i64 = 3_600_000
+
+/// Offset of the local time zone at `epoch_ms`, in minutes east of UTC.
+pub fn local_offset_minutes(epoch_ms: i64) -> i32 needs { wf.platform.WinPlatform } {
+    wf.platform.WinPlatform.wf_win_local_utc_offset_min(epoch_ms)
+}
+
+/// Offset of the local time zone at the current wall clock.
+pub fn now_offset_minutes() -> i32 needs { wf.platform.WinPlatform, std.sys.Clock } {
+    local_offset_minutes(std.time.wall_ns() / 1_000_000)
+}
+
+/// Offset in seconds east of UTC.
+pub fn local_offset_seconds(epoch_ms: i64) -> i64 needs { wf.platform.WinPlatform } {
+    local_offset_minutes(epoch_ms).to_i64() * 60
+}
+
+/// Applies an offset in minutes to a UTC epoch in milliseconds (pure helper).
+pub fn apply_offset_ms(epoch_ms: i64, offset_min: i32) -> i64 {
+    epoch_ms + offset_min.to_i64() * 60_000
+}
+
+/// Formats an offset in minutes as "+HH:MM" / "-HH:MM" (pure helper).
+pub fn format_offset(minutes: i32) -> str {
+    let abs: i32 = if minutes < 0 { -minutes } else { minutes }
+    let sign = if minutes < 0 { "-" } else { "+" }
+    let hours = abs / 60
+    let mins = abs % 60
+    let h = if hours < 10 { "0${hours}" } else { "${hours}" }
+    let m = if mins < 10 { "0${mins}" } else { "${mins}" }
+    "$sign$h:$m"
+}

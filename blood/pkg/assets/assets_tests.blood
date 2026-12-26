@@ -1,0 +1,226 @@
+/// Tests for `wf.assets`: metadata, typography, the ten wallpapers, the
+/// `ChatBackground` presets, icon resolution and the `WhatfastIcon` glyphs.
+namespace wf.assets.tests
+
+priv fn is_hex_color(value: str) -> bool {
+    let bs: [u8] = value
+    if bs.len() != 7 || bs[0] != '#' {
+        return false
+    }
+    for i in 1..7 {
+        let c: u8 = bs[i]
+        let digit = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !digit {
+            return false
+        }
+    }
+    true
+}
+
+test "app metadata and typography constants match the oracle" {
+    assert wf.assets.APP_NAME == "Whatfast"
+    assert wf.assets.APP_VERSION == "0.2.32"
+    assert wf.assets.APP_ID == "whatfast"
+    assert wf.assets.DEFAULT_LANGUAGE == "en"
+    assert wf.assets.FONT_UI == "Segoe UI"
+    assert wf.assets.FONT_EMOJI == "Segoe UI Emoji"
+    assert wf.assets.FONT_MONO == "Consolas"
+    assert wf.assets.FONT_MONOSPACE == wf.assets.FONT_MONO
+    assert wf.assets.BASE_UI_FONT_SIZE == 16.0
+    assert wf.assets.BASE_MONO_FONT_SIZE == 13.0
+    assert wf.assets.NOTO_COLOR_EMOJI_FAMILY == "Noto Color Emoji"
+    assert wf.assets.NOTO_COLOR_EMOJI_FILE == "NotoColorEmoji.ttf"
+}
+
+test "the ten wallpapers keep the exact ids, names and files" {
+    assert wf.assets.WALLPAPERS.len() == 10
+    let ids = ["night-paper", "desert-dunes", "botanical", "watercolor", "neon-rain", "ocean", "sakura", "tiles", "misty-mountains", "coffee-bokeh"]
+    let names = ["Starry night", "Desert dunes", "Deep forest", "Soft watercolor", "Neon rain", "Calm ocean", "Cherry blossoms", "Tile pattern", "Misty mountains", "Coffee lights"]
+    let files = ["01-night-paper.jpg", "02-desert-dunes.jpg", "03-botanical.jpg", "04-watercolor.jpg", "05-neon-rain.jpg", "06-ocean.jpg", "07-sakura.jpg", "08-tiles.jpg", "09-misty-mountains.jpg", "10-coffee-bokeh.jpg"]
+    for i in 0..10 {
+        assert wf.assets.WALLPAPERS[i].id == ids[i]
+        assert wf.assets.WALLPAPERS[i].name == names[i]
+        assert wf.assets.WALLPAPERS[i].file == files[i]
+    }
+    let ocean = wf.assets.wallpaper_by_id("ocean")
+    let .Some(w) = ocean else {
+        assert false
+        return
+    }
+    assert w.id == "ocean" && w.name == "Calm ocean" && w.file == "06-ocean.jpg"
+    assert wf.assets.wallpaper_by_id("nope") is .None
+    assert wf.assets.wallpaper_relative_path("ocean") == "wallpapers/gallery-ocean.jpg"
+    assert wf.assets.wallpaper_installed_path("/perfil", "ocean") == "/perfil/wallpapers/gallery-ocean.jpg"
+    assert wf.assets.wallpaper_source_path("..", "ocean") == .Some("../crates/whatfast-assets/assets/wallpapers/06-ocean.jpg")
+    assert wf.assets.wallpaper_source_path("..", "nope") is .None
+}
+
+test "ChatBackground serializes to lowercase and unknown values keep Pattern" {
+    let pattern: wf.assets.ChatBackground = .Pattern
+    let color: wf.assets.ChatBackground = .Color
+    let none: wf.assets.ChatBackground = .None
+    let image: wf.assets.ChatBackground = .Image
+    assert wf.assets.DEFAULT_CHAT_BACKGROUND == pattern
+    assert pattern.as_str() == "pattern"
+    assert color.as_str() == "color"
+    assert none.as_str() == "none"
+    assert image.as_str() == "image"
+    assert wf.assets.ChatBackground.from_str("color") == color
+    assert wf.assets.ChatBackground.from_str("none") == none
+    assert wf.assets.ChatBackground.from_str("image") == image
+    assert wf.assets.ChatBackground.from_str("pattern") == pattern
+    assert wf.assets.ChatBackground.from_str("from-a-newer-release") == pattern
+    assert wf.assets.ChatBackground.parse("pattern") == .Some(pattern)
+    assert wf.assets.ChatBackground.parse("color") == .Some(color)
+    assert wf.assets.ChatBackground.parse("none") == .Some(none)
+    assert wf.assets.ChatBackground.parse("image") == .Some(image)
+    assert wf.assets.ChatBackground.parse("Color") is .None
+    assert wf.assets.ChatBackground.parse("") is .None
+}
+
+test "the conversation pattern constants and glyphs match the reference" {
+    assert wf.assets.WALLPAPER_OPACITY == 0.055
+    assert wf.assets.WALLPAPER_STEP_X == 120.0
+    assert wf.assets.WALLPAPER_STEP_Y == 104.0
+    assert wf.assets.WALLPAPER_GLYPH_SIZE == 54.0
+    assert wf.assets.PATTERN_GLYPHS.len() == 8
+    assert wf.assets.PATTERN_GLYPH_COUNT == 8
+    let glyphs = ["smile", "heart", "star", "bell", "clock", "globe", "chat", "moon"]
+    for i in 0..8 {
+        assert wf.assets.PATTERN_GLYPHS[i] == glyphs[i]
+    }
+}
+
+test "the ten ChatBackground presets have names, dark/light colors and subtle patterns" {
+    assert wf.assets.CHAT_BACKGROUND_PRESETS.len() == 10
+    for i in 0..10 {
+        let preset = wf.assets.CHAT_BACKGROUND_PRESETS[i]
+        assert preset.id == wf.assets.WALLPAPERS[i].id
+        assert preset.name == wf.assets.WALLPAPERS[i].name
+        assert is_hex_color(preset.dark_color)
+        assert is_hex_color(preset.light_color)
+        assert preset.dark_color != preset.light_color
+        assert preset.pattern_opacity == 0.055
+        assert !preset.pattern.as_str().is_empty()
+    }
+    assert wf.assets.PatternStyle.Doodles.as_str() == "doodles"
+    assert wf.assets.PatternStyle.Dunes.as_str() == "dunes"
+    assert wf.assets.PatternStyle.Leaves.as_str() == "leaves"
+    assert wf.assets.PatternStyle.Wash.as_str() == "wash"
+    assert wf.assets.PatternStyle.Rain.as_str() == "rain"
+    assert wf.assets.PatternStyle.Ripples.as_str() == "ripples"
+    assert wf.assets.PatternStyle.Petals.as_str() == "petals"
+    assert wf.assets.PatternStyle.Tiles.as_str() == "tiles"
+    assert wf.assets.PatternStyle.Mist.as_str() == "mist"
+    assert wf.assets.PatternStyle.Bokeh.as_str() == "bokeh"
+    let ocean = wf.assets.chat_background_preset("ocean")
+    let .Some(p) = ocean else {
+        assert false
+        return
+    }
+    assert p.id == "ocean"
+    assert p.name == "Calm ocean"
+    assert p.dark_color == "#0f2a2c"
+    assert p.light_color == "#e3f0f0"
+    assert p.pattern == wf.assets.PatternStyle.Ripples
+    assert wf.assets.chat_background_preset("nope") is .None
+}
+
+test "icon names and candidate paths cover the exe, the repo and assets/icons" {
+    assert wf.assets.ICON_PNG == "icon.png"
+    assert wf.assets.ICON_ICO == "icon.ico"
+    assert wf.assets.ICON_32 == "32x32.png"
+    assert wf.assets.ICON_64 == "64x64.png"
+    assert wf.assets.ICON_128 == "128x128.png"
+    assert wf.assets.ICON_128_2X == "128x128@2x.png"
+    assert wf.assets.ICON_ICNS == "icon.icns"
+    assert wf.assets.APP_ICON_FILES.len() == 7
+    assert wf.assets.ICONS_DIR == "../assets/icons"
+
+    let no_exe = wf.assets.icon_candidates("icon.png", "..", "")
+    let found_repo = has_path(no_exe, "../assets/icons/icon.png")
+    assert found_repo
+    let found_cwd = has_path(no_exe, "assets/icons/icon.png")
+    assert found_cwd
+
+    let with_exe = wf.assets.icon_candidates("icon.png", "..", "C:/whatfast")
+    assert with_exe[0] == "C:/whatfast/icon.png"
+    assert has_path(with_exe, "C:/whatfast/assets/icons/icon.png")
+    assert has_path(with_exe, "C:/whatfast/../assets/icons/icon.png")
+
+    let ico_paths = wf.assets.icon_candidates("icon.ico", "", "")
+    assert has_path(ico_paths, "../crates/whatfast-ui/assets/icon.ico")
+}
+
+priv fn has_path(paths: Vec<str>, want: str) -> bool {
+    for p in paths {
+        if p == want {
+            return true
+        }
+    }
+    false
+}
+
+test "resolve_icon_in and resolve_icon find the real icon files in the repo" {
+    provide { std.sys.Host } {
+        let png = wf.assets.resolve_icon_in("icon.png", "..", "")
+        assert png == .Some("../assets/icons/icon.png")
+        assert wf.assets.resolve_icon_in("icon.ico", "..", "") == .Some("../assets/icons/icon.ico")
+        assert wf.assets.resolve_icon_in("32x32.png", "..", "") == .Some("../assets/icons/32x32.png")
+        assert wf.assets.resolve_icon_in("128x128.png", "..", "") == .Some("../assets/icons/128x128.png")
+        assert wf.assets.resolve_icon_in("128x128@2x.png", "..", "") == .Some("../assets/icons/128x128@2x.png")
+        assert wf.assets.resolve_icon_in("does-not-exist.png", "..", "") is .None
+
+        let resolved = wf.assets.resolve_icon_png("..")
+        let .Some(p1) = resolved else {
+            assert false
+            return
+        }
+        assert p1.ends_with("assets/icons/icon.png")
+        let ico = wf.assets.resolve_icon_ico("..")
+        let .Some(p2) = ico else {
+            assert false
+            return
+        }
+        assert p2.ends_with("assets/icons/icon.ico")
+        let small = wf.assets.resolve_icon_32("..")
+        let .Some(p3) = small else {
+            assert false
+            return
+        }
+        assert p3.ends_with("assets/icons/32x32.png")
+        let big = wf.assets.resolve_icon_128("..")
+        let .Some(p4) = big else {
+            assert false
+            return
+        }
+        assert p4.ends_with("assets/icons/128x128.png")
+
+        assert std.sys.Fs.exists(wf.assets.NOTO_COLOR_EMOJI_FONT_PATH)?
+        assert std.sys.Fs.exists(wf.assets.UI_ICON_ICO)?
+        assert std.sys.Fs.exists(std.path.join(wf.assets.WALLPAPER_SOURCE_DIR, "01-night-paper.jpg"))?
+    }
+}
+
+test "the 47 WhatfastIcon glyphs match the oracle" {
+    assert wf.assets.WHATFAST_ICON_COUNT == 47
+    assert wf.assets.WHATFAST_ICONS.len() == 47
+    let names = wf.assets.whatfast_icon_names()
+    assert names.len() == 47
+    assert names[0] == "archive"
+    assert names[46] == "zap"
+    assert names[8] == "clock"
+    assert names[21] == "new-chat"
+    assert names[29] == "reply-private"
+    assert names[41] == "trash-outline"
+
+    let smile = wf.assets.whatfast_icon_path("smile")
+    let .Some(smile_path) = smile else {
+        assert false
+        return
+    }
+    assert !smile_path.is_empty()
+    let check = wf.assets.whatfast_icon_path("check")
+    assert check == .Some("m2.5 12.5 3.2-3.2 4 4L18.3 4.7l3.2 3.2L9.7 19.7z")
+    assert wf.assets.whatfast_icon_path("does-not-exist") is .None
+}

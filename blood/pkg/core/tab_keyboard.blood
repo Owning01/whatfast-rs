@@ -1,0 +1,115 @@
+﻿namespace wf.core.tab_keyboard
+
+/// Which way a tab moves.
+@derive(Copy, Eq)
+pub enum TabDirection {
+    Left
+    Right
+}
+
+/// What a tab-strip gesture asks for.
+pub enum TabKeyboardCommand {
+    Reorder { index: u64, direction: TabDirection }
+    MovePane { pane_id: str, index: u64, direction: TabDirection }
+    Close
+    Boundary { message: str }
+}
+
+/// The gesture that was pressed.
+pub struct TabKeyboardInput {
+    pub key: str
+    pub alt_key: bool
+    pub shift_key: bool
+    pub platform_modifier: bool
+}
+
+/// Translate tab-strip keyboard gestures without touching the DOM.
+pub fn tab_keyboard_command(
+    input: TabKeyboardInput,
+    panes: [wf.core.workspace.Pane],
+    pane_id: str,
+    chat_id: str,
+) -> Option<TabKeyboardCommand> {
+    let pane_index: Option<u64> = .None
+    let p: u64 = 0
+    while p < panes.len() {
+        if panes[p].id == pane_id {
+            pane_index = .Some(p)
+            break
+        }
+        p += 1
+    }
+    if pane_index is .None {
+        return .None
+    }
+    let at = pane_index ?? 0
+    let pane = panes[at]
+    let tab_index: Option<u64> = .None
+    let t: u64 = 0
+    while t < pane.tab_chat_ids.len() {
+        if pane.tab_chat_ids[t] == chat_id {
+            tab_index = .Some(t)
+            break
+        }
+        t += 1
+    }
+    if tab_index is .None {
+        return .None
+    }
+    let tab_at = tab_index ?? 0
+
+    if input.key == "Delete" && !input.alt_key && !input.platform_modifier {
+        return .Some(TabKeyboardCommand.Close)
+    }
+
+    if input.alt_key && input.shift_key && !input.platform_modifier {
+        if input.key != "ArrowLeft" && input.key != "ArrowRight" {
+            return .None
+        }
+        let delta: i64 = if input.key == "ArrowLeft" { -1 } else { 1 }
+        let next_index = tab_at.to_i64() + delta
+        if next_index < 0 || next_index >= pane.tab_chat_ids.len().to_i64() {
+            let edge = if delta < 0 { "first" } else { "last" }
+            return .Some(TabKeyboardCommand.Boundary {
+                message: "Tab is already $edge in this pane"
+            })
+        }
+        let direction = if delta < 0 { TabDirection.Left } else { TabDirection.Right }
+        return .Some(TabKeyboardCommand.Reorder {
+            index: next_index.to_u64()
+            direction
+        })
+    }
+
+    if input.platform_modifier && input.shift_key && !input.alt_key {
+        if input.key != "ArrowLeft" && input.key != "ArrowRight" {
+            return .None
+        }
+        let delta: i64 = if input.key == "ArrowLeft" { -1 } else { 1 }
+        let target_index = at.to_i64() + delta
+        let target_pane: Option<wf.core.workspace.Pane> = .None
+        if target_index >= 0 && target_index.to_u64() < panes.len() {
+            target_pane = .Some(panes[target_index.to_u64()].clone())
+        }
+        if target_pane is .None {
+            let side = if delta < 0 { "left" } else { "right" }
+            return .Some(TabKeyboardCommand.Boundary {
+                message: "There is no pane to the $side"
+            })
+        }
+        let target = target_pane ?? return .None
+        let direction = if delta < 0 { TabDirection.Left } else { TabDirection.Right }
+        let index = if tab_at < target.tab_chat_ids.len() {
+            tab_at
+        } else {
+            target.tab_chat_ids.len()
+        }
+        return .Some(TabKeyboardCommand.MovePane {
+            pane_id: target.id.clone()
+            index
+            direction
+        })
+    }
+
+    .None
+}

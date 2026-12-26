@@ -1,0 +1,7 @@
+Package {
+    name: "wf.media"
+    version: "0.2.32"
+    deps: [
+        Dep { name: "wf.platform", source: .Path { path: "../platform" }, allow_ffi: true }
+    ]
+}

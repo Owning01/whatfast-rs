@@ -1,0 +1,1080 @@
+/// The Unicode emoji catalog of the picker, with skin-tone-ready categories,
+/// case-insensitive search and the recent-emojis file of the profile.
+namespace wf.model
+
+/// How many emojis the section "Recent" holds.
+pub const MAX_RECENT_EMOJIS: u64 = 16u64
+
+/// Alias of [[MAX_RECENT_EMOJIS]].
+pub const MAX_RECENT: u64 = 16u64
+
+/// The category tabs of the emoji picker.
+@derive(Copy, Eq)
+pub enum EmojiCategory {
+    All,
+    Recent,
+    Faces,
+    Gestures,
+    Animals,
+    Food,
+    Travel,
+    Objects,
+    Symbols,
+}
+
+/// The tabs of the picker, in order.
+pub const ALL: [EmojiCategory; 9] = [
+    EmojiCategory.All,
+    EmojiCategory.Recent,
+    EmojiCategory.Faces,
+    EmojiCategory.Gestures,
+    EmojiCategory.Animals,
+    EmojiCategory.Food,
+    EmojiCategory.Travel,
+    EmojiCategory.Objects,
+    EmojiCategory.Symbols,
+]
+
+/// The fixed categories of the catalog (without `All` and `Recent`).
+pub const GROUPS: [EmojiCategory; 7] = [
+    EmojiCategory.Faces,
+    EmojiCategory.Gestures,
+    EmojiCategory.Animals,
+    EmojiCategory.Food,
+    EmojiCategory.Travel,
+    EmojiCategory.Objects,
+    EmojiCategory.Symbols,
+]
+
+/// Every category in the order of the tab bar.
+pub fn EmojiCategory.all() -> [EmojiCategory; 9] {
+    ALL
+}
+
+/// The fixed categories of the catalog, in tab order.
+pub fn EmojiCategory.groups() -> [EmojiCategory; 7] {
+    GROUPS
+}
+
+/// The glyph drawn on the tab of the category.
+pub fn EmojiCategory.label(category: EmojiCategory) -> str {
+    match category {
+        .All => "All",
+        .Recent => "🕘",
+        .Faces => "😀",
+        .Gestures => "👋",
+        .Animals => "🐻",
+        .Food => "🍕",
+        .Travel => "🚗",
+        .Objects => "💡",
+        .Symbols => "❤️",
+    }
+}
+
+/// The stable lowercase name of the category.
+pub fn EmojiCategory.key(category: EmojiCategory) -> str {
+    match category {
+        .All => "all",
+        .Recent => "recent",
+        .Faces => "faces",
+        .Gestures => "gestures",
+        .Animals => "animals",
+        .Food => "food",
+        .Travel => "travel",
+        .Objects => "objects",
+        .Symbols => "symbols",
+    }
+}
+
+/// One emoji of the catalog with its English name and search keywords.
+@derive(Eq)
+pub struct Emoji {
+    pub emoji: str
+    pub name: str
+    pub shortcodes: str
+    pub category: EmojiCategory
+}
+
+priv const EMOJI_FACES: [Emoji; 101] = [
+    Emoji { emoji: "😀", name: "grinning face", shortcodes: "grinning grin smile happy", category: EmojiCategory.Faces },
+    Emoji { emoji: "😃", name: "grinning face with big eyes", shortcodes: "smiley happy joy", category: EmojiCategory.Faces },
+    Emoji { emoji: "😄", name: "grinning face with smiling eyes", shortcodes: "smile happy joy", category: EmojiCategory.Faces },
+    Emoji { emoji: "😁", name: "beaming face with smiling eyes", shortcodes: "grin happy", category: EmojiCategory.Faces },
+    Emoji { emoji: "😆", name: "grinning squinting face", shortcodes: "laugh satisfied happy", category: EmojiCategory.Faces },
+    Emoji { emoji: "😅", name: "grinning face with sweat", shortcodes: "sweat smile hot", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤣", name: "rolling on the floor laughing", shortcodes: "rofl lol laughing", category: EmojiCategory.Faces },
+    Emoji { emoji: "😂", name: "face with tears of joy", shortcodes: "joy tears laugh lol", category: EmojiCategory.Faces },
+    Emoji { emoji: "🙂", name: "slightly smiling face", shortcodes: "smile", category: EmojiCategory.Faces },
+    Emoji { emoji: "🙃", name: "upside-down face", shortcodes: "upside down", category: EmojiCategory.Faces },
+    Emoji { emoji: "😉", name: "winking face", shortcodes: "wink", category: EmojiCategory.Faces },
+    Emoji { emoji: "😊", name: "smiling face with smiling eyes", shortcodes: "blush proud", category: EmojiCategory.Faces },
+    Emoji { emoji: "😇", name: "smiling face with halo", shortcodes: "angel innocent", category: EmojiCategory.Faces },
+    Emoji { emoji: "🥰", name: "smiling face with hearts", shortcodes: "love adore", category: EmojiCategory.Faces },
+    Emoji { emoji: "😍", name: "smiling face with heart-eyes", shortcodes: "love crush", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤩", name: "star-struck", shortcodes: "star struck excited", category: EmojiCategory.Faces },
+    Emoji { emoji: "😘", name: "face blowing a kiss", shortcodes: "kiss love", category: EmojiCategory.Faces },
+    Emoji { emoji: "😗", name: "kissing face", shortcodes: "kiss", category: EmojiCategory.Faces },
+    Emoji { emoji: "☺️", name: "smiling face", shortcodes: "relaxed", category: EmojiCategory.Faces },
+    Emoji { emoji: "😚", name: "kissing face with closed eyes", shortcodes: "kiss", category: EmojiCategory.Faces },
+    Emoji { emoji: "😙", name: "kissing face with smiling eyes", shortcodes: "kiss", category: EmojiCategory.Faces },
+    Emoji { emoji: "🥲", name: "smiling face with tear", shortcodes: "touched grateful", category: EmojiCategory.Faces },
+    Emoji { emoji: "😋", name: "face savoring food", shortcodes: "yum tasty", category: EmojiCategory.Faces },
+    Emoji { emoji: "😛", name: "face with tongue", shortcodes: "tongue playful", category: EmojiCategory.Faces },
+    Emoji { emoji: "😜", name: "winking face with tongue", shortcodes: "silly crazy", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤪", name: "zany face", shortcodes: "goofy crazy", category: EmojiCategory.Faces },
+    Emoji { emoji: "😝", name: "squinting face with tongue", shortcodes: "tasty", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤑", name: "money-mouth face", shortcodes: "money rich", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤗", name: "hugging face", shortcodes: "hug", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤭", name: "face with hand over mouth", shortcodes: "giggle oops", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤫", name: "shushing face", shortcodes: "quiet shh", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤔", name: "thinking face", shortcodes: "think hmm", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤐", name: "zipper-mouth face", shortcodes: "secret", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤨", name: "face with raised eyebrow", shortcodes: "skeptical suspicious", category: EmojiCategory.Faces },
+    Emoji { emoji: "😐", name: "neutral face", shortcodes: "meh", category: EmojiCategory.Faces },
+    Emoji { emoji: "😑", name: "expressionless face", shortcodes: "deadpan", category: EmojiCategory.Faces },
+    Emoji { emoji: "😶", name: "face without mouth", shortcodes: "silent", category: EmojiCategory.Faces },
+    Emoji { emoji: "😏", name: "smirking face", shortcodes: "smirk", category: EmojiCategory.Faces },
+    Emoji { emoji: "😒", name: "unamused face", shortcodes: "meh", category: EmojiCategory.Faces },
+    Emoji { emoji: "🙄", name: "face with rolling eyes", shortcodes: "eyeroll", category: EmojiCategory.Faces },
+    Emoji { emoji: "😬", name: "grimacing face", shortcodes: "awkward", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤥", name: "lying face", shortcodes: "liar", category: EmojiCategory.Faces },
+    Emoji { emoji: "😌", name: "relieved face", shortcodes: "calm", category: EmojiCategory.Faces },
+    Emoji { emoji: "😔", name: "pensive face", shortcodes: "sad", category: EmojiCategory.Faces },
+    Emoji { emoji: "😪", name: "sleepy face", shortcodes: "tired", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤤", name: "drooling face", shortcodes: "drool", category: EmojiCategory.Faces },
+    Emoji { emoji: "😴", name: "sleeping face", shortcodes: "sleep zzz", category: EmojiCategory.Faces },
+    Emoji { emoji: "😷", name: "face with medical mask", shortcodes: "mask sick", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤒", name: "face with thermometer", shortcodes: "sick fever", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤕", name: "face with head-bandage", shortcodes: "hurt", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤢", name: "nauseated face", shortcodes: "sick gross", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤮", name: "face vomiting", shortcodes: "vomit sick", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤧", name: "sneezing face", shortcodes: "sneeze", category: EmojiCategory.Faces },
+    Emoji { emoji: "🥵", name: "hot face", shortcodes: "hot sweat", category: EmojiCategory.Faces },
+    Emoji { emoji: "🥶", name: "cold face", shortcodes: "cold freeze", category: EmojiCategory.Faces },
+    Emoji { emoji: "🥴", name: "woozy face", shortcodes: "dizzy drunk", category: EmojiCategory.Faces },
+    Emoji { emoji: "😵", name: "dizzy face", shortcodes: "dead", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤯", name: "exploding head", shortcodes: "mind blown", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤠", name: "cowboy hat face", shortcodes: "cowboy", category: EmojiCategory.Faces },
+    Emoji { emoji: "🥳", name: "partying face", shortcodes: "party celebrate", category: EmojiCategory.Faces },
+    Emoji { emoji: "🥸", name: "disguised face", shortcodes: "disguise", category: EmojiCategory.Faces },
+    Emoji { emoji: "😎", name: "smiling face with sunglasses", shortcodes: "cool", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤓", name: "nerd face", shortcodes: "nerd geek", category: EmojiCategory.Faces },
+    Emoji { emoji: "🧐", name: "face with monocle", shortcodes: "monocle", category: EmojiCategory.Faces },
+    Emoji { emoji: "😕", name: "confused face", shortcodes: "confused", category: EmojiCategory.Faces },
+    Emoji { emoji: "😟", name: "worried face", shortcodes: "worried", category: EmojiCategory.Faces },
+    Emoji { emoji: "🙁", name: "slightly frowning face", shortcodes: "sad", category: EmojiCategory.Faces },
+    Emoji { emoji: "☹️", name: "frowning face", shortcodes: "sad", category: EmojiCategory.Faces },
+    Emoji { emoji: "😮", name: "face with open mouth", shortcodes: "surprised wow", category: EmojiCategory.Faces },
+    Emoji { emoji: "😯", name: "hushed face", shortcodes: "surprised", category: EmojiCategory.Faces },
+    Emoji { emoji: "😲", name: "astonished face", shortcodes: "amazed", category: EmojiCategory.Faces },
+    Emoji { emoji: "😳", name: "flushed face", shortcodes: "flushed embarrassed", category: EmojiCategory.Faces },
+    Emoji { emoji: "🥺", name: "pleading face", shortcodes: "puppy please", category: EmojiCategory.Faces },
+    Emoji { emoji: "🥹", name: "face holding back tears", shortcodes: "grateful", category: EmojiCategory.Faces },
+    Emoji { emoji: "😦", name: "frowning face with open mouth", shortcodes: "angry", category: EmojiCategory.Faces },
+    Emoji { emoji: "😧", name: "anguished face", shortcodes: "anguish", category: EmojiCategory.Faces },
+    Emoji { emoji: "😨", name: "fearful face", shortcodes: "scared", category: EmojiCategory.Faces },
+    Emoji { emoji: "😰", name: "anxious face with sweat", shortcodes: "nervous", category: EmojiCategory.Faces },
+    Emoji { emoji: "😥", name: "sad but relieved face", shortcodes: "relieved", category: EmojiCategory.Faces },
+    Emoji { emoji: "😢", name: "crying face", shortcodes: "cry sad", category: EmojiCategory.Faces },
+    Emoji { emoji: "😭", name: "loudly crying face", shortcodes: "sob cry", category: EmojiCategory.Faces },
+    Emoji { emoji: "😱", name: "face screaming in fear", shortcodes: "scream scared", category: EmojiCategory.Faces },
+    Emoji { emoji: "😖", name: "confounded face", shortcodes: "confused", category: EmojiCategory.Faces },
+    Emoji { emoji: "😣", name: "persevering face", shortcodes: "struggle", category: EmojiCategory.Faces },
+    Emoji { emoji: "😞", name: "disappointed face", shortcodes: "sad", category: EmojiCategory.Faces },
+    Emoji { emoji: "😓", name: "downcast face with sweat", shortcodes: "sweat", category: EmojiCategory.Faces },
+    Emoji { emoji: "😩", name: "weary face", shortcodes: "tired", category: EmojiCategory.Faces },
+    Emoji { emoji: "😫", name: "tired face", shortcodes: "tired", category: EmojiCategory.Faces },
+    Emoji { emoji: "🥱", name: "yawning face", shortcodes: "yawn bored", category: EmojiCategory.Faces },
+    Emoji { emoji: "😤", name: "face with steam from nose", shortcodes: "angry triumph", category: EmojiCategory.Faces },
+    Emoji { emoji: "😡", name: "pouting face", shortcodes: "angry mad", category: EmojiCategory.Faces },
+    Emoji { emoji: "😠", name: "angry face", shortcodes: "angry", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤬", name: "face with symbols on mouth", shortcodes: "swear", category: EmojiCategory.Faces },
+    Emoji { emoji: "😈", name: "smiling face with horns", shortcodes: "devil", category: EmojiCategory.Faces },
+    Emoji { emoji: "👿", name: "angry face with horns", shortcodes: "devil", category: EmojiCategory.Faces },
+    Emoji { emoji: "💀", name: "skull", shortcodes: "dead", category: EmojiCategory.Faces },
+    Emoji { emoji: "💩", name: "pile of poo", shortcodes: "poop", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤡", name: "clown face", shortcodes: "clown", category: EmojiCategory.Faces },
+    Emoji { emoji: "👻", name: "ghost", shortcodes: "boo", category: EmojiCategory.Faces },
+    Emoji { emoji: "👽", name: "alien", shortcodes: "ufo", category: EmojiCategory.Faces },
+    Emoji { emoji: "🤖", name: "robot", shortcodes: "bot", category: EmojiCategory.Faces },
+]
+
+priv const EMOJI_GESTURES: [Emoji; 73] = [
+    Emoji { emoji: "👋", name: "waving hand", shortcodes: "wave hello bye", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🤚", name: "raised back of hand", shortcodes: "hand", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🖐️", name: "hand with fingers splayed", shortcodes: "hand fingers", category: EmojiCategory.Gestures },
+    Emoji { emoji: "✋", name: "raised hand", shortcodes: "hand stop", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🖖", name: "vulcan salute", shortcodes: "spock", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👌", name: "ok hand", shortcodes: "ok perfect", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🤌", name: "pinched fingers", shortcodes: "italian gesture", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🤏", name: "pinching hand", shortcodes: "small", category: EmojiCategory.Gestures },
+    Emoji { emoji: "✌️", name: "victory hand", shortcodes: "peace", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🤞", name: "crossed fingers", shortcodes: "luck", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🫰", name: "hand with index finger and thumb crossed", shortcodes: "money finger heart", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🤟", name: "love-you gesture", shortcodes: "love", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🤘", name: "sign of the horns", shortcodes: "rock", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🤙", name: "call me hand", shortcodes: "call", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👈", name: "backhand index pointing left", shortcodes: "point left", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👉", name: "backhand index pointing right", shortcodes: "point right", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👆", name: "backhand index pointing up", shortcodes: "point up", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👇", name: "backhand index pointing down", shortcodes: "point down", category: EmojiCategory.Gestures },
+    Emoji { emoji: "☝️", name: "index pointing up", shortcodes: "point up one", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👍", name: "thumbs up", shortcodes: "like approve", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👎", name: "thumbs down", shortcodes: "dislike", category: EmojiCategory.Gestures },
+    Emoji { emoji: "✊", name: "raised fist", shortcodes: "fist", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👊", name: "oncoming fist", shortcodes: "punch", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🤛", name: "left-facing fist", shortcodes: "fist", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🤜", name: "right-facing fist", shortcodes: "fist", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👏", name: "clapping hands", shortcodes: "clap applause", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🙌", name: "raising hands", shortcodes: "hooray", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🫶", name: "heart hands", shortcodes: "love", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👐", name: "open hands", shortcodes: "hug", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🤲", name: "palms up together", shortcodes: "pray", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🤝", name: "handshake", shortcodes: "deal", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🙏", name: "folded hands", shortcodes: "please thanks pray", category: EmojiCategory.Gestures },
+    Emoji { emoji: "✍️", name: "writing hand", shortcodes: "write", category: EmojiCategory.Gestures },
+    Emoji { emoji: "💪", name: "flexed biceps", shortcodes: "strong muscle", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👤", name: "bust in silhouette", shortcodes: "user", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🗣️", name: "speaking head", shortcodes: "speak", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👣", name: "footprints", shortcodes: "feet", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🫂", name: "people hugging", shortcodes: "hug", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👀", name: "eyes", shortcodes: "look see", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👁️", name: "eye", shortcodes: "see", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🧠", name: "brain", shortcodes: "mind", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🫀", name: "anatomical heart", shortcodes: "heart", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🫁", name: "lungs", shortcodes: "breath", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👶", name: "baby", shortcodes: "child", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👦", name: "boy", shortcodes: "child", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👧", name: "girl", shortcodes: "child", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👨", name: "man", shortcodes: "adult", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👩", name: "woman", shortcodes: "adult", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👴", name: "old man", shortcodes: "elder", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👵", name: "old woman", shortcodes: "elder", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🙋", name: "person raising hand", shortcodes: "raise hand", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🙆", name: "person gesturing ok", shortcodes: "ok", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🙅", name: "person gesturing no", shortcodes: "no", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🙇", name: "person bowing", shortcodes: "bow sorry", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🤦", name: "person facepalming", shortcodes: "facepalm", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🤷", name: "person shrugging", shortcodes: "shrug", category: EmojiCategory.Gestures },
+    Emoji { emoji: "💁", name: "person tipping hand", shortcodes: "info", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🙎", name: "person pouting", shortcodes: "pout", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🙍", name: "person frowning", shortcodes: "frown", category: EmojiCategory.Gestures },
+    Emoji { emoji: "💃", name: "woman dancing", shortcodes: "dance", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🕺", name: "man dancing", shortcodes: "dance", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👯", name: "people with bunny ears", shortcodes: "party", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🧑‍💻", name: "technologist", shortcodes: "developer coder", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🧑‍🏫", name: "teacher", shortcodes: "professor", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🧑‍⚕️", name: "health worker", shortcodes: "doctor nurse", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🧑‍🍳", name: "cook", shortcodes: "chef", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🧑‍🔧", name: "mechanic", shortcodes: "repair", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🧑‍🚀", name: "astronaut", shortcodes: "space", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🥷", name: "ninja", shortcodes: "shinobi", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🦸", name: "superhero", shortcodes: "hero", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🦹", name: "supervillain", shortcodes: "villain", category: EmojiCategory.Gestures },
+    Emoji { emoji: "🤴", name: "prince", shortcodes: "royal", category: EmojiCategory.Gestures },
+    Emoji { emoji: "👸", name: "princess", shortcodes: "royal", category: EmojiCategory.Gestures },
+]
+
+priv const EMOJI_ANIMALS: [Emoji; 101] = [
+    Emoji { emoji: "🐶", name: "dog face", shortcodes: "dog puppy pet", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐱", name: "cat face", shortcodes: "cat kitten pet", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐭", name: "mouse face", shortcodes: "mouse", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐹", name: "hamster", shortcodes: "pet", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐰", name: "rabbit face", shortcodes: "bunny rabbit", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦊", name: "fox", shortcodes: "fox face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐻", name: "bear", shortcodes: "bear face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐼", name: "panda", shortcodes: "panda face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐨", name: "koala", shortcodes: "koala face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐯", name: "tiger face", shortcodes: "tiger", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦁", name: "lion", shortcodes: "lion face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐮", name: "cow face", shortcodes: "cow", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐷", name: "pig face", shortcodes: "pig", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐸", name: "frog", shortcodes: "frog face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐵", name: "monkey face", shortcodes: "monkey", category: EmojiCategory.Animals },
+    Emoji { emoji: "🙈", name: "see-no-evil monkey", shortcodes: "monkey blind", category: EmojiCategory.Animals },
+    Emoji { emoji: "🙉", name: "hear-no-evil monkey", shortcodes: "monkey deaf", category: EmojiCategory.Animals },
+    Emoji { emoji: "🙊", name: "speak-no-evil monkey", shortcodes: "monkey mute", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐒", name: "monkey", shortcodes: "monkey face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦍", name: "gorilla", shortcodes: "ape", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐔", name: "chicken", shortcodes: "hen", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐧", name: "penguin", shortcodes: "penguin face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐦", name: "bird", shortcodes: "bird face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐤", name: "baby chick", shortcodes: "chick", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦆", name: "duck", shortcodes: "duck face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦅", name: "eagle", shortcodes: "bird", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦉", name: "owl", shortcodes: "bird", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦇", name: "bat", shortcodes: "batch", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐺", name: "wolf", shortcodes: "wolf face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐗", name: "boar", shortcodes: "pig", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐴", name: "horse face", shortcodes: "horse", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦄", name: "unicorn", shortcodes: "unicorn face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐝", name: "honeybee", shortcodes: "bee", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐛", name: "bug", shortcodes: "caterpillar", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦋", name: "butterfly", shortcodes: "butterfly face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐌", name: "snail", shortcodes: "snail face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐞", name: "lady beetle", shortcodes: "ladybug", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐜", name: "ant", shortcodes: "ant face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🕷️", name: "spider", shortcodes: "spider face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🕸️", name: "spider web", shortcodes: "web", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦂", name: "scorpion", shortcodes: "scorpion face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐢", name: "turtle", shortcodes: "turtle face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐍", name: "snake", shortcodes: "snake face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦎", name: "lizard", shortcodes: "lizard face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐙", name: "octopus", shortcodes: "octopus face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦑", name: "squid", shortcodes: "squid face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦐", name: "shrimp", shortcodes: "shrimp face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦞", name: "lobster", shortcodes: "lobster face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦀", name: "crab", shortcodes: "crab face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐠", name: "tropical fish", shortcodes: "fish", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐟", name: "fish", shortcodes: "fish face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐬", name: "dolphin", shortcodes: "dolphin face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐳", name: "spouting whale", shortcodes: "whale", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐋", name: "whale", shortcodes: "whale face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦈", name: "shark", shortcodes: "shark face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐊", name: "crocodile", shortcodes: "croc", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐘", name: "elephant", shortcodes: "elephant face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦒", name: "giraffe", shortcodes: "giraffe face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦓", name: "zebra", shortcodes: "zebra face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦌", name: "deer", shortcodes: "deer face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐄", name: "cow", shortcodes: "cattle", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐑", name: "ewe", shortcodes: "sheep", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐐", name: "goat", shortcodes: "goat face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐪", name: "camel", shortcodes: "dromedary", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦙", name: "llama", shortcodes: "llama face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐕", name: "dog", shortcodes: "puppy", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐈", name: "cat", shortcodes: "kitty", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐇", name: "rabbit", shortcodes: "bunny", category: EmojiCategory.Animals },
+    Emoji { emoji: "🐿️", name: "chipmunk", shortcodes: "squirrel", category: EmojiCategory.Animals },
+    Emoji { emoji: "🦔", name: "hedgehog", shortcodes: "hedgehog face", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌲", name: "evergreen tree", shortcodes: "tree pine", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌳", name: "deciduous tree", shortcodes: "tree", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌴", name: "palm tree", shortcodes: "tree", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌵", name: "cactus", shortcodes: "plant", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌸", name: "cherry blossom", shortcodes: "flower", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌹", name: "rose", shortcodes: "flower", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌻", name: "sunflower", shortcodes: "flower", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌷", name: "tulip", shortcodes: "flower", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌼", name: "blossom", shortcodes: "flower", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌺", name: "hibiscus", shortcodes: "flower", category: EmojiCategory.Animals },
+    Emoji { emoji: "🍀", name: "four leaf clover", shortcodes: "luck clover", category: EmojiCategory.Animals },
+    Emoji { emoji: "🍁", name: "maple leaf", shortcodes: "leaf", category: EmojiCategory.Animals },
+    Emoji { emoji: "🍂", name: "fallen leaf", shortcodes: "leaf autumn", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌿", name: "herb", shortcodes: "plant leaf", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌱", name: "seedling", shortcodes: "plant sprout", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌍", name: "globe showing Europe-Africa", shortcodes: "earth world", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌎", name: "globe showing Americas", shortcodes: "earth world", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌏", name: "globe showing Asia-Australia", shortcodes: "earth world", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌕", name: "full moon", shortcodes: "moon", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌙", name: "crescent moon", shortcodes: "moon night", category: EmojiCategory.Animals },
+    Emoji { emoji: "⭐", name: "star", shortcodes: "star", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌟", name: "glowing star", shortcodes: "star sparkle", category: EmojiCategory.Animals },
+    Emoji { emoji: "✨", name: "sparkles", shortcodes: "shine magic", category: EmojiCategory.Animals },
+    Emoji { emoji: "☀️", name: "sun", shortcodes: "sunny", category: EmojiCategory.Animals },
+    Emoji { emoji: "⛅", name: "sun behind cloud", shortcodes: "weather", category: EmojiCategory.Animals },
+    Emoji { emoji: "☁️", name: "cloud", shortcodes: "weather", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌈", name: "rainbow", shortcodes: "rain bow", category: EmojiCategory.Animals },
+    Emoji { emoji: "❄️", name: "snowflake", shortcodes: "snow cold", category: EmojiCategory.Animals },
+    Emoji { emoji: "🔥", name: "fire", shortcodes: "flame hot", category: EmojiCategory.Animals },
+    Emoji { emoji: "💧", name: "droplet", shortcodes: "water drop", category: EmojiCategory.Animals },
+    Emoji { emoji: "🌊", name: "water wave", shortcodes: "sea ocean", category: EmojiCategory.Animals },
+]
+
+priv const EMOJI_FOOD: [Emoji; 105] = [
+    Emoji { emoji: "🍏", name: "green apple", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🍎", name: "red apple", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🍐", name: "pear", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🍊", name: "tangerine", shortcodes: "orange fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🍋", name: "lemon", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🍌", name: "banana", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🍉", name: "watermelon", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🍇", name: "grapes", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🍓", name: "strawberry", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🫐", name: "blueberries", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🍈", name: "melon", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🍒", name: "cherries", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🍑", name: "peach", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🥭", name: "mango", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🍍", name: "pineapple", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🥥", name: "coconut", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🥝", name: "kiwi fruit", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🍅", name: "tomato", shortcodes: "vegetable", category: EmojiCategory.Food },
+    Emoji { emoji: "🥑", name: "avocado", shortcodes: "fruit", category: EmojiCategory.Food },
+    Emoji { emoji: "🥦", name: "broccoli", shortcodes: "vegetable", category: EmojiCategory.Food },
+    Emoji { emoji: "🥬", name: "leafy green", shortcodes: "vegetable", category: EmojiCategory.Food },
+    Emoji { emoji: "🥒", name: "cucumber", shortcodes: "vegetable", category: EmojiCategory.Food },
+    Emoji { emoji: "🌶️", name: "hot pepper", shortcodes: "spicy pepper", category: EmojiCategory.Food },
+    Emoji { emoji: "🫑", name: "bell pepper", shortcodes: "pepper", category: EmojiCategory.Food },
+    Emoji { emoji: "🌽", name: "ear of corn", shortcodes: "corn", category: EmojiCategory.Food },
+    Emoji { emoji: "🥕", name: "carrot", shortcodes: "vegetable", category: EmojiCategory.Food },
+    Emoji { emoji: "🫒", name: "olive", shortcodes: "vegetable", category: EmojiCategory.Food },
+    Emoji { emoji: "🧄", name: "garlic", shortcodes: "vegetable", category: EmojiCategory.Food },
+    Emoji { emoji: "🧅", name: "onion", shortcodes: "vegetable", category: EmojiCategory.Food },
+    Emoji { emoji: "🥔", name: "potato", shortcodes: "vegetable", category: EmojiCategory.Food },
+    Emoji { emoji: "🥐", name: "croissant", shortcodes: "bread", category: EmojiCategory.Food },
+    Emoji { emoji: "🥯", name: "bagel", shortcodes: "bread", category: EmojiCategory.Food },
+    Emoji { emoji: "🍞", name: "bread", shortcodes: "loaf", category: EmojiCategory.Food },
+    Emoji { emoji: "🥖", name: "baguette bread", shortcodes: "bread", category: EmojiCategory.Food },
+    Emoji { emoji: "🥨", name: "pretzel", shortcodes: "bread", category: EmojiCategory.Food },
+    Emoji { emoji: "🧀", name: "cheese wedge", shortcodes: "cheese", category: EmojiCategory.Food },
+    Emoji { emoji: "🥚", name: "egg", shortcodes: "food", category: EmojiCategory.Food },
+    Emoji { emoji: "🍳", name: "cooking", shortcodes: "egg frying pan", category: EmojiCategory.Food },
+    Emoji { emoji: "🥞", name: "pancakes", shortcodes: "breakfast", category: EmojiCategory.Food },
+    Emoji { emoji: "🧇", name: "waffle", shortcodes: "breakfast", category: EmojiCategory.Food },
+    Emoji { emoji: "🥓", name: "bacon", shortcodes: "meat", category: EmojiCategory.Food },
+    Emoji { emoji: "🥩", name: "cut of meat", shortcodes: "steak", category: EmojiCategory.Food },
+    Emoji { emoji: "🍗", name: "poultry leg", shortcodes: "chicken", category: EmojiCategory.Food },
+    Emoji { emoji: "🍖", name: "meat on bone", shortcodes: "meat", category: EmojiCategory.Food },
+    Emoji { emoji: "🌭", name: "hot dog", shortcodes: "sausage", category: EmojiCategory.Food },
+    Emoji { emoji: "🍔", name: "hamburger", shortcodes: "burger", category: EmojiCategory.Food },
+    Emoji { emoji: "🍟", name: "french fries", shortcodes: "fries", category: EmojiCategory.Food },
+    Emoji { emoji: "🍕", name: "pizza", shortcodes: "slice", category: EmojiCategory.Food },
+    Emoji { emoji: "🥪", name: "sandwich", shortcodes: "bread", category: EmojiCategory.Food },
+    Emoji { emoji: "🌮", name: "taco", shortcodes: "mexican", category: EmojiCategory.Food },
+    Emoji { emoji: "🌯", name: "burrito", shortcodes: "mexican", category: EmojiCategory.Food },
+    Emoji { emoji: "🥙", name: "stuffed flatbread", shortcodes: "kebab", category: EmojiCategory.Food },
+    Emoji { emoji: "🧆", name: "falafel", shortcodes: "chickpea", category: EmojiCategory.Food },
+    Emoji { emoji: "🥗", name: "green salad", shortcodes: "salad", category: EmojiCategory.Food },
+    Emoji { emoji: "🥘", name: "shallow pan of food", shortcodes: "paella", category: EmojiCategory.Food },
+    Emoji { emoji: "🥫", name: "canned food", shortcodes: "can", category: EmojiCategory.Food },
+    Emoji { emoji: "🍝", name: "spaghetti", shortcodes: "pasta", category: EmojiCategory.Food },
+    Emoji { emoji: "🍜", name: "steaming bowl", shortcodes: "ramen noodles", category: EmojiCategory.Food },
+    Emoji { emoji: "🍲", name: "pot of food", shortcodes: "stew", category: EmojiCategory.Food },
+    Emoji { emoji: "🍛", name: "curry rice", shortcodes: "curry", category: EmojiCategory.Food },
+    Emoji { emoji: "🍣", name: "sushi", shortcodes: "japanese", category: EmojiCategory.Food },
+    Emoji { emoji: "🍤", name: "fried shrimp", shortcodes: "tempura", category: EmojiCategory.Food },
+    Emoji { emoji: "🍚", name: "cooked rice", shortcodes: "rice", category: EmojiCategory.Food },
+    Emoji { emoji: "🍱", name: "bento box", shortcodes: "lunch", category: EmojiCategory.Food },
+    Emoji { emoji: "🥟", name: "dumpling", shortcodes: "gyoza", category: EmojiCategory.Food },
+    Emoji { emoji: "🥠", name: "fortune cookie", shortcodes: "cookie", category: EmojiCategory.Food },
+    Emoji { emoji: "🥡", name: "takeout box", shortcodes: "chinese", category: EmojiCategory.Food },
+    Emoji { emoji: "🍦", name: "soft ice cream", shortcodes: "icecream", category: EmojiCategory.Food },
+    Emoji { emoji: "🍧", name: "shaved ice", shortcodes: "dessert", category: EmojiCategory.Food },
+    Emoji { emoji: "🍨", name: "ice cream", shortcodes: "dessert", category: EmojiCategory.Food },
+    Emoji { emoji: "🍩", name: "doughnut", shortcodes: "donut", category: EmojiCategory.Food },
+    Emoji { emoji: "🍪", name: "cookie", shortcodes: "biscuit", category: EmojiCategory.Food },
+    Emoji { emoji: "🎂", name: "birthday cake", shortcodes: "cake party", category: EmojiCategory.Food },
+    Emoji { emoji: "🍰", name: "shortcake", shortcodes: "cake", category: EmojiCategory.Food },
+    Emoji { emoji: "🧁", name: "cupcake", shortcodes: "muffin", category: EmojiCategory.Food },
+    Emoji { emoji: "🥧", name: "pie", shortcodes: "dessert", category: EmojiCategory.Food },
+    Emoji { emoji: "🍫", name: "chocolate bar", shortcodes: "chocolate", category: EmojiCategory.Food },
+    Emoji { emoji: "🍬", name: "candy", shortcodes: "sweet", category: EmojiCategory.Food },
+    Emoji { emoji: "🍭", name: "lollipop", shortcodes: "candy", category: EmojiCategory.Food },
+    Emoji { emoji: "🍮", name: "custard", shortcodes: "pudding", category: EmojiCategory.Food },
+    Emoji { emoji: "🍯", name: "honey pot", shortcodes: "honey", category: EmojiCategory.Food },
+    Emoji { emoji: "🍼", name: "baby bottle", shortcodes: "milk", category: EmojiCategory.Food },
+    Emoji { emoji: "🥛", name: "glass of milk", shortcodes: "milk", category: EmojiCategory.Food },
+    Emoji { emoji: "☕", name: "hot beverage", shortcodes: "coffee tea", category: EmojiCategory.Food },
+    Emoji { emoji: "🫖", name: "teapot", shortcodes: "tea", category: EmojiCategory.Food },
+    Emoji { emoji: "🍵", name: "teacup without handle", shortcodes: "te green tea", category: EmojiCategory.Food },
+    Emoji { emoji: "🍶", name: "sake", shortcodes: "bottle", category: EmojiCategory.Food },
+    Emoji { emoji: "🍾", name: "bottle with popping cork", shortcodes: "champagne", category: EmojiCategory.Food },
+    Emoji { emoji: "🍷", name: "wine glass", shortcodes: "wine", category: EmojiCategory.Food },
+    Emoji { emoji: "🍸", name: "cocktail glass", shortcodes: "martini", category: EmojiCategory.Food },
+    Emoji { emoji: "🍹", name: "tropical drink", shortcodes: "cocktail", category: EmojiCategory.Food },
+    Emoji { emoji: "🍺", name: "beer mug", shortcodes: "beer", category: EmojiCategory.Food },
+    Emoji { emoji: "🍻", name: "clinking beer mugs", shortcodes: "beer cheers", category: EmojiCategory.Food },
+    Emoji { emoji: "🥂", name: "clinking glasses", shortcodes: "cheers toast", category: EmojiCategory.Food },
+    Emoji { emoji: "🥃", name: "tumbler glass", shortcodes: "whiskey", category: EmojiCategory.Food },
+    Emoji { emoji: "🥤", name: "cup with straw", shortcodes: "soda", category: EmojiCategory.Food },
+    Emoji { emoji: "🧋", name: "bubble tea", shortcodes: "boba", category: EmojiCategory.Food },
+    Emoji { emoji: "🧃", name: "beverage box", shortcodes: "juice", category: EmojiCategory.Food },
+    Emoji { emoji: "🧉", name: "mate", shortcodes: "yerba", category: EmojiCategory.Food },
+    Emoji { emoji: "🧊", name: "ice", shortcodes: "cold", category: EmojiCategory.Food },
+    Emoji { emoji: "🥢", name: "chopsticks", shortcodes: "chinese", category: EmojiCategory.Food },
+    Emoji { emoji: "🍽️", name: "fork and knife with plate", shortcodes: "dinner", category: EmojiCategory.Food },
+    Emoji { emoji: "🍴", name: "fork and knife", shortcodes: "cutlery", category: EmojiCategory.Food },
+    Emoji { emoji: "🥄", name: "spoon", shortcodes: "cutlery", category: EmojiCategory.Food },
+    Emoji { emoji: "🔪", name: "kitchen knife", shortcodes: "knife", category: EmojiCategory.Food },
+]
+
+priv const EMOJI_TRAVEL: [Emoji; 90] = [
+    Emoji { emoji: "🚗", name: "automobile", shortcodes: "car red", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚕", name: "taxi", shortcodes: "car", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚙", name: "sport utility vehicle", shortcodes: "car suv", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚌", name: "bus", shortcodes: "vehicle", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚎", name: "trolleybus", shortcodes: "bus", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏎️", name: "racing car", shortcodes: "race car", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚓", name: "police car", shortcodes: "police", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚑", name: "ambulance", shortcodes: "emergency", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚒", name: "fire engine", shortcodes: "fire truck", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚐", name: "minibus", shortcodes: "van", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚚", name: "delivery truck", shortcodes: "truck", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚛", name: "articulated lorry", shortcodes: "truck", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚜", name: "tractor", shortcodes: "farm", category: EmojiCategory.Travel },
+    Emoji { emoji: "🛴", name: "kick scooter", shortcodes: "scooter", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚲", name: "bicycle", shortcodes: "bike", category: EmojiCategory.Travel },
+    Emoji { emoji: "🛵", name: "motor scooter", shortcodes: "scooter", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏍️", name: "motorcycle", shortcodes: "moto", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚨", name: "police car light", shortcodes: "siren", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚔", name: "oncoming police car", shortcodes: "police", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚍", name: "oncoming bus", shortcodes: "bus", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚘", name: "oncoming automobile", shortcodes: "car", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚖", name: "oncoming taxi", shortcodes: "taxi", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚡", name: "aerial tramway", shortcodes: "cable car", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚠", name: "mountain cableway", shortcodes: "cable car", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚟", name: "suspension railway", shortcodes: "railway", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚃", name: "railway car", shortcodes: "train", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚋", name: "tram", shortcodes: "tram car", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚞", name: "mountain railway", shortcodes: "train", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚝", name: "monorail", shortcodes: "train", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚄", name: "high-speed train", shortcodes: "train", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚅", name: "bullet train", shortcodes: "train", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚆", name: "train", shortcodes: "train", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚇", name: "metro", shortcodes: "subway", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚈", name: "light rail", shortcodes: "train", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚉", name: "station", shortcodes: "train", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚊", name: "tram car", shortcodes: "tram", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚂", name: "locomotive", shortcodes: "train steam", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚁", name: "helicopter", shortcodes: "heli", category: EmojiCategory.Travel },
+    Emoji { emoji: "✈️", name: "airplane", shortcodes: "plane flight", category: EmojiCategory.Travel },
+    Emoji { emoji: "🛫", name: "airplane departure", shortcodes: "takeoff", category: EmojiCategory.Travel },
+    Emoji { emoji: "🛬", name: "airplane arrival", shortcodes: "landing", category: EmojiCategory.Travel },
+    Emoji { emoji: "🛩️", name: "small airplane", shortcodes: "plane", category: EmojiCategory.Travel },
+    Emoji { emoji: "🪂", name: "parachute", shortcodes: "paraglider", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚀", name: "rocket", shortcodes: "launch space", category: EmojiCategory.Travel },
+    Emoji { emoji: "🛰️", name: "satellite", shortcodes: "space", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚢", name: "ship", shortcodes: "boat", category: EmojiCategory.Travel },
+    Emoji { emoji: "🛳️", name: "passenger ship", shortcodes: "cruise", category: EmojiCategory.Travel },
+    Emoji { emoji: "⛴️", name: "ferry", shortcodes: "boat", category: EmojiCategory.Travel },
+    Emoji { emoji: "🚤", name: "speedboat", shortcodes: "boat", category: EmojiCategory.Travel },
+    Emoji { emoji: "⛵", name: "sailboat", shortcodes: "boat sail", category: EmojiCategory.Travel },
+    Emoji { emoji: "🛶", name: "canoe", shortcodes: "boat", category: EmojiCategory.Travel },
+    Emoji { emoji: "🗺️", name: "world map", shortcodes: "map travel", category: EmojiCategory.Travel },
+    Emoji { emoji: "🧭", name: "compass", shortcodes: "navigation", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏔️", name: "snow-capped mountain", shortcodes: "mountain snow", category: EmojiCategory.Travel },
+    Emoji { emoji: "⛰️", name: "mountain", shortcodes: "mount", category: EmojiCategory.Travel },
+    Emoji { emoji: "🌋", name: "volcano", shortcodes: "eruption", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏕️", name: "camping", shortcodes: "tent camp", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏖️", name: "beach with umbrella", shortcodes: "beach", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏝️", name: "desert island", shortcodes: "island", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏜️", name: "desert", shortcodes: "cactus", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏞️", name: "national park", shortcodes: "park", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏟️", name: "stadium", shortcodes: "arena", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏛️", name: "classical building", shortcodes: "museum", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏗️", name: "building construction", shortcodes: "crane", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏘️", name: "houses", shortcodes: "buildings", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏠", name: "house", shortcodes: "home", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏡", name: "house with garden", shortcodes: "home", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏢", name: "office building", shortcodes: "office", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏥", name: "hospital", shortcodes: "hospital", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏦", name: "bank", shortcodes: "bank", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏨", name: "hotel", shortcodes: "building", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏪", name: "convenience store", shortcodes: "shop", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏫", name: "school", shortcodes: "building", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏬", name: "department store", shortcodes: "shop", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏭", name: "factory", shortcodes: "industry", category: EmojiCategory.Travel },
+    Emoji { emoji: "🏰", name: "castle", shortcodes: "building", category: EmojiCategory.Travel },
+    Emoji { emoji: "💒", name: "wedding", shortcodes: "chapel", category: EmojiCategory.Travel },
+    Emoji { emoji: "🗼", name: "Tokyo tower", shortcodes: "tower", category: EmojiCategory.Travel },
+    Emoji { emoji: "🗽", name: "Statue of Liberty", shortcodes: "liberty", category: EmojiCategory.Travel },
+    Emoji { emoji: "⛲", name: "fountain", shortcodes: "park", category: EmojiCategory.Travel },
+    Emoji { emoji: "⛺", name: "tent", shortcodes: "camping", category: EmojiCategory.Travel },
+    Emoji { emoji: "🌃", name: "night with stars", shortcodes: "night city", category: EmojiCategory.Travel },
+    Emoji { emoji: "🌄", name: "sunrise over mountains", shortcodes: "sunrise", category: EmojiCategory.Travel },
+    Emoji { emoji: "🌅", name: "sunrise", shortcodes: "sun", category: EmojiCategory.Travel },
+    Emoji { emoji: "🌆", name: "cityscape at dusk", shortcodes: "city", category: EmojiCategory.Travel },
+    Emoji { emoji: "🌇", name: "sunset", shortcodes: "sun city", category: EmojiCategory.Travel },
+    Emoji { emoji: "🌉", name: "bridge at night", shortcodes: "bridge", category: EmojiCategory.Travel },
+    Emoji { emoji: "🎠", name: "carousel horse", shortcodes: "theme park", category: EmojiCategory.Travel },
+    Emoji { emoji: "🎡", name: "ferris wheel", shortcodes: "wheel", category: EmojiCategory.Travel },
+    Emoji { emoji: "🎢", name: "roller coaster", shortcodes: "coaster", category: EmojiCategory.Travel },
+]
+
+priv const EMOJI_OBJECTS: [Emoji; 99] = [
+    Emoji { emoji: "⌚", name: "watch", shortcodes: "clock time", category: EmojiCategory.Objects },
+    Emoji { emoji: "📱", name: "mobile phone", shortcodes: "phone smartphone", category: EmojiCategory.Objects },
+    Emoji { emoji: "💻", name: "laptop", shortcodes: "computer", category: EmojiCategory.Objects },
+    Emoji { emoji: "⌨️", name: "keyboard", shortcodes: "computer", category: EmojiCategory.Objects },
+    Emoji { emoji: "🖥️", name: "desktop computer", shortcodes: "monitor", category: EmojiCategory.Objects },
+    Emoji { emoji: "🖨️", name: "printer", shortcodes: "computer", category: EmojiCategory.Objects },
+    Emoji { emoji: "🖱️", name: "computer mouse", shortcodes: "mouse", category: EmojiCategory.Objects },
+    Emoji { emoji: "🖲️", name: "trackball", shortcodes: "mouse", category: EmojiCategory.Objects },
+    Emoji { emoji: "💽", name: "computer disk", shortcodes: "minidisc", category: EmojiCategory.Objects },
+    Emoji { emoji: "💾", name: "floppy disk", shortcodes: "save", category: EmojiCategory.Objects },
+    Emoji { emoji: "💿", name: "optical disk", shortcodes: "cd", category: EmojiCategory.Objects },
+    Emoji { emoji: "📀", name: "dvd", shortcodes: "disc", category: EmojiCategory.Objects },
+    Emoji { emoji: "🎥", name: "movie camera", shortcodes: "film", category: EmojiCategory.Objects },
+    Emoji { emoji: "🎞️", name: "film frames", shortcodes: "film", category: EmojiCategory.Objects },
+    Emoji { emoji: "📽️", name: "film projector", shortcodes: "film", category: EmojiCategory.Objects },
+    Emoji { emoji: "🎬", name: "clapper board", shortcodes: "movie", category: EmojiCategory.Objects },
+    Emoji { emoji: "📺", name: "television", shortcodes: "tv", category: EmojiCategory.Objects },
+    Emoji { emoji: "📷", name: "camera", shortcodes: "photo", category: EmojiCategory.Objects },
+    Emoji { emoji: "📸", name: "camera with flash", shortcodes: "photo", category: EmojiCategory.Objects },
+    Emoji { emoji: "📹", name: "video camera", shortcodes: "video", category: EmojiCategory.Objects },
+    Emoji { emoji: "📼", name: "videocassette", shortcodes: "vhs", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔍", name: "magnifying glass tilted left", shortcodes: "search zoom", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔎", name: "magnifying glass tilted right", shortcodes: "search zoom", category: EmojiCategory.Objects },
+    Emoji { emoji: "🕯️", name: "candle", shortcodes: "light", category: EmojiCategory.Objects },
+    Emoji { emoji: "💡", name: "light bulb", shortcodes: "idea", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔦", name: "flashlight", shortcodes: "torch", category: EmojiCategory.Objects },
+    Emoji { emoji: "🏮", name: "red paper lantern", shortcodes: "lantern", category: EmojiCategory.Objects },
+    Emoji { emoji: "📔", name: "notebook with decorative cover", shortcodes: "book", category: EmojiCategory.Objects },
+    Emoji { emoji: "📕", name: "closed book", shortcodes: "book", category: EmojiCategory.Objects },
+    Emoji { emoji: "📗", name: "green book", shortcodes: "book", category: EmojiCategory.Objects },
+    Emoji { emoji: "📘", name: "blue book", shortcodes: "book", category: EmojiCategory.Objects },
+    Emoji { emoji: "📙", name: "orange book", shortcodes: "book", category: EmojiCategory.Objects },
+    Emoji { emoji: "📚", name: "books", shortcodes: "library", category: EmojiCategory.Objects },
+    Emoji { emoji: "📖", name: "open book", shortcodes: "read", category: EmojiCategory.Objects },
+    Emoji { emoji: "📝", name: "memo", shortcodes: "write note", category: EmojiCategory.Objects },
+    Emoji { emoji: "📄", name: "page facing up", shortcodes: "document", category: EmojiCategory.Objects },
+    Emoji { emoji: "📑", name: "bookmark tabs", shortcodes: "tabs", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔖", name: "bookmark", shortcodes: "mark", category: EmojiCategory.Objects },
+    Emoji { emoji: "🏷️", name: "label", shortcodes: "tag", category: EmojiCategory.Objects },
+    Emoji { emoji: "💰", name: "money bag", shortcodes: "money", category: EmojiCategory.Objects },
+    Emoji { emoji: "💴", name: "yen banknote", shortcodes: "money yen", category: EmojiCategory.Objects },
+    Emoji { emoji: "💵", name: "dollar banknote", shortcodes: "money dollar", category: EmojiCategory.Objects },
+    Emoji { emoji: "💶", name: "euro banknote", shortcodes: "money euro", category: EmojiCategory.Objects },
+    Emoji { emoji: "💷", name: "pound banknote", shortcodes: "money pound", category: EmojiCategory.Objects },
+    Emoji { emoji: "💸", name: "money with wings", shortcodes: "money fly", category: EmojiCategory.Objects },
+    Emoji { emoji: "💳", name: "credit card", shortcodes: "card", category: EmojiCategory.Objects },
+    Emoji { emoji: "🧾", name: "receipt", shortcodes: "bill", category: EmojiCategory.Objects },
+    Emoji { emoji: "✉️", name: "envelope", shortcodes: "mail email", category: EmojiCategory.Objects },
+    Emoji { emoji: "📧", name: "e-mail", shortcodes: "email", category: EmojiCategory.Objects },
+    Emoji { emoji: "📨", name: "incoming envelope", shortcodes: "mail", category: EmojiCategory.Objects },
+    Emoji { emoji: "📩", name: "envelope with arrow", shortcodes: "mail", category: EmojiCategory.Objects },
+    Emoji { emoji: "📦", name: "package", shortcodes: "box parcel", category: EmojiCategory.Objects },
+    Emoji { emoji: "📫", name: "closed mailbox with raised flag", shortcodes: "mailbox", category: EmojiCategory.Objects },
+    Emoji { emoji: "📮", name: "postbox", shortcodes: "mail", category: EmojiCategory.Objects },
+    Emoji { emoji: "✏️", name: "pencil", shortcodes: "write", category: EmojiCategory.Objects },
+    Emoji { emoji: "✒️", name: "black nib", shortcodes: "pen", category: EmojiCategory.Objects },
+    Emoji { emoji: "🖋️", name: "fountain pen", shortcodes: "pen", category: EmojiCategory.Objects },
+    Emoji { emoji: "🖊️", name: "pen", shortcodes: "ballpoint", category: EmojiCategory.Objects },
+    Emoji { emoji: "🖌️", name: "paintbrush", shortcodes: "paint", category: EmojiCategory.Objects },
+    Emoji { emoji: "🖍️", name: "crayon", shortcodes: "color", category: EmojiCategory.Objects },
+    Emoji { emoji: "📏", name: "straight ruler", shortcodes: "ruler", category: EmojiCategory.Objects },
+    Emoji { emoji: "📐", name: "triangular ruler", shortcodes: "ruler", category: EmojiCategory.Objects },
+    Emoji { emoji: "✂️", name: "scissors", shortcodes: "cut", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔒", name: "locked", shortcodes: "lock", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔓", name: "unlocked", shortcodes: "lock open", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔐", name: "locked with key", shortcodes: "lock", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔑", name: "key", shortcodes: "key", category: EmojiCategory.Objects },
+    Emoji { emoji: "🗝️", name: "old key", shortcodes: "key", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔨", name: "hammer", shortcodes: "tool", category: EmojiCategory.Objects },
+    Emoji { emoji: "🪓", name: "axe", shortcodes: "tool", category: EmojiCategory.Objects },
+    Emoji { emoji: "⛏️", name: "pick", shortcodes: "tool", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔧", name: "wrench", shortcodes: "tool", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔩", name: "nut and bolt", shortcodes: "tool", category: EmojiCategory.Objects },
+    Emoji { emoji: "⚙️", name: "gear", shortcodes: "settings", category: EmojiCategory.Objects },
+    Emoji { emoji: "🧰", name: "toolbox", shortcodes: "tools", category: EmojiCategory.Objects },
+    Emoji { emoji: "🧲", name: "magnet", shortcodes: "magnetic", category: EmojiCategory.Objects },
+    Emoji { emoji: "🪜", name: "ladder", shortcodes: "step", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔋", name: "battery", shortcodes: "power", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔌", name: "electric plug", shortcodes: "plug", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔬", name: "microscope", shortcodes: "science", category: EmojiCategory.Objects },
+    Emoji { emoji: "🔭", name: "telescope", shortcodes: "science", category: EmojiCategory.Objects },
+    Emoji { emoji: "📡", name: "satellite antenna", shortcodes: "signal", category: EmojiCategory.Objects },
+    Emoji { emoji: "💉", name: "syringe", shortcodes: "shot", category: EmojiCategory.Objects },
+    Emoji { emoji: "💊", name: "pill", shortcodes: "medicine", category: EmojiCategory.Objects },
+    Emoji { emoji: "🩹", name: "adhesive bandage", shortcodes: "bandaid", category: EmojiCategory.Objects },
+    Emoji { emoji: "🩺", name: "stethoscope", shortcodes: "doctor", category: EmojiCategory.Objects },
+    Emoji { emoji: "🚪", name: "door", shortcodes: "enter", category: EmojiCategory.Objects },
+    Emoji { emoji: "🛏️", name: "bed", shortcodes: "sleep", category: EmojiCategory.Objects },
+    Emoji { emoji: "🛋️", name: "couch and lamp", shortcodes: "sofa", category: EmojiCategory.Objects },
+    Emoji { emoji: "🪑", name: "chair", shortcodes: "seat", category: EmojiCategory.Objects },
+    Emoji { emoji: "🚽", name: "toilet", shortcodes: "bathroom", category: EmojiCategory.Objects },
+    Emoji { emoji: "🚿", name: "shower", shortcodes: "bath", category: EmojiCategory.Objects },
+    Emoji { emoji: "🛁", name: "bathtub", shortcodes: "bath", category: EmojiCategory.Objects },
+    Emoji { emoji: "🧴", name: "lotion bottle", shortcodes: "lotion", category: EmojiCategory.Objects },
+    Emoji { emoji: "🧷", name: "safety pin", shortcodes: "pin", category: EmojiCategory.Objects },
+    Emoji { emoji: "🧹", name: "broom", shortcodes: "clean", category: EmojiCategory.Objects },
+    Emoji { emoji: "🧺", name: "basket", shortcodes: "laundry", category: EmojiCategory.Objects },
+    Emoji { emoji: "🧻", name: "roll of paper", shortcodes: "toilet paper", category: EmojiCategory.Objects },
+    Emoji { emoji: "🧼", name: "soap", shortcodes: "bath", category: EmojiCategory.Objects },
+]
+
+priv const EMOJI_SYMBOLS: [Emoji; 104] = [
+    Emoji { emoji: "❤️", name: "red heart", shortcodes: "love heart", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🧡", name: "orange heart", shortcodes: "love heart", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💛", name: "yellow heart", shortcodes: "love heart", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💚", name: "green heart", shortcodes: "love heart", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💙", name: "blue heart", shortcodes: "love heart", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💜", name: "purple heart", shortcodes: "love heart", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🖤", name: "black heart", shortcodes: "love heart", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🤍", name: "white heart", shortcodes: "love heart", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🤎", name: "brown heart", shortcodes: "love heart", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💔", name: "broken heart", shortcodes: "heartbreak", category: EmojiCategory.Symbols },
+    Emoji { emoji: "❣️", name: "heart exclamation", shortcodes: "love", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💕", name: "two hearts", shortcodes: "love", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💞", name: "revolving hearts", shortcodes: "love", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💓", name: "beating heart", shortcodes: "love", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💗", name: "growing heart", shortcodes: "love", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💖", name: "sparkling heart", shortcodes: "love", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💘", name: "heart with arrow", shortcodes: "love cupid", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💝", name: "heart with ribbon", shortcodes: "love gift", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💋", name: "kiss mark", shortcodes: "kiss lips", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💯", name: "hundred points", shortcodes: "100 score", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💢", name: "anger symbol", shortcodes: "angry", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💥", name: "collision", shortcodes: "boom", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💫", name: "dizzy", shortcodes: "star", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💦", name: "sweat droplets", shortcodes: "water", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💨", name: "dashing away", shortcodes: "wind", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💬", name: "speech balloon", shortcodes: "chat message", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🗨️", name: "left speech bubble", shortcodes: "chat", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🗯️", name: "right anger bubble", shortcodes: "angry", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💭", name: "thought balloon", shortcodes: "think", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💤", name: "zzz", shortcodes: "sleep", category: EmojiCategory.Symbols },
+    Emoji { emoji: "✅", name: "check mark button", shortcodes: "check done", category: EmojiCategory.Symbols },
+    Emoji { emoji: "✔️", name: "check mark", shortcodes: "check tick", category: EmojiCategory.Symbols },
+    Emoji { emoji: "❌", name: "cross mark", shortcodes: "x no", category: EmojiCategory.Symbols },
+    Emoji { emoji: "❎", name: "cross mark button", shortcodes: "no", category: EmojiCategory.Symbols },
+    Emoji { emoji: "➕", name: "plus", shortcodes: "add", category: EmojiCategory.Symbols },
+    Emoji { emoji: "➖", name: "minus", shortcodes: "subtract", category: EmojiCategory.Symbols },
+    Emoji { emoji: "➗", name: "divide", shortcodes: "division", category: EmojiCategory.Symbols },
+    Emoji { emoji: "✖️", name: "multiply", shortcodes: "x times", category: EmojiCategory.Symbols },
+    Emoji { emoji: "♾️", name: "infinity", shortcodes: "forever", category: EmojiCategory.Symbols },
+    Emoji { emoji: "‼️", name: "double exclamation mark", shortcodes: "bang", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⁉️", name: "exclamation question mark", shortcodes: "interrobang", category: EmojiCategory.Symbols },
+    Emoji { emoji: "❓", name: "red question mark", shortcodes: "question", category: EmojiCategory.Symbols },
+    Emoji { emoji: "❔", name: "white question mark", shortcodes: "question", category: EmojiCategory.Symbols },
+    Emoji { emoji: "❕", name: "white exclamation mark", shortcodes: "exclamation", category: EmojiCategory.Symbols },
+    Emoji { emoji: "❗", name: "red exclamation mark", shortcodes: "exclamation", category: EmojiCategory.Symbols },
+    Emoji { emoji: "〰️", name: "wavy dash", shortcodes: "wave", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💱", name: "currency exchange", shortcodes: "money", category: EmojiCategory.Symbols },
+    Emoji { emoji: "💲", name: "dollar sign", shortcodes: "money", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⚕️", name: "medical symbol", shortcodes: "medicine", category: EmojiCategory.Symbols },
+    Emoji { emoji: "♻️", name: "recycling symbol", shortcodes: "recycle", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⚜️", name: "fleur-de-lis", shortcodes: "decorative", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔱", name: "trident emblem", shortcodes: "emblem", category: EmojiCategory.Symbols },
+    Emoji { emoji: "📛", name: "name badge", shortcodes: "badge", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔰", name: "Japanese symbol for beginner", shortcodes: "beginner", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⭕", name: "hollow red circle", shortcodes: "circle", category: EmojiCategory.Symbols },
+    Emoji { emoji: "☑️", name: "check box with check", shortcodes: "check", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔘", name: "radio button", shortcodes: "button", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔴", name: "red circle", shortcodes: "circle", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🟠", name: "orange circle", shortcodes: "circle", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🟡", name: "yellow circle", shortcodes: "circle", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🟢", name: "green circle", shortcodes: "circle", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔵", name: "blue circle", shortcodes: "circle", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🟣", name: "purple circle", shortcodes: "circle", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⚫", name: "black circle", shortcodes: "circle", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⚪", name: "white circle", shortcodes: "circle", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🟤", name: "brown circle", shortcodes: "circle", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔺", name: "red triangle pointed up", shortcodes: "triangle", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔻", name: "red triangle pointed down", shortcodes: "triangle", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔶", name: "large orange diamond", shortcodes: "diamond", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔷", name: "large blue diamond", shortcodes: "diamond", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔸", name: "small orange diamond", shortcodes: "diamond", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔹", name: "small blue diamond", shortcodes: "diamond", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔔", name: "bell", shortcodes: "notification", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔕", name: "bell with slash", shortcodes: "mute", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🎵", name: "musical note", shortcodes: "music", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🎶", name: "musical notes", shortcodes: "music", category: EmojiCategory.Symbols },
+    Emoji { emoji: "➡️", name: "right arrow", shortcodes: "arrow", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⬅️", name: "left arrow", shortcodes: "arrow", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⬆️", name: "up arrow", shortcodes: "arrow", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⬇️", name: "down arrow", shortcodes: "arrow", category: EmojiCategory.Symbols },
+    Emoji { emoji: "↗️", name: "up-right arrow", shortcodes: "arrow", category: EmojiCategory.Symbols },
+    Emoji { emoji: "↘️", name: "down-right arrow", shortcodes: "arrow", category: EmojiCategory.Symbols },
+    Emoji { emoji: "↙️", name: "down-left arrow", shortcodes: "arrow", category: EmojiCategory.Symbols },
+    Emoji { emoji: "↖️", name: "up-left arrow", shortcodes: "arrow", category: EmojiCategory.Symbols },
+    Emoji { emoji: "↩️", name: "right arrow curving left", shortcodes: "return", category: EmojiCategory.Symbols },
+    Emoji { emoji: "↪️", name: "right arrow curving right", shortcodes: "forward", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔄", name: "counterclockwise arrows button", shortcodes: "refresh", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔁", name: "repeat button", shortcodes: "loop", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔂", name: "repeat single button", shortcodes: "repeat", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔀", name: "shuffle tracks button", shortcodes: "shuffle", category: EmojiCategory.Symbols },
+    Emoji { emoji: "▶️", name: "play button", shortcodes: "play", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⏸️", name: "pause button", shortcodes: "pause", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⏹️", name: "stop button", shortcodes: "stop", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⏺️", name: "record button", shortcodes: "record", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⏭️", name: "next track button", shortcodes: "next", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⏮️", name: "last track button", shortcodes: "previous", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⏩", name: "fast-forward button", shortcodes: "fast", category: EmojiCategory.Symbols },
+    Emoji { emoji: "⏪", name: "fast reverse button", shortcodes: "rewind", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🆗", name: "OK button", shortcodes: "ok", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🆕", name: "NEW button", shortcodes: "new", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🆙", name: "UP! button", shortcodes: "up", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🆒", name: "COOL button", shortcodes: "cool", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🆓", name: "FREE button", shortcodes: "free", category: EmojiCategory.Symbols },
+    Emoji { emoji: "🔟", name: "keycap: 10", shortcodes: "ten", category: EmojiCategory.Symbols },
+]
+
+/// How many emojis the static catalog holds.
+pub fn emoji_count() -> u64 {
+    673u64
+}
+
+/// Every emoji of the static catalog, in tab order.
+pub fn all_emojis() -> Vec<Emoji> {
+    filtered(EmojiCategory.All, "")
+}
+
+/// How many emojis one static category holds (`Recent` and `All` are dynamic).
+pub fn emoji_count_for(category: EmojiCategory) -> u64 {
+    match category {
+        .Faces => EMOJI_FACES.len,
+        .Gestures => EMOJI_GESTURES.len,
+        .Animals => EMOJI_ANIMALS.len,
+        .Food => EMOJI_FOOD.len,
+        .Travel => EMOJI_TRAVEL.len,
+        .Objects => EMOJI_OBJECTS.len,
+        .Symbols => EMOJI_SYMBOLS.len,
+        .All => 673u64,
+        .Recent => 0u64,
+    }
+}
+
+/// Whether one emoji matches a query (already lowercased), by name,
+/// shortcodes or the emoji character itself.
+pub fn emoji_matches(entry: Emoji, query_lower: str) -> bool {
+    if query_lower.is_empty() {
+        return true
+    }
+    if entry.name.contains(query_lower) {
+        return true
+    }
+    if entry.shortcodes.contains(query_lower) {
+        return true
+    }
+    entry.emoji.contains(query_lower)
+}
+
+/// The emojis of one category matching a query, ignoring case.
+///
+/// `Recent` is empty here (needs the recent list: use [[filtered_with_recent]]).
+pub fn filtered(category: EmojiCategory, query: str) -> Vec<Emoji> {
+    let query_lower = std.text.lower(query.trim())
+    let out: Vec<Emoji> = []
+    match category {
+        .All => {
+            emoji_push_matches(mut out, EMOJI_FACES, query_lower)
+            emoji_push_matches(mut out, EMOJI_GESTURES, query_lower)
+            emoji_push_matches(mut out, EMOJI_ANIMALS, query_lower)
+            emoji_push_matches(mut out, EMOJI_FOOD, query_lower)
+            emoji_push_matches(mut out, EMOJI_TRAVEL, query_lower)
+            emoji_push_matches(mut out, EMOJI_OBJECTS, query_lower)
+            emoji_push_matches(mut out, EMOJI_SYMBOLS, query_lower)
+        },
+        .Faces => emoji_push_matches(mut out, EMOJI_FACES, query_lower),
+        .Gestures => emoji_push_matches(mut out, EMOJI_GESTURES, query_lower),
+        .Animals => emoji_push_matches(mut out, EMOJI_ANIMALS, query_lower),
+        .Food => emoji_push_matches(mut out, EMOJI_FOOD, query_lower),
+        .Travel => emoji_push_matches(mut out, EMOJI_TRAVEL, query_lower),
+        .Objects => emoji_push_matches(mut out, EMOJI_OBJECTS, query_lower),
+        .Symbols => emoji_push_matches(mut out, EMOJI_SYMBOLS, query_lower),
+        .Recent => {},
+    }
+    out
+}
+
+/// Like [[filtered]], but for `Recent` uses the most recently used emojis in
+/// the order of the list (unknown entries still show by their character).
+pub fn filtered_with_recent(category: EmojiCategory, query: str, recent: Vec<str>) -> Vec<Emoji> {
+    if category != EmojiCategory.Recent {
+        return filtered(category, query)
+    }
+    let query_lower = std.text.lower(query.trim())
+    let out: Vec<Emoji> = []
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..recent.len() {
+        let raw = recent[i].trim()
+        if raw.is_empty() || seen.contains_str(raw) {
+            continue
+        }
+        seen.insert(raw.clone(), true)
+        match emoji_by_char(raw) {
+            .Some(entry) => {
+                if emoji_matches(entry, query_lower) {
+                    out.push(entry)
+                }
+            },
+            .None => {
+                if query_lower.is_empty() || std.text.lower(raw).contains(query_lower) {
+                    out.push(Emoji { emoji: raw.clone(), name: "", shortcodes: "", category: EmojiCategory.Recent })
+                }
+            },
+        }
+    }
+    out
+}
+
+/// The catalog entry of one emoji character, when known.
+pub fn emoji_by_char(emoji: str) -> Option<Emoji> {
+    match emoji_find_in(EMOJI_FACES, emoji) {
+        .Some(entry) => return .Some(entry),
+        .None => {},
+    }
+    match emoji_find_in(EMOJI_GESTURES, emoji) {
+        .Some(entry) => return .Some(entry),
+        .None => {},
+    }
+    match emoji_find_in(EMOJI_ANIMALS, emoji) {
+        .Some(entry) => return .Some(entry),
+        .None => {},
+    }
+    match emoji_find_in(EMOJI_FOOD, emoji) {
+        .Some(entry) => return .Some(entry),
+        .None => {},
+    }
+    match emoji_find_in(EMOJI_TRAVEL, emoji) {
+        .Some(entry) => return .Some(entry),
+        .None => {},
+    }
+    match emoji_find_in(EMOJI_OBJECTS, emoji) {
+        .Some(entry) => return .Some(entry),
+        .None => {},
+    }
+    emoji_find_in(EMOJI_SYMBOLS, emoji)
+}
+
+/// Puts one emoji at the head of the recent list (without repeats, at most
+/// [[MAX_RECENT_EMOJIS]] entries).
+pub fn remember_emoji(recent: Vec<str>, emoji: str) -> Vec<str> {
+    let trimmed = emoji.trim()
+    let out: Vec<str> = []
+    if trimmed.is_empty() {
+        for i in 0..recent.len() {
+            if out.len() >= MAX_RECENT_EMOJIS {
+                break
+            }
+            let item = recent[i].trim()
+            if !item.is_empty() && !emoji_list_contains(out, item) {
+                out.push(item.clone())
+            }
+        }
+        return out
+    }
+    out.push(trimmed.clone())
+    for i in 0..recent.len() {
+        if out.len() >= MAX_RECENT_EMOJIS {
+            break
+        }
+        let item = recent[i].trim()
+        if !item.is_empty() && item != trimmed && !emoji_list_contains(out, item) {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Reads the recent emojis of the active profile (legacy `recent-emojis.json`
+/// is read when the new file does not exist yet).
+pub fn load_recent_emojis() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    if load_recent_emojis_from_opt(recent_emojis_path()) is .Some(list) {
+        return list
+    }
+    if load_recent_emojis_from_opt(recent_emojis_legacy_path()) is .Some(list) {
+        return list
+    }
+    []
+}
+
+/// Reads a recent-emojis JSON file; missing or broken gives an empty list.
+pub fn load_recent_emojis_from(path: str) -> Vec<str> needs { std.sys.Fs } {
+    match load_recent_emojis_from_opt(path) {
+        .Some(list) => list,
+        .None => [],
+    }
+}
+
+/// Stores the recent emojis of the active profile atomically.
+pub fn save_recent_emojis(list: Vec<str>) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    save_recent_emojis_to(recent_emojis_path(), list)?
+}
+
+/// Stores a recent-emojis JSON array atomically.
+pub fn save_recent_emojis_to(path: str, list: Vec<str>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept: Vec<str> = []
+    for i in 0..list.len() {
+        if kept.len() >= MAX_RECENT_EMOJIS {
+            break
+        }
+        let item = list[i].trim()
+        if !item.is_empty() && !emoji_list_contains(kept, item) {
+            kept.push(item.clone())
+        }
+    }
+    let text = std.json.encode<Vec<str>>(kept)
+    emoji_ensure_parent(path)?
+    std.sys.Fs.write_atomic(path, emoji_utf8(text))?
+}
+
+priv fn emoji_list_contains(items: Vec<str>, want: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn emoji_push_matches(mut out: Vec<Emoji>, items: [Emoji], query_lower: str) {
+    for i in 0..items.len() {
+        let entry = items[i].clone()
+        if emoji_matches(entry, query_lower) {
+            out.push(entry)
+        }
+    }
+}
+
+priv fn emoji_find_in(items: [Emoji], emoji: str) -> Option<Emoji> {
+    for i in 0..items.len() {
+        if items[i].emoji == emoji {
+            return .Some(items[i].clone())
+        }
+    }
+    Option<Emoji>.None
+}
+
+priv fn load_recent_emojis_from_opt(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let text_opt = try {
+        let text = std.sys.Fs.read_text(path)?
+        Option<str>.Some(text)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }
+    if text_opt is .None {
+        return Option<Vec<str>>.None
+    }
+    let text = text_opt ?? ""
+    let cleaned = emoji_trim_bom(text)
+    let decoded: Vec<str> = try {
+        std.json.decode<Vec<str>>(cleaned)?
+    } catch {
+        std.json.Bad { .. } => [],
+    }
+    let list: Vec<str> = []
+    for i in 0..decoded.len() {
+        if list.len() >= MAX_RECENT_EMOJIS {
+            break
+        }
+        let item = decoded[i].trim()
+        if !item.is_empty() && !emoji_list_contains(list, item) {
+            list.push(item.clone())
+        }
+    }
+    .Some(list)
+}
+
+priv fn emoji_trim_bom(text: str) -> str {
+    let bytes: [u8] = text
+    if bytes.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return text[3..].clone()
+    }
+    text.clone()
+}
+
+priv fn emoji_utf8(text: str) -> Vec<u8> {
+    let buffer = std.bytes.Bytes.with_capacity(text.len)
+    buffer.push_str(text)
+    std.bytes.Bytes.into_vec(move buffer)
+}
+
+priv fn emoji_ensure_parent(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: [u8] = path
+    let last: i64 = -1
+    for i in 0..bytes.len {
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            last = i.to_i64()
+        }
+    }
+    if last <= 0 {
+        return
+    }
+    let cut = last.to_u64()
+    if cut == 2u64 && bytes.len > 1 && bytes[1] == ':' {
+        return
+    }
+    std.sys.Fs.make_dir_all(path[..cut].clone())?
+}

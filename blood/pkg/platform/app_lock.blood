@@ -1,0 +1,89 @@
+namespace wf.platform.app_lock
+
+/// PBKDF2-HMAC-SHA256 rounds of the PIN, matching whatfast-platform.
+pub const ITERATIONS: u32 = 120_000
+
+/// The shortest and longest PIN the keypad accepts.
+pub const MIN_PIN_LENGTH: u64 = 4
+pub const MAX_PIN_LENGTH: u64 = 8
+
+/// The key of the hash, in bytes.
+pub const KEY_BYTES: u64 = 32
+
+/// A PIN is 4..=8 ASCII digits.
+pub fn is_valid_pin(pin: str) -> bool {
+    let length = pin.len()
+    if length < MIN_PIN_LENGTH || length > MAX_PIN_LENGTH {
+        return false
+    }
+    for i in 0..length {
+        let b = std.text.byte(pin, i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// A random 128-bit salt as 32 lowercase hex characters.
+pub fn new_salt() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16)?
+    std.enc.hex_str(raw.view_of())
+}
+
+/// PBKDF2-HMAC-SHA256 of the PIN with the salt and explicit rounds, 32 bytes hex.
+pub fn hash_pin_with(pin: str, salt: str, iterations: u32) -> str {
+    if iterations == 0 {
+        return ""
+    }
+    let pb = std.bytes.of_str(pin)
+    let sb = std.bytes.of_str(salt)
+    let key: [u8; 32] = [0u8; 32]
+    let _ = std.crypto.pbkdf2_hmac_sha256_into(pb.view_of(), sb.view_of(), iterations, mut key) ?? ()
+    std.enc.hex_str(key[0..32])
+}
+
+/// PBKDF2-HMAC-SHA256 of the PIN with the salt (120 000 rounds), lowercase hex.
+pub fn hash_pin(pin: str, salt: str) -> str {
+    hash_pin_with(pin, salt, ITERATIONS)
+}
+
+/// Constant-time comparison of two equal-length byte views.
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i]
+    }
+    diff == 0
+}
+
+/// Whether `pin` opens the lock the salt and hash belong to, with explicit rounds.
+pub fn verify_with(pin: str, salt: str, hash: str, iterations: u32) -> bool {
+    if salt.is_empty() || hash.is_empty() || !is_valid_pin(pin) {
+        return false
+    }
+    let candidate = hash_pin_with(pin, salt, iterations)
+    if candidate.len() == 0 || candidate.len() != hash.len() {
+        return false
+    }
+    let cb = std.bytes.of_str(candidate)
+    let hb = std.bytes.of_str(hash)
+    constant_time_eq(cb.view_of(), hb.view_of())
+}
+
+/// Whether `pin` opens the lock that salt and hash belong to.
+pub fn verify(pin: str, salt: str, hash: str) -> bool {
+    verify_with(pin, salt, hash, ITERATIONS)
+}
+
+/// True when the idle time since `last_activity_ms` reached the auto-lock limit.
+pub fn should_auto_lock(last_activity_ms: u64, now_ms: u64, auto_lock_minutes: u32) -> bool {
+    if auto_lock_minutes == 0 || now_ms < last_activity_ms {
+        return false
+    }
+    let elapsed = now_ms - last_activity_ms
+    elapsed >= auto_lock_minutes.to_u64() * 60 * 1000
+}

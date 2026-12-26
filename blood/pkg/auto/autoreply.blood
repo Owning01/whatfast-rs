@@ -1,0 +1,456 @@
+namespace wf.auto
+
+/// A quien contesta el servicio.
+@derive(Copy, Eq)
+pub enum AutoReplyScope {
+    Direct,
+    All,
+    Chosen,
+}
+
+/// El nombre que guarda la tabla.
+pub fn AutoReplyScope.as_str(scope: AutoReplyScope) -> str {
+    match scope {
+        .Direct => "direct",
+        .All => "all",
+        .Chosen => "chosen",
+    }
+}
+
+/// El alcance de un nombre guardado.
+pub fn AutoReplyScope.parse(text: str) -> Option<AutoReplyScope> {
+    let name = std.text.ascii_lower_str(text.trim())
+    if name == "direct" { return .Some(AutoReplyScope.Direct) }
+    if name == "all" { return .Some(AutoReplyScope.All) }
+    if name == "chosen" { return .Some(AutoReplyScope.Chosen) }
+    .None
+}
+
+/// Cuando contesta el mensaje de ausencia, respecto de la ventana de horas.
+@derive(Copy, Eq)
+pub enum AwaySchedule {
+    Always,
+    OutsideWindow,
+    InsideWindow,
+}
+
+/// El nombre que guarda la tabla.
+pub fn AwaySchedule.as_str(schedule: AwaySchedule) -> str {
+    match schedule {
+        .Always => "always",
+        .OutsideWindow => "outside_window",
+        .InsideWindow => "inside_window",
+    }
+}
+
+/// El horario de un nombre guardado.
+pub fn AwaySchedule.parse(text: str) -> Option<AwaySchedule> {
+    let name = std.text.ascii_lower_str(text.trim())
+    if name == "always" { return .Some(AwaySchedule.Always) }
+    if name == "outside_window" { return .Some(AwaySchedule.OutsideWindow) }
+    if name == "inside_window" { return .Some(AwaySchedule.InsideWindow) }
+    .None
+}
+
+/// Como se compara un disparador con el mensaje.
+@derive(Copy, Eq)
+pub enum MatchMode {
+    Contains,
+    Exact,
+    StartsWith,
+}
+
+/// El nombre que guarda la tabla.
+pub fn MatchMode.as_str(mode: MatchMode) -> str {
+    match mode {
+        .Contains => "contains",
+        .Exact => "exact",
+        .StartsWith => "starts_with",
+    }
+}
+
+/// El modo de un nombre guardado.
+pub fn MatchMode.parse(text: str) -> Option<MatchMode> {
+    let name = std.text.ascii_lower_str(text.trim())
+    if name == "contains" { return .Some(MatchMode.Contains) }
+    if name == "exact" { return .Some(MatchMode.Exact) }
+    if name == "starts_with" { return .Some(MatchMode.StartsWith) }
+    .None
+}
+
+/// La configuracion general del servicio.
+pub struct AutoReplyConfig {
+    /// Si el servicio contesta.
+    pub enabled: bool = false,
+    /// A que chats contesta.
+    pub scope: AutoReplyScope = .Direct,
+    /// Los chats de `AutoReplyScope.Chosen`.
+    pub chosen_chats: Vec<str> = [],
+    /// Si salta las conversaciones archivadas.
+    pub skip_archived: bool = true,
+    /// Si salta las conversaciones silenciadas.
+    pub skip_muted: bool = true,
+    /// Si el mensaje general de ausencia esta encendido.
+    pub away_enabled: bool = false,
+    /// El texto del mensaje general. Acepta `{nombre}`.
+    pub away_message: str = "",
+    /// Cuando sale el mensaje general.
+    pub away_schedule: AwaySchedule = .Always,
+    /// La ventana de horas del mensaje general, `HH:MM-HH:MM`.
+    pub away_window: str = "09:00-18:00",
+    /// Cuanto espera entre dos mensajes generales al mismo chat.
+    pub away_cooldown_secs: i64 = 21600,
+    /// La pausa natural antes de cada respuesta, en segundos.
+    pub delay_secs: u8 = 2,
+    /// Si la respuesta cita el mensaje que la disparo.
+    pub quote_reply: bool = true,
+}
+
+/// Los valores de fabrica, que dejan el servicio apagado.
+pub fn AutoReplyConfig.default() -> AutoReplyConfig {
+    AutoReplyConfig {}
+}
+
+/// La ventana de horas del mensaje general, cuando el texto se puede leer.
+pub fn AutoReplyConfig.away_hours(cfg: AutoReplyConfig) -> Option<Window> {
+    Window.parse(cfg.away_window)
+}
+
+/// Si el mensaje general esta encendido y tiene texto.
+pub fn AutoReplyConfig.away_ready(cfg: AutoReplyConfig) -> bool {
+    cfg.away_enabled && !cfg.away_message.trim().is_empty()
+}
+
+/// Una regla de preguntas frecuentes.
+pub struct AutoReplyRule {
+    /// La fila, `0` antes de insertarse.
+    pub id: i64 = 0,
+    /// Si la regla contesta.
+    pub enabled: bool = false,
+    /// El orden de la lista: menor primero.
+    pub priority: i64 = 0,
+    /// El nombre que el usuario le puso.
+    pub name: str = "",
+    /// Las palabras o frases que la disparan, separadas por coma o salto de linea.
+    pub triggers: str = "",
+    /// Como se compara cada disparador.
+    pub match_mode: MatchMode = .Contains,
+    /// Lo que contesta.
+    pub reply_text: str = "",
+    /// Cuanto espera entre dos respuestas de la regla al mismo chat.
+    pub cooldown_secs: i64 = 0,
+    /// Cuando se creo.
+    pub created_ms: i64 = 0,
+}
+
+/// Los disparadores de la regla, sin los vacios.
+pub fn AutoReplyRule.trigger_list(rule: AutoReplyRule) -> Vec<str> {
+    let out: Vec<str> = []
+    let expanded = rule.triggers.replace("\n", ",")
+    for raw in expanded.split(",") {
+        let trigger = raw.trim()
+        if !trigger.is_empty() { out.push(trigger.clone()) }
+    }
+    out
+}
+
+/// Si la regla es util: necesita al menos un disparador y un texto.
+pub fn AutoReplyRule.is_ready(rule: AutoReplyRule) -> bool {
+    !rule.trigger_list().is_empty() && !rule.reply_text.trim().is_empty()
+}
+
+/// Lo que el servicio decidio.
+pub enum AutoReplyDecision {
+    Reply {
+        /// La fila de la regla, `0` para el mensaje general.
+        rule_id: i64,
+        /// El nombre de la regla, vacio en el mensaje general.
+        rule_name: str,
+        /// El texto, con `{nombre}` ya reemplazado.
+        text: str,
+        /// La pausa natural antes del envio, en segundos.
+        delay_secs: u8,
+        /// Si conviene citar el mensaje que la disparo.
+        quote_reply: bool,
+        /// Si es el mensaje general de ausencia.
+        is_away: bool,
+    },
+    Skip {
+        reason: AutoReplySkipReason,
+    },
+}
+
+/// La clave de la respuesta: `away` o `rule:<id>`.
+pub fn AutoReplyDecision.rule_key(decision: AutoReplyDecision) -> str {
+    match decision {
+        .Reply { rule_id, is_away, .. } => {
+            if is_away { "away" } else { "rule:${rule_id}" }
+        },
+        .Skip { .. } => "",
+    }
+}
+
+/// Por que no hubo respuesta.
+@derive(Copy, Eq)
+pub enum AutoReplySkipReason {
+    Disabled,
+    EmptyText,
+    ScopeExcluded,
+    Archived,
+    Muted,
+    OutsideSchedule,
+    NoMatch,
+    OnCooldown,
+}
+
+/// El nombre para el registro.
+pub fn AutoReplySkipReason.as_str(reason: AutoReplySkipReason) -> str {
+    match reason {
+        .Disabled => "disabled",
+        .EmptyText => "empty_text",
+        .ScopeExcluded => "scope_excluded",
+        .Archived => "archived",
+        .Muted => "muted",
+        .OutsideSchedule => "outside_schedule",
+        .NoMatch => "no_match",
+        .OnCooldown => "on_cooldown",
+    }
+}
+
+/// El texto como se compara: minusculas, sin tildes, sin espacios de mas.
+pub fn normalize_for_match(input: str) -> str {
+    let lowered = std.text.lower(input)
+    let out = ""
+    let pending_space = false
+    for character in lowered.chars() {
+        if std.text.is_whitespace(character) {
+            pending_space = out.len() > 0
+            continue
+        }
+        if pending_space {
+            out.push_char(std.text.Char(' '))
+            pending_space = false
+        }
+        out.push_char(autoreply_fold_diacritic(character))
+    }
+    out
+}
+
+priv fn autoreply_fold_diacritic(character: std.text.Char) -> std.text.Char {
+    if character == 'á' || character == 'à' || character == 'â' || character == 'ä' || character == 'ã' || character == 'å' || character == 'ā' || character == 'ă' || character == 'ą' {
+        return 'a'
+    }
+    if character == 'é' || character == 'è' || character == 'ê' || character == 'ë' || character == 'ē' || character == 'ĕ' || character == 'ė' || character == 'ę' || character == 'ě' {
+        return 'e'
+    }
+    if character == 'í' || character == 'ì' || character == 'î' || character == 'ï' || character == 'ĩ' || character == 'ī' || character == 'ĭ' || character == 'į' {
+        return 'i'
+    }
+    if character == 'ó' || character == 'ò' || character == 'ô' || character == 'ö' || character == 'õ' || character == 'ø' || character == 'ō' || character == 'ŏ' || character == 'ő' {
+        return 'o'
+    }
+    if character == 'ú' || character == 'ù' || character == 'û' || character == 'ü' || character == 'ũ' || character == 'ū' || character == 'ŭ' || character == 'ů' || character == 'ű' || character == 'ų' {
+        return 'u'
+    }
+    if character == 'ñ' || character == 'ń' || character == 'ņ' || character == 'ň' {
+        return 'n'
+    }
+    if character == 'ç' || character == 'ć' || character == 'ĉ' || character == 'ċ' || character == 'č' {
+        return 'c'
+    }
+    if character == 'ý' || character == 'ÿ' {
+        return 'y'
+    }
+    if character == 'ś' || character == 'ŝ' || character == 'ş' || character == 'š' {
+        return 's'
+    }
+    if character == 'ź' || character == 'ż' || character == 'ž' {
+        return 'z'
+    }
+    if character == 'ł' {
+        return 'l'
+    }
+    if character == 'ĝ' || character == 'ğ' || character == 'ġ' || character == 'ģ' {
+        return 'g'
+    }
+    if character == 'ŕ' || character == 'ř' {
+        return 'r'
+    }
+    if character == 'ţ' || character == 'ť' {
+        return 't'
+    }
+    if character == 'ď' || character == 'đ' {
+        return 'd'
+    }
+    character
+}
+
+/// La sustitucion del nombre en el texto de una respuesta.
+pub fn autoreply_fill_name(text: str, sender_name: str) -> str {
+    let name = sender_name.trim()
+    let filled = text.replace("{nombre}", name).replace("{name}", name)
+    let out = ""
+    let pending_space = false
+    for character in filled.chars() {
+        if std.text.is_whitespace(character) {
+            if character == '\n' {
+                out.push_char(std.text.Char('\n'))
+                pending_space = false
+            } else {
+                pending_space = out.len() > 0
+            }
+            continue
+        }
+        if pending_space {
+            out.push_char(std.text.Char(' '))
+            pending_space = false
+        }
+        out.push_char(character)
+    }
+    out.trim().clone()
+}
+
+priv fn autoreply_matches_trigger(message: str, trigger: str, mode: MatchMode) -> bool {
+    match mode {
+        .Contains => message.contains(trigger),
+        .Exact => message == trigger,
+        .StartsWith => message.starts_with(trigger),
+    }
+}
+
+priv fn autoreply_away_active(cfg: AutoReplyConfig, minute_of_day: u16) -> bool {
+    if cfg.away_schedule == AwaySchedule.Always {
+        return true
+    }
+    let window = match cfg.away_hours() {
+        .Some(window) => window,
+        // Un horario que no se puede leer no abre ni cierra la puerta.
+        .None => return true,
+    }
+    let inside = window.contains(minute_of_day)
+    match cfg.away_schedule {
+        .Always => true,
+        .OutsideWindow => !inside,
+        .InsideWindow => inside,
+    }
+}
+
+priv fn autoreply_clamp_delay(delay: u8) -> u8 {
+    if delay < 1 { 1u8 } else if delay > 10 { 10u8 } else { delay }
+}
+
+/// Decide si un mensaje se contesta, y con que.
+pub fn evaluate_message(
+    cfg: AutoReplyConfig,
+    rules: [AutoReplyRule],
+    chat_jid: str,
+    is_group: bool,
+    is_archived: bool,
+    is_muted: bool,
+    sender_name: str,
+    text: str,
+    minute_of_day: u16,
+) -> AutoReplyDecision {
+    if !cfg.enabled {
+        return .Skip { reason: AutoReplySkipReason.Disabled }
+    }
+    match cfg.scope {
+        .Direct => {
+            if is_group { return .Skip { reason: AutoReplySkipReason.ScopeExcluded } }
+        },
+        .All => {},
+        .Chosen => {
+            let chosen = false
+            for allowed in cfg.chosen_chats {
+                if allowed == chat_jid { chosen = true; break }
+            }
+            if !chosen { return .Skip { reason: AutoReplySkipReason.ScopeExcluded } }
+        },
+    }
+    if cfg.skip_archived && is_archived {
+        return .Skip { reason: AutoReplySkipReason.Archived }
+    }
+    if cfg.skip_muted && is_muted {
+        return .Skip { reason: AutoReplySkipReason.Muted }
+    }
+    let message = normalize_for_match(text)
+    if message.is_empty() {
+        return .Skip { reason: AutoReplySkipReason.EmptyText }
+    }
+    let order: Vec<u64> = []
+    for index in 0..rules.len() {
+        if rules[index].enabled { order.push(index) }
+    }
+    // Ordena por (priority, id) con seleccion: las listas son chicas.
+    let sorted: u64 = 0
+    while sorted < order.len() {
+        let best = sorted
+        let scan = sorted + 1u64
+        while scan < order.len() {
+            let a = rules[order[best]].priority
+            let b = rules[order[scan]].priority
+            let better = if b < a {
+                true
+            } else if b == a {
+                rules[order[scan]].id < rules[order[best]].id
+            } else {
+                false
+            }
+            if better { best = scan }
+            scan += 1
+        }
+        if best != sorted {
+            let tmp = order[sorted]
+            order[sorted] = order[best]
+            order[best] = tmp
+        }
+        sorted += 1
+    }
+    let matched_without_text = false
+    for index in order {
+        let rule = rules[index]
+        let hit = false
+        for trigger in rule.trigger_list() {
+            let normalized_trigger = normalize_for_match(trigger)
+            if !normalized_trigger.is_empty() && autoreply_matches_trigger(message, normalized_trigger, rule.match_mode) {
+                hit = true
+                break
+            }
+        }
+        if !hit { continue }
+        let reply = autoreply_fill_name(rule.reply_text, sender_name)
+        if reply.is_empty() {
+            matched_without_text = true
+            continue
+        }
+        return .Reply {
+            rule_id: rule.id,
+            rule_name: rule.name.clone(),
+            text: reply,
+            delay_secs: autoreply_clamp_delay(cfg.delay_secs),
+            quote_reply: cfg.quote_reply,
+            is_away: false,
+        }
+    }
+    if cfg.away_ready() {
+        if !autoreply_away_active(cfg, minute_of_day) {
+            return .Skip { reason: AutoReplySkipReason.OutsideSchedule }
+        }
+        let reply = autoreply_fill_name(cfg.away_message, sender_name)
+        if reply.is_empty() {
+            return .Skip { reason: AutoReplySkipReason.EmptyText }
+        }
+        return .Reply {
+            rule_id: 0,
+            rule_name: "",
+            text: reply,
+            delay_secs: autoreply_clamp_delay(cfg.delay_secs),
+            quote_reply: cfg.quote_reply,
+            is_away: true,
+        }
+    }
+    if matched_without_text {
+        return .Skip { reason: AutoReplySkipReason.EmptyText }
+    }
+    .Skip { reason: AutoReplySkipReason.NoMatch }
+}

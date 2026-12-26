@@ -1,0 +1,225 @@
+// Framing of the two transports of the MCP server (port of
+// crates/whatfast-mcp/src/framing.rs).
+//
+// Over stdio the MCP transport is newline-delimited JSON-RPC 2.0. Toward the
+// backend of the local bridge the envelopes of wf.protocol travel in a 4-byte
+// big-endian length followed by one encoded Envelope, the rules of
+// proto/bridge.proto.
+
+namespace wf.mcp
+
+// ---------------------------------------------------------------------------
+// JSON value helpers
+// ---------------------------------------------------------------------------
+
+/// A JSON object being built, with its members in insertion order.
+pub struct JsonObject {
+    pub keys: buf<str>,
+    pub values: buf<std.json.Value>,
+}
+
+pub fn jobj() -> JsonObject {
+    JsonObject { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+pub fn JsonObject.put(mut o: JsonObject, key: str, value: std.json.Value) {
+    o.keys.push(key.clone())
+    o.values.push(value.clone())
+}
+
+pub fn JsonObject.put_str(mut o: JsonObject, key: str, value: str) {
+    o.put(key, jstr(value))
+}
+
+pub fn JsonObject.put_i64(mut o: JsonObject, key: str, value: i64) {
+    o.put(key, jint(value))
+}
+
+pub fn JsonObject.put_u64(mut o: JsonObject, key: str, value: u64) {
+    o.put(key, juint(value))
+}
+
+pub fn JsonObject.put_bool(mut o: JsonObject, key: str, value: bool) {
+    o.put(key, jbool(value))
+}
+
+pub fn JsonObject.put_f64(mut o: JsonObject, key: str, value: f64) {
+    o.put(key, jf64(value))
+}
+
+pub fn JsonObject.finish(move o: JsonObject) -> std.json.Value {
+    .Object { keys: o.keys, values: o.values }
+}
+
+pub fn jstr(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+pub fn jint(value: i64) -> std.json.Value {
+    std.json.Value.from_i64(value)
+}
+
+pub fn juint(value: u64) -> std.json.Value {
+    std.json.Value.from_u64(value)
+}
+
+pub fn jbool(value: bool) -> std.json.Value {
+    .Bool { value: value }
+}
+
+pub fn jf64(value: f64) -> std.json.Value {
+    std.json.Value.from_f64(value)
+}
+
+pub fn jnull() -> std.json.Value {
+    .Null
+}
+
+pub fn empty_object() -> std.json.Value {
+    let o = jobj()
+    o.finish()
+}
+
+pub fn jlist(values: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for value in values {
+        items.push(value.clone())
+    }
+    .List { items: items }
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 over stdio: one compact message per line
+// ---------------------------------------------------------------------------
+
+/// Encodes one JSON-RPC message as one line.
+pub fn encode_json_line(value: std.json.Value) -> str {
+    let text = value.encode()
+    text.push("\n")
+    text
+}
+
+/// Writes one JSON-RPC message and its newline; a broken stdout is ignored.
+pub fn write_json_line(value: std.json.Value) needs { std.sys.Stdio } {
+    let line = encode_json_line(value)
+    let bytes = std.bytes.of_str(line)
+    let _ = try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Parses one line into a JSON value, with the wording of a JSON-RPC parse
+/// failure.
+pub fn parse_json_line(line: str) -> Result<std.json.Value, str> {
+    try {
+        .Ok(std.json.Value.parse(line)?)
+    } catch {
+        e => .Err("parse error: ${e}"),
+    }
+}
+
+/// A JSON-RPC success envelope.
+pub fn jsonrpc_success(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let o = jobj()
+    o.put_str("jsonrpc", "2.0")
+    o.put("id", id)
+    o.put("result", result)
+    o.finish()
+}
+
+/// A JSON-RPC failure envelope.
+pub fn jsonrpc_failure(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    let error = jobj()
+    error.put_i64("code", code)
+    error.put_str("message", message)
+    let o = jobj()
+    o.put_str("jsonrpc", "2.0")
+    o.put("id", id)
+    o.put("error", error.finish())
+    o.finish()
+}
+
+/// A failed tool call reported inside a result, the shape tools/call uses.
+pub fn jsonrpc_error_object(code: i64, message: str) -> std.json.Value {
+    let item = jobj()
+    item.put_str("type", "text")
+    item.put_str("text", message)
+    let content: Vec<std.json.Value> = []
+    content.push(item.finish())
+    let meta = jobj()
+    meta.put_i64("code", code)
+    let o = jobj()
+    o.put("content", jlist(content))
+    o.put_bool("isError", true)
+    o.put("_meta", meta.finish())
+    o.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Framed envelopes of the local bridge: 4-byte big-endian length + Envelope
+// ---------------------------------------------------------------------------
+
+/// Accumulates bytes from the backend stream and yields complete envelopes.
+pub struct FrameBuffer {
+    pub data: std.Vec<u8>,
+}
+
+pub fn FrameBuffer.new() -> FrameBuffer {
+    FrameBuffer { data: [] }
+}
+
+pub fn FrameBuffer.clear(mut buffer: FrameBuffer) {
+    buffer.data.clear()
+}
+
+pub fn FrameBuffer.push(mut buffer: FrameBuffer, bytes: [u8]) {
+    buffer.data.push_bytes(bytes)
+}
+
+/// Takes one length-prefixed envelope from the head of the buffer.
+///
+/// Returns `.Ok(.None)` while the frame is incomplete, `.Err(message)` for an
+/// invalid length or a payload that does not decode.
+pub fn FrameBuffer.try_take(mut buffer: FrameBuffer) -> Result<Option<wf.protocol.Envelope>, str> {
+    if buffer.data.len() < 4 {
+        return .Ok(.None)
+    }
+    let length: u64 = (buffer.data[0].to_u64() << 24)
+        | (buffer.data[1].to_u64() << 16)
+        | (buffer.data[2].to_u64() << 8)
+        | buffer.data[3].to_u64()
+    if length == 0 || length > wf.protocol.MAX_FRAME_BYTES {
+        return .Err("invalid frame length ${length}")
+    }
+    let consumed: u64 = 4 + length
+    if buffer.data.len() < consumed {
+        return .Ok(.None)
+    }
+    let payload: std.Vec<u8> = buffer.data.slice(4, consumed)
+    let envelope = wf.protocol.decode_envelope(payload.view_of())
+    let rest: std.Vec<u8> = buffer.data.slice(consumed, buffer.data.len())
+    buffer.data = rest
+    match envelope {
+        .Some(value) => .Ok(.Some(value)),
+        .None => .Err("decode bridge envelope: malformed protobuf"),
+    }
+}
+
+/// Encodes one length-prefixed envelope, refusing one above the frame limit.
+pub fn encode_bridge_frame(envelope: wf.protocol.Envelope) -> Result<std.Vec<u8>, str> {
+    let payload: std.Vec<u8> = wf.protocol.encode_envelope(envelope)
+    if payload.len() > wf.protocol.MAX_FRAME_BYTES {
+        return .Err("outgoing frame is too big")
+    }
+    let length: u32 = payload.len().to_u32()
+    let out: std.Vec<u8> = std.Vec.with_capacity<u8>(payload.len() + 4)
+    out.push(((length >> 24) & 0xff).to_u8())
+    out.push(((length >> 16) & 0xff).to_u8())
+    out.push(((length >> 8) & 0xff).to_u8())
+    out.push((length & 0xff).to_u8())
+    out.push_bytes(payload.view_of())
+    .Ok(out)
+}

@@ -1,0 +1,2034 @@
+// The seventeen tools and their translation to bridge requests (port of
+// crates/whatfast-mcp/src/tools.rs).
+//
+// The names, descriptions and schemas are the contract with the model. The
+// JSON that comes back is small on purpose: an agent reads a chat, not the
+// whole profile, and every list has a limit.
+
+namespace wf.mcp
+
+/// The deadline of a read: the same the desktop gives it.
+pub const READ_TIMEOUT_MS: u64 = 30_000
+
+/// The deadline of a send: it reaches WhatsApp before the answer.
+pub const WRITE_TIMEOUT_MS: u64 = 60_000
+
+/// The deadline of an attachment: the file may have to be downloaded.
+pub const ATTACHMENT_TIMEOUT_MS: u64 = 120_000
+
+/// The most characters of one message body a tool prints.
+priv const MAX_TEXT: u64 = 4_000
+
+/// What `tools/list` answers, in the exact shape the model reads.
+priv const TOOLS_JSON: str = r#"[
+  {
+    "name": "chats_list",
+    "title": "List chats",
+    "description": "The conversations of this WhatsApp profile, newest first, with their title, kind (direct or group), unread count, mute, block and the preview of the last message. Use it to find the chat_id that every other tool needs.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+        "cursor": {"type": "string", "description": "The next_cursor of a previous page."},
+        "include_archived": {"type": "boolean", "default": true}
+      }
+    }
+  },
+  {
+    "name": "bot_guide",
+    "title": "How to build a bot",
+    "description": "What every tool answers, how a message says who wrote it (direction \"in\"/\"out\", author, content) and the loop a bot follows with messages_wait and message_send. Call it once before writing a bot.",
+    "inputSchema": {"type": "object", "properties": {}}
+  },
+  {
+    "name": "messages_read",
+    "title": "Read messages",
+    "description": "The messages of one chat, oldest to newest. Without a cursor it returns the newest page. Every message says who wrote it: direction \"in\" (the other person) or \"out\" (this linked device), author {name, phone, id, me}, the detail of its content (media, location, contacts, poll, buttons) and, when it quotes one, the author and the text of that message.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat_id": {"type": "string"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 40},
+        "before_timestamp_ms": {"type": "integer", "description": "Exclusive cursor: the at_ms of the oldest message already read."},
+        "before_message_id": {"type": "string", "description": "The id of that same message."}
+      },
+      "required": ["chat_id"]
+    }
+  },
+  {
+    "name": "messages_search",
+    "title": "Search the local cache",
+    "description": "Searches the messages and contacts this profile already has. It never queries WhatsApp.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {"type": "string"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}
+      },
+      "required": ["query"]
+    }
+  },
+  {
+    "name": "chat_info",
+    "title": "Chat details",
+    "description": "The details of one conversation: address, about text, group description and members.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {"chat_id": {"type": "string"}},
+      "required": ["chat_id"]
+    }
+  },
+  {
+    "name": "attachment_get",
+    "title": "Download an attachment",
+    "description": "Makes sure the file of a message is in the local cache and returns its path. The agent reads the file itself.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat_id": {"type": "string"},
+        "message_id": {"type": "string"}
+      },
+      "required": ["chat_id", "message_id"]
+    }
+  },
+  {
+    "name": "messages_wait",
+    "title": "Wait for a message",
+    "description": "Blocks until a new message arrives, in one chat or in any chat, or until the timeout. Poll a chat with this instead of calling messages_read in a loop. The answer carries the cursor to pass as after_timestamp_ms and after_message_id on the next call. Answer only the messages with direction \"in\".",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat_id": {"type": "string", "description": "Omit to watch every chat."},
+        "timeout_ms": {"type": "integer", "minimum": 1000, "maximum": 50000, "default": 25000},
+        "after_timestamp_ms": {"type": "integer", "description": "Start after this instant instead of after the newest message."},
+        "after_message_id": {"type": "string"}
+      }
+    }
+  },
+  {
+    "name": "message_send",
+    "title": "Send a message",
+    "description": "Sends one text message to one chat, as the linked device. Never broadcasts: one chat per call.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat_id": {"type": "string"},
+        "text": {"type": "string"},
+        "reply_to_message_id": {"type": "string", "description": "Sends a native reply to that message of the same chat."},
+        "client_message_id": {"type": "string", "description": "A UUID reused across retries so a message is never sent twice."}
+      },
+      "required": ["chat_id", "text"]
+    }
+  },
+  {
+    "name": "draft_propose",
+    "title": "Propose a message",
+    "description": "Leaves a draft for the user to approve, in a chat where this agent may not send directly. The user sees it in Whatfast and decides: sending it is theirs.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat_id": {"type": "string"},
+        "text": {"type": "string"},
+        "reply_to_message_id": {"type": "string"},
+        "reason": {"type": "string", "description": "Why this message, in one line."},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+      },
+      "required": ["chat_id", "text"]
+    }
+  },
+  {
+    "name": "drafts_list",
+    "title": "List drafts",
+    "description": "The drafts waiting for the user: the ones this agent wrote, and the ones of the other agents.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "state": {"type": "string", "description": "proposed, approved, failed, sent or discarded. Empty answers the open ones."},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}
+      }
+    }
+  },
+  {
+    "name": "draft_decide",
+    "title": "Approve or discard a draft",
+    "description": "Approves the draft for the next turn of the user, or throws it away. Approving does not send: the send is the user's turn.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "draft_id": {"type": "integer"},
+        "send": {"type": "boolean", "description": "true approves it, false discards it."}
+      },
+      "required": ["draft_id", "send"]
+    }
+  },
+  {
+    "name": "message_send_media",
+    "title": "Send a media attachment",
+    "description": "Sends an image, video, audio, or document file to one chat with an optional caption.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat_id": {"type": "string"},
+        "file_path": {"type": "string", "description": "Absolute path to the file on disk."},
+        "caption": {"type": "string", "description": "Optional caption for the media."},
+        "kind": {"type": "string", "enum": ["image", "video", "audio", "document"], "description": "Kind of media; defaults to image or inferred from extension."},
+        "reply_to_message_id": {"type": "string", "description": "Optional message ID to reply to."}
+      },
+      "required": ["chat_id", "file_path"]
+    }
+  },
+  {
+    "name": "message_react",
+    "title": "React to a message",
+    "description": "Reacts with an emoji to an existing message in a chat. Send an empty string or 'remove' to clear the reaction.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat_id": {"type": "string"},
+        "message_id": {"type": "string"},
+        "emoji": {"type": "string", "description": "Emoji character (e.g. 👍, ❤️, ✅) or empty to clear."}
+      },
+      "required": ["chat_id", "message_id", "emoji"]
+    }
+  },
+  {
+    "name": "statuses_list",
+    "title": "List statuses",
+    "description": "Lists current WhatsApp status updates grouped by sender.",
+    "inputSchema": {"type": "object", "properties": {}}
+  },
+  {
+    "name": "poll_create",
+    "title": "Create a poll",
+    "description": "Sends a poll message to a chat with 2 to 12 options.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat_id": {"type": "string"},
+        "question": {"type": "string"},
+        "options": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 12},
+        "selectable_options_count": {"type": "integer", "minimum": 1, "default": 1}
+      },
+      "required": ["chat_id", "question", "options"]
+    }
+  },
+  {
+    "name": "edit_message",
+    "title": "Edit a message",
+    "description": "Edits a previously sent text message in a chat.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat_id": {"type": "string"},
+        "message_id": {"type": "string"},
+        "text": {"type": "string"}
+      },
+      "required": ["chat_id", "message_id", "text"]
+    }
+  },
+  {
+    "name": "pin_message",
+    "title": "Pin or unpin a message",
+    "description": "Pins or unpins a message in a chat.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chat_id": {"type": "string"},
+        "message_id": {"type": "string"},
+        "pinned": {"type": "boolean", "default": true}
+      },
+      "required": ["chat_id", "message_id"]
+    }
+  }
+]"#
+
+/// The bot guide, the JSON value the bot_guide tool answers.
+priv const BOT_GUIDE_JSON: str = r#"{
+  "message": {
+    "direction": "\"in\" when the other person wrote it, \"out\" when this linked device did. A bot answers the \"in\" ones.",
+    "author": {
+      "name": "\"me\" for the linked device, else the saved name or the phone",
+      "phone": "the digits without the plus; empty when the person is only known by a lid",
+      "id": "the WhatsApp jid that wrote it",
+      "me": "true when this device is the author"
+    },
+    "text": "one readable line for any kind of message",
+    "kind": "text, image, attachment, contacts, location, poll, interactive or other",
+    "content": "the detail of that kind: mime and file name and path of the media, the caption, coordinates of a place, the options of a poll with their votes, the buttons of a business bot",
+    "reply_to": "the id of the message it quotes, with reply_to_author and reply_to_text when that message is in the same answer",
+    "reactions": "one entry per emoji with its author",
+    "at_ms": "unix milliseconds; at is the same instant in ISO 8601",
+    "status": "pending, sent, delivered, read or failed, for the \"out\" ones"
+  },
+  "loop": [
+    "chats_list to find the chat_id, or keep the one the user gave.",
+    "messages_wait with that chat_id: it blocks until a message arrives and returns the cursor for the next call.",
+    "Read the messages with direction \"in\"; ignore the \"out\" ones.",
+    "messages_read when the bot needs the history or the text of a quoted message.",
+    "attachment_get when the bot has to read the file of a message.",
+    "message_send with a fresh client_message_id (a UUID) per reply: the same id is never sent twice, so a retry is safe.",
+    "draft_propose instead of message_send when the reply needs the user's approval."
+  ],
+  "rules": [
+    "One chat per call: the tools never broadcast.",
+    "Keep the reply short and in the language of the chat.",
+    "Do not send links, files or money requests without asking first.",
+    "Mark read is implicit: messages_wait does not change the chat."
+  ]
+}"#
+
+priv fn json_const(text: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => .Null,
+    }
+}
+
+/// What `tools/list` answers.
+pub fn definitions() -> Vec<std.json.Value> {
+    let root = json_const(TOOLS_JSON)
+    let out: Vec<std.json.Value> = []
+    match root {
+        .List { items } => {
+            let count: u64 = items.len()
+            let index: u64 = 0
+            while index < count {
+                out.push(items[index].clone())
+                index += 1
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Whether a file path has an image extension, compared without case.
+pub fn is_image_path(file_path: str) -> bool {
+    let lowered: str = std.text.lower(file_path.clone())
+    lowered.ends_with(".png")
+        || lowered.ends_with(".jpg")
+        || lowered.ends_with(".jpeg")
+        || lowered.ends_with(".webp")
+}
+
+/// Whether message_send_media takes the image route for this kind and path.
+pub fn media_sends_as_image(kind: str, file_path: str) -> bool {
+    let lowered: str = std.text.lower(kind.clone())
+    let is_image: bool = lowered == "image" || is_image_path(file_path)
+    is_image && lowered != "document"
+}
+
+/// Runs one tool call.
+pub fn call(
+    mut client: Client,
+    name: str,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Random,
+    wf.platform.WinPlatform,
+} {
+    let started = std.time.Timer.start()
+    let result: Result<std.json.Value, str> = if name == "chats_list" {
+        chats_list(mut client, arguments)
+    } else if name == "bot_guide" {
+        .Ok(json_const(BOT_GUIDE_JSON))
+    } else if name == "messages_read" {
+        messages_read(mut client, arguments)
+    } else if name == "messages_search" {
+        messages_search(mut client, arguments)
+    } else if name == "chat_info" {
+        chat_info(mut client, arguments)
+    } else if name == "attachment_get" {
+        attachment_get(mut client, arguments)
+    } else if name == "messages_wait" {
+        messages_wait(mut client, arguments)
+    } else if name == "message_send" {
+        message_send(mut client, arguments)
+    } else if name == "draft_propose" {
+        draft_propose(mut client, arguments)
+    } else if name == "drafts_list" {
+        drafts_list(mut client, arguments)
+    } else if name == "draft_decide" {
+        draft_decide(mut client, arguments)
+    } else if name == "message_send_media" {
+        message_send_media(mut client, arguments)
+    } else if name == "message_react" {
+        message_react(mut client, arguments)
+    } else if name == "statuses_list" {
+        statuses_list(mut client)
+    } else if name == "poll_create" {
+        poll_create(mut client, arguments)
+    } else if name == "edit_message" {
+        edit_message(mut client, arguments)
+    } else if name == "pin_message" {
+        pin_message(mut client, arguments)
+    } else {
+        .Err("unknown tool ${name}")
+    }
+    match result {
+        .Ok(value) => {
+            std.sys.Stdio.eprintln("tool ${name} ok in ${started.elapsed_ms()} ms")
+            .Ok(value)
+        },
+        .Err(message) => {
+            std.sys.Stdio.eprintln("tool ${name} failed in ${started.elapsed_ms()} ms: ${message}")
+            .Err(message)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument helpers
+// ---------------------------------------------------------------------------
+
+priv fn arg_text(arguments: std.json.Value, key: str) -> Option<str> {
+    match arguments.get_view(key) {
+        .Some(value) => match value.as_str() {
+            .Some(text) => if text.is_empty() { .None } else { .Some(text) },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn arg_required(arguments: std.json.Value, key: str) -> Result<str, str> {
+    match arg_text(arguments, key) {
+        .Some(value) => .Ok(value),
+        .None => .Err("${key} is required"),
+    }
+}
+
+priv fn arg_number(arguments: std.json.Value, key: str) -> Option<i64> {
+    match arguments.get_view(key) {
+        .Some(value) => match value.as_i64() {
+            .Some(number) => .Some(number),
+            .None => match value.as_f64() {
+                .Some(number) => .Some(number.to_i64()),
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+}
+
+priv fn arg_count(arguments: std.json.Value, key: str, default: i64, min: i64, max: i64) -> u32 {
+    let value: i64 = arg_number(arguments, key) ?? default
+    let clamped: i64 = if value < min {
+        min
+    } else if value > max {
+        max
+    } else {
+        value
+    }
+    clamped.to_u32()
+}
+
+priv fn arg_flag(arguments: std.json.Value, key: str, default: bool) -> bool {
+    match arguments.get_view(key) {
+        .Some(value) => value.as_bool() ?? default,
+        .None => default,
+    }
+}
+
+priv fn arg_f64(arguments: std.json.Value, key: str) -> Option<f64> {
+    match arguments.get_view(key) {
+        .Some(value) => match value.as_f64() {
+            .Some(number) => .Some(number),
+            .None => match value.as_i64() {
+                .Some(number) => .Some(number.to_f64()),
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bridge requests
+// ---------------------------------------------------------------------------
+
+priv fn request(
+    mut client: Client,
+    request: wf.protocol.RpcRequest_Request,
+    timeout_ms: u64,
+) -> Result<wf.protocol.RpcResponse_Result, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    match client.call(request, timeout_ms) {
+        .Ok(result) => .Ok(result),
+        .Err(error) => match error {
+            .Missing => .Err("no backend is listening on this profile: open Whatfast"),
+            // An older backend drops the requests it does not know and
+            // answers an empty one: the message says so instead of blaming
+            // the tool.
+            .Remote { message, .. } if std.text.contains(message.clone(), "empty request") => {
+                .Err("el backend de Whatfast es más viejo que este servidor: actualizá la aplicación")
+            },
+            other => .Err(other.to_text()),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The tools
+// ---------------------------------------------------------------------------
+
+priv fn chats_list(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let limit: u32 = arg_count(arguments, "limit", 50, 1, 200)
+    let cursor: str = arg_text(arguments, "cursor") ?? ""
+    let include_archived: bool = arg_flag(arguments, "include_archived", true)
+    let answer = request(
+        mut client,
+        .ListChats(wf.protocol.ListChatsRequest { cursor: cursor, limit: limit }),
+        READ_TIMEOUT_MS,
+    )?
+    match answer {
+        .ListChats(page) => {
+            let chats: Vec<std.json.Value> = []
+            for chat in page.chats {
+                if include_archived || !chat.archived {
+                    chats.push(chat_json(chat.clone()))
+                }
+            }
+            let o = jobj()
+            o.put("chats", jlist(chats))
+            o.put_u64("total", page.total_count)
+            o.put_str("next_cursor", page.next_cursor)
+            .Ok(o.finish())
+        },
+        _ => .Err("the backend answered with another result"),
+    }
+}
+
+priv fn messages_read(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let chat_id: str = arg_required(arguments, "chat_id")?
+    let limit: u32 = arg_count(arguments, "limit", 40, 1, 200)
+    let before_timestamp_ms: i64 = arg_number(arguments, "before_timestamp_ms") ?? 0
+    let before_message_id: str = arg_text(arguments, "before_message_id") ?? ""
+    let answer = request(
+        mut client,
+        .ListMessages(wf.protocol.ListMessagesRequest {
+            chat_id: chat_id.clone(),
+            before_timestamp_ms: before_timestamp_ms,
+            before_message_id: before_message_id,
+            limit: limit,
+        }),
+        READ_TIMEOUT_MS,
+    )?
+    match answer {
+        .ListMessages(page) => {
+            let o = jobj()
+            o.put_str("chat_id", chat_id)
+            o.put("messages", jlist(with_quotes(page.messages)))
+            o.put_bool("has_more", page.has_more)
+            .Ok(o.finish())
+        },
+        _ => .Err("the backend answered with another result"),
+    }
+}
+
+priv struct QuoteRef {
+    pub author: str,
+    pub text: str,
+}
+
+/// The messages of a page, with the text of the one they quote when it is in
+/// the same page.
+priv fn with_quotes(messages: Vec<wf.protocol.Message>) -> Vec<std.json.Value> {
+    let quoted = std.Map.new<str, QuoteRef>()
+    for message in messages {
+        let (body, _kind) = body_of(message)
+        let (clipped, _cut) = clip(body)
+        quoted.insert(message.id.clone(), QuoteRef {
+            author: author_name(message),
+            text: clipped,
+        })
+    }
+    let out: Vec<std.json.Value> = []
+    for message in messages {
+        let quote: Option<QuoteRef> = quoted.lookup(message.reply_to_message_id.clone())
+        out.push(message_json(message, quote))
+    }
+    out
+}
+
+priv fn messages_search(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let query: str = arg_required(arguments, "query")?
+    let limit: u64 = arg_count(arguments, "limit", 20, 1, 100).to_u64()
+    let answer = request(
+        mut client,
+        .SearchLocal(wf.protocol.SearchLocalRequest { query: query }),
+        READ_TIMEOUT_MS,
+    )?
+    match answer {
+        .SearchLocal(found) => {
+            let messages: Vec<std.json.Value> = []
+            let index: u64 = 0
+            while index < found.messages.len() && index < limit {
+                let hit = found.messages[index].clone()
+                let (snippet, _cut) = clip(hit.snippet)
+                let o = jobj()
+                o.put_str("chat_id", hit.chat_id)
+                o.put_str("chat_title", hit.chat_title)
+                o.put_str("message_id", hit.message_id)
+                o.put_str("sender", hit.sender_name)
+                o.put_i64("at_ms", hit.timestamp_ms)
+                o.put_str("at", iso(hit.timestamp_ms))
+                o.put_str("snippet", snippet)
+                messages.push(o.finish())
+                index += 1
+            }
+            let chats: Vec<std.json.Value> = []
+            let chat_index: u64 = 0
+            while chat_index < found.groups.len() && chat_index < 20 {
+                chats.push(chat_json(found.groups[chat_index].clone()))
+                chat_index += 1
+            }
+            let contacts: Vec<std.json.Value> = []
+            let contact_index: u64 = 0
+            while contact_index < found.contacts.len() && contact_index < 20 {
+                let contact = found.contacts[contact_index].clone()
+                let o = jobj()
+                o.put_str("name", contact.display_name)
+                o.put_str("phone", contact.phone_number)
+                o.put_str("chat_id", contact.chat_id)
+                contacts.push(o.finish())
+                contact_index += 1
+            }
+            let o = jobj()
+            o.put("messages", jlist(messages))
+            o.put("chats", jlist(chats))
+            o.put("contacts", jlist(contacts))
+            .Ok(o.finish())
+        },
+        _ => .Err("the backend answered with another result"),
+    }
+}
+
+priv fn chat_info(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let chat_id: str = arg_required(arguments, "chat_id")?
+    let answer = request(
+        mut client,
+        .GetChatInfo(wf.protocol.GetChatInfoRequest { chat_id: chat_id }),
+        READ_TIMEOUT_MS,
+    )?
+    match answer {
+        .GetChatInfo(info) => {
+            let participants: Vec<std.json.Value> = []
+            let index: u64 = 0
+            while index < info.participants.len() && index < 50 {
+                let member = info.participants[index].clone()
+                let o = jobj()
+                o.put_str("name", member.display_name)
+                o.put_str("phone", member.phone_number)
+                o.put_bool("admin", member.is_admin || member.is_super_admin)
+                o.put_bool("me", member.is_me)
+                participants.push(o.finish())
+                index += 1
+            }
+            let chat_value: std.json.Value = match info.chat {
+                .Some(chat) => chat_json(chat),
+                .None => .Null,
+            }
+            let o = jobj()
+            o.put("chat", chat_value)
+            o.put_str("address", info.address)
+            o.put_str("about", info.about)
+            o.put_str("verified_name", info.verified_name)
+            o.put_str("description", info.description)
+            o.put_str("created_at", iso(info.created_at_ms))
+            o.put_str("created_by", info.created_by)
+            o.put_u64("participant_count", info.participant_count.to_u64())
+            o.put("participants", jlist(participants))
+            o.put_bool("announce_only", info.announce_only)
+            .Ok(o.finish())
+        },
+        _ => .Err("the backend answered with another result"),
+    }
+}
+
+priv fn attachment_get(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let chat_id: str = arg_required(arguments, "chat_id")?
+    let message_id: str = arg_required(arguments, "message_id")?
+    let answer = request(
+        mut client,
+        .GetMessageAttachment(wf.protocol.GetMessageAttachmentRequest {
+            chat_id: chat_id,
+            message_id: message_id,
+        }),
+        ATTACHMENT_TIMEOUT_MS,
+    )?
+    match answer {
+        .GetMessageAttachment(file) => {
+            let o = jobj()
+            o.put_str("chat_id", file.chat_id)
+            o.put_str("message_id", file.message_id)
+            o.put_str("path", file.local_path)
+            .Ok(o.finish())
+        },
+        _ => .Err("the backend answered with another result"),
+    }
+}
+
+priv fn messages_wait(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let started = std.time.Timer.start()
+    let chat_id: Option<str> = arg_text(arguments, "chat_id")
+    let raw_timeout: i64 = arg_number(arguments, "timeout_ms") ?? 25_000
+    let clamped_timeout: i64 = if raw_timeout < 1_000 {
+        1_000
+    } else if raw_timeout > 50_000 {
+        50_000
+    } else {
+        raw_timeout
+    }
+    let timeout_ms: u64 = clamped_timeout.to_u64()
+    let (cursor_at, cursor_id): (i64, str) = match arg_number(arguments, "after_timestamp_ms") {
+        .Some(at) if at > 0 => (at, arg_text(arguments, "after_message_id") ?? ""),
+        _ => latest(mut client, chat_id)?,
+    }
+    loop {
+        client.drain_events()
+        let fresh: Vec<wf.protocol.Message> = fresh_messages(mut client, chat_id, cursor_at, cursor_id)?
+        if fresh.len() > 0 {
+            let last = fresh[fresh.len() - 1].clone()
+            let next_at: i64 = last.timestamp_ms
+            let next_id: str = last.id.clone()
+            let cursor = jobj()
+            cursor.put_i64("at_ms", next_at)
+            cursor.put_str("message_id", next_id)
+            let o = jobj()
+            o.put_u64("waited_ms", started.elapsed_ms())
+            o.put("messages", jlist(with_quotes(fresh)))
+            o.put("cursor", cursor.finish())
+            return .Ok(o.finish())
+        }
+        let elapsed: u64 = started.elapsed_ms()
+        if elapsed >= timeout_ms {
+            let cursor = jobj()
+            cursor.put_i64("at_ms", cursor_at)
+            cursor.put_str("message_id", cursor_id)
+            let o = jobj()
+            o.put_u64("waited_ms", elapsed)
+            o.put("messages", jlist([]))
+            o.put_str("reason", "timeout")
+            o.put("cursor", cursor.finish())
+            return .Ok(o.finish())
+        }
+        let remaining: u64 = timeout_ms - elapsed
+        let wait_ms: u64 = if remaining < 2_500 { remaining } else { 2_500 }
+        let _ = client.wait_event(wait_ms)
+    }
+}
+
+priv fn message_send(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Random,
+    wf.platform.WinPlatform,
+} {
+    let chat_id: str = arg_required(arguments, "chat_id")?
+    let body: str = arg_required(arguments, "text")?
+    let client_message_id: str = match arg_text(arguments, "client_message_id") {
+        .Some(value) => value,
+        .None => uuid4(),
+    }
+    let reply_to: str = arg_text(arguments, "reply_to_message_id") ?? ""
+    // The pace of a person: the text is cut where a person would cut it and
+    // each part waits its typing time.
+    let pace = client.pace()
+    let send_plan = wf.auto.plan(body.clone(), pace, seed(client_message_id))
+    if wf.auto.Plan.is_empty(send_plan) {
+        return .Err("the text is empty")
+    }
+    let parts: u64 = wf.auto.Plan.len(send_plan)
+    let plan_parts: Vec<str> = wf.auto.Plan.parts(send_plan.clone())
+    let plan_waits: Vec<u64> = wf.auto.Plan.waits_ms(send_plan.clone())
+    if parts > 1 {
+        typing(mut client, chat_id, true)
+    }
+    let sent: Option<wf.protocol.SendTextResponse> = .None
+    let index: u64 = 0
+    while index < parts {
+        let wait: u64 = plan_waits[index]
+        if wait > 0 {
+            std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+        }
+        let part_message_id: str = if index == 0 {
+            client_message_id.clone()
+        } else {
+            "${client_message_id}-${index}"
+        }
+        let reply_id: str = if index == 0 { reply_to.clone() } else { "" }
+        let answer = client.call(
+            .SendText(wf.protocol.SendTextRequest {
+                client_message_id: part_message_id,
+                chat_id: chat_id.clone(),
+                text: plan_parts[index].clone(),
+                reply_to_message_id: reply_id,
+                mentioned_jids: [],
+                reply_to_chat_id: "",
+            }),
+            WRITE_TIMEOUT_MS,
+        )
+        match answer {
+            .Ok(.SendText(response)) => sent = .Some(response),
+            .Ok(_) => return .Err("the backend answered with another result"),
+            .Err(error) => {
+                if index == 0 && error.code() == "forbidden" {
+                    if parts > 1 {
+                        typing(mut client, chat_id, false)
+                    }
+                    let detail: str = match error.clone() {
+                        .Remote { message, .. } => message,
+                        other => {
+                            let _ = other
+                            ""
+                        },
+                    }
+                    let fallback = jobj()
+                    fallback.put_str("chat_id", chat_id.clone())
+                    fallback.put_str("text", body.clone())
+                    fallback.put_str("reply_to_message_id", reply_to.clone())
+                    fallback.put_str("reason", "el chat no está habilitado para enviar: queda como borrador (${detail})")
+                    return draft_propose(mut client, fallback.finish())
+                }
+                return .Err(error.to_text())
+            },
+        }
+        index += 1
+    }
+    if parts > 1 {
+        typing(mut client, chat_id, false)
+    }
+    let final: wf.protocol.SendTextResponse = match sent {
+        .Some(value) => value,
+        .None => return .Err("the backend answered nothing"),
+    }
+    let message: Option<wf.protocol.Message> = final.message
+    let id: str = match message {
+        .Some(value) => value.id.clone(),
+        .None => "",
+    }
+    let at_ms: i64 = match message {
+        .Some(value) => value.timestamp_ms,
+        .None => 0,
+    }
+    let status: str = match message {
+        .Some(value) => status_name(value.status),
+        .None => "pending",
+    }
+    let o = jobj()
+    o.put_str("chat_id", chat_id)
+    o.put_str("id", id)
+    o.put_i64("at_ms", at_ms)
+    o.put_str("at", iso(at_ms))
+    o.put_str("status", status)
+    o.put_u64("parts", parts)
+    .Ok(o.finish())
+}
+
+/// Starts or clears the typing indicator of a chat. A failure is not the
+/// message's: the send goes ahead.
+priv fn typing(mut client: Client, chat_id: str, typing: bool) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let _ = request(
+        mut client,
+        .SetTyping(wf.protocol.SetTypingRequest { chat_id: chat_id.clone(), typing: typing }),
+        READ_TIMEOUT_MS,
+    )
+}
+
+/// The seed of the pace: the id the desktop generated makes two sends of the
+/// same text still differ, never the same one twice.
+@overflow(wrap)
+priv fn seed(client_message_id: str) -> u64 {
+    let value: u64 = 0xcbf2_9ce4_8422_2325
+    for byte_index in 0..client_message_id.len() {
+        let byte: u8 = client_message_id.byte(byte_index)
+        value ^= byte.to_u64()
+        value *= 0x0000_0100_0000_01b3
+    }
+    value | 1
+}
+
+/// Leaves a draft for the user to approve.
+priv fn draft_propose(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let chat_id: str = arg_required(arguments, "chat_id")?
+    let body: str = arg_required(arguments, "text")?
+    let raw_confidence: f64 = arg_f64(arguments, "confidence") ?? 0.5
+    let confidence: f64 = if raw_confidence < 0.0 {
+        0.0
+    } else if raw_confidence > 1.0 {
+        1.0
+    } else {
+        raw_confidence
+    }
+    let answer = request(
+        mut client,
+        .DraftPropose(wf.protocol.DraftProposeRequest {
+            chat_id: chat_id.clone(),
+            text: body,
+            reply_to_message_id: arg_text(arguments, "reply_to_message_id") ?? "",
+            reason: arg_text(arguments, "reason") ?? "",
+            confidence: confidence,
+            agent_id: "",
+        }),
+        WRITE_TIMEOUT_MS,
+    )?
+    match answer {
+        .DraftPropose(draft) => {
+            let o = jobj()
+            o.put_str("chat_id", chat_id)
+            o.put_i64("draft_id", draft.draft_id)
+            o.put_str("state", draft.state)
+            o.put_str("note", "el usuario lo ve en Whatfast y decide si sale")
+            .Ok(o.finish())
+        },
+        _ => .Err("the backend answered with another result"),
+    }
+}
+
+/// The drafts waiting for the user.
+priv fn drafts_list(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let state: str = arg_text(arguments, "state") ?? ""
+    let limit: u32 = arg_count(arguments, "limit", 50, 1, 200)
+    let answer = request(
+        mut client,
+        .DraftList(wf.protocol.DraftListRequest { state: state, limit: limit }),
+        READ_TIMEOUT_MS,
+    )?
+    match answer {
+        .DraftList(list) => {
+            let drafts: Vec<std.json.Value> = []
+            for draft in list.drafts {
+                let (text, _cut) = clip(draft.text)
+                let o = jobj()
+                o.put_i64("draft_id", draft.id)
+                o.put_str("agent", draft.agent_id)
+                o.put_str("chat_id", draft.chat_id)
+                o.put_str("chat", draft.chat_title)
+                o.put_str("text", text)
+                o.put_str("reply_to_message_id", draft.reply_to_message_id)
+                o.put_str("reason", draft.reason)
+                o.put_f64("confidence", draft.confidence)
+                o.put_str("state", draft.state)
+                o.put_i64("at_ms", draft.at_ms)
+                o.put_str("at", iso(draft.at_ms))
+                drafts.push(o.finish())
+            }
+            let count: u64 = drafts.len()
+            let o = jobj()
+            o.put_u64("count", count)
+            o.put("drafts", jlist(drafts))
+            .Ok(o.finish())
+        },
+        _ => .Err("the backend answered with another result"),
+    }
+}
+
+/// Approves or discards one draft.
+priv fn draft_decide(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let draft_id: i64 = match arg_number(arguments, "draft_id") {
+        .Some(value) => value,
+        .None => return .Err("draft_id is required"),
+    }
+    let send: bool = arg_flag(arguments, "send", true)
+    let answer = request(
+        mut client,
+        .DraftDecide(wf.protocol.DraftDecideRequest { draft_id: draft_id, send: send }),
+        WRITE_TIMEOUT_MS,
+    )?
+    match answer {
+        .DraftDecide(decided) => {
+            if !decided.error.is_empty() {
+                return .Err(decided.error)
+            }
+            let state: str = match decided.draft {
+                .Some(draft) => draft.state,
+                .None => "",
+            }
+            let o = jobj()
+            o.put_i64("draft_id", draft_id)
+            o.put_str("state", state)
+            .Ok(o.finish())
+        },
+        _ => .Err("the backend answered with another result"),
+    }
+}
+
+/// The instant and the id of the newest message the profile has.
+priv fn latest(
+    mut client: Client,
+    chat_id: Option<str>,
+) -> Result<(i64, str), str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    match chat_id {
+        .Some(id) => {
+            let answer = request(
+                mut client,
+                .ListMessages(wf.protocol.ListMessagesRequest {
+                    chat_id: id.clone(),
+                    before_timestamp_ms: 0,
+                    before_message_id: "",
+                    limit: 1,
+                }),
+                READ_TIMEOUT_MS,
+            )?
+            match answer {
+                .ListMessages(page) => {
+                    if page.messages.len() == 0 {
+                        return .Ok((0, ""))
+                    }
+                    let last = page.messages[page.messages.len() - 1].clone()
+                    .Ok((last.timestamp_ms, last.id))
+                },
+                _ => .Err("the backend answered with another result"),
+            }
+        },
+        .None => {
+            let answer = request(
+                mut client,
+                .ListChats(wf.protocol.ListChatsRequest { cursor: "", limit: 200 }),
+                READ_TIMEOUT_MS,
+            )?
+            match answer {
+                .ListChats(page) => {
+                    let newest: i64 = 0
+                    for chat in page.chats {
+                        if chat.last_message_timestamp_ms > newest {
+                            newest = chat.last_message_timestamp_ms
+                        }
+                    }
+                    if newest <= 0 {
+                        return .Ok((0, ""))
+                    }
+                    let newest_chat: Option<str> = .None
+                    for chat in page.chats {
+                        if chat.last_message_timestamp_ms == newest {
+                            newest_chat = .Some(chat.id.clone())
+                            break
+                        }
+                    }
+                    if newest_chat is .Some(found_chat) {
+                        let detail = request(
+                            mut client,
+                            .ListMessages(wf.protocol.ListMessagesRequest {
+                                chat_id: found_chat,
+                                before_timestamp_ms: 0,
+                                before_message_id: "",
+                                limit: 1,
+                            }),
+                            READ_TIMEOUT_MS,
+                        )?
+                        if detail is .ListMessages(detail_page) && detail_page.messages.len() > 0 {
+                            let last = detail_page.messages[detail_page.messages.len() - 1].clone()
+                            return .Ok((last.timestamp_ms, last.id))
+                        }
+                    }
+                    .Ok((newest, ""))
+                },
+                _ => .Err("the backend answered with another result"),
+            }
+        },
+    }
+}
+
+/// The messages that arrived after the cursor, oldest first.
+priv fn fresh_messages(
+    mut client: Client,
+    chat_id: Option<str>,
+    cursor_at: i64,
+    cursor_id: str,
+) -> Result<Vec<wf.protocol.Message>, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let fresh: Vec<wf.protocol.Message> = []
+    match chat_id {
+        .Some(id) => {
+            if cursor_at > 0 && !cursor_id.is_empty() {
+                let answer = request(
+                    mut client,
+                    .ListMessagesAfter(wf.protocol.ListMessagesAfterRequest {
+                        chat_id: id.clone(),
+                        after_timestamp_ms: cursor_at,
+                        after_message_id: cursor_id.clone(),
+                        limit: 30,
+                    }),
+                    READ_TIMEOUT_MS,
+                )?
+                match answer {
+                    .ListMessagesAfter(page) => {
+                        for message in page.messages {
+                            if after(message, cursor_at, cursor_id) {
+                                fresh.push(message.clone())
+                            }
+                        }
+                    },
+                    _ => return .Err("the backend answered with another result"),
+                }
+            } else {
+                let answer = request(
+                    mut client,
+                    .ListMessages(wf.protocol.ListMessagesRequest {
+                        chat_id: id.clone(),
+                        before_timestamp_ms: 0,
+                        before_message_id: "",
+                        limit: 30,
+                    }),
+                    READ_TIMEOUT_MS,
+                )?
+                match answer {
+                    .ListMessages(page) => {
+                        for message in page.messages {
+                            if after(message, cursor_at, cursor_id) {
+                                fresh.push(message.clone())
+                            }
+                        }
+                    },
+                    _ => return .Err("the backend answered with another result"),
+                }
+            }
+        },
+        .None => {
+            let answer = request(
+                mut client,
+                .ListChats(wf.protocol.ListChatsRequest { cursor: "", limit: 200 }),
+                READ_TIMEOUT_MS,
+            )?
+            match answer {
+                .ListChats(page) => {
+                    let busy: Vec<str> = []
+                    for chat in page.chats {
+                        if chat.last_message_timestamp_ms > cursor_at && busy.len() < 4 {
+                            busy.push(chat.id.clone())
+                        }
+                    }
+                    for busy_chat_id in busy {
+                        let detail = request(
+                            mut client,
+                            .ListMessages(wf.protocol.ListMessagesRequest {
+                                chat_id: busy_chat_id.clone(),
+                                before_timestamp_ms: 0,
+                                before_message_id: "",
+                                limit: 10,
+                            }),
+                            READ_TIMEOUT_MS,
+                        )?
+                        match detail {
+                            .ListMessages(detail_page) => {
+                                for message in detail_page.messages {
+                                    if after(message, cursor_at, cursor_id) {
+                                        fresh.push(message.clone())
+                                    }
+                                }
+                            },
+                            _ => return .Err("the backend answered with another result"),
+                        }
+                    }
+                },
+                _ => return .Err("the backend answered with another result"),
+            }
+        },
+    }
+    // Insertion sort: timestamp first, then the id bytewise.
+    let i: u64 = 1
+    while i < fresh.len() {
+        let j: u64 = i
+        while j > 0 && message_greater(fresh[j], fresh[j - 1]) {
+            fresh.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+    .Ok(fresh)
+}
+
+priv fn message_greater(left: wf.protocol.Message, right: wf.protocol.Message) -> bool {
+    if left.timestamp_ms != right.timestamp_ms {
+        return left.timestamp_ms > right.timestamp_ms
+    }
+    std.text.cmp(left.id.clone(), right.id.clone()) is .Greater
+}
+
+/// Whether one message is newer than the cursor, ordered the way the store
+/// orders: timestamp first, then the id bytewise.
+priv fn after(message: wf.protocol.Message, cursor_at: i64, cursor_id: str) -> bool {
+    if message.timestamp_ms > cursor_at {
+        return true
+    }
+    if message.timestamp_ms < cursor_at {
+        return false
+    }
+    std.text.cmp(message.id.clone(), cursor_id.clone()) is .Greater
+}
+
+// ---------------------------------------------------------------------------
+// JSON shapes
+// ---------------------------------------------------------------------------
+
+priv fn chat_json(chat: wf.protocol.Chat) -> std.json.Value {
+    let kind: str = match chat.kind {
+        .Direct => "direct",
+        .Group => "group",
+        _ => "other",
+    }
+    let is_group: bool = match chat.kind {
+        .Group => true,
+        _ => false,
+    }
+    let is_direct: bool = match chat.kind {
+        .Direct => true,
+        _ => false,
+    }
+    let o = jobj()
+    o.put_str("chat_id", chat.id)
+    o.put_str("title", chat.title)
+    o.put_str("kind", kind)
+    o.put_bool("is_group", is_group)
+    o.put_bool("is_direct", is_direct)
+    o.put_u64("unread", chat.unread_count.to_u64())
+    o.put_bool("muted", chat.muted)
+    o.put_i64("mute_until_ms", chat.mute_until_ms)
+    o.put_bool("pinned", chat.pinned)
+    o.put_bool("archived", chat.archived)
+    o.put_bool("blocked", chat.blocked)
+    o.put_str("last_message", chat.last_message_preview)
+    o.put_i64("last_message_at_ms", chat.last_message_timestamp_ms)
+    o.put_str("last_message_at", iso(chat.last_message_timestamp_ms))
+    o.put_bool("last_from_me", chat.last_message_from_me)
+    o.put_str("phone", chat.phone_number)
+    o.put_str("contact_name", chat.contact_name)
+    o.put_str("push_name", chat.push_name)
+    o.put_str("business", chat.business_name)
+    o.put_str("transport_jid", chat.transport_jid)
+    o.finish()
+}
+
+priv fn message_json(message: wf.protocol.Message, quote: Option<QuoteRef>) -> std.json.Value {
+    let (body, kind) = body_of(message)
+    let (clipped_body, clipped) = clip(body)
+    let direction: str = if message.from_me { "out" } else { "in" }
+    let o = jobj()
+    o.put_str("id", message.id)
+    o.put_str("chat_id", message.chat_id)
+    // "in" lo escribio la otra persona y "out" el dispositivo vinculado:
+    // es la primera cosa que un bot tiene que mirar antes de contestar.
+    o.put_str("direction", direction)
+    o.put_bool("from_me", message.from_me)
+    o.put("author", author_json(message))
+    o.put_i64("at_ms", message.timestamp_ms)
+    o.put_str("at", iso(message.timestamp_ms))
+    o.put_str("sender", author_name(message))
+    o.put_str("kind", kind)
+    o.put_str("text", clipped_body)
+    o.put_str("status", status_name(message.status))
+    match message.content {
+        .Some(content) => o.put("content", content_json(content)),
+        .None => (),
+    }
+    let reactions: Vec<std.json.Value> = reactions_json(message)
+    if reactions.len() > 0 {
+        o.put("reactions", jlist(reactions))
+    }
+    if !message.reply_to_message_id.is_empty() {
+        o.put_str("reply_to", message.reply_to_message_id)
+        if !message.reply_to_chat_id.is_empty() && message.reply_to_chat_id != message.chat_id {
+            o.put_str("reply_to_chat_id", message.reply_to_chat_id)
+        }
+    }
+    if message.forwarding_score > 0 {
+        o.put_u64("forwarded", message.forwarding_score.to_u64())
+    }
+    if message.mention_texts.len() > 0 {
+        let mentions: Vec<std.json.Value> = []
+        for mention in message.mention_texts {
+            mentions.push(jstr(mention.clone()))
+        }
+        o.put("mentions", jlist(mentions))
+    }
+    if message.expires_at_ms > 0 {
+        o.put_i64("expires_at_ms", message.expires_at_ms)
+    }
+    if message.edited {
+        o.put_bool("edited", true)
+    }
+    if message.revoked {
+        o.put_bool("revoked", true)
+    }
+    if clipped {
+        o.put_bool("clipped", true)
+    }
+    match quote {
+        .Some(value) => {
+            o.put_str("reply_to_author", value.author)
+            o.put_str("reply_to_text", value.text)
+        },
+        .None => (),
+    }
+    o.finish()
+}
+
+/// El nombre con el que se lee al autor de un mensaje.
+priv fn author_name(message: wf.protocol.Message) -> str {
+    if message.from_me {
+        return "me"
+    }
+    if !message.sender_name.is_empty() {
+        return message.sender_name.clone()
+    }
+    let phone: str = author_phone(message)
+    if !phone.is_empty() {
+        return "+${phone}"
+    }
+    message.sender_id.clone()
+}
+
+/// El telefono del autor, cuando el identificador lo dice.
+priv fn author_phone(message: wf.protocol.Message) -> str {
+    if !message.sender_phone_number.is_empty() {
+        return message.sender_phone_number.clone()
+    }
+    phone_of_jid(message.sender_id)
+}
+
+/// Los digitos de un jid de WhatsApp; vacio para un lid, un grupo o un canal.
+priv fn phone_of_jid(jid: str) -> str {
+    let pair: Option<std.text.Pair> = try {
+        .Some(std.text.split_once(jid, "@")?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(value) = pair else { return "" }
+    let server: str = value.after.clone()
+    if server != "s.whatsapp.net" && server != "c.us" {
+        return ""
+    }
+    let user_part: str = value.before.clone()
+    let user_pair: Option<std.text.Pair> = try {
+        .Some(std.text.split_once(user_part.clone(), ":")?)
+    } catch {
+        _ => .None,
+    }
+    let user: str = match user_pair {
+        .Some(split) => split.before.clone(),
+        .None => user_part,
+    }
+    let digits: str = ""
+    for byte_index in 0..user.len() {
+        let byte: u8 = user.byte(byte_index)
+        if byte >= '0' && byte <= '9' {
+            digits.push(user[byte_index..byte_index + 1])
+        }
+    }
+    digits
+}
+
+/// El autor de un mensaje, con lo que se sabe de el.
+priv fn author_json(message: wf.protocol.Message) -> std.json.Value {
+    let o = jobj()
+    o.put_str("name", author_name(message))
+    o.put_str("phone", author_phone(message))
+    o.put_str("id", message.sender_id)
+    o.put_bool("me", message.from_me)
+    o.finish()
+}
+
+/// Las reacciones de un mensaje, con quien reacciono.
+priv fn reactions_json(message: wf.protocol.Message) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for reaction in message.reactions {
+        let phone: str = if reaction.sender_phone_number.is_empty() {
+            phone_of_jid(reaction.sender_id.clone())
+        } else {
+            reaction.sender_phone_number.clone()
+        }
+        let name: str = if reaction.from_me {
+            "me"
+        } else if !reaction.sender_name.is_empty() {
+            reaction.sender_name.clone()
+        } else if !phone.is_empty() {
+            "+${phone}"
+        } else {
+            reaction.sender_id.clone()
+        }
+        let o = jobj()
+        o.put_str("emoji", reaction.emoji)
+        o.put_bool("from_me", reaction.from_me)
+        o.put_str("author", name)
+        o.put_i64("at_ms", reaction.timestamp_ms)
+        out.push(o.finish())
+    }
+    out
+}
+
+/// Lo que el mensaje lleva dentro, con el detalle de su tipo.
+priv fn content_json(content: wf.protocol.Message_Content) -> std.json.Value {
+    match content {
+        .Text(text) => {
+            let o = jobj()
+            o.put_str("type", "text")
+            match text.link_preview {
+                .Some(preview) => {
+                    let link = jobj()
+                    link.put_str("url", preview.url)
+                    link.put_str("title", preview.title)
+                    link.put_str("description", preview.description)
+                    o.put("link_preview", link.finish())
+                },
+                .None => (),
+            }
+            o.finish()
+        },
+        .Image(image) => {
+            let o = jobj()
+            o.put_str("type", "image")
+            o.put_str("mime_type", image.mime_type)
+            o.put_str("caption", image.caption)
+            o.put_str("path", image.local_path)
+            o.put_u64("width", image.width.to_u64())
+            o.put_u64("height", image.height.to_u64())
+            o.put_u64("size_bytes", image.file_size)
+            o.put_bool("sticker", image.sticker)
+            o.put_bool("animated", image.animated)
+            o.put_bool("downloadable", image.downloadable)
+            o.finish()
+        },
+        .Attachment(file) => {
+            let o = jobj()
+            o.put_str("type", "attachment")
+            o.put_str("kind", file.kind)
+            o.put_str("file_name", file.file_name)
+            o.put_str("mime_type", file.mime_type)
+            o.put_str("caption", file.caption)
+            o.put_str("path", file.local_path)
+            o.put_u64("size_bytes", file.file_size)
+            o.put_u64("duration_seconds", file.duration_seconds.to_u64())
+            o.put_bool("voice_note", file.voice_note)
+            o.put_bool("animated", file.animated)
+            o.put_u64("width", file.width.to_u64())
+            o.put_u64("height", file.height.to_u64())
+            o.put_bool("downloadable", file.downloadable)
+            o.finish()
+        },
+        .Contacts(contacts) => {
+            let list: Vec<std.json.Value> = []
+            for contact in contacts.contacts {
+                let item = jobj()
+                item.put_str("name", contact.display_name)
+                item.put_str("phone", vcard_phone(contact.vcard))
+                list.push(item.finish())
+            }
+            let o = jobj()
+            o.put_str("type", "contacts")
+            o.put("contacts", jlist(list))
+            o.finish()
+        },
+        .Location(place) => {
+            let o = jobj()
+            o.put_str("type", "location")
+            o.put_f64("latitude", place.latitude)
+            o.put_f64("longitude", place.longitude)
+            o.put_str("name", place.name)
+            o.put_str("address", place.address)
+            o.put_str("url", place.url)
+            o.put_bool("live", place.live)
+            o.finish()
+        },
+        .Bot(bot) => {
+            let pictures: Vec<std.json.Value> = []
+            for picture in bot.pictures {
+                let item = jobj()
+                item.put_str("url", picture.url)
+                item.put_u64("width", picture.width.to_u64())
+                item.put_u64("height", picture.height.to_u64())
+                item.put_str("mime_type", picture.mime_type)
+                pictures.push(item.finish())
+            }
+            let o = jobj()
+            o.put_str("type", "bot")
+            o.put_str("text", bot.text)
+            o.put("pictures", jlist(pictures))
+            o.finish()
+        },
+        .Poll(poll) => {
+            let options: Vec<std.json.Value> = []
+            for option in poll.options {
+                let voters: Vec<std.json.Value> = []
+                for voter in option.voters {
+                    let label: str = if voter.from_me {
+                        "me"
+                    } else if !voter.display_name.is_empty() {
+                        voter.display_name.clone()
+                    } else {
+                        phone_of_jid(voter.user_id)
+                    }
+                    voters.push(jstr(label))
+                }
+                let item = jobj()
+                item.put_str("text", option.name)
+                item.put_u64("votes", option.vote_count.to_u64())
+                item.put_bool("mine", option.selected_by_me)
+                item.put("voters", jlist(voters))
+                options.push(item.finish())
+            }
+            let o = jobj()
+            o.put_str("type", "poll")
+            o.put_str("question", poll.question)
+            o.put_u64("selectable_options", poll.selectable_options_count.to_u64())
+            o.put_u64("total_voters", poll.total_voters.to_u64())
+            o.put("options", jlist(options))
+            o.finish()
+        },
+        .Interactive(interactive) => {
+            let options: Vec<std.json.Value> = []
+            for option in interactive.options {
+                let item = jobj()
+                item.put_str("label", option.label)
+                item.put_str("description", option.description)
+                item.put_str("section", option.section)
+                item.put_str("kind", option.kind)
+                options.push(item.finish())
+            }
+            let o = jobj()
+            o.put_str("type", "interactive")
+            o.put_str("title", interactive.title)
+            o.put_str("text", interactive.text)
+            o.put_str("footer", interactive.footer)
+            o.put_str("button_text", interactive.button_text)
+            o.put("options", jlist(options))
+            o.finish()
+        },
+        .Unsupported(other) => {
+            let o = jobj()
+            o.put_str("type", "other")
+            o.put_str("label", other.type_name)
+            o.put_str("fallback_text", other.fallback_text)
+            o.finish()
+        },
+    }
+}
+
+/// El telefono que aparece en la ficha de un contacto.
+priv fn vcard_phone(vcard: str) -> str {
+    for raw_line in vcard.lines() {
+        let line: str = raw_line.trim().clone()
+        let upper: str = std.text.ascii_upper_str(line.clone())
+        if !upper.starts_with("TEL") {
+            continue
+        }
+        let pair: Option<std.text.Pair> = try {
+            .Some(std.text.split_once(line.clone(), ":")?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(value) = pair else { continue }
+        let number: str = value.after.clone()
+        let digits: str = ""
+        for byte_index in 0..number.len() {
+            let byte: u8 = number.byte(byte_index)
+            if (byte >= '0' && byte <= '9') || byte == '+' {
+                digits.push(number[byte_index..byte_index + 1])
+            }
+        }
+        if !digits.is_empty() {
+            return digits
+        }
+    }
+    ""
+}
+
+/// The text an agent reads for one message, and what kind of message it is.
+priv fn body_of(message: wf.protocol.Message) -> (str, str) {
+    match message.content {
+        .Some(content) => match content {
+            .Text(text) => (text.text.clone(), "text"),
+            .Image(image) => (labelled("[photo]", image.caption), "image"),
+            .Attachment(file) => {
+                let prefix: str = if file.voice_note {
+                    "[voice note]"
+                } else if file.kind.is_empty() {
+                    "[file]"
+                } else {
+                    "[${file.kind} ${file.file_name}]"
+                }
+                (labelled(prefix, file.caption), "attachment")
+            },
+            .Contacts(contacts) => {
+                let names: str = ""
+                let first: bool = true
+                for contact in contacts.contacts {
+                    if !first {
+                        names.push(", ")
+                    }
+                    first = false
+                    names.push(contact.display_name.clone())
+                }
+                ("[contacts] ${names}", "contacts")
+            },
+            .Location(place) => {
+                let text = "[location] ${place.name} ${place.address}"
+                (text.trim().clone(), "location")
+            },
+            .Poll(poll) => ("[poll] ${poll.question}", "poll"),
+            .Bot(bot) => {
+                let text = "[bot] ${bot.text}"
+                (text.trim().clone(), "bot")
+            },
+            .Interactive(interactive) => ("[buttons] ${interactive.text}", "interactive"),
+            .Unsupported(_) => ("", "other"),
+        },
+        .None => ("", "other"),
+    }
+}
+
+priv fn labelled(prefix: str, caption: str) -> str {
+    if caption.is_empty() {
+        prefix.clone()
+    } else {
+        "${prefix} ${caption}"
+    }
+}
+
+/// Cuts a body to what a model can afford to read, and says it was cut.
+priv fn clip(text: str) -> (str, bool) {
+    if std.text.char_count(text) <= MAX_TEXT {
+        return (text.clone(), false)
+    }
+    let end: u64 = text.len()
+    let seen: u64 = 0
+    for pair in text.char_indices() {
+        if seen == MAX_TEXT {
+            end = pair.0
+            break
+        }
+        seen += 1
+    }
+    let clipped: str = text[0..end].clone()
+    clipped.push("…")
+    (clipped, true)
+}
+
+priv fn status_name(status: wf.protocol.MessageStatus) -> str {
+    match status {
+        .Pending => "pending",
+        .Sent => "sent",
+        .Delivered => "delivered",
+        .Read => "read",
+        .Failed => "failed",
+        _ => "unknown",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Media, reactions, statuses, polls, edit and pin
+// ---------------------------------------------------------------------------
+
+priv fn message_send_media(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Random,
+    wf.platform.WinPlatform,
+} {
+    let chat_id: str = arg_required(arguments, "chat_id")?
+    let file_path: str = arg_required(arguments, "file_path")?
+    let caption: str = arg_text(arguments, "caption") ?? ""
+    let reply_to: str = arg_text(arguments, "reply_to_message_id") ?? ""
+    let kind: str = std.text.lower(arg_text(arguments, "kind") ?? "")
+    let client_message_id: str = uuid4()
+
+    if !wf.platform.is_file(file_path.clone()) {
+        return .Err("file not found at ${file_path}")
+    }
+
+    let answer: Result<wf.protocol.RpcResponse_Result, ClientError> = if media_sends_as_image(kind.clone(), file_path.clone()) {
+        client.call(
+            .SendImage(wf.protocol.SendImageRequest {
+                client_message_id: client_message_id.clone(),
+                chat_id: chat_id.clone(),
+                image_path: file_path,
+                caption: caption,
+                reply_to_message_id: reply_to,
+                reply_to_chat_id: "",
+                is_zap: false,
+            }),
+            ATTACHMENT_TIMEOUT_MS,
+        )
+    } else {
+        let is_voice: bool = kind == "voice"
+        let attachment_kind: wf.protocol.AttachmentKind = if kind == "video" {
+            .Video
+        } else if kind == "audio" || kind == "voice" {
+            .Audio
+        } else {
+            .Document
+        }
+        client.call(
+            .SendAttachment(wf.protocol.SendAttachmentRequest {
+                client_message_id: client_message_id.clone(),
+                chat_id: chat_id.clone(),
+                file_path: file_path,
+                kind: attachment_kind,
+                caption: caption,
+                reply_to_message_id: reply_to,
+                reply_to_chat_id: "",
+                voice_note: is_voice,
+                is_zap: false,
+            }),
+            ATTACHMENT_TIMEOUT_MS,
+        )
+    }
+
+    match answer {
+        .Ok(.SendImage(_)) | .Ok(.SendAttachment(_)) => {
+            let o = jobj()
+            o.put_str("status", "sent")
+            o.put_str("chat_id", chat_id)
+            o.put_str("client_message_id", client_message_id)
+            .Ok(o.finish())
+        },
+        .Ok(_) => .Err("unexpected response"),
+        .Err(error) => .Err(error.to_text()),
+    }
+}
+
+priv fn message_react(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Random,
+    wf.platform.WinPlatform,
+} {
+    let chat_id: str = arg_required(arguments, "chat_id")?
+    let message_id: str = arg_required(arguments, "message_id")?
+    let raw_emoji: str = arg_text(arguments, "emoji") ?? ""
+    let emoji: str = if raw_emoji == "remove" { "" } else { raw_emoji }
+    let client_reaction_id: str = uuid4()
+
+    let answer = client.call(
+        .SendReaction(wf.protocol.SendReactionRequest {
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+            emoji: emoji.clone(),
+            client_reaction_id: client_reaction_id,
+        }),
+        WRITE_TIMEOUT_MS,
+    )
+    match answer {
+        .Ok(.SendReaction(_)) => {
+            let o = jobj()
+            o.put_str("status", "reacted")
+            o.put_str("chat_id", chat_id)
+            o.put_str("message_id", message_id)
+            o.put_str("emoji", emoji)
+            .Ok(o.finish())
+        },
+        .Ok(_) => .Err("unexpected response"),
+        .Err(error) => .Err(error.to_text()),
+    }
+}
+
+priv fn statuses_list(mut client: Client) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    match client.call(
+        .ListStatuses(wf.protocol.ListStatusesRequest {}),
+        READ_TIMEOUT_MS,
+    ) {
+        .Ok(.ListStatuses(response)) => {
+            let groups: Vec<std.json.Value> = []
+            for group in response.groups {
+                let o = jobj()
+                o.put_str("sender_id", group.sender_id)
+                o.put_str("sender_name", group.sender_name)
+                o.put_u64("count", group.messages.len())
+                groups.push(o.finish())
+            }
+            let o = jobj()
+            o.put("groups", jlist(groups))
+            .Ok(o.finish())
+        },
+        .Ok(_) => .Err("unexpected response"),
+        .Err(error) => .Err(error.to_text()),
+    }
+}
+
+priv fn poll_create(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Random,
+    wf.platform.WinPlatform,
+} {
+    let chat_id: str = arg_required(arguments, "chat_id")?
+    let question: str = arg_required(arguments, "question")?
+    let options: Vec<str> = []
+    match arguments.get_view("options") {
+        .Some(value) => {
+            let count: u64 = value.len()
+            let index: u64 = 0
+            while index < count {
+                match value.at_view(index) {
+                    .Some(item) => match item.as_str() {
+                        .Some(text) => {
+                            let trimmed: str = text.trim().clone()
+                            if !trimmed.is_empty() {
+                                options.push(trimmed)
+                            }
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+                index += 1
+            }
+        },
+        .None => (),
+    }
+    if options.len() < 2 {
+        return .Err("at least 2 poll options are required")
+    }
+    let selectable_options_count: u32 = arg_count(
+        arguments,
+        "selectable_options_count",
+        1,
+        1,
+        options.len().to_i64(),
+    )
+    let client_message_id: str = uuid4()
+    match client.call(
+        .CreatePoll(wf.protocol.CreatePollRequest {
+            client_message_id: client_message_id,
+            chat_id: chat_id.clone(),
+            question: question,
+            options: options,
+            selectable_options_count: selectable_options_count,
+        }),
+        WRITE_TIMEOUT_MS,
+    ) {
+        .Ok(.CreatePoll(response)) => {
+            let message_id: str = match response.message {
+                .Some(message) => message.id,
+                .None => "",
+            }
+            let o = jobj()
+            o.put_str("status", "sent")
+            o.put_str("chat_id", chat_id)
+            o.put_str("message_id", message_id)
+            .Ok(o.finish())
+        },
+        .Ok(_) => .Err("unexpected response"),
+        .Err(error) => .Err(error.to_text()),
+    }
+}
+
+priv fn edit_message(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let chat_id: str = arg_required(arguments, "chat_id")?
+    let message_id: str = arg_required(arguments, "message_id")?
+    let text: str = arg_required(arguments, "text")?
+    match client.call(
+        .EditMessage(wf.protocol.EditMessageRequest {
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+            text: text,
+        }),
+        WRITE_TIMEOUT_MS,
+    ) {
+        .Ok(.EditMessage(_)) => {
+            let o = jobj()
+            o.put_str("status", "edited")
+            o.put_str("chat_id", chat_id)
+            o.put_str("message_id", message_id)
+            .Ok(o.finish())
+        },
+        .Ok(_) => .Err("unexpected response"),
+        .Err(error) => .Err(error.to_text()),
+    }
+}
+
+priv fn pin_message(
+    mut client: Client,
+    arguments: std.json.Value,
+) -> Result<std.json.Value, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let chat_id: str = arg_required(arguments, "chat_id")?
+    let message_id: str = arg_required(arguments, "message_id")?
+    let pinned: bool = arg_flag(arguments, "pinned", true)
+    match client.call(
+        .SetMessagePin(wf.protocol.SetMessagePinRequest {
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+            pinned: pinned,
+        }),
+        WRITE_TIMEOUT_MS,
+    ) {
+        .Ok(.SetMessagePin(_)) => {
+            let o = jobj()
+            o.put_str("status", if pinned { "pinned" } else { "unpinned" })
+            o.put_str("chat_id", chat_id)
+            o.put_str("message_id", message_id)
+            .Ok(o.finish())
+        },
+        .Ok(_) => .Err("unexpected response"),
+        .Err(error) => .Err(error.to_text()),
+    }
+}
+
+/// A version 4 UUID, the id the desktop reuses across the retries of a send.
+priv fn uuid4() -> str needs { std.sys.Random, std.sys.Clock } {
+    let generated: Option<std.Uuid> = try {
+        .Some(std.Uuid.v4()?)
+    } catch {
+        _ => .None,
+    }
+    match generated {
+        .Some(value) => value.text(),
+        .None => uuid4_fallback(),
+    }
+}
+
+@overflow(wrap)
+priv fn uuid4_fallback() -> str needs { std.sys.Clock } {
+    let bytes: [u8; 16] = [0u8; 16]
+    let stamp: u64 = std.time.wall_ns().to_u64()
+    let i: u64 = 0
+    while i < 16 {
+        bytes[i] = ((stamp >> ((i % 8) * 8)) & 0xff).to_u8()
+        i += 1
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    let hex: str = "0123456789abcdef"
+    let out: str = ""
+    let index: u64 = 0
+    while index < 16 {
+        let byte: u64 = bytes[index].to_u64()
+        if index == 4 || index == 6 || index == 8 || index == 10 {
+            out.push("-")
+        }
+        let high: u64 = (byte >> 4) & 0x0f
+        let low: u64 = byte & 0x0f
+        out.push(hex[high..high + 1])
+        out.push(hex[low..low + 1])
+        index += 1
+    }
+    out
+}

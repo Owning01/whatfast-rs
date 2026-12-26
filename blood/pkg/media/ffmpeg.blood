@@ -1,0 +1,215 @@
+﻿namespace wf.media.ffmpeg
+
+/// The resolved child process output (binary-safe).
+@derive(Eq)
+pub struct ProcessOutput {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}
+
+pub fn exit_ok(code: i32) -> bool {
+    code == 0
+}
+
+pub fn stdout_text(out: ProcessOutput) -> str {
+    std.text.from_utf8_lossy(out.stdout.view_of())
+}
+
+pub fn stderr_text(out: ProcessOutput) -> str {
+    std.text.from_utf8_lossy(out.stderr.view_of())
+}
+
+/// Order in which the ffmpeg binary is looked for: WHATFAST_FFMPEG, then next
+/// to the executable (`ffmpeg.exe`, `ffmpeg`), then each PATH folder in order.
+pub fn candidates(
+    env_override: Option<str>,
+    exe_dir: Option<str>,
+    path_entries: Vec<str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    match env_override {
+        Option.Some(value) => {
+            let trimmed = value.trim()
+            if !trimmed.is_empty() {
+                out.push(trimmed.clone())
+            }
+        }
+        Option.None => (),
+    }
+    match exe_dir {
+        Option.Some(dir) => {
+            if !dir.is_empty() {
+                out.push(wf.platform.path_join(dir.clone(), "ffmpeg.exe"))
+                out.push(wf.platform.path_join(dir, "ffmpeg"))
+            }
+        }
+        Option.None => (),
+    }
+    for i in 0..path_entries.len() {
+        let dir = path_entries[i].trim()
+        if dir.is_empty() {
+            continue
+        }
+        out.push(wf.platform.path_join(dir.clone(), "ffmpeg.exe"))
+        out.push(wf.platform.path_join(dir, "ffmpeg"))
+    }
+    out
+}
+
+/// ffprobe candidates: beside ffmpeg first, then each PATH folder.
+pub fn probe_candidates(ffmpeg_path: Option<str>, path_entries: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    match ffmpeg_path {
+        Option.Some(tool) => match wf.platform.path_parent(tool) {
+            Option.Some(dir) => {
+                out.push(wf.platform.path_join(dir.clone(), "ffprobe.exe"))
+                out.push(wf.platform.path_join(dir, "ffprobe"))
+            }
+            Option.None => (),
+        },
+        Option.None => (),
+    }
+    for i in 0..path_entries.len() {
+        let dir = path_entries[i].trim()
+        if dir.is_empty() {
+            continue
+        }
+        out.push(wf.platform.path_join(dir.clone(), "ffprobe.exe"))
+        out.push(wf.platform.path_join(dir, "ffprobe"))
+    }
+    out
+}
+
+/// The ffmpeg of the machine (WHATFAST_FFMPEG, beside the exe, or PATH).
+pub fn ffmpeg() -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let env_override = std.sys.Env.var("WHATFAST_FFMPEG")
+    let exe_dir = wf.platform.exe_dir()
+    let path_raw: str = match std.sys.Env.var("PATH") {
+        Option.Some(value) => value,
+        Option.None => "".clone(),
+    }
+    let path_entries = wf.platform.split_path_list(path_raw)
+    for candidate in candidates(env_override, exe_dir, path_entries) {
+        if wf.platform.is_file(candidate.clone()) {
+            return Option.Some(candidate.clone())
+        }
+    }
+    Option.None
+}
+
+/// The ffprobe of the machine (beside ffmpeg or PATH).
+pub fn ffprobe() -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let path_raw: str = match std.sys.Env.var("PATH") {
+        Option.Some(value) => value,
+        Option.None => "".clone(),
+    }
+    let path_entries = wf.platform.split_path_list(path_raw)
+    for candidate in probe_candidates(ffmpeg(), path_entries) {
+        if wf.platform.is_file(candidate.clone()) {
+            return Option.Some(candidate.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn available() -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    match ffmpeg() {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+/// Runs a child hidden without a console window, drains stdout/stderr completely
+/// (binary-safe) and returns its exit code. None when the process cannot start.
+pub fn run_process(
+    exe: str,
+    args: str,
+    timeout_ms: u64,
+) -> Option<ProcessOutput> needs { wf.platform.WinPlatform, std.sys.Clock } {
+    let exe_b = std.bytes.of_str(exe)
+    let args_b = std.bytes.of_str(args)
+    let cwd_b = std.bytes.of_str("")
+    let id = wf.platform.WinPlatform.wf_win_proc_spawn(
+        exe_b.view_of(),
+        args_b.view_of(),
+        cwd_b.view_of(),
+    )
+    if id < 0 {
+        return Option.None
+    }
+    let out_bytes = std.bytes.Bytes.new()
+    let err_bytes = std.bytes.Bytes.new()
+    let out_eof = false
+    let err_eof = false
+    let timed_out = false
+    let tmp_out = std.bytes.Bytes.zeroed(65536)
+    let tmp_err = std.bytes.Bytes.zeroed(65536)
+    let timer = std.time.Timer.start()
+    while !(out_eof && err_eof) {
+        let got_any = false
+        if !out_eof {
+            let sl = tmp_out.slice_mut(0, 65536)
+            let n = wf.platform.WinPlatform.wf_win_proc_read(id, mut sl)
+            if n > 0 {
+                out_bytes.push_bytes(tmp_out.view_range(0, n.to_u64()))
+                got_any = true
+            } else if n < 0 {
+                out_eof = true
+            }
+        }
+        if !err_eof {
+            let sl = tmp_err.slice_mut(0, 65536)
+            let n = wf.platform.WinPlatform.wf_win_proc_read_err(id, mut sl)
+            if n > 0 {
+                err_bytes.push_bytes(tmp_err.view_range(0, n.to_u64()))
+                got_any = true
+            } else if n < 0 {
+                err_eof = true
+            }
+        }
+        if out_eof && err_eof {
+            break
+        }
+        if timer.elapsed_ms() >= timeout_ms {
+            timed_out = true
+            break
+        }
+        if !got_any {
+            std.time.sleep(std.time.millis(2))
+        }
+    }
+    let code = wf.platform.WinPlatform.wf_win_proc_exit_code(id)
+    let _ = wf.platform.WinPlatform.wf_win_proc_close(id)
+    Option.Some(ProcessOutput {
+        code,
+        stdout: out_bytes.into_vec(),
+        stderr: err_bytes.into_vec(),
+        timed_out,
+    })
+}
+
+/// Convenience wrapper: joins `args` with Windows quoting and runs it.
+pub fn run_args(
+    exe: str,
+    args: Vec<str>,
+    timeout_ms: u64,
+) -> Option<ProcessOutput> needs { wf.platform.WinPlatform, std.sys.Clock } {
+    let tail = wf.platform.proc.join_args(args)
+    run_process(exe, tail, timeout_ms)
+}
+
+/// Formats milliseconds as a decimal number of seconds ("1.250").
+pub fn format_seconds(ms: u64) -> str {
+    let whole = ms / 1000u64
+    let frac = ms % 1000u64
+    let a = if frac < 10u64 {
+        "00${frac}"
+    } else if frac < 100u64 {
+        "0${frac}"
+    } else {
+        "${frac}"
+    }
+    "${whole}.${a}"
+}

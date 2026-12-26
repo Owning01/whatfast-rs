@@ -1,0 +1,8 @@
+# Blood build output & store cache
+.blood/
+build/
+*.exe
+*.obj
+*.pdb
+*.lib
+*.ilk

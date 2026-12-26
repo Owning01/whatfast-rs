@@ -1,0 +1,296 @@
+﻿namespace wf.core.media_crop
+
+/// Size of a bitmap in pixels.
+@derive(Copy)
+pub struct PixelSize {
+    pub width: f64
+    pub height: f64
+}
+
+/// An axis-aligned rectangle in pixels.
+@derive(Copy)
+pub struct CropRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+/// A clockwise rotation in degrees.
+@derive(Copy, Eq)
+pub enum Rotation {
+    Deg0
+    Deg90
+    Deg180
+    Deg270
+}
+
+pub fn Rotation.degrees(rotation: Rotation) -> u32 {
+    match rotation {
+        .Deg0 => 0
+        .Deg90 => 90
+        .Deg180 => 180
+        .Deg270 => 270
+    }
+}
+
+pub fn Rotation.from_number(value: f64) -> Rotation {
+    if value == 0.0 {
+        return Rotation.Deg0
+    }
+    if value == 90.0 {
+        return Rotation.Deg90
+    }
+    if value == 180.0 {
+        return Rotation.Deg180
+    }
+    if value == 270.0 {
+        return Rotation.Deg270
+    }
+    Rotation.Deg0
+}
+
+/// The four clockwise steps, in order.
+pub const ANGLES: [Rotation; 4] = [
+    Rotation.Deg0,
+    Rotation.Deg90,
+    Rotation.Deg180,
+    Rotation.Deg270,
+]
+
+pub fn rotation_angles() -> [Rotation; 4] {
+    ANGLES
+}
+
+/// The full description of one edit, ready to be handed to the Rust side.
+@derive(Copy)
+pub struct EditPlan {
+    pub rotation: Rotation
+    pub crop: CropRect
+    pub output: PixelSize
+}
+
+/// A source size that is not finite or is negative.
+pub struct InvalidSourceSize {
+    pub label: str
+    pub message: str
+}
+
+fn nan_value() -> f64 {
+    std.f64.from_bits(0x7ff8_0000_0000_0000)
+}
+
+fn clamp(value: f64, min: f64, max: f64) -> f64 {
+    if max < min {
+        return min
+    }
+    js_min(js_max(value, min), max)
+}
+
+/// port: Math.max returns NaN when any argument is NaN.
+fn js_max(left: f64, right: f64) -> f64 {
+    if std.f64.is_nan(left) || std.f64.is_nan(right) {
+        return nan_value()
+    }
+    if left > right {
+        return left
+    }
+    if right > left {
+        return right
+    }
+    if left == 0.0 && right == 0.0 && std.f64.copysign(1.0, left) < 0.0 {
+        return right
+    }
+    left
+}
+
+/// port: Math.min returns NaN when any argument is NaN.
+fn js_min(left: f64, right: f64) -> f64 {
+    if std.f64.is_nan(left) || std.f64.is_nan(right) {
+        return nan_value()
+    }
+    if left < right {
+        return left
+    }
+    if right < left {
+        return right
+    }
+    if left == 0.0 && right == 0.0 && std.f64.copysign(1.0, left) > 0.0 {
+        return right
+    }
+    left
+}
+
+/// Rounds to a whole pixel.
+fn integral(value: f64) -> f64 {
+    if !std.f64.is_finite(value) {
+        return 0.0
+    }
+    let rounded = js_round(value)
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+/// port: Math.round, halves go up towards +Infinity.
+fn js_round(value: f64) -> f64 {
+    if std.f64.is_nan(value) {
+        return nan_value()
+    }
+    std.f64.floor(value + 0.5)
+}
+
+fn assert_source_size(size: PixelSize, label: str) -> () fails { InvalidSourceSize } {
+    if !std.f64.is_finite(size.width) || !std.f64.is_finite(size.height) {
+        fail InvalidSourceSize {
+            label: label.clone()
+            message: "$label size must be finite, received ${js_number_to_string(size.width)}x${js_number_to_string(size.height)}"
+        }
+    }
+    if size.width < 0.0 || size.height < 0.0 {
+        fail InvalidSourceSize {
+            label: label.clone()
+            message: "$label size must not be negative, received ${js_number_to_string(size.width)}x${js_number_to_string(size.height)}"
+        }
+    }
+}
+
+/// port: String(number) of the original.
+pub fn js_number_to_string(value: f64) -> str {
+    if std.f64.is_nan(value) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(value) {
+        if value > 0.0 {
+            return "Infinity"
+        }
+        return "-Infinity"
+    }
+    let out: str = ""
+    out.push_f64_shortest_compact(value)
+    out
+}
+
+fn rotate_point(point_x: f64, point_y: f64, source: PixelSize, rotation: Rotation) -> (f64, f64) {
+    match rotation {
+        .Deg90 => (source.height - point_y, point_x)
+        .Deg180 => (source.width - point_x, source.height - point_y)
+        .Deg270 => (point_y, source.width - point_x)
+        .Deg0 => (point_x, point_y)
+    }
+}
+
+fn fallback_rect() -> CropRect {
+    CropRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+}
+
+/// Clamps a crop rectangle into the source image.
+pub fn normalize_crop_rect(
+    rect: CropRect,
+    source: PixelSize,
+) -> CropRect fails { InvalidSourceSize } {
+    assert_source_size(source, "source")?
+
+    let source_width = integral(source.width)
+    let source_height = integral(source.height)
+
+    let x = if std.f64.is_finite(rect.x) { rect.x } else { 0.0 }
+    let y = if std.f64.is_finite(rect.y) { rect.y } else { 0.0 }
+    let width = if std.f64.is_finite(rect.width) { rect.width } else { 0.0 }
+    let height = if std.f64.is_finite(rect.height) { rect.height } else { 0.0 }
+
+    if width < 0.0 {
+        x += width
+        width = -width
+    }
+    if height < 0.0 {
+        y += height
+        height = -height
+    }
+
+    let outside = x >= source_width || x + width <= 0.0 || y >= source_height || y + height <= 0.0
+    if outside {
+        return fallback_rect()
+    }
+
+    let origin_x = clamp(integral(x), 0.0, js_max(0.0, source_width - 1.0))
+    let origin_y = clamp(integral(y), 0.0, js_max(0.0, source_height - 1.0))
+
+    CropRect {
+        x: origin_x
+        y: origin_y
+        width: clamp(integral(width), 1.0, js_max(1.0, source_width - origin_x))
+        height: clamp(integral(height), 1.0, js_max(1.0, source_height - origin_y))
+    }
+}
+
+/// The size of the image after the rotation is applied.
+pub fn rotated_size(size: PixelSize, rotation: Rotation) -> PixelSize fails { InvalidSourceSize } {
+    assert_source_size(size, "source")?
+    if rotation == Rotation.Deg90 || rotation == Rotation.Deg270 {
+        return PixelSize { width: size.height, height: size.width }
+    }
+    PixelSize { width: size.width, height: size.height }
+}
+
+/// Converts a crop rectangle from the SOURCE space into the ROTATED space.
+pub fn crop_in_rotated_space(
+    rect: CropRect,
+    source: PixelSize,
+    rotation: Rotation,
+) -> CropRect fails { InvalidSourceSize } {
+    assert_source_size(source, "source")?
+    let normalized = normalize_crop_rect(rect, source)?
+
+    let right = normalized.x + normalized.width
+    let bottom = normalized.y + normalized.height
+    let corners = [
+        (normalized.x, normalized.y),
+        (right, normalized.y),
+        (normalized.x, bottom),
+        (right, bottom),
+    ]
+
+    let min_x = std.f64.from_bits(0x7ff0_0000_0000_0000)
+    let min_y = std.f64.from_bits(0x7ff0_0000_0000_0000)
+    let max_x = std.f64.from_bits(0xfff0_0000_0000_0000)
+    let max_y = std.f64.from_bits(0xfff0_0000_0000_0000)
+    for corner in corners {
+        let rotated = rotate_point(corner.0, corner.1, source, rotation)
+        min_x = js_min(min_x, rotated.0)
+        min_y = js_min(min_y, rotated.1)
+        max_x = js_max(max_x, rotated.0)
+        max_y = js_max(max_y, rotated.1)
+    }
+
+    CropRect {
+        x: min_x
+        y: min_y
+        width: max_x - min_x
+        height: max_y - min_y
+    }
+}
+
+/// Builds the edit plan for one image.
+pub fn plan_edit(
+    source: PixelSize,
+    requested_crop: CropRect,
+    rotation: Rotation,
+) -> EditPlan fails { InvalidSourceSize } {
+    assert_source_size(source, "source")?
+    let normalized = normalize_crop_rect(requested_crop, source)?
+    let crop = crop_in_rotated_space(normalized, source, rotation)?
+    EditPlan {
+        rotation
+        crop
+        output: PixelSize { width: crop.width, height: crop.height }
+    }
+}
+
+/// Normalises any number of degrees into the nearest quarter turn.
+pub fn parse_rotation(degrees: f64) -> Rotation {
+    if !std.f64.is_finite(degrees) {
+        return Rotation.Deg0
+    }
+    let steps = js_round(degrees / 90.0)
+    let wrapped = ((steps * 90.0) % 360.0 + 360.0) % 360.0
+    Rotation.from_number(wrapped)
+}

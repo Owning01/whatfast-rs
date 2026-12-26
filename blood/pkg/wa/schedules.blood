@@ -1,0 +1,303 @@
+namespace wf.wa
+
+// Automations as the screen sees them: list, create, pause, remove.
+
+fn schedule_user_only(who: Who) -> () fails { Denied } {
+    match who {
+        .User => (),
+        .Agent { id, .. } => fail Denied {
+            code: "forbidden",
+            message: "${id} cannot edit the automations of the profile",
+        },
+        .Denied(reason) => fail Denied { code: "unauthorized", message: reason.clone() },
+    }
+}
+
+priv fn schedule_io_denied() -> Denied {
+    Denied { code: "internal", message: "agents.db is not available" }
+}
+
+priv fn schedule_wire(mut chats: ChatDb, schedule: wf.auto.Schedule) -> wf.protocol.Schedule needs { std.sys.Fs, std.sys.Clock } {
+    let found: Option<wf.protocol.Chat> = try { chats.get_chat(schedule.chat_id.clone())? } catch { _ => .None }
+    let chat_title = match found {
+        .Some(chat) => chat.title.clone(),
+        .None => "",
+    }
+    let at_ms = match schedule.at_ms {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    let cron = match schedule.cron.clone() {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    let window = match schedule.window.clone() {
+        .Some(w) => w.to_str(),
+        .None => "",
+    }
+    let next_at_ms = match schedule.next_at_ms {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    wf.protocol.Schedule {
+        id: schedule.id,
+        agent_id: schedule.agent_id.clone(),
+        chat_id: schedule.chat_id.clone(),
+        chat_title: chat_title,
+        kind: wf.auto.Kind.as_str(schedule.kind),
+        at_ms: at_ms,
+        cron: cron,
+        prompt: schedule.prompt.clone(),
+        output: wf.auto.Output.as_str(schedule.output),
+        window: window,
+        next_at_ms: next_at_ms,
+        paused: schedule.paused,
+    }
+}
+
+priv fn schedule_turn(guard: Guard, schedule: wf.auto.Schedule, now_ms: i64) -> Option<i64> needs { std.sys.Clock } {
+    let offset = wf.auto.offset_now()
+    match schedule.kind {
+        .Once => match schedule.at_ms {
+            .Some(at) => {
+                if at > now_ms {
+                    .Some(wf.auto.defer_to_window(at, schedule.window.clone(), offset))
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        .Cron => match schedule.cron.clone() {
+            .Some(expression) => guard.next_turn(expression, now_ms, schedule.window.clone()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn schedule_build(guard: Guard, request: wf.protocol.SchedulePutRequest, now_ms: i64) -> wf.auto.Schedule needs { std.sys.Fs, std.sys.Clock } fails { Denied } {
+    let kind = match wf.auto.Kind.parse(request.kind.trim()) {
+        .Some(k) => k,
+        .None => fail Denied { code: "invalid_argument", message: "a task is either `once` or `cron`" },
+    }
+    let output = match wf.auto.Output.parse(request.output.trim()) {
+        .Some(o) => o,
+        .None => fail Denied { code: "invalid_argument", message: "a task answers with `read`, `draft` or `send`" },
+    }
+    let window: Option<wf.auto.Window> = if request.window.trim().is_empty() {
+        .None
+    } else {
+        match wf.auto.Window.parse(request.window.trim()) {
+            .Some(w) => .Some(w),
+            .None => fail Denied {
+                code: "invalid_argument",
+                message: "`${request.window.trim()}` is not a window; it looks like 08:00-23:00",
+            },
+        }
+    }
+    let agent_id = request.agent_id.trim().clone()
+    if agent_id.is_empty() {
+        fail Denied { code: "invalid_argument", message: "a task needs an agent" }
+    }
+    if agent_id != "__direct__" {
+        let spec = match wf.agents.spec.by_id(agent_id.clone()) {
+            .Some(s) => s,
+            .None => fail Denied {
+                code: "invalid_argument",
+                message: "`${agent_id}` is not a harness this build knows",
+            },
+        }
+        match spec.run {
+            .None => fail Denied {
+                code: "failed_precondition",
+                message: "${spec.name} has no headless mode, so it cannot run a task",
+            },
+            .Some(_) => (),
+        }
+    }
+    let chat_id = request.chat_id.trim().clone()
+    if chat_id.is_empty() {
+        fail Denied { code: "invalid_argument", message: "a task needs a chat" }
+    }
+    let prompt = request.prompt.trim().clone()
+    if prompt.is_empty() {
+        fail Denied { code: "invalid_argument", message: "a task needs a prompt" }
+    }
+    let paused: bool = if request.id == 0i64 {
+        false
+    } else {
+        let existing: Option<wf.auto.Schedule> = try { guard.schedule(request.id)? } catch { _ => .None }
+        match existing {
+            .Some(row) => row.paused,
+            .None => false,
+        }
+    }
+    let schedule = wf.auto.Schedule {
+        id: request.id,
+        agent_id: agent_id,
+        chat_id: chat_id,
+        kind: kind,
+        at_ms: .None,
+        cron: .None,
+        prompt: prompt,
+        output: output,
+        window: window,
+        next_at_ms: .None,
+        paused: paused,
+    }
+    match kind {
+        .Once => {
+            let at_ms = request.at_ms
+            if at_ms <= now_ms {
+                fail Denied {
+                    code: "invalid_argument",
+                    message: "a task that runs once needs an instant ahead",
+                }
+            }
+            schedule.at_ms = .Some(at_ms)
+        },
+        .Cron => {
+            let expression = request.cron.trim().clone()
+            match wf.auto.Cron.parse(expression.clone()) {
+                .None => fail Denied {
+                    code: "invalid_argument",
+                    message: "`${expression}` is not a cron of five fields",
+                },
+                .Some(_) => (),
+            }
+            schedule.cron = .Some(expression)
+        },
+    }
+    let next = schedule_turn(guard, schedule.clone(), now_ms)
+    match next {
+        .Some(value) => schedule.next_at_ms = .Some(value),
+        .None => fail Denied { code: "invalid_argument", message: "the expression has no turn ahead" },
+    }
+    schedule
+}
+
+priv fn schedule_refused(request: wf.protocol.SchedulePutRequest) -> wf.auto.Schedule {
+    let kind = match wf.auto.Kind.parse(request.kind.trim()) {
+        .Some(k) => k,
+        .None => wf.auto.Kind.Once,
+    }
+    let output = match wf.auto.Output.parse(request.output.trim()) {
+        .Some(o) => o,
+        .None => wf.auto.Output.Draft,
+    }
+    let window: Option<wf.auto.Window> = if request.window.trim().is_empty() {
+        .None
+    } else {
+        wf.auto.Window.parse(request.window.trim())
+    }
+    wf.auto.Schedule {
+        id: request.id,
+        agent_id: request.agent_id.clone(),
+        chat_id: request.chat_id.clone(),
+        kind: kind,
+        at_ms: if request.at_ms > 0i64 { .Some(request.at_ms) } else { .None },
+        cron: if request.cron.is_empty() { .None } else { .Some(request.cron.clone()) },
+        prompt: request.prompt.clone(),
+        output: output,
+        window: window,
+        next_at_ms: .None,
+        paused: false,
+    }
+}
+
+pub fn schedule_list(guard: Guard, mut chats: ChatDb, who: Who, request: wf.protocol.ScheduleListRequest) -> wf.protocol.RpcResponse needs { std.sys.Fs, std.sys.Clock } fails { Denied } {
+    let _ = request
+    schedule_user_only(who)?
+    let rows = guard.schedules()?
+    let schedules: std.Vec<wf.protocol.Schedule> = []
+    for row in rows {
+        schedules.push(schedule_wire(mut chats, row.clone()))
+    }
+    wf.protocol.RpcResponse {
+        result: .Some(wf.protocol.RpcResponse_Result.ScheduleList(wf.protocol.ScheduleListResponse {
+            schedules: schedules,
+        })),
+    }
+}
+
+pub fn schedule_put(guard: Guard, mut chats: ChatDb, who: Who, request: wf.protocol.SchedulePutRequest, now_ms: i64) -> wf.protocol.RpcResponse needs { std.sys.Fs, std.sys.Clock } fails { Denied } {
+    schedule_user_only(who)?
+    let saved: Option<wf.auto.Schedule> = .None
+    let error_msg = ""
+    try {
+        saved = .Some(schedule_build(guard, request.clone(), now_ms)?)
+    } catch {
+        d => {
+            error_msg = d.message.clone()
+        },
+    }
+    let schedule: wf.auto.Schedule = match saved.clone() {
+        .None => schedule_refused(request.clone()),
+        .Some(built) => {
+            if built.id == 0i64 {
+                let id: i64 = guard.upsert_schedule(built.clone())?
+                built.id = id
+                built
+            } else {
+                let existing: Option<wf.auto.Schedule> = try { guard.schedule(built.id)? } catch { _ => .None }
+                match existing {
+                    .Some(_) => {
+                        let _ = guard.upsert_schedule(built.clone())?
+                        built
+                    },
+                    .None => {
+                        error_msg = "the task ${request.id} does not exist"
+                        schedule_refused(request.clone())
+                    },
+                }
+            }
+        },
+    }
+    let wire = schedule_wire(mut chats, schedule)
+    wf.protocol.RpcResponse {
+        result: .Some(wf.protocol.RpcResponse_Result.SchedulePut(wf.protocol.SchedulePutResponse {
+            schedule: .Some(wire),
+            error: error_msg,
+        })),
+    }
+}
+
+pub fn schedule_pause(guard: Guard, mut chats: ChatDb, who: Who, request: wf.protocol.SchedulePauseRequest, now_ms: i64) -> wf.protocol.RpcResponse needs { std.sys.Fs, std.sys.Clock } fails { Denied } {
+    schedule_user_only(who)?
+    let found = guard.schedule(request.id)?
+    let row = match found {
+        .Some(r) => r,
+        .None => fail Denied { code: "not_found", message: "the task ${request.id} does not exist" },
+    }
+    guard.pause_schedule(row.id, request.paused)?
+    let updated = row
+    updated.paused = request.paused
+    if !request.paused {
+        updated.next_at_ms = schedule_turn(guard, updated.clone(), now_ms)
+        guard.set_schedule_next(updated.id, updated.next_at_ms.clone())?
+    }
+    let wire = schedule_wire(mut chats, updated)
+    wf.protocol.RpcResponse {
+        result: .Some(wf.protocol.RpcResponse_Result.SchedulePause(wf.protocol.SchedulePauseResponse {
+            schedule: .Some(wire),
+            error: "",
+        })),
+    }
+}
+
+pub fn schedule_remove(guard: Guard, who: Who, request: wf.protocol.ScheduleRemoveRequest) -> wf.protocol.RpcResponse needs { std.sys.Fs, std.sys.Clock } fails { Denied } {
+    schedule_user_only(who)?
+    let existing: Option<wf.auto.Schedule> = try { guard.schedule(request.id)? } catch { _ => .None }
+    let existed: bool = match existing {
+        .Some(_) => true,
+        .None => false,
+    }
+    if existed {
+        guard.remove_schedule(request.id)?
+    }
+    wf.protocol.RpcResponse {
+        result: .Some(wf.protocol.RpcResponse_Result.ScheduleRemove(wf.protocol.ScheduleRemoveResponse {
+            removed: existed,
+        })),
+    }
+}

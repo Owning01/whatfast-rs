@@ -1,0 +1,80 @@
+namespace wf.wa
+
+// Installing and removing the Whatfast guide block in each harness's rules file.
+
+fn guide_user_only(who: Who) -> () fails { Denied } {
+    match who {
+        .User => (),
+        .Agent { id, .. } => fail Denied {
+            code: "forbidden",
+            message: "${id} cannot write the guide of the profile",
+        },
+        .Denied(reason) => fail Denied { code: "unauthorized", message: reason.clone() },
+    }
+}
+
+priv fn guide_spec_of(agent_id: str) -> wf.agents.spec.ClientSpec fails { Denied } {
+    let id = agent_id.trim()
+    match wf.agents.spec.by_id(id) {
+        .Some(spec) => spec,
+        .None => fail Denied {
+            code: "invalid_argument",
+            message: "`${id}` is not a harness this build knows",
+        },
+    }
+}
+
+priv fn guide_io_denied() -> Denied {
+    Denied { code: "internal", message: "the rules file could not be changed" }
+}
+
+pub fn guides_install(who: Who, request: wf.protocol.GuideInstallRequest, exe: str) -> wf.protocol.RpcResponse needs { std.sys.Env, std.sys.Fs } fails { Denied } {
+    guide_user_only(who)?
+    let spec = guide_spec_of(request.agent_id.clone())?
+    let report: wf.agents.Report = try {
+        wf.agents.guide.install(spec.clone(), exe)?
+    } catch {
+        _ => fail guide_io_denied(),
+    }
+    let backup = match report.backup.clone() {
+        .Some(path) => path.clone(),
+        .None => "",
+    }
+    wf.protocol.RpcResponse {
+        result: .Some(wf.protocol.RpcResponse_Result.GuideInstall(wf.protocol.GuideInstallResponse {
+            installed: wf.agents.guide.installed(spec.clone()),
+            target: report.target.clone(),
+            backup: backup,
+        })),
+    }
+}
+
+pub fn guides_remove(who: Who, request: wf.protocol.GuideRemoveRequest) -> wf.protocol.RpcResponse needs { std.sys.Env, std.sys.Fs } fails { Denied } {
+    guide_user_only(who)?
+    let spec = guide_spec_of(request.agent_id.clone())?
+    let removed: bool = try {
+        wf.agents.guide.remove(spec.clone())?
+    } catch {
+        _ => fail guide_io_denied(),
+    }
+    wf.protocol.RpcResponse {
+        result: .Some(wf.protocol.RpcResponse_Result.GuideRemove(wf.protocol.GuideRemoveResponse {
+            removed: removed,
+        })),
+    }
+}
+
+pub fn guides_status(who: Who, request: wf.protocol.GuideStatusRequest) -> wf.protocol.RpcResponse needs { std.sys.Env, std.sys.Fs } fails { Denied } {
+    guide_user_only(who)?
+    let spec = guide_spec_of(request.agent_id.clone())?
+    let target = match wf.agents.guide.rules_file(spec.clone()) {
+        .Some(path) => path.clone(),
+        .None => "",
+    }
+    wf.protocol.RpcResponse {
+        result: .Some(wf.protocol.RpcResponse_Result.GuideStatus(wf.protocol.GuideStatusResponse {
+            installed: wf.agents.guide.installed(spec.clone()),
+            target: target,
+        })),
+    }
+}

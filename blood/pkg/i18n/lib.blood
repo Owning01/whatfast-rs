@@ -1,0 +1,360 @@
+/// The translations of the interface of Whatfast (port of `crates/whatfast-i18n`).
+///
+/// One JSON file per language lives in `locales/`; the catalog loads the real
+/// dictionaries with `std.json` and `std.sys.Fs` and keeps a small embedded
+/// fallback for the critical strings of startup, menus and errors when no
+/// locale folder is reachable. The key is the English text: a missing string
+/// falls back to English and then to the key itself.
+namespace wf.i18n
+
+/// A language the interface can speak.
+@derive(Copy, Eq, std.Show)
+pub enum Locale {
+    En,
+    Es,
+    Zh,
+}
+
+/// The language of a profile that never chose one.
+pub const DEFAULT_LOCALE: Locale = .En
+
+/// Every language the application ships, English first.
+pub const LOCALES: [Locale; 3] = [Locale.En, Locale.Es, Locale.Zh]
+
+/// The code of the language: `en`, `es`, `zh`.
+pub fn Locale.code(l: Locale) -> str {
+    match l {
+        .En => "en",
+        .Es => "es",
+        .Zh => "zh",
+    }
+}
+
+/// The name of the language in its own language: `English`, `Español`, `中文`.
+pub fn Locale.display_name(l: Locale) -> str {
+    match l {
+        .En => "English",
+        .Es => "Español",
+        .Zh => "中文",
+    }
+}
+
+/// The language for a code, ignoring ASCII case, or `None` when unknown.
+pub fn Locale.try_from_code(code: str) -> Option<Locale> {
+    if eq_ascii_ci(code, "en") {
+        return .Some(.En)
+    }
+    if eq_ascii_ci(code, "es") {
+        return .Some(.Es)
+    }
+    if eq_ascii_ci(code, "zh") {
+        return .Some(.Zh)
+    }
+    .None
+}
+
+/// The language for a code, falling back to English when the code is not
+/// one of the embedded languages.
+pub fn Locale.from_code(code: str) -> Locale {
+    Locale.try_from_code(code) ?? .En
+}
+
+/// The languages the application can speak, English first.
+pub fn languages() -> Vec<Locale> {
+    let list: Vec<Locale> = []
+    for l in LOCALES {
+        list.push(l)
+    }
+    list
+}
+
+/// Loaded dictionaries of the three languages and the active one.
+///
+/// The fields stay private: callers reach the strings through [[Catalog.t]],
+/// [[Catalog.t_args]] and the helpers of this package.
+pub struct Catalog {
+    active: Locale,
+    en: Map<str, str>,
+    es: Map<str, str>,
+    zh: Map<str, str>,
+}
+
+/// The real file of one language: `{ "meta": ..., "strings": { ... } }`.
+/// `meta` is ignored here; the language metadata lives in [[Locale]].
+@derive(std.Json)
+priv struct LocaleFile {
+    strings: Map<str, str>,
+}
+
+// ---------------------------------------------------------------------------
+// Embedded fallback: the critical strings of startup, menus and errors.
+// ---------------------------------------------------------------------------
+
+priv const FALLBACK_EN: [(str, str); 11] = [
+    ("Settings", "Settings"),
+    ("Cancel", "Cancel"),
+    ("Send", "Send"),
+    ("Search", "Search"),
+    ("Retry", "Retry"),
+    ("Delete", "Delete"),
+    ("Language", "Language"),
+    ("Pattern", "Pattern"),
+    ("English", "English"),
+    ("Type a message", "Type a message"),
+    ("You: {preview}", "You: {preview}"),
+]
+
+priv const FALLBACK_ES: [(str, str); 11] = [
+    ("Settings", "Ajustes"),
+    ("Cancel", "Cancelar"),
+    ("Send", "Enviar"),
+    ("Search", "Buscar"),
+    ("Retry", "Reintentar"),
+    ("Delete", "Borrar"),
+    ("Language", "Idioma"),
+    ("Pattern", "Patrón"),
+    ("English", "Inglés"),
+    ("Type a message", "Escribí un mensaje"),
+    ("You: {preview}", "Vos: {preview}"),
+]
+
+priv const FALLBACK_ZH: [(str, str); 11] = [
+    ("Settings", "设置"),
+    ("Cancel", "取消"),
+    ("Send", "发送"),
+    ("Search", "搜索"),
+    ("Retry", "重试"),
+    ("Delete", "删除"),
+    ("Language", "语言"),
+    ("Pattern", "图案"),
+    ("English", "英语"),
+    ("Type a message", "输入消息"),
+    ("You: {preview}", "我：{preview}"),
+]
+
+/// A catalog with only the embedded critical strings (no disk access).
+pub fn Catalog.fallback() -> Catalog {
+    let en: Map<str, str> = Map.new()
+    fill_missing(mut en, FALLBACK_EN)
+    let es: Map<str, str> = Map.new()
+    fill_missing(mut es, FALLBACK_ES)
+    let zh: Map<str, str> = Map.new()
+    fill_missing(mut zh, FALLBACK_ZH)
+    Catalog { active: .En, en, es, zh }
+}
+
+/// A catalog with the embedded critical strings, the default of the app
+/// until [[load_default]] replaces it with the real dictionaries.
+pub fn Catalog.new() -> Catalog {
+    Catalog.fallback()
+}
+
+// ---------------------------------------------------------------------------
+// Loading the real JSON dictionaries
+// ---------------------------------------------------------------------------
+
+/// Loads the dictionaries from the first locale folder found, searching
+/// relative to `base_dir`, the current directory and the executable:
+///
+/// - `<dir>/locales/`
+/// - `<dir>/crates/whatfast-i18n/locales/`
+/// - `<dir>/../crates/whatfast-i18n/locales/` (up to four levels)
+/// - `locales/` and `../crates/whatfast-i18n/locales/` relative to cwd
+/// - `locales/` and `../crates/whatfast-i18n/locales/` next to the exe
+///
+/// If no folder is found the catalog keeps its embedded fallback strings.
+pub fn load_default(base_dir: str) -> Catalog needs { std.sys.Fs, std.sys.Process } {
+    let c = Catalog.fallback()
+    let dirs = locale_search_dirs(base_dir)
+    for dir in dirs {
+        if locale_dir_exists(dir) {
+            apply_locale_dir(mut c, dir)
+            return c
+        }
+    }
+    c
+}
+
+/// Loads the dictionaries from an explicit locale folder (for tests and
+/// tools); `locales_dir` is the folder that holds `en.json`, `es.json`, `zh.json`.
+pub fn load_from_dir(locales_dir: str) -> Catalog needs { std.sys.Fs } {
+    let c = Catalog.fallback()
+    apply_locale_dir(mut c, locales_dir)
+    c
+}
+
+/// Chooses the active language of the catalog.
+pub fn set_locale(mut c: Catalog, loc: Locale) {
+    c.active = loc
+}
+
+/// The active language of the catalog.
+pub fn locale(c: Catalog) -> Locale {
+    c.active
+}
+
+/// The number of keys of the active language.
+pub fn key_count(c: Catalog) -> u64 {
+    match c.active {
+        .En => c.en.len(),
+        .Es => c.es.len(),
+        .Zh => c.zh.len(),
+    }
+}
+
+/// The number of keys of one language.
+pub fn key_count_for(c: Catalog, loc: Locale) -> u64 {
+    match loc {
+        .En => c.en.len(),
+        .Es => c.es.len(),
+        .Zh => c.zh.len(),
+    }
+}
+
+/// The text of a key in the active language.
+///
+/// Falls back to English and then to the key itself, so a missing
+/// translation never hides a label.
+pub fn Catalog.t(c: Catalog, key: str) -> str {
+    let active_text: Option<str> = match c.active {
+        .En => c.en.lookup_str(key),
+        .Es => c.es.lookup_str(key),
+        .Zh => c.zh.lookup_str(key),
+    }
+    if active_text is .Some(text) {
+        return text
+    }
+    if c.en.lookup_str(key) is .Some(text) {
+        return text
+    }
+    key.clone()
+}
+
+/// The text of a key with its `{name}` placeholders replaced.
+///
+/// The key carries the placeholders as `{name}`: `"{count} members"`. A
+/// translation keeps the same placeholder, so the order of the words can
+/// change between languages.
+pub fn Catalog.t_args(c: Catalog, key: str, pairs: [(str, str)]) -> str {
+    let text = c.t(key)
+    for pair in pairs {
+        let placeholder = "{${pair.0}}"
+        text = std.text.replace(text, placeholder, pair.1)
+    }
+    text
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        if ascii_lower(ab[i]) != ascii_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fill_missing(mut m: Map<str, str>, pairs: [(str, str)]) {
+    for pair in pairs {
+        if !m.contains_str(pair.0) {
+            m.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+}
+
+priv fn locale_dir_exists(dir: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.exists(std.path.join(dir, "en.json"))?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+priv fn load_locale_map(path: str) -> Option<Map<str, str>> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        let file: LocaleFile = std.json.decode<LocaleFile>(text)?
+        .Some(file.strings)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn apply_locale_dir(mut c: Catalog, dir: str) needs { std.sys.Fs } {
+    let en_path = std.path.join(dir, "en.json")
+    if load_locale_map(en_path) is .Some(m) {
+        fill_missing(mut m, FALLBACK_EN)
+        c.en = m
+    }
+    let es_path = std.path.join(dir, "es.json")
+    if load_locale_map(es_path) is .Some(m) {
+        fill_missing(mut m, FALLBACK_ES)
+        c.es = m
+    }
+    let zh_path = std.path.join(dir, "zh.json")
+    if load_locale_map(zh_path) is .Some(m) {
+        fill_missing(mut m, FALLBACK_ZH)
+        c.zh = m
+    }
+}
+
+priv fn push_search_root(mut dirs: Vec<str>, root: str) {
+    let base = root.trim()
+    if base.is_empty() {
+        dirs.push("locales")
+        dirs.push("crates/whatfast-i18n/locales")
+        dirs.push("../crates/whatfast-i18n/locales")
+        dirs.push("../../crates/whatfast-i18n/locales")
+        dirs.push("../../../crates/whatfast-i18n/locales")
+        dirs.push("../../../../crates/whatfast-i18n/locales")
+        return
+    }
+    dirs.push(base.clone())
+    dirs.push(std.path.join(base, "locales"))
+    dirs.push(std.path.join(base, "crates/whatfast-i18n/locales"))
+    dirs.push(std.path.join(base, "../crates/whatfast-i18n/locales"))
+    dirs.push(std.path.join(base, "../../crates/whatfast-i18n/locales"))
+    dirs.push(std.path.join(base, "../../../crates/whatfast-i18n/locales"))
+    dirs.push(std.path.join(base, "../../../../crates/whatfast-i18n/locales"))
+}
+
+priv fn locale_search_dirs(base_dir: str) -> Vec<str> needs { std.sys.Process } {
+    let dirs: Vec<str> = []
+    push_search_root(mut dirs, base_dir)
+    push_search_root(mut dirs, "")
+    if exe_parent() is .Some(exe_dir) {
+        push_search_root(mut dirs, exe_dir)
+    }
+    dirs
+}
+
+priv fn exe_parent() -> Option<str> needs { std.sys.Process } {
+    let path = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if path.is_empty() {
+        return .None
+    }
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if parent.is_empty() {
+        return .None
+    }
+    .Some(parent)
+}

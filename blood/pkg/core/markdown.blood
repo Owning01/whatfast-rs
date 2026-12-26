@@ -1,0 +1,784 @@
+namespace wf.core.markdown
+
+/// One block of a message.
+pub enum Block {
+    /// Text without a mark of its own: the lines of one paragraph.
+    Paragraph { lines: Vec<str> }
+    /// A line that starts with one to six `#`.
+    Heading { level: u8, text: str }
+    /// A fence of three or more backticks, with the language it declares.
+    Code { language: str, text: str }
+    /// Consecutive lines that start with the same bullet or number.
+    List { ordered: bool, start: u32, items: Vec<str> }
+    /// Consecutive lines that start with `>`.
+    Quote { lines: Vec<str> }
+    /// A table: the header row, the rows and the alignment of each column.
+    Table { table: Table }
+    /// A line of three or more `-`, `*` or `_`.
+    Rule
+}
+
+/// A table of a message.
+pub struct Table {
+    /// The cells of the first row.
+    pub header: Vec<str>
+    /// How each column lines up, from the row of dashes.
+    pub align: Vec<Align>
+    /// The cells of every other row.
+    pub rows: Vec<Vec<str>>
+}
+
+/// How a column of a table lines up.
+@derive(Copy, Eq)
+pub enum Align {
+    Left
+    Center
+    Right
+    Default
+}
+
+/// One piece of the drawing of a message.
+pub enum Part {
+    /// Blocks of text, as HTML.
+    Html { html: str }
+    /// A diagram of wf.core.diagrams.
+    Diagram { diagram: wf.core.diagrams.Diagram }
+}
+
+priv struct HeadingMark {
+    level: u8
+    text: str
+}
+
+priv struct ListMarker {
+    ordered: bool
+    start: u32
+    text: str
+}
+
+priv struct TableAt {
+    table: Table
+    next: u64
+}
+
+/// Reads a message as blocks.
+pub fn parse(text: str) -> Vec<Block> {
+    let lines = std.text.lines(text)
+    let blocks: Vec<Block> = []
+    let index: u64 = 0
+    while index < lines.len() {
+        let line = lines[index].clone()
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            index += 1
+            continue
+        }
+        let fence = fence_of(trimmed)
+        if fence is .Some(language) {
+            let result = read_fence(lines, index, language)
+            blocks.push(result.0)
+            index = result.1
+            continue
+        }
+        let heading = heading_of(trimmed)
+        if heading is .Some(mark) {
+            blocks.push(Block.Heading {
+                level: mark.level
+                text: mark.text.trim()
+            })
+            index += 1
+            continue
+        }
+        if rule_of(trimmed) {
+            blocks.push(Block.Rule)
+            index += 1
+            continue
+        }
+        let table_result = table_at(lines, index)
+        if table_result is .Some(found) {
+            blocks.push(Block.Table { table: found.table })
+            index = found.next
+            continue
+        }
+        let marker = list_marker(trimmed)
+        if marker is .Some(mark) {
+            let list_result = read_list(lines, index, mark.ordered, mark.start)
+            blocks.push(list_result.0)
+            index = list_result.1
+            continue
+        }
+        if quote_line(trimmed) is .Some(_) {
+            let quote_result = read_quote(lines, index)
+            blocks.push(quote_result.0)
+            index = quote_result.1
+            continue
+        }
+        let paragraph_result = read_paragraph(lines, index)
+        blocks.push(paragraph_result.0)
+        index = paragraph_result.1
+    }
+    blocks
+}
+
+/// Whether a message carries any block a person would call a document.
+pub fn has_blocks(text: str) -> bool {
+    let blocks = parse(text)
+    let i: u64 = 0
+    while i < blocks.len() {
+        match blocks[i] {
+            .Paragraph { .. } => {}
+            _ => return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The marks of a rule, drawn with box characters.
+priv const RULE: str = "────────────────────────"
+
+/// The pieces of a message, in the order they appear.
+pub fn parts(
+    text: str,
+    options: wf.core.whatsapp_formatting.WhatsAppParseOptions,
+) -> Option<Vec<Part>> {
+    if !has_blocks(text) {
+        return .None
+    }
+    let blocks = parse(text)
+    let result: Vec<Part> = []
+    let html: str = ""
+    for block in move blocks {
+        match block {
+            .Code { language, text: code_text } => {
+                let lowered = std.text.ascii_lower_str(language)
+                let is_diagram_language = lowered == "mermaid" || lowered == "flow"
+                let parsed: Option<wf.core.diagrams.Diagram> = if is_diagram_language {
+                    wf.core.diagrams.parse(code_text)
+                } else {
+                    .None
+                }
+                if parsed is .Some(diagram) {
+                    if !html.is_empty() {
+                        result.push(Part.Html { html: html.clone() })
+                        html = ""
+                    }
+                    result.push(Part.Diagram { diagram: diagram.clone() })
+                } else {
+                    push_block(mut html, Block.Code { language, text: code_text }, options)
+                }
+            }
+            other => {
+                push_block(mut html, other, options)
+            }
+        }
+    }
+    if !html.is_empty() {
+        result.push(Part.Html { html })
+    }
+    .Some(result)
+}
+
+/// Writes one block as HTML.
+priv fn push_block(
+    mut html: str,
+    block: Block,
+    options: wf.core.whatsapp_formatting.WhatsAppParseOptions,
+) {
+    match block {
+        .Paragraph { lines } => {
+            html.push("<p>")
+            push_lines(mut html, lines, options)
+            html.push("</p>")
+        }
+        .Heading { level, text } => {
+            let safe: u8 = if level < 1 {
+                1
+            } else if level > 6 {
+                6
+            } else {
+                level
+            }
+            html.push("<h${safe}>")
+            push_inline(mut html, text, options)
+            html.push("</h${safe}>")
+        }
+        .Code { text, .. } => {
+            html.push("<pre>")
+            html.push(escape_html(text))
+            html.push("</pre>")
+        }
+        .List { ordered, start, items } => {
+            if ordered {
+                html.push("<ol start=\"${start}\">")
+            } else {
+                html.push("<ul>")
+            }
+            let i: u64 = 0
+            while i < items.len() {
+                html.push("<li>")
+                push_inline(mut html, items[i], options)
+                html.push("</li>")
+                i += 1
+            }
+            if ordered {
+                html.push("</ol>")
+            } else {
+                html.push("</ul>")
+            }
+        }
+        .Quote { lines } => {
+            html.push("<blockquote>")
+            push_lines(mut html, lines, options)
+            html.push("</blockquote>")
+        }
+        .Table { table } => push_table(mut html, table, options),
+        .Rule => {
+            html.push("<p>")
+            html.push(RULE)
+            html.push("</p>")
+        }
+    }
+}
+
+/// The width of every row of a table, in columns.
+priv fn push_table(
+    mut html: str,
+    table: Table,
+    options: wf.core.whatsapp_formatting.WhatsAppParseOptions,
+) {
+    let columns = table.header.len()
+    let r: u64 = 0
+    while r < table.rows.len() {
+        if table.rows[r].len() > columns {
+            columns = table.rows[r].len()
+        }
+        r += 1
+    }
+    html.push("<table><thead><tr>")
+    let column: u64 = 0
+    while column < columns {
+        html.push("<th>")
+        let cell: Option<str> = if column < table.header.len() {
+            .Some(table.header[column].clone())
+        } else {
+            .None
+        }
+        push_cell(mut html, cell, options)
+        html.push("</th>")
+        column += 1
+    }
+    html.push("</tr></thead><tbody>")
+    let row_index: u64 = 0
+    while row_index < table.rows.len() {
+        html.push("<tr>")
+        let col: u64 = 0
+        while col < columns {
+            html.push("<td>")
+            let cell: Option<str> = if col < table.rows[row_index].len() {
+                .Some(table.rows[row_index][col].clone())
+            } else {
+                .None
+            }
+            push_cell(mut html, cell, options)
+            html.push("</td>")
+            col += 1
+        }
+        html.push("</tr>")
+        row_index += 1
+    }
+    html.push("</tbody></table>")
+}
+
+/// One cell of a table.
+priv fn push_cell(
+    mut html: str,
+    cell: Option<str>,
+    options: wf.core.whatsapp_formatting.WhatsAppParseOptions,
+) {
+    if cell is .Some(value) {
+        if !value.trim().is_empty() {
+            push_inline(mut html, value, options)
+            return
+        }
+    }
+    html.push("&#8203;")
+}
+
+/// The lines of a paragraph or of a quote, one break between them.
+priv fn push_lines(
+    mut html: str,
+    lines: [str],
+    options: wf.core.whatsapp_formatting.WhatsAppParseOptions,
+) {
+    let index: u64 = 0
+    while index < lines.len() {
+        if index > 0 {
+            html.push("<br>")
+        }
+        push_inline(mut html, lines[index], options)
+        index += 1
+    }
+}
+
+/// One line of text with the inline marks of WhatsApp, as HTML.
+priv fn push_inline(
+    mut html: str,
+    text: str,
+    options: wf.core.whatsapp_formatting.WhatsAppParseOptions,
+) {
+    let wrote_any: bool = false
+    let blocks = wf.core.whatsapp_formatting.parse_whatsapp_text(text, options)
+    for block in move blocks {
+        match block {
+            .CodeBlock { text: code_text } => {
+                html.push("<code>")
+                html.push(escape_html(code_text))
+                html.push("</code>")
+                wrote_any = true
+            }
+            .BlankLine => {}
+            .Paragraph { segments } => {
+                if push_segments(mut html, segments) {
+                    wrote_any = true
+                }
+            }
+            .Quote { segments } => {
+                if push_segments(mut html, segments) {
+                    wrote_any = true
+                }
+            }
+            .BulletListItem { segments } => {
+                if push_segments(mut html, segments) {
+                    wrote_any = true
+                }
+            }
+            .NumberedListItem { segments, .. } => {
+                if push_segments(mut html, segments) {
+                    wrote_any = true
+                }
+            }
+        }
+    }
+    if !wrote_any {
+        html.push(escape_html(text))
+    }
+}
+
+priv fn push_segments(
+    mut html: str,
+    segments: Vec<wf.core.whatsapp_formatting.WhatsAppInlineSegment>,
+) -> bool {
+    let wrote: bool = false
+    let i: u64 = 0
+    while i < segments.len() {
+        push_segment(mut html, segments[i].clone())
+        wrote = true
+        i += 1
+    }
+    wrote
+}
+
+fn has_style(
+    styles: [wf.core.whatsapp_formatting.WhatsAppInlineStyle],
+    want: wf.core.whatsapp_formatting.WhatsAppInlineStyle,
+) -> bool {
+    let i: u64 = 0
+    while i < styles.len() {
+        if styles[i] == want {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// One run of text with its styles, as HTML.
+priv fn push_segment(mut html: str, segment: wf.core.whatsapp_formatting.WhatsAppInlineSegment) {
+    let styles = segment.styles()
+    let body: str = ""
+    match segment {
+        .Link { text, href, .. } => {
+            body = "<a href=\"${escape_html(href)}\">${escape_html(text)}</a>"
+        }
+        .Mention { text, .. } => {
+            body = "<a href=\"#\">${escape_html(text)}</a>"
+        }
+        .Text { text, .. } => {
+            body = escape_html(text)
+        }
+    }
+    let wrapped = body
+    if has_style(styles, wf.core.whatsapp_formatting.WhatsAppInlineStyle.Monospace)
+        || has_style(styles, wf.core.whatsapp_formatting.WhatsAppInlineStyle.InlineCode)
+    {
+        wrapped = "<code>$wrapped</code>"
+    }
+    if has_style(styles, wf.core.whatsapp_formatting.WhatsAppInlineStyle.Strikethrough) {
+        wrapped = "<del>$wrapped</del>"
+    }
+    if has_style(styles, wf.core.whatsapp_formatting.WhatsAppInlineStyle.Italic) {
+        wrapped = "<em>$wrapped</em>"
+    }
+    if has_style(styles, wf.core.whatsapp_formatting.WhatsAppInlineStyle.Bold) {
+        wrapped = "<strong>$wrapped</strong>"
+    }
+    html.push(wrapped)
+}
+
+/// The text a person typed, as inert HTML.
+pub fn escape_html(text: str) -> str {
+    let escaped: str = ""
+    for character in text.chars() {
+        if character == '&' {
+            escaped.push("&amp;")
+        } else if character == '<' {
+            escaped.push("&lt;")
+        } else if character == '>' {
+            escaped.push("&gt;")
+        } else if character == '"' {
+            escaped.push("&quot;")
+        } else {
+            escaped.push_char(character)
+        }
+    }
+    escaped
+}
+
+/// The opening fence of a code block, when the line is one.
+priv fn fence_of(line: str) -> Option<str> {
+    if !line.starts_with("```") {
+        return .None
+    }
+    let rest = line[3..line.len()].clone()
+    .Some(rest.trim())
+}
+
+/// Reads a fence and the lines that follow it, up to its closing pair.
+priv fn read_fence(lines: [str], start: u64, language: str) -> (Block, u64) {
+    let text: Vec<str> = []
+    let index = start + 1
+    while index < lines.len() {
+        if lines[index].trim().starts_with("```") {
+            index += 1
+            break
+        }
+        text.push(lines[index].clone())
+        index += 1
+    }
+    let joined = std.text.join(text, "\n")
+    (
+        Block.Code {
+            language: language.clone()
+            text: joined
+        },
+        index
+    )
+}
+
+/// The level and the text of a heading, when the line is one.
+priv fn heading_of(line: str) -> Option<HeadingMark> {
+    let marks: u64 = 0
+    for character in line.chars() {
+        if character == '#' {
+            marks += 1
+        } else {
+            break
+        }
+    }
+    if marks < 1 || marks > 6 {
+        return .None
+    }
+    if marks >= line.len() {
+        return .None
+    }
+    let rest = line[marks..line.len()].clone()
+    if !rest.starts_with(" ") {
+        return .None
+    }
+    .Some(HeadingMark {
+        level: marks.to_u8()
+        text: rest[1..rest.len()].clone()
+    })
+}
+
+/// Whether the line is a rule of three or more of the same character.
+priv fn rule_of(line: str) -> bool {
+    let compact: str = ""
+    for character in line.chars() {
+        if character != ' ' {
+            compact.push_char(character)
+        }
+    }
+    if std.text.char_count(compact) < 3 {
+        return false
+    }
+    let first: Option<std.text.Char> = .None
+    let count: u64 = 0
+    for character in compact.chars() {
+        if count == 0 {
+            first = .Some(character)
+        } else {
+            let f = first ?? return false
+            if character != f {
+                return false
+            }
+        }
+        count += 1
+    }
+    let f = first ?? return false
+    f == '-' || f == '*' || f == '_'
+}
+
+/// The bullet or number of a list item, when the line is one.
+priv fn list_marker(line: str) -> Option<ListMarker> {
+    if line.starts_with("- ") {
+        return .Some(ListMarker {
+            ordered: false
+            start: 1
+            text: line[2..line.len()].clone()
+        })
+    }
+    if line.starts_with("* ") {
+        return .Some(ListMarker {
+            ordered: false
+            start: 1
+            text: line[2..line.len()].clone()
+        })
+    }
+    if line.starts_with("+ ") {
+        return .Some(ListMarker {
+            ordered: false
+            start: 1
+            text: line[2..line.len()].clone()
+        })
+    }
+    let digit_bytes: u64 = 0
+    while digit_bytes < line.len() {
+        let byte = line.byte(digit_bytes)
+        if byte >= 48 && byte <= 57 {
+            digit_bytes += 1
+        } else {
+            break
+        }
+    }
+    if digit_bytes == 0 || digit_bytes > line.len() {
+        return .None
+    }
+    let rest = line[digit_bytes..line.len()].clone()
+    let text: str = ""
+    if rest.starts_with(". ") {
+        text = rest[2..rest.len()].clone()
+    } else if rest.starts_with(") ") {
+        text = rest[2..rest.len()].clone()
+    } else {
+        return .None
+    }
+    let value: u64 = 0
+    let overflow: bool = false
+    let j: u64 = 0
+    while j < digit_bytes {
+        let d = (line.byte(j) - 48).to_u64()
+        if value > (4_294_967_295 - d) / 10 {
+            overflow = true
+            break
+        }
+        value = value * 10 + d
+        j += 1
+    }
+    let start: u32 = if overflow { 1 } else { value.to_u32() }
+    .Some(ListMarker {
+        ordered: true
+        start
+        text
+    })
+}
+
+/// The text of a quote line, when the line is one.
+priv fn quote_line(line: str) -> Option<str> {
+    if line.starts_with("> ") {
+        return .Some(line[2..line.len()].clone())
+    }
+    if line.starts_with(">") {
+        return .Some(line[1..line.len()].clone())
+    }
+    .None
+}
+
+/// Reads consecutive lines of the same list.
+priv fn read_list(lines: [str], start: u64, ordered: bool, first: u32) -> (Block, u64) {
+    let items: Vec<str> = []
+    let index = start
+    while index < lines.len() {
+        let trimmed = lines[index].trim()
+        let marker = list_marker(trimmed)
+        if marker is .None {
+            break
+        }
+        let m = marker ?? break
+        if m.ordered != ordered {
+            break
+        }
+        items.push(m.text)
+        index += 1
+    }
+    (
+        Block.List {
+            ordered
+            start: first
+            items
+        },
+        index
+    )
+}
+
+/// Reads consecutive lines of the same quote.
+priv fn read_quote(lines: [str], start: u64) -> (Block, u64) {
+    let quoted: Vec<str> = []
+    let index = start
+    while index < lines.len() {
+        let trimmed = lines[index].trim()
+        let text = quote_line(trimmed)
+        if text is .None {
+            break
+        }
+        let value = text ?? break
+        quoted.push(value.trim_start())
+        index += 1
+    }
+    (Block.Quote { lines: quoted }, index)
+}
+
+/// Reads a paragraph: every line up to a blank one or up to a line that opens
+/// a block of its own.
+priv fn read_paragraph(lines: [str], start: u64) -> (Block, u64) {
+    let text: Vec<str> = []
+    let index = start
+    while index < lines.len() {
+        let trimmed = lines[index].trim()
+        if trimmed.is_empty() {
+            break
+        }
+        if index > start {
+            let opens: bool = false
+            if fence_of(trimmed) is .Some(_) {
+                opens = true
+            } else if heading_of(trimmed) is .Some(_) {
+                opens = true
+            } else if rule_of(trimmed) {
+                opens = true
+            } else if list_marker(trimmed) is .Some(_) {
+                opens = true
+            } else if quote_line(trimmed) is .Some(_) {
+                opens = true
+            } else if table_at(lines, index) is .Some(_) {
+                opens = true
+            }
+            if opens {
+                break
+            }
+        }
+        text.push(lines[index].clone())
+        index += 1
+    }
+    (Block.Paragraph { lines: text }, index)
+}
+
+/// Reads a table, when the line opens one: a header row and a row of dashes.
+priv fn table_at(lines: [str], start: u64) -> Option<TableAt> {
+    if start >= lines.len() || start + 1 >= lines.len() {
+        return .None
+    }
+    let header_opt = cells_of(lines[start])
+    if header_opt is .None {
+        return .None
+    }
+    let header = header_opt ?? return .None
+    let dashes_opt = cells_of(lines[start + 1])
+    if dashes_opt is .None {
+        return .None
+    }
+    let dashes = dashes_opt ?? return .None
+    if dashes.len() == 0 {
+        return .None
+    }
+    let d: u64 = 0
+    while d < dashes.len() {
+        if !is_dash_cell(dashes[d]) {
+            return .None
+        }
+        d += 1
+    }
+    let align: Vec<Align> = []
+    for cell in move dashes {
+        align.push(align_of(cell))
+    }
+    let rows: Vec<Vec<str>> = []
+    let index = start + 2
+    while index < lines.len() {
+        let cells_opt = cells_of(lines[index])
+        if cells_opt is .None {
+            break
+        }
+        let cells = cells_opt ?? break
+        if cells.len() == 0 {
+            break
+        }
+        rows.push(cells)
+        index += 1
+    }
+    .Some(TableAt {
+        table: Table {
+            header
+            align
+            rows
+        }
+        next: index
+    })
+}
+
+/// The cells of a table line, when the line is one.
+priv fn cells_of(line: str) -> Option<Vec<str>> {
+    let trimmed = line.trim()
+    if !trimmed.contains("|") {
+        return .None
+    }
+    let inner = trimmed.trim_matches("|")
+    let raw = inner.split("|")
+    let out: Vec<str> = []
+    for cell in move raw {
+        out.push(cell.trim())
+    }
+    .Some(out)
+}
+
+/// Whether a cell of the row of dashes is one.
+priv fn is_dash_cell(cell: str) -> bool {
+    let trimmed = std.text.trim_matches(cell.trim(), ":")
+    if trimmed.is_empty() {
+        return false
+    }
+    for character in trimmed.chars() {
+        if character != '-' {
+            return false
+        }
+    }
+    true
+}
+
+/// How a cell of the row of dashes lines its column up.
+priv fn align_of(cell: str) -> Align {
+    let trimmed = cell.trim()
+    let left = trimmed.starts_with(":")
+    let right = trimmed.ends_with(":")
+    if left && right {
+        return Align.Center
+    }
+    if left {
+        return Align.Left
+    }
+    if right {
+        return Align.Right
+    }
+    Align.Default
+}

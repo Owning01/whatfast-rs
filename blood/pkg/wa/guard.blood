@@ -1,0 +1,646 @@
+namespace wf.wa
+
+// The door of the local endpoint: who is asking, and what it may do.
+
+pub enum Who {
+    User,
+    Agent { id: str, grant: wf.auto.Grant },
+    Denied(str),
+}
+
+pub struct Denied {
+    pub code: str = "",
+    pub message: str = "",
+}
+
+pub fn Denied.response(denied: Denied) -> wf.protocol.RpcResponse {
+    wf.protocol.RpcResponse {
+        result: .Some(wf.protocol.RpcResponse_Result.Error(wf.protocol.RpcError {
+            code: denied.code.clone(),
+            message: denied.message.clone(),
+            retryable: false,
+        })),
+    }
+}
+
+priv fn out_of_scope(chat_id: str, needed: wf.auto.Scope) -> Denied {
+    Denied {
+        code: "forbidden",
+        message: "the grant of this agent does not allow ${wf.auto.Scope.as_str(needed)} in ${chat_id}: ask the user to widen it",
+    }
+}
+
+priv fn internal_denied(what: str) -> Denied {
+    Denied { code: "internal", message: "${what}: agents.db is not available" }
+}
+
+pub struct Guard {
+    pub data_dir: str = "",
+    pub offset_minutes: i32 = 0,
+}
+
+pub fn Guard.agents_path(guard: Guard) -> str {
+    std.path.join(guard.data_dir.clone(), "agents.db")
+}
+
+pub fn Guard.new(data_dir: str, offset_minutes: i32) -> Guard {
+    Guard { data_dir: data_dir.clone(), offset_minutes: offset_minutes }
+}
+
+pub fn Guard.open(data_dir: str, offset_minutes: i32) -> Option<Guard> needs { std.sys.Fs } {
+    let path = std.path.join(data_dir.clone(), "agents.db")
+    let opened: Option<wf.auto.Db> = try { .Some(wf.auto.open(path)?) } catch { _ => .None }
+    match opened {
+        .Some(db) => {
+            wf.auto.close(move db)
+            .Some(Guard { data_dir: data_dir.clone(), offset_minutes: offset_minutes })
+        },
+        .None => .None,
+    }
+}
+
+priv fn open_agents_opt(guard: Guard) -> Option<wf.auto.Db> needs { std.sys.Fs } {
+    try { .Some(wf.auto.open(guard.agents_path())?) } catch { _ => .None }
+}
+
+/// Who is on the other side of a handshake.
+pub fn Guard.identify(guard: Guard, agent_id: str, token: str) -> Who needs { std.sys.Fs } {
+    let id = agent_id.trim()
+    if id.is_empty() { return .User }
+    let db_opt = open_agents_opt(guard)
+    match db_opt {
+        .None => .Denied("agents.db is not available"),
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            let row_opt: Option<wf.auto.AgentRow> = try { wf.auto.agent(mut db, id)?.clone() } catch { _ => return .Denied("agents.db is not available") }
+            match row_opt {
+                .None => .Denied("the agent ${id} is not connected: connect it from Whatfast"),
+                .Some(row) => {
+                    match row.revoked_ms {
+                        .Some(_) => .Denied("the agent ${id} was disconnected"),
+                        .None => {
+                            let ok: bool = try { wf.auto.authorize(mut db, id, token)? } catch { _ => false }
+                            if ok {
+                                .Agent { id: id.clone(), grant: row.grant.clone() }
+                            } else {
+                                .Denied("the token of ${id} does not match: reconnect it from Whatfast")
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// The grant in force right now for one agent.
+pub fn Guard.current_grant(guard: Guard, id: str) -> wf.auto.Grant needs { std.sys.Fs } fails { Denied } {
+    let db_opt = open_agents_opt(guard)
+    match db_opt {
+        .None => fail internal_denied("reading the grant"),
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            let row_opt: Option<wf.auto.AgentRow> = try { wf.auto.agent(mut db, id)?.clone() } catch { _ => fail internal_denied("reading the grant") }
+            match row_opt {
+                .None => fail Denied { code: "unauthorized", message: "the agent ${id} is not connected: connect it from Whatfast" },
+                .Some(row) => {
+                    match row.revoked_ms {
+                        .Some(_) => fail Denied { code: "unauthorized", message: "the agent ${id} was disconnected" },
+                        .None => row.grant.clone(),
+                    }
+                },
+            }
+        },
+    }
+}
+
+pub fn Guard.current_grant_opt(guard: Guard, id: str) -> Option<wf.auto.Grant> needs { std.sys.Fs } {
+    try { .Some(guard.current_grant(id)?) } catch { _ => .None }
+}
+
+// --- grant-wrapped access to agents.db --------------------------------------
+
+pub fn Guard.autoreply_config(guard: Guard) -> Option<wf.auto.AutoReplyConfig> needs { std.sys.Fs } {
+    match open_agents_opt(guard) {
+        .None => .None,
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            try { .Some(wf.auto.get_autoreply_config(mut db)?.clone()) } catch { _ => .None }
+        },
+    }
+}
+
+pub fn Guard.save_autoreply_config(guard: Guard, cfg: wf.auto.AutoReplyConfig) -> bool needs { std.sys.Fs } {
+    match open_agents_opt(guard) {
+        .None => false,
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            try { wf.auto.save_autoreply_config(mut db, cfg)? } catch { _ => return false }
+            true
+        },
+    }
+}
+
+pub fn Guard.autoreply_rules(guard: Guard) -> std.Vec<wf.auto.AutoReplyRule> needs { std.sys.Fs } {
+    match open_agents_opt(guard) {
+        .None => [],
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            let rules: Option<std.Vec<wf.auto.AutoReplyRule>> = try { .Some(wf.auto.list_autoreply_rules(mut db)?) } catch { _ => .None }
+            match rules {
+                .Some(out) => out,
+                .None => [],
+            }
+        },
+    }
+}
+
+pub fn Guard.upsert_autoreply_rule(guard: Guard, rule: wf.auto.AutoReplyRule, now_ms: i64) -> Option<i64> needs { std.sys.Fs } {
+    match open_agents_opt(guard) {
+        .None => .None,
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            try { .Some(wf.auto.upsert_autoreply_rule(mut db, rule, now_ms)?) } catch { _ => .None }
+        },
+    }
+}
+
+pub fn Guard.claim_cooldown(guard: Guard, chat_id: str, rule_key: str, cooldown_secs: i64, now_ms: i64) -> bool needs { std.sys.Fs } {
+    match open_agents_opt(guard) {
+        .None => false,
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            let claimed: Option<bool> = try { .Some(wf.auto.claim_autoreply_cooldown(mut db, chat_id, rule_key, cooldown_secs, now_ms)?) } catch { _ => .None }
+            match claimed {
+                .Some(ok) => ok,
+                .None => false,
+            }
+        },
+    }
+}
+
+pub fn Guard.add_draft(guard: Guard, draft: wf.auto.Draft) -> i64 needs { std.sys.Fs } fails { Denied } {
+    let db_opt = open_agents_opt(guard)
+    match db_opt {
+        .None => fail internal_denied("writing a draft"),
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            try {
+                wf.auto.add_draft(mut db, draft)?
+            } catch {
+                _ => fail internal_denied("writing a draft"),
+            }
+        },
+    }
+}
+
+pub fn Guard.draft(guard: Guard, id: i64) -> Option<wf.auto.Draft> needs { std.sys.Fs } fails { Denied } {
+    let db_opt = open_agents_opt(guard)
+    match db_opt {
+        .None => fail internal_denied("reading a draft"),
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            try { wf.auto.draft(mut db, id)?.clone() } catch { _ => fail internal_denied("reading a draft") }
+        },
+    }
+}
+
+pub fn Guard.list_drafts(guard: Guard, state: wf.auto.DraftState, limit: u32) -> std.Vec<wf.auto.Draft> needs { std.sys.Fs } fails { Denied } {
+    let db_opt = open_agents_opt(guard)
+    match db_opt {
+        .None => fail internal_denied("listing drafts"),
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            let rows: Option<std.Vec<wf.auto.Draft>> = try { .Some(wf.auto.list_drafts(mut db, state, limit)?) } catch { _ => .None }
+            match rows {
+                .Some(out) => out,
+                .None => fail internal_denied("listing drafts"),
+            }
+        },
+    }
+}
+
+pub fn Guard.set_draft_state(guard: Guard, id: i64, state: wf.auto.DraftState) -> bool needs { std.sys.Fs } fails { Denied } {
+    let db_opt = open_agents_opt(guard)
+    match db_opt {
+        .None => fail internal_denied("updating a draft"),
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            let changed: Option<bool> = try { .Some(wf.auto.set_draft_state(mut db, id, state)?) } catch { _ => .None }
+            match changed {
+                .Some(ok) => ok,
+                .None => fail internal_denied("updating a draft"),
+            }
+        },
+    }
+}
+
+pub fn Guard.schedules(guard: Guard) -> std.Vec<wf.auto.Schedule> needs { std.sys.Fs } fails { Denied } {
+    let db_opt = open_agents_opt(guard)
+    match db_opt {
+        .None => fail internal_denied("listing schedules"),
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            let rows: Option<std.Vec<wf.auto.Schedule>> = try { .Some(wf.auto.list_schedules(mut db)?) } catch { _ => .None }
+            match rows {
+                .Some(out) => out,
+                .None => fail internal_denied("listing schedules"),
+            }
+        },
+    }
+}
+
+pub fn Guard.schedule(guard: Guard, id: i64) -> Option<wf.auto.Schedule> needs { std.sys.Fs } fails { Denied } {
+    let db_opt = open_agents_opt(guard)
+    match db_opt {
+        .None => fail internal_denied("reading a schedule"),
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            try { wf.auto.schedule(mut db, id)?.clone() } catch { _ => fail internal_denied("reading a schedule") }
+        },
+    }
+}
+
+pub fn Guard.upsert_schedule(guard: Guard, schedule: wf.auto.Schedule) -> i64 needs { std.sys.Fs } fails { Denied } {
+    let db_opt = open_agents_opt(guard)
+    match db_opt {
+        .None => fail internal_denied("writing a schedule"),
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            try {
+                wf.auto.upsert_schedule(mut db, schedule)?
+            } catch {
+                _ => fail internal_denied("writing a schedule"),
+            }
+        },
+    }
+}
+
+pub fn Guard.remove_schedule(guard: Guard, id: i64) -> () needs { std.sys.Fs } fails { Denied } {
+    let db_opt = open_agents_opt(guard)
+    match db_opt {
+        .None => fail internal_denied("removing a schedule"),
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            try { wf.auto.remove_schedule(mut db, id)? } catch { _ => fail internal_denied("removing a schedule") }
+        },
+    }
+}
+
+pub fn Guard.pause_schedule(guard: Guard, id: i64, paused: bool) -> () needs { std.sys.Fs } fails { Denied } {
+    let db_opt = open_agents_opt(guard)
+    match db_opt {
+        .None => fail internal_denied("pausing a schedule"),
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            try { wf.auto.pause_schedule(mut db, id, paused)? } catch { _ => fail internal_denied("pausing a schedule") }
+        },
+    }
+}
+
+pub fn Guard.set_schedule_next(guard: Guard, id: i64, next_at_ms: Option<i64>) -> () needs { std.sys.Fs } fails { Denied } {
+    let db_opt = open_agents_opt(guard)
+    match db_opt {
+        .None => fail internal_denied("updating a schedule"),
+        .Some(db) => {
+            defer wf.auto.close(move db)
+            try { wf.auto.set_schedule_next(mut db, id, next_at_ms)? } catch { _ => fail internal_denied("updating a schedule") }
+        },
+    }
+}
+
+/// Records one tool call of an agent in the log the user reads.
+pub fn Guard.log(guard: Guard, who: Who, call: wf.auto.Call, at_ms: i64) -> () needs { std.sys.Fs } {
+    match who {
+        .Agent { .. } => {
+            match open_agents_opt(guard) {
+                .None => (),
+                .Some(db) => {
+                    defer wf.auto.close(move db)
+                    let _ = try wf.auto.log_call(mut db, call, at_ms)
+                },
+            }
+        },
+        _ => (),
+    }
+}
+
+// --- policy -----------------------------------------------------------------
+
+pub fn is_group_jid(jid: str) -> bool {
+    std.text.ends_with(jid.clone(), "@g.us")
+        || std.text.ends_with(jid.clone(), "@broadcast")
+        || std.text.ends_with(jid.clone(), "@newsletter")
+}
+
+pub fn local_minute(now_ms: i64, offset_minutes: i32) -> u16 {
+    let local = now_ms + offset_minutes.to_i64() * 60_000i64
+    let sod = std.i64.rem_floor(local, 86_400_000i64)
+    (sod / 60_000i64).to_u16()
+}
+
+priv fn Guard.readable(guard: Guard, agent_id: str, grant: wf.auto.Grant, chat_id: str, needed: wf.auto.Scope) -> () fails { Denied } {
+    let _ = agent_id
+    let is_group = is_group_jid(chat_id.clone())
+    if !grant.allows(chat_id.clone(), is_group, needed) {
+        fail out_of_scope(chat_id, needed)
+    }
+}
+
+priv fn count_sends(guard: Guard, agent_id: str, since_ms: i64) -> Option<u32> needs { std.sys.Fs } {
+    let opened: Option<bsqlite.Database> = try { .Some(bsqlite.Database.open_rw(guard.agents_path())?) } catch { _ => .None }
+    match opened {
+        .None => .None,
+        .Some(raw) => {
+            defer bsqlite.Database.close(move raw)
+            let counted: Option<i64> = try {
+                let rs = raw.query_params(
+                    "SELECT COUNT(*) FROM agent_calls WHERE agent_id=?1 AND tool IN ('send_text','send_image','send_attachment') AND ok=1 AND at_ms>=?2",
+                    [bsqlite.OwnedVal.text(agent_id), bsqlite.OwnedVal.Int(since_ms)],
+                )?
+                if rs.len() == 0 {
+                    .Some(0i64)
+                } else {
+                    match rs.cell(0u64, 0u64) {
+                        .Some(value) => match value.as_i64() {
+                            .Some(number) => .Some(number),
+                            .None => .None,
+                        },
+                        .None => .None,
+                    }
+                }
+            } catch { _ => .None }
+            match counted {
+                .Some(number) => .Some(if number < 0i64 { 0u32 } else { number.to_u64().to_u32() }),
+                .None => .None,
+            }
+        },
+    }
+}
+
+fn Guard.within_limits(guard: Guard, agent_id: str, grant: wf.auto.Grant) -> () needs { std.sys.Clock, std.sys.Fs } fails { Denied } {
+    let now = now_ms()
+    let minute_of_day = local_minute(now, guard.offset_minutes)
+    if !grant.open_at(minute_of_day) {
+        let opening = match grant.window.clone() {
+            .Some(window) => window.to_str(),
+            .None => "sin ventana",
+        }
+        fail Denied {
+            code: "out_of_window",
+            message: "the working hours of this agent are ${opening}: the message waits for the window",
+        }
+    }
+    if grant.per_hour > 0u16 {
+        let since = now - 3_600_000i64
+        match count_sends(guard, agent_id, since) {
+            .Some(sent) => {
+                if sent >= grant.per_hour.to_u32() {
+                    fail Denied {
+                        code: "rate_limited",
+                        message: "the agent already sent ${sent} messages in the last hour: its ceiling is ${grant.per_hour}",
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+pub fn Guard.check(guard: Guard, who: Who, request: wf.protocol.RpcRequest_Request) -> () needs { std.sys.Fs, std.sys.Clock } fails { Denied } {
+    match who {
+        .User => return,
+        .Denied(reason) => fail Denied { code: "unauthorized", message: reason.clone() },
+        .Agent { id, .. } => {
+            let current = guard.current_grant(id.clone())?
+            let grant = current
+            match request {
+                .ListMessages(req) => guard.readable(id.clone(), grant.clone(), req.chat_id.clone(), .Read)?,
+                .ListMessagesAfter(req) => guard.readable(id.clone(), grant.clone(), req.chat_id.clone(), .Read)?,
+                .ListMessagesAround(req) => guard.readable(id.clone(), grant.clone(), req.chat_id.clone(), .Read)?,
+                .OpenMessageWindow(req) => guard.readable(id.clone(), grant.clone(), req.chat_id.clone(), .Read)?,
+                .GetChatInfo(req) => guard.readable(id.clone(), grant.clone(), req.chat_id.clone(), .Read)?,
+                .GetMessageAttachment(req) => guard.readable(id.clone(), grant.clone(), req.chat_id.clone(), .Read)?,
+                .ListPinnedMessages(req) => guard.readable(id.clone(), grant.clone(), req.chat_id.clone(), .Read)?,
+                .ListChats(_) | .SearchLocal(_) => {
+                    if !grant.scope.covers(.Read) {
+                        fail out_of_scope("*", .Read)
+                    }
+                },
+                .SetTyping(req) => guard.readable(id.clone(), grant.clone(), req.chat_id.clone(), .Send)?,
+                .SendText(req) => {
+                    guard.readable(id.clone(), grant.clone(), req.chat_id.clone(), .Send)?
+                    guard.within_limits(id.clone(), grant.clone())?
+                },
+                .SendImage(req) => {
+                    guard.readable(id.clone(), grant.clone(), req.chat_id.clone(), .Send)?
+                    guard.within_limits(id.clone(), grant.clone())?
+                },
+                .SendAttachment(req) => {
+                    guard.readable(id.clone(), grant.clone(), req.chat_id.clone(), .Send)?
+                    guard.within_limits(id.clone(), grant.clone())?
+                },
+                .SendReaction(req) => guard.readable(id.clone(), grant.clone(), req.chat_id.clone(), .Send)?,
+                .DraftPropose(req) => {
+                    guard.readable(id.clone(), grant.clone(), req.chat_id.clone(), .Draft)?
+                    if !req.agent_id.is_empty() && req.agent_id != id {
+                        fail Denied { code: "forbidden", message: "${id} cannot write drafts of ${req.agent_id}" }
+                    }
+                },
+                .DraftList(_) | .DraftDecide(_) => {
+                    if !grant.scope.covers(.Read) {
+                        fail out_of_scope("*", .Read)
+                    }
+                },
+                .Hello(_) | .GetAuthState(_) | .Shutdown(_) | .Reconnect(_) => (),
+                other => fail Denied {
+                    code: "forbidden",
+                    message: "${tool_name(other)} is not a tool of an agent: an agent reads, drafts and sends, nothing else",
+                },
+            }
+        },
+    }
+}
+
+priv fn chat_in_list(allow: std.Vec<str>, chat_id: str, fallback: str) -> bool {
+    for i in 0..allow.len() {
+        if !chat_id.is_empty() && allow[i] == chat_id { return true }
+        if !fallback.is_empty() && allow[i] == fallback { return true }
+    }
+    false
+}
+
+priv fn filter_result(result: Option<wf.protocol.RpcResponse_Result>, allow: std.Vec<str>) -> Option<wf.protocol.RpcResponse_Result> {
+    match result.clone() {
+        .Some(.ListChats(list)) => {
+            let kept: std.Vec<wf.protocol.Chat> = []
+            for chat in list.chats {
+                if chat_in_list(allow, chat.transport_jid.clone(), chat.id.clone()) { kept.push(chat.clone()) }
+            }
+            .Some(.ListChats(wf.protocol.ListChatsResponse {
+                chats: kept.clone(),
+                total_count: kept.len(),
+                next_cursor: list.next_cursor.clone(),
+                unknown: list.unknown.clone(),
+            }))
+        },
+        .Some(.SearchLocal(found)) => {
+            let messages: std.Vec<wf.protocol.MessageSearchResult> = []
+            for item in found.messages {
+                if chat_in_list(allow, item.chat_id.clone(), item.chat_id.clone()) { messages.push(item.clone()) }
+            }
+            let groups: std.Vec<wf.protocol.Chat> = []
+            for chat in found.groups {
+                if chat_in_list(allow, chat.transport_jid.clone(), chat.id.clone()) { groups.push(chat.clone()) }
+            }
+            let contacts: std.Vec<wf.protocol.ContactSearchResult> = []
+            for contact in found.contacts {
+                if !contact.chat_id.is_empty() && chat_in_list(allow, contact.chat_id.clone(), contact.chat_id.clone()) {
+                    contacts.push(contact.clone())
+                }
+            }
+            .Some(.SearchLocal(wf.protocol.SearchLocalResponse {
+                contacts: contacts,
+                groups: groups,
+                messages: messages,
+                unknown: found.unknown.clone(),
+            }))
+        },
+        other => other,
+    }
+}
+
+/// Cuts a response down to what the grant covers.
+pub fn Guard.filter(guard: Guard, who: Who, response: wf.protocol.RpcResponse) -> wf.protocol.RpcResponse needs { std.sys.Fs } {
+    let id = match who {
+        .Agent { id, .. } => id.clone(),
+        _ => return response.clone(),
+    }
+    let grant = match guard.current_grant_opt(id) {
+        .Some(g) => g,
+        .None => wf.auto.Grant.default(),
+    }
+    let filter = grant.chats.clone()
+    match filter {
+        .All => response.clone(),
+        .List { chats } => wf.protocol.RpcResponse {
+            result: filter_result(response.result.clone(), chats),
+            unknown: response.unknown.clone(),
+        },
+    }
+}
+
+pub fn Guard.next_turn(guard: Guard, cron: str, after_ms: i64, window: Option<wf.auto.Window>) -> Option<i64> {
+    match wf.auto.next_at(cron, after_ms, guard.offset_minutes) {
+        .Some(next) => .Some(wf.auto.defer_to_window(next, window, guard.offset_minutes)),
+        .None => .None,
+    }
+}
+
+/// The name of a request, for refusal and logging.
+pub fn tool_name(request: wf.protocol.RpcRequest_Request) -> str {
+    match request {
+        .Hello(_) => "hello",
+        .GetAuthState(_) => "get_auth_state",
+        .StartPairing(_) => "start_pairing",
+        .ListChats(_) => "list_chats",
+        .ListMessages(_) => "list_messages",
+        .SendText(_) => "send_text",
+        .MarkRead(_) => "mark_read",
+        .Logout(_) => "logout",
+        .Shutdown(_) => "shutdown",
+        .GetChatAvatar(_) => "get_chat_avatar",
+        .SendReaction(_) => "send_reaction",
+        .GetParticipantAvatar(_) => "get_participant_avatar",
+        .RepairRecentReactions(_) => "repair_recent_reactions",
+        .SendImage(_) => "send_image",
+        .GetMessageImage(_) => "get_message_image",
+        .SearchLocal(_) => "search_local",
+        .OpenContact(_) => "open_contact",
+        .ListMessagesAround(_) => "list_messages_around",
+        .SendSticker(_) => "send_sticker",
+        .OpenMessageWindow(_) => "open_message_window",
+        .ListMessagesAfter(_) => "list_messages_after",
+        .GetChatInfo(_) => "get_chat_info",
+        .SetTyping(_) => "set_typing",
+        .GetMessageAttachment(_) => "get_message_attachment",
+        .SendAttachment(_) => "send_attachment",
+        .ListStickers(_) => "list_stickers",
+        .SendStickerFromLibrary(_) => "send_sticker_from_library",
+        .CreatePoll(_) => "create_poll",
+        .VotePoll(_) => "vote_poll",
+        .SetMessagePin(_) => "set_message_pin",
+        .ListPinnedMessages(_) => "list_pinned_messages",
+        .ForwardMessage(_) => "forward_message",
+        .EditMessage(_) => "edit_message",
+        .GetSyncStatus(_) => "get_sync_status",
+        .RequestOlderHistory(_) => "request_older_history",
+        .GetChatHistoryCoverage(_) => "get_chat_history_coverage",
+        .GetHistoryOverview(_) => "get_history_overview",
+        .Reconnect(_) => "reconnect",
+        .GetIntegrityStatus(_) => "get_integrity_status",
+        .RepairLocalCache(_) => "repair_local_cache",
+        .DeleteMessage(_) => "delete_message",
+        .ListStatuses(_) => "list_statuses",
+        .SubscribeNewsletter(_) => "subscribe_newsletter",
+        .ListNewsletters(_) => "list_newsletters",
+        .ListNewsletterMessages(_) => "list_newsletter_messages",
+        .UnsubscribeNewsletter(_) => "unsubscribe_newsletter",
+        .SetChatPin(_) => "set_chat_pin",
+        .SetChatArchive(_) => "set_chat_archive",
+        .SetChatMute(_) => "set_chat_mute",
+        .SetChatBlock(_) => "set_chat_block",
+        .CallPlace(_) => "call_place",
+        .CallAccept(_) => "call_accept",
+        .CallReject(_) => "call_reject",
+        .CallHangup(_) => "call_hangup",
+        .CallMute(_) => "call_mute",
+        .CallAudio(_) => "call_audio",
+        .CallVideo(_) => "call_video",
+        .DraftPropose(_) => "draft_propose",
+        .DraftList(_) => "draft_list",
+        .DraftDecide(_) => "draft_decide",
+        .DraftFinish(_) => "draft_finish",
+        .GuideInstall(_) => "guide_install",
+        .GuideRemove(_) => "guide_remove",
+        .GuideStatus(_) => "guide_status",
+        .AgentAsk(_) => "agent_ask",
+        .ScheduleList(_) => "schedule_list",
+        .SchedulePut(_) => "schedule_put",
+        .SchedulePause(_) => "schedule_pause",
+        .ScheduleRemove(_) => "schedule_remove",
+        .CreateGroup(_) => "create_group",
+        .StorageUsage(_) => "storage_usage",
+        .ClearMediaCache(_) => "clear_media_cache",
+        .GetLinkPreview(_) => "get_link_preview",
+        .ListChatMedia(_) => "list_chat_media",
+        .GetMessageSound(_) => "get_message_sound",
+        .SendInteractiveReply(_) => "send_interactive_reply",
+        .SendContact(_) => "send_contact",
+        .JoinGroup(_) => "join_group",
+        .ClearChat(_) => "clear_chat",
+        .DeleteChat(_) => "delete_chat",
+        .GetBotPicture(_) => "get_bot_picture",
+    }
+}
+
+pub fn chat_of(request: wf.protocol.RpcRequest_Request) -> Option<str> {
+    match request {
+        .ListMessages(req) => .Some(req.chat_id.clone()),
+        .ListMessagesAfter(req) => .Some(req.chat_id.clone()),
+        .ListMessagesAround(req) => .Some(req.chat_id.clone()),
+        .OpenMessageWindow(req) => .Some(req.chat_id.clone()),
+        .GetChatInfo(req) => .Some(req.chat_id.clone()),
+        .GetMessageAttachment(req) => .Some(req.chat_id.clone()),
+        .ListPinnedMessages(req) => .Some(req.chat_id.clone()),
+        .SetTyping(req) => .Some(req.chat_id.clone()),
+        .SendText(req) => .Some(req.chat_id.clone()),
+        .SendImage(req) => .Some(req.chat_id.clone()),
+        .SendAttachment(req) => .Some(req.chat_id.clone()),
+        .SendReaction(req) => .Some(req.chat_id.clone()),
+        .DraftPropose(req) => .Some(req.chat_id.clone()),
+        .ClearChat(req) => .Some(req.chat_id.clone()),
+        .DeleteChat(req) => .Some(req.chat_id.clone()),
+        _ => .None,
+    }
+}

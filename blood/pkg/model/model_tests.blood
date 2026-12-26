@@ -1,0 +1,1147 @@
+/// Tests for the data model of Whatfast: store indexes and events, filters,
+/// settings JSON, favorites/starred, profile paths, emoji picker and the
+/// sticker helpers.
+namespace wf.model.tests
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn vec_of(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+priv fn strs_equal(actual: [str], expected: [str]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ids_of(chats: Vec<wf.protocol.Chat>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in 0..chats.len() {
+        ids.push(chats[i].id.clone())
+    }
+    ids
+}
+
+priv fn chat_make(
+    id: str,
+    kind: wf.protocol.ChatKind,
+    title: str,
+    ts: i64,
+    unread: u32,
+    pinned: bool,
+    archived: bool,
+    transport: str,
+) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone(),
+        kind: kind.clone(),
+        title: title.clone(),
+        last_message_timestamp_ms: ts,
+        unread_count: unread,
+        pinned: pinned,
+        archived: archived,
+        transport_jid: transport.clone(),
+    }
+}
+
+priv fn text_message(chat_id: str, id: str, ts: i64, text: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone(),
+        chat_id: chat_id.clone(),
+        sender_id: "sender",
+        sender_name: "Sender",
+        timestamp_ms: ts,
+        content: .Some(.Text(wf.protocol.TextContent { text: text.clone() })),
+    }
+}
+
+priv fn reaction_make(chat_id: str, message_id: str, sender_id: str, emoji: str, ts: i64) -> wf.protocol.Reaction {
+    wf.protocol.Reaction {
+        chat_id: chat_id.clone(),
+        message_id: message_id.clone(),
+        sender_id: sender_id.clone(),
+        emoji: emoji.clone(),
+        timestamp_ms: ts,
+    }
+}
+
+priv fn status_code(status: wf.protocol.MessageStatus) -> i32 {
+    wf.protocol.MessageStatus.to_i32(status)
+}
+
+priv fn require_chat(opt: Option<wf.protocol.Chat>) -> wf.protocol.Chat {
+    match opt {
+        .Some(chat) => chat.clone(),
+        .None => {
+            assert false
+            wf.protocol.Chat {}
+        },
+    }
+}
+
+priv fn require_message(opt: Option<wf.protocol.Message>) -> wf.protocol.Message {
+    match opt {
+        .Some(message) => message.clone(),
+        .None => {
+            assert false
+            wf.protocol.Message {}
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Store: chats, messages, receipts, reactions, events
+// ---------------------------------------------------------------------------
+
+test "store: chat upsert sorts, preserves avatar and indexes by id" {
+    let store = wf.model.Store.new()
+    assert store.chats.len() == 0
+    store.upsert_chat(chat_make("c1", .Direct, "Ana", 100, 3u32, false, false, ""))
+    store.set_chat_avatar("c1", "a.png")
+    store.upsert_chat(chat_make("c2", .Group, "Equipo", 300, 0u32, true, false, "123@g.us"))
+    store.upsert_chat(chat_make("c3", .Direct, "Old", 50, 1u32, false, true, "old@s.whatsapp.net"))
+    store.upsert_chat(chat_make("c4", .Direct, "Status", 400, 0u32, false, false, "status@broadcast"))
+    store.upsert_chat(chat_make("c5", .Direct, "News", 500, 0u32, false, false, "123@newsletter"))
+
+    assert store.chats.len() == 5
+    // Pinned first, then newest timestamp, then id.
+    assert strs_equal(ids_of(store.chats), ["c2", "c5", "c4", "c1", "c3"])
+    assert store.chat_index.lookup_str("c1") == .Some(3u64)
+    assert require_chat(store.chat_by_id("c2")).title == "Equipo"
+    assert require_chat(store.chat_by_id("c2")).title == "Equipo"
+    assert store.chat_by_id("missing") is .None
+
+    // Upsert without avatar keeps the local avatar path.
+    store.upsert_chat(chat_make("c1", .Direct, "Ana María", 120, 2u32, false, false, ""))
+    let updated = require_chat(store.chat_by_id("c1"))
+    assert updated.title == "Ana María"
+    assert updated.avatar_path == "a.png"
+    assert updated.unread_count == 2u32
+    assert store.chats.len() == 5
+
+    // Explicit avatar replaces it.
+    let with_avatar = chat_make("c1", .Direct, "Ana María", 120, 2u32, false, false, "")
+    with_avatar.avatar_path = "b.png"
+    store.upsert_chat(with_avatar)
+    assert require_chat(store.chat_by_id("c1")).avatar_path == "b.png"
+
+    // Selection and read markers.
+    store.select_chat("c1")
+    assert require_chat(store.selected_chat()).id == "c1"
+    assert store.mark_chat_read("c1") == 2u32
+    assert require_chat(store.chat_by_id("c1")).unread_count == 0u32
+    store.mark_chat_unread("c1")
+    assert require_chat(store.chat_by_id("c1")).unread_count == 1u32
+    store.restore_unread("c1", 7u32)
+    assert require_chat(store.chat_by_id("c1")).unread_count == 7u32
+    store.mark_all_read()
+    for i in 0..store.chats.len() {
+        assert store.chats[i].unread_count == 0u32
+    }
+
+    // Setter flags.
+    assert store.set_chat_pinned("c3", true)
+    assert require_chat(store.chat_by_id("c3")).pinned
+    assert store.chats[0].id == "c2"
+    assert store.chats[1].id == "c3"
+    assert !store.set_chat_pinned("missing", true)
+    assert store.set_chat_archived("c1", false)
+    assert store.set_chat_muted("c1", true, 999i64)
+    let muted = require_chat(store.chat_by_id("c1"))
+    assert muted.muted && muted.mute_until_ms == 999i64
+    assert store.set_chat_blocked("c1", true)
+    assert require_chat(store.chat_by_id("c1")).blocked
+}
+
+test "store: filters, search, folders and hidden conversations" {
+    let store = wf.model.Store.new()
+    let c1 = chat_make("c1", .Direct, "Ana", 100, 3u32, false, false, "")
+    c1.phone_number = "+54 9 381"
+    c1.contact_name = "Ana Contact"
+    c1.push_name = "AnaPush"
+    c1.business_name = "AnaBiz"
+    c1.last_message_preview = "Hola mundo"
+    store.upsert_chat(c1)
+    store.upsert_chat(chat_make("c2", .Group, "Equipo", 300, 0u32, true, false, "123@g.us"))
+    store.upsert_chat(chat_make("c3", .Direct, "Old", 50, 1u32, false, true, "old@s.whatsapp.net"))
+    store.upsert_chat(chat_make("c4", .Direct, "Status", 400, 0u32, false, false, "status@broadcast"))
+    store.upsert_chat(chat_make("c5", .Direct, "News", 500, 0u32, false, false, "123@newsletter"))
+
+    let favorites: Set<str> = Set.new()
+    let no_folder: Option<wf.model.ChatFolder> = Option<wf.model.ChatFolder>.None
+
+    let all = store.filtered_chats("", .All, favorites, no_folder)
+    assert strs_equal(ids_of(all), ["c2", "c1"])
+    let unread = store.filtered_chats("", .Unread, favorites, no_folder)
+    assert strs_equal(ids_of(unread), ["c1"])
+    let groups = store.filtered_chats("", .Groups, favorites, no_folder)
+    assert strs_equal(ids_of(groups), ["c2"])
+    let archived = store.filtered_chats("", .Archived, favorites, no_folder)
+    assert strs_equal(ids_of(archived), ["c3"])
+
+    favorites.insert("c1")
+    favorites.insert("c3")
+    let fav = store.filtered_chats("", .Favorites, favorites, no_folder)
+    assert strs_equal(ids_of(fav), ["c1"])
+
+    // Query matches title, preview, contact, push, business and phone ignoring case.
+    assert strs_equal(ids_of(store.filtered_chats("EQUI", .All, favorites, no_folder)), ["c2"])
+    assert strs_equal(ids_of(store.filtered_chats("hola", .All, favorites, no_folder)), ["c1"])
+    assert strs_equal(ids_of(store.filtered_chats("ana contact", .All, favorites, no_folder)), ["c1"])
+    assert strs_equal(ids_of(store.filtered_chats("anapush", .All, favorites, no_folder)), ["c1"])
+    assert strs_equal(ids_of(store.filtered_chats("ANABIZ", .All, favorites, no_folder)), ["c1"])
+    assert strs_equal(ids_of(store.filtered_chats("381", .All, favorites, no_folder)), ["c1"])
+    assert strs_equal(ids_of(store.filtered_chats("status", .All, favorites, no_folder)), [])
+    assert strs_equal(ids_of(store.filtered_chats("news", .All, favorites, no_folder)), [])
+
+    // A custom folder replaces the built-in filter but still hides archived/hidden.
+    let folder = wf.model.ChatFolder {
+        name: "Trabajo",
+        chat_ids: vec_of(["c1", "c3", "c4"]),
+    }
+    let by_folder = store.filtered_chats("", .Archived, favorites, .Some(folder))
+    assert strs_equal(ids_of(by_folder), ["c1"])
+
+    assert wf.model.is_hidden_conversation(chat_make("x", .Direct, "X", 0, 0u32, false, false, "status@broadcast"))
+    assert wf.model.is_hidden_conversation(chat_make("x", .Direct, "X", 0, 0u32, false, false, "1@newsletter"))
+    assert !wf.model.is_hidden_conversation(chat_make("x", .Direct, "X", 0, 0u32, false, false, "1@s.whatsapp.net"))
+    assert wf.model.ChatFilter.label(.Archived) == "Archived"
+    assert wf.model.ChatFilter.all().len() == 5
+}
+
+test "store: messages sort, preserve details, receipts, reactions and delete" {
+    let store = wf.model.Store.new()
+    store.upsert_chat(chat_make("c1", .Direct, "Ana", 100, 0u32, false, false, ""))
+    store.upsert_chat(chat_make("c2", .Direct, "Beto", 100, 0u32, false, false, ""))
+
+    store.upsert_message(text_message("c1", "m1", 100, "uno"))
+    store.upsert_message(text_message("c1", "m2", 200, "dos"))
+    store.upsert_message(text_message("c1", "m3", 150, "tres"))
+    store.upsert_message(text_message("c1", "m0", 150, "cero"))
+    let thread = store.messages_for("c1")
+    assert strs_equal(vec_of([]), [])
+    assert thread.len() == 4
+    assert thread[0].id == "m1"
+    assert thread[1].id == "m0"
+    assert thread[2].id == "m3"
+    assert thread[3].id == "m2"
+    assert store.message_index.lookup_str("2:c1m1") == .Some(0u64)
+    assert store.message_index.lookup_str("2:c1m2") == .Some(3u64)
+    assert require_message(store.message_by_id("c1", "m3")).id == "m3"
+    assert store.message_by_id("c1", "missing") is .None
+
+    // Hidden messages are skipped or remove the existing row.
+    let signal_msg = wf.protocol.Message {
+        id: "sig",
+        chat_id: "c1",
+        timestamp_ms: 180,
+        content: .Some(.Unsupported(wf.protocol.UnsupportedContent { type_name: "signal", fallback_text: "x" })),
+    }
+    assert wf.model.message_is_hidden(signal_msg)
+    store.upsert_message(signal_msg)
+    assert store.message_by_id("c1", "sig") is .None
+    let empty_unsupported = wf.protocol.Message {
+        id: "empty",
+        chat_id: "c1",
+        timestamp_ms: 181,
+        content: .Some(.Unsupported(wf.protocol.UnsupportedContent { type_name: "other", fallback_text: "  " })),
+    }
+    assert wf.model.message_is_hidden(empty_unsupported)
+    store.upsert_message(empty_unsupported)
+    assert store.message_by_id("c1", "empty") is .None
+    let revoked_msg = wf.protocol.Message { id: "rev", chat_id: "c1", revoked: true }
+    assert wf.model.message_is_hidden(revoked_msg)
+    store.upsert_message(revoked_msg)
+    assert store.message_by_id("c1", "rev") is .None
+
+    // Upsert preserves sender details and local image paths from the old copy.
+    let old_img = wf.protocol.ImageContent {
+        caption: "foto",
+        local_path: "local.jpg",
+        thumbnail_path: "thumb.jpg",
+        audio_local_path: "a.ogg",
+    }
+    old_img.jpeg_thumbnail = [1u8, 2u8]
+    let old_msg = wf.protocol.Message {
+        id: "img",
+        chat_id: "c1",
+        sender_name: "Ana",
+        sender_phone_number: "+54",
+        sender_avatar_path: "av.png",
+        timestamp_ms: 250,
+        content: .Some(.Image(old_img)),
+    }
+    store.upsert_message(old_msg)
+    let new_img = wf.protocol.ImageContent { caption: "foto nueva" }
+    let new_msg = wf.protocol.Message {
+        id: "img",
+        chat_id: "c1",
+        timestamp_ms: 251,
+        content: .Some(.Image(new_img)),
+    }
+    store.upsert_message(new_msg)
+    let merged = require_message(store.message_by_id("c1", "img"))
+    assert merged.sender_name == "Ana"
+    assert merged.sender_phone_number == "+54"
+    assert merged.sender_avatar_path == "av.png"
+    assert merged.timestamp_ms == 251
+    match merged.content {
+        .Some(.Image(img)) => {
+            assert img.caption == "foto nueva"
+            assert img.local_path == "local.jpg"
+            assert img.thumbnail_path == "thumb.jpg"
+            assert img.jpeg_thumbnail.len() == 2
+            assert img.audio_local_path == "a.ogg"
+        },
+        _ => assert false,
+    }
+
+    // Receipts only move the status forward.
+    assert status_code(require_message(store.message_by_id("c1", "m1")).status) == 0
+    store.update_receipt(wf.protocol.ReceiptUpdated { chat_id: "c1", message_id: "m1", status: .Sent })
+    assert status_code(require_message(store.message_by_id("c1", "m1")).status) == 2
+    store.update_receipt(wf.protocol.ReceiptUpdated { chat_id: "c1", message_id: "m1", status: .Delivered })
+    assert status_code(require_message(store.message_by_id("c1", "m1")).status) == 3
+    store.update_receipt(wf.protocol.ReceiptUpdated { chat_id: "c1", message_id: "m1", status: .Sent })
+    assert status_code(require_message(store.message_by_id("c1", "m1")).status) == 3
+    store.update_receipt(wf.protocol.ReceiptUpdated { chat_id: "c1", message_id: "m1", status: .Read })
+    assert status_code(require_message(store.message_by_id("c1", "m1")).status) == 4
+    store.update_receipt(wf.protocol.ReceiptUpdated { chat_id: "c1", message_id: "m1", status: .Delivered })
+    assert status_code(require_message(store.message_by_id("c1", "m1")).status) == 4
+    store.update_receipt(wf.protocol.ReceiptUpdated { chat_id: "c1", message_id: "missing", status: .Read })
+
+    // Reactions add, replace per sender, ignore stale and remove.
+    assert store.set_reactions("c1", "m1", [reaction_make("c1", "m1", "s1", "👍", 10)])
+    assert require_message(store.message_by_id("c1", "m1")).reactions.len() == 1
+    assert store.apply_reaction(reaction_make("c1", "m1", "s2", "❤️", 20), false)
+    assert require_message(store.message_by_id("c1", "m1")).reactions.len() == 2
+    assert store.apply_reaction(reaction_make("c1", "m1", "s2", "😎", 30), false)
+    let rmsg = require_message(store.message_by_id("c1", "m1"))
+    assert rmsg.reactions.len() == 2
+    assert rmsg.reactions[0].emoji == "👍"
+    assert rmsg.reactions[1].emoji == "😎"
+    assert rmsg.reactions[1].timestamp_ms == 30
+    assert !store.apply_reaction(reaction_make("c1", "m1", "s2", "👎", 5), false)
+    let still = require_message(store.message_by_id("c1", "m1"))
+    assert still.reactions.len() == 2
+    assert store.apply_reaction(reaction_make("c1", "m1", "s1", "", 40), true)
+    let removed = require_message(store.message_by_id("c1", "m1"))
+    assert removed.reactions.len() == 1
+    assert removed.reactions[0].sender_id == "s2"
+    assert !store.apply_reaction(reaction_make("c1", "missing", "s1", "👍", 40), false)
+
+    // Delete removes one row and its index entry.
+    assert store.delete_message("c1", "m0")
+    assert store.message_by_id("c1", "m0") is .None
+    assert !store.delete_message("c1", "m0")
+    assert store.messages_for("c1").len() == 4
+
+    // set_messages replaces; hidden skipped; empty chat_id filled.
+    let page: Vec<wf.protocol.Message> = []
+    page.push(text_message("", "p1", 10, "uno"))
+    page.push(revoked_msg)
+    store.set_messages("c2", page)
+    let c2 = store.messages_for("c2")
+    assert c2.len() == 1
+    assert c2[0].id == "p1"
+    assert c2[0].chat_id == "c2"
+
+    // prepend dedupes by id, fills chat id and applies hidden removals.
+    let older: Vec<wf.protocol.Message> = []
+    older.push(text_message("", "p0", 5, "cero"))
+    older.push(text_message("c2", "p1", 10, "uno nuevo"))
+    store.prepend_messages("c2", older)
+    let c2b = store.messages_for("c2")
+    assert c2b.len() == 2
+    assert c2b[0].id == "p0"
+    assert wf.model.message_text(c2b[1]) == "uno nuevo"
+    assert store.message_index.lookup_str("2:c2p0") == .Some(0u64)
+    assert store.message_index.lookup_str("2:c2p1") == .Some(1u64)
+
+    store.clear_chat_messages("c2")
+    assert store.messages_for("c2").len() == 0
+    assert store.message_by_id("c2", "p1") is .None
+    assert !store.message_index.contains_str("2:c2p1")
+}
+
+test "store: message_text mappings and apply_event" {
+    assert wf.model.message_text(text_message("c", "m", 1, "hola")) == "hola"
+    let deleted = wf.protocol.Message { revoked: true, content: .Some(.Text(wf.protocol.TextContent { text: "x" })) }
+    assert wf.model.message_text(deleted) == "This message was deleted"
+    let image = wf.protocol.Message { content: .Some(.Image(wf.protocol.ImageContent { caption: "pie" })) }
+    assert wf.model.message_text(image) == "pie"
+    let att_caption = wf.protocol.Message {
+        content: .Some(.Attachment(wf.protocol.AttachmentContent { kind: "document", caption: "doc", file_name: "a.pdf" })),
+    }
+    assert wf.model.message_text(att_caption) == "doc"
+    let att_name = wf.protocol.Message {
+        content: .Some(.Attachment(wf.protocol.AttachmentContent { kind: "document", file_name: "a.pdf" })),
+    }
+    assert wf.model.message_text(att_name) == "a.pdf"
+    let att_kind = wf.protocol.Message {
+        content: .Some(.Attachment(wf.protocol.AttachmentContent { kind: "video" })),
+    }
+    assert wf.model.message_text(att_kind) == "video"
+    let contact = wf.protocol.Message {
+        content: .Some(.Contacts(wf.protocol.ContactsContent {
+            contacts: [wf.protocol.ContactContent { display_name: "Pepe" }],
+        })),
+    }
+    assert wf.model.message_text(contact) == "Pepe"
+    let contact_empty = wf.protocol.Message {
+        content: .Some(.Contacts(wf.protocol.ContactsContent { contacts: [] })),
+    }
+    assert wf.model.message_text(contact_empty) == "Contact"
+    let location = wf.protocol.Message {
+        content: .Some(.Location(wf.protocol.LocationContent { name: "Casa" })),
+    }
+    assert wf.model.message_text(location) == "Casa"
+    let location_addr = wf.protocol.Message {
+        content: .Some(.Location(wf.protocol.LocationContent { address: "Calle 1" })),
+    }
+    assert wf.model.message_text(location_addr) == "Calle 1"
+    let poll = wf.protocol.Message {
+        content: .Some(.Poll(wf.protocol.PollContent { question: "¿Sí?" })),
+    }
+    assert wf.model.message_text(poll) == "¿Sí?"
+    let interactive = wf.protocol.Message {
+        content: .Some(.Interactive(wf.protocol.InteractiveContent { text: "botón" })),
+    }
+    assert wf.model.message_text(interactive) == "botón"
+    let bot = wf.protocol.Message { content: .Some(.Bot(wf.protocol.BotContent { text: "bot" })) }
+    assert wf.model.message_text(bot) == "bot"
+    let unsupported = wf.protocol.Message {
+        content: .Some(.Unsupported(wf.protocol.UnsupportedContent { fallback_text: "raro" })),
+    }
+    assert wf.model.message_text(unsupported) == "raro"
+    assert wf.model.message_text(wf.protocol.Message {}) == "Unsupported message"
+
+    // Events through apply_event.
+    let store = wf.model.Store.new()
+    store.apply_event(wf.protocol.BackendEvent {
+        sequence: 1u64,
+        event: .Some(.ConnectionChanged(wf.protocol.ConnectionChanged { state: .Connected })),
+    })
+    match store.connection_state {
+        .Connected => {},
+        _ => assert false,
+    }
+    store.apply_event(wf.protocol.BackendEvent {
+        sequence: 2u64,
+        event: .Some(.ChatUpserted(wf.protocol.ChatUpserted {
+            chat: .Some(chat_make("c1", .Direct, "Ana", 100, 0u32, false, false, "")),
+        })),
+    })
+    assert require_chat(store.chat_by_id("c1")).title == "Ana"
+    store.apply_event(wf.protocol.BackendEvent {
+        sequence: 3u64,
+        event: .Some(.MessageUpserted(wf.protocol.MessageUpserted {
+            message: .Some(text_message("c1", "m1", 100, "hola")),
+        })),
+    })
+    assert require_message(store.message_by_id("c1", "m1")).id == "m1"
+    store.apply_event(wf.protocol.BackendEvent {
+        sequence: 4u64,
+        event: .Some(.ReceiptUpdated(wf.protocol.ReceiptUpdated {
+            chat_id: "c1",
+            message_id: "m1",
+            status: .Read,
+        })),
+    })
+    match require_message(store.message_by_id("c1", "m1")).status {
+        .Read => {},
+        _ => assert false,
+    }
+    store.apply_event(wf.protocol.BackendEvent {
+        sequence: 5u64,
+        event: .Some(.ReactionUpdated(wf.protocol.ReactionUpdated {
+            reaction: .Some(reaction_make("c1", "m1", "s1", "👍", 110)),
+            removed: false,
+        })),
+    })
+    assert require_message(store.message_by_id("c1", "m1")).reactions.len() == 1
+    store.apply_event(wf.protocol.BackendEvent {
+        sequence: 6u64,
+        event: .Some(.ReactionUpdated(wf.protocol.ReactionUpdated {
+            reaction: .Some(reaction_make("c1", "m1", "s1", "👍", 111)),
+            removed: true,
+        })),
+    })
+    assert require_message(store.message_by_id("c1", "m1")).reactions.len() == 0
+
+    // Typing enters and leaves the map.
+    store.apply_event(wf.protocol.BackendEvent {
+        sequence: 7u64,
+        event: .Some(.TypingChanged(wf.protocol.TypingChanged {
+            chat_id: "c1",
+            sender_id: "s1",
+            sender_name: "Ana",
+            typing: true,
+        })),
+    })
+    match store.typing_for("c1") {
+        .Some(typing) => assert typing.typing,
+        .None => assert false,
+    }
+    store.apply_event(wf.protocol.BackendEvent {
+        sequence: 8u64,
+        event: .Some(.TypingChanged(wf.protocol.TypingChanged { chat_id: "c1", typing: false, recording: false })),
+    })
+    assert store.typing_for("c1") is .None
+
+    // Chat merge moves the thread, drops the old chat and follows selection.
+    store.select_chat("old")
+    store.upsert_chat(chat_make("old", .Direct, "Old", 50, 0u32, false, false, ""))
+    store.upsert_chat(chat_make("new", .Direct, "New", 60, 0u32, false, false, ""))
+    store.upsert_message(text_message("old", "om", 70, "viejo"))
+    store.apply_event(wf.protocol.BackendEvent {
+        sequence: 9u64,
+        event: .Some(.ChatMerged(wf.protocol.ChatMerged { old_chat_id: "old", new_chat_id: "new" })),
+    })
+    assert store.chat_by_id("old") is .None
+    assert store.selected_chat_id == .Some("new")
+    let merged_msg = require_message(store.message_by_id("new", "om"))
+    assert wf.model.message_text(merged_msg) == "viejo"
+
+    // Chat deleted removes the chat and its messages.
+    store.apply_event(wf.protocol.BackendEvent {
+        sequence: 10u64,
+        event: .Some(.ChatDeleted(wf.protocol.ChatDeleted { chat_id: "new" })),
+    })
+    assert store.chat_by_id("new") is .None
+    assert store.selected_chat_id is .None
+
+    // set_chats drops threads of chats that leave the list.
+    store.set_chats(vec_chats([chat_make("keep", .Direct, "Keep", 1, 0u32, false, false, "")]))
+    assert store.chat_by_id("c1") is .None
+    assert store.chats.len() == 1
+}
+
+priv fn vec_chats(items: [wf.protocol.Chat]) -> Vec<wf.protocol.Chat> {
+    let out: Vec<wf.protocol.Chat> = []
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+test "store: aux state setters and merge/remove selected" {
+    let store = wf.model.Store.new()
+    store.set_auth_state(.Some(wf.protocol.AuthStateResponse {
+        paired: true,
+        logged_in: true,
+        own_user_id: "me",
+    }))
+    match store.auth_state {
+        .Some(auth) => assert auth.paired && auth.logged_in,
+        .None => assert false,
+    }
+    store.set_connection_state(.Reconnecting)
+    match store.connection_state {
+        .Reconnecting => {},
+        _ => assert false,
+    }
+    let statuses: Vec<wf.protocol.StatusGroup> = []
+    statuses.push(wf.protocol.StatusGroup { sender_id: "s1", sender_name: "Ana" })
+    store.set_statuses(statuses)
+    assert store.statuses.len() == 1
+    let news: Vec<wf.protocol.Newsletter> = []
+    news.push(wf.protocol.Newsletter { jid: "1@newsletter", name: "Canal" })
+    store.set_newsletters(news)
+    assert store.newsletters.len() == 1
+    store.set_group_info("g1", wf.protocol.GetChatInfoResponse { about: "info", participant_count: 3u32 })
+    match store.group_info_by_chat.lookup_str("g1") {
+        .Some(info) => assert info.about == "info" && info.participant_count == 3u32,
+        .None => assert false,
+    }
+    store.set_presence("c1", "online")
+    assert store.presence_by_chat.lookup_str("c1") == .Some("online")
+    store.set_auth_state(Option<wf.protocol.AuthStateResponse>.None)
+    assert store.auth_state is .None
+
+    // remove_chat and merge_chat_id report whether the selection moved.
+    store.upsert_chat(chat_make("a", .Direct, "A", 10, 0u32, false, false, ""))
+    store.upsert_chat(chat_make("b", .Direct, "B", 20, 0u32, false, false, ""))
+    store.select_chat("a")
+    assert store.remove_chat("b") == false
+    assert store.chat_by_id("b") is .None
+    assert store.remove_chat("a") == true
+    assert store.selected_chat_id is .None
+    store.upsert_chat(chat_make("a", .Direct, "A", 10, 0u32, false, false, ""))
+    store.upsert_chat(chat_make("b", .Direct, "B", 20, 0u32, false, false, ""))
+    store.select_chat("a")
+    store.upsert_message(text_message("a", "am", 30, "de a"))
+    assert store.merge_chat_id("a", "b") == true
+    assert store.selected_chat_id == .Some("b")
+    let am = require_message(store.message_by_id("b", "am"))
+    assert wf.model.message_text(am) == "de a"
+
+    // clear_account_state resets the store.
+    store.clear_account_state()
+    assert store.chats.len() == 0 && store.messages_by_chat.len() == 0
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+test "settings: defaults, clamps, normalize and lenient JSON" {
+    let s = wf.model.Settings.default()
+    assert s.ui_scale == 1.0
+    assert s.language == "en"
+    assert s.theme_id == ""
+    assert s.density == wf.model.Density.Comfortable
+    assert s.enter_to_send && s.notifications_enabled && s.notification_previews && s.sounds_enabled
+    assert s.sound_received == "builtin:pop"
+    assert s.sound_sent == "builtin:ping"
+    assert s.sound_notification == "builtin:bell"
+    assert s.auto_download_max_mb == 25u32
+    assert s.rich_documents && s.check_updates && s.skip_auto_download_metered
+    assert !s.do_not_disturb && !s.autostart && !s.high_contrast && !s.reduced_motion
+    assert s.chat_background == wf.model.ChatBackground.Pattern
+    assert s.chat_wallpaper_opacity == 1.0
+    assert wf.model.chat_background_key(.Color) == "color"
+    assert wf.model.chat_background_from_key("NONE") == wf.model.ChatBackground.None
+    assert wf.model.chat_background_from_key("weird") == wf.model.ChatBackground.Pattern
+    assert wf.model.density_key(.Compact) == "compact"
+    assert wf.model.density_from_key("COMPACT") == wf.model.Density.Compact
+    assert wf.model.density_from_key("weird") == wf.model.Density.Comfortable
+
+    assert wf.model.clamp_ui_scale(0.5) == 1.0
+    assert wf.model.clamp_ui_scale(2.0) == 1.5
+    assert wf.model.clamp_ui_scale(1.2) == 1.2
+    assert wf.model.clamp_bubble_radius(-1.0) == -1.0
+    assert wf.model.clamp_bubble_radius(-4.0) == -4.0
+    assert wf.model.clamp_bubble_radius(50.0) == 20.0
+    assert wf.model.clamp_bubble_width(0.1) == 0.45
+    assert wf.model.clamp_bubble_width(0.9) == 0.85
+    assert wf.model.clamp_bubble_width(-1.0) == -1.0
+    assert wf.model.clamp_message_font_scale(0.1) == 0.85
+    assert wf.model.clamp_message_font_scale(3.0) == 1.3
+    assert wf.model.clamp_wallpaper_opacity(0.01) == 0.15
+    assert wf.model.clamp_wallpaper_opacity(2.0) == 1.0
+
+    let norm = wf.model.Settings.default()
+    norm.ui_scale = 9.0
+    norm.language = "  ES "
+    norm.bubble_radius = 100.0
+    norm.bubble_width = 9.0
+    norm.message_font_scale = 0.1
+    norm.chat_background_color = "  #AABBCC "
+    norm.chat_wallpaper = "  fondo.png  "
+    norm.chat_wallpaper_opacity = 0.0
+    norm.normalize()
+    assert norm.ui_scale == 1.5
+    assert norm.language == "es"
+    assert norm.bubble_radius == 20.0
+    assert norm.bubble_width == 0.85
+    assert norm.message_font_scale == 0.85
+    assert norm.chat_background_color == "#aabbcc"
+    assert norm.chat_wallpaper == "fondo.png"
+    assert norm.chat_wallpaper_opacity == 0.15
+    assert norm.effective_bubble_radius() == .Some(20.0)
+    assert norm.effective_bubble_width() == .Some(0.85)
+
+    let custom = wf.model.Settings.default()
+    custom.ui_scale = 1.25
+    custom.language = "es"
+    custom.theme_id = "midnight"
+    custom.density = wf.model.Density.Compact
+    custom.enter_to_send = false
+    custom.do_not_disturb = true
+    custom.bubble_radius = 8.0
+    custom.bubble_width = 0.65
+    custom.message_font_scale = 1.1
+    custom.chat_background = wf.model.ChatBackground.Color
+    custom.chat_background_color = "#112233"
+    custom.chat_wallpaper = "wall.png"
+    custom.chat_wallpaper_opacity = 0.5
+    custom.auto_download_max_mb = 100u32
+    custom.rich_documents = false
+    custom.muted_status_senders = vec_of(["s1", "s2"])
+    custom.custom_themes_json.push(std.json.Value.parse("{\"id\":\"midnight\"}")?)
+    custom.chat_sounds.push(wf.model.ChatSound { chat_id: "c1", sound: "builtin:bell" })
+    custom.chat_folders.push(wf.model.ChatFolder { name: "Trabajo", chat_ids: vec_of(["c1"]) })
+    custom.quick_templates.push(wf.model.QuickTemplate { name: "Hola", body: "Hola!" })
+    assert custom.chat_sound("c1") == .Some("builtin:bell")
+    assert custom.chat_sound("c2") is .None
+    custom.set_chat_sound("c2", .Some("none"))
+    assert custom.chat_sound("c2") == .Some("none")
+    custom.set_chat_sound("c2", Option<str>.None)
+    assert custom.chat_sound("c2") is .None
+    assert custom.chat_sound("c1") == .Some("builtin:bell")
+
+    let encoded = wf.model.Settings.to_json(custom)
+    assert encoded.contains("\"custom_themes\"")
+    assert encoded.contains("\"midnight\"")
+    let decoded = wf.model.Settings.from_json(encoded)
+    assert decoded.ui_scale == 1.25
+    assert decoded.language == "es"
+    assert decoded.theme_id == "midnight"
+    assert decoded.density == wf.model.Density.Compact
+    assert !decoded.enter_to_send
+    assert decoded.do_not_disturb
+    assert decoded.bubble_radius == 8.0
+    assert decoded.bubble_width == 0.65
+    assert decoded.message_font_scale == 1.1
+    assert decoded.chat_background == wf.model.ChatBackground.Color
+    assert decoded.chat_background_color == "#112233"
+    assert decoded.chat_wallpaper == "wall.png"
+    assert decoded.chat_wallpaper_opacity == 0.5
+    assert decoded.auto_download_max_mb == 100u32
+    assert !decoded.rich_documents
+    assert decoded.muted_status_senders.len() == 2
+    assert decoded.muted_status_senders[1] == "s2"
+    assert decoded.custom_themes_json.len() == 1
+    assert decoded.chat_sounds.len() == 1
+    assert decoded.chat_sounds[0].chat_id == "c1"
+    assert decoded.chat_folders.len() == 1
+    assert decoded.chat_folders[0].chat_ids[0] == "c1"
+    assert decoded.quick_templates.len() == 1
+    assert decoded.quick_templates[0].body == "Hola!"
+
+    // Unknown fields are ignored, missing fields keep defaults, enums are lenient.
+    let partial = wf.model.Settings.from_json("{\"language\":\"ES\",\"density\":\"compact\",\"chat_background\":\"image\",\"rich_documents\":false,\"unknown_key\":123}")
+    assert partial.language == "es"
+    assert partial.density == wf.model.Density.Compact
+    assert partial.chat_background == wf.model.ChatBackground.Image
+    assert !partial.rich_documents
+    assert partial.enter_to_send
+    assert partial.auto_download_max_mb == 25u32
+    let weird = wf.model.Settings.from_json("{\"density\":\"weird\",\"chat_background\":\"weird\"}")
+    assert weird.density == wf.model.Density.Comfortable
+    assert weird.chat_background == wf.model.ChatBackground.Pattern
+    let broken = wf.model.Settings.from_json("{not json")
+    assert broken.language == "en" && broken.ui_scale == 1.0
+    let blank = wf.model.Settings.from_json("")
+    assert blank.language == "en"
+}
+
+test "settings, favorites and starred: atomic files in TempDir" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-model-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // Settings save/load into a nested folder (parents are created).
+        let settings_path = std.path.join(dir, "nested/config/settings.json")
+        let s = wf.model.Settings.default()
+        s.language = "es"
+        s.ui_scale = 1.3
+        s.do_not_disturb = true
+        wf.model.save(settings_path, s)?
+        let loaded = wf.model.load(settings_path)
+        assert loaded.language == "es"
+        assert loaded.ui_scale == 1.3
+        assert loaded.do_not_disturb
+        assert std.sys.Fs.exists(settings_path)?
+
+        // Missing and corrupt files fall back to defaults.
+        let missing = std.path.join(dir, "missing/settings.json")
+        assert wf.model.load(missing).language == "en"
+        let corrupt = std.path.join(dir, "corrupt.json")
+        std.sys.write_text(corrupt, "not-json")?
+        assert wf.model.load(corrupt).language == "en"
+
+        // Legacy single-float scale is used when the JSON file does not exist.
+        let legacy = std.path.join(dir, "settings")
+        std.sys.write_text(legacy, "1.35")?
+        let legacy_loaded = wf.model.load_from(std.path.join(dir, "no-settings.json"), legacy)
+        assert legacy_loaded.ui_scale == 1.35
+
+        // UTF-8 BOM is stripped before decoding.
+        let bom_path = std.path.join(dir, "bom.json")
+        let bom_text = wf.model.Settings.to_json(s)
+        let bom_bytes: Vec<u8> = []
+        bom_bytes.push(0xEFu8)
+        bom_bytes.push(0xBBu8)
+        bom_bytes.push(0xBFu8)
+        let body: [u8] = bom_text
+        for i in 0..body.len() {
+            bom_bytes.push(body[i])
+        }
+        std.sys.Fs.write_atomic(bom_path, bom_bytes)?
+        assert wf.model.load(bom_path).language == "es"
+
+        // Favorites: sorted JSON array, dedupe on load, missing/corrupt empty.
+        let fav_path = std.path.join(dir, "fav/favorites.json")
+        let favs: Set<str> = Set.new()
+        favs.insert("b")
+        favs.insert("a")
+        favs.insert("c")
+        assert wf.model.load_favorites_from(fav_path).len() == 0
+        wf.model.save_favorites_to(fav_path, favs)?
+        let fav_text = std.sys.Fs.read_text(fav_path)?
+        assert fav_text == "[\"a\",\"b\",\"c\"]"
+        let fav_loaded = wf.model.load_favorites_from(fav_path)
+        assert fav_loaded.len() == 3
+        assert fav_loaded.contains_str("b")
+        assert wf.model.is_favorite(fav_loaded, "a")
+        assert wf.model.toggle_favorite(mut fav_loaded, "a") == false
+        assert !wf.model.is_favorite(fav_loaded, "a")
+        assert wf.model.toggle_favorite(mut fav_loaded, "z") == true
+        assert wf.model.is_favorite(fav_loaded, "z")
+        let from_ids = wf.model.favorites_from_ids(["x", " y ", ""])
+        assert from_ids.len() == 2 && from_ids.contains_str("y")
+        let fav_corrupt = std.path.join(dir, "fav/broken.json")
+        std.sys.write_text(fav_corrupt, "{bad")?
+        assert wf.model.load_favorites_from(fav_corrupt).len() == 0
+        let sorted_ids = wf.model.favorite_ids_sorted(favs)
+        assert sorted_ids.len() == 3 && sorted_ids[0] == "a" && sorted_ids[2] == "c"
+
+        // Starred: object of chat -> sorted message ids.
+        let starred_path = std.path.join(dir, "star/starred.json")
+        let starred: Map<str, Set<str>> = Map.new()
+        let sb: Set<str> = Set.new()
+        sb.insert("m2")
+        sb.insert("m10")
+        starred.insert("chatB", sb)
+        let sa: Set<str> = Set.new()
+        sa.insert("m1")
+        starred.insert("chatA", sa)
+        assert wf.model.load_starred_from(starred_path).len() == 0
+        wf.model.save_starred_to(starred_path, starred)?
+        let star_text = std.sys.Fs.read_text(starred_path)?
+        assert star_text.contains("\"chatA\":[\"m1\"]")
+        assert star_text.contains("\"chatB\":[\"m10\",\"m2\"]")
+        let loaded_star: Map<str, Set<str>> = wf.model.load_starred_from(starred_path)
+        assert loaded_star.len() == 2
+        assert wf.model.is_starred(loaded_star, "chatB", "m10")
+        assert !wf.model.is_starred(loaded_star, "chatB", "m1")
+        assert wf.model.starred_for_chat(loaded_star, "chatB").len() == 2
+        assert wf.model.toggle_starred(mut loaded_star, "chatA", "m1") == false
+        assert wf.model.star_message(mut loaded_star, "chatA", "m5") == true
+        assert wf.model.is_starred(loaded_star, "chatA", "m5")
+        assert wf.model.unstar_message(mut loaded_star, "chatA", "m5") == true
+        assert !wf.model.is_starred(loaded_star, "chatA", "m5")
+        assert !wf.model.is_starred(loaded_star, "chatA", "m1")
+        assert wf.model.clear_starred_chat(mut loaded_star, "chatA") == false
+        assert wf.model.clear_starred_chat(mut loaded_star, "chatB") == true
+        assert !wf.model.is_starred(loaded_star, "chatB", "m10")
+        let star_corrupt = std.path.join(dir, "star/broken.json")
+        std.sys.write_text(star_corrupt, "nope")?
+        assert wf.model.load_starred_from(star_corrupt).len() == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+test "paths: profile names, args, roots and scoping" {
+    assert wf.model.valid_profile_name("work")
+    assert wf.model.valid_profile_name("Maria-2")
+    assert wf.model.valid_profile_name("a_b 1")
+    assert !wf.model.valid_profile_name("")
+    assert !wf.model.valid_profile_name("   ")
+    assert !wf.model.valid_profile_name(".hidden")
+    assert !wf.model.valid_profile_name("trail.")
+    assert !wf.model.valid_profile_name("bad/name")
+    assert !wf.model.valid_profile_name("año")
+    assert wf.model.valid_profile_name("1234567890123456789012345678901234567890")
+    assert !wf.model.valid_profile_name("12345678901234567890123456789012345678901")
+
+    let args_work = ["--profile", "work"]
+    assert wf.model.profile_from_args(args_work, .Some("home")) == .Some("work")
+    assert wf.model.profile_from_args(["--profile", "../bad"], .Some("home")) == .Some("home")
+    assert wf.model.profile_from_args(["--profile"], .Some("home")) == .Some("home")
+    assert wf.model.profile_from_args(["--profile-default"], .Some("home")) is .None
+    assert wf.model.profile_from_args(["--profile-default", "--profile", "work"], .Some("home")) == .Some("work")
+    assert wf.model.profile_from_args(["--profile", "work", "--profile-default"], .Some("home")) is .None
+
+    let fixed = wf.model.resolve_scoped_dir("C:/root", true, .Some("work"))
+    assert fixed == "C:/root"
+    let scoped = wf.model.resolve_scoped_dir("C:/root", false, .Some("work"))
+    assert scoped == wf.model.join_path(wf.model.profiles_folder("C:/root"), "work")
+    assert wf.model.resolve_scoped_dir("C:/root", false, .Some("../bad")) == "C:/root"
+    assert wf.model.resolve_scoped_dir("C:/root", false, Option<str>.None) == "C:/root"
+    assert wf.model.resolve_scoped_dir("C:/root", false, .Some("  work  ")) == scoped
+
+    // Pure root resolution: override wins and marks fixed; otherwise platform layout.
+    let over_data = wf.model.data_root_with(.Some("D:/wfdata"), .Some("C:/Local"), .Some("C:/Users/u"), .Some("/xdg"), "/tmp", "whatfast")
+    assert over_data.0 == "D:/wfdata" && over_data.1
+    let over_conf = wf.model.config_root_with(.Some("D:/wfconf"), .Some("C:/Roaming"), .Some("C:/Users/u"), .Some("/xdg"), "/tmp", "whatfast")
+    assert over_conf.0 == "D:/wfconf" && over_conf.1
+    let plain_data = wf.model.data_root_with(Option<str>.None, .Some("C:/Local"), .Some("C:/Users/u"), .Some("/xdg"), "/tmp", "whatfast")
+    assert !plain_data.1
+    if std.os.windows() {
+        assert plain_data.0 == wf.model.join_path("C:/Local", "whatfast")
+        let plain_conf = wf.model.config_root_with(Option<str>.None, .Some("C:/Roaming"), .Some("C:/Users/u"), .Some("/xdg"), "/tmp", "whatfast")
+        assert plain_conf.0 == wf.model.join_path("C:/Roaming", "whatfast") && !plain_conf.1
+    } else if std.os.macos() {
+        assert plain_data.0 == wf.model.join_path(wf.model.join_path("C:/Users/u", "Library/Application Support"), "whatfast")
+    } else {
+        assert plain_data.0 == wf.model.join_path("/xdg", "whatfast")
+        let home_data = wf.model.data_root_with(Option<str>.None, .Some("C:/Local"), .Some("/home/u"), Option<str>.None, "/tmp", "whatfast")
+        assert home_data.0 == wf.model.join_path(wf.model.join_path("/home/u", ".local/share"), "whatfast")
+        let plain_conf = wf.model.config_root_with(Option<str>.None, .Some("C:/Roaming"), .Some("/home/u"), Option<str>.None, "/tmp", "whatfast")
+        assert plain_conf.0 == wf.model.join_path(wf.model.join_path("/home/u", ".config"), "whatfast")
+    }
+    let fall_data = wf.model.data_root_with(Option<str>.None, Option<str>.None, Option<str>.None, Option<str>.None, "/fallback", "whatfast")
+    assert fall_data.0 == wf.model.join_path("/fallback", "whatfast")
+}
+
+test "paths: active profile env and derived files" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", "D:/wf-data")
+        std.sys.Env.Test.set("WHATFAST_CONFIG_DIR", "D:/wf-config")
+        std.sys.Env.Test.unset("WHATFAST_PROFILE")
+        assert wf.model.data_root() == "D:/wf-data"
+        assert wf.model.config_root() == "D:/wf-config"
+        assert wf.model.data_dir() == "D:/wf-data"
+        assert wf.model.config_dir() == "D:/wf-config"
+        assert wf.model.settings_path() == wf.model.join_path("D:/wf-config", "settings.json")
+        assert wf.model.settings_legacy_path() == wf.model.join_path("D:/wf-config", "settings")
+        assert wf.model.favorites_path() == wf.model.join_path("D:/wf-config", "favorites.json")
+        assert wf.model.starred_path() == wf.model.join_path("D:/wf-config", "starred.json")
+        assert wf.model.recent_emojis_path() == wf.model.join_path("D:/wf-data", "recent_emojis.json")
+        assert wf.model.recent_emojis_legacy_path() == wf.model.join_path("D:/wf-data", "recent-emojis.json")
+        assert wf.model.stickers_dir() == wf.model.join_path("D:/wf-data", "stickers")
+        assert wf.model.media_cache_dir() == wf.model.join_path("D:/wf-data", "media")
+        assert wf.model.profiles_folder("D:/wf-data") == wf.model.join_path("D:/wf-data", "profiles")
+        assert wf.model.app_dir_name() == "whatfast"
+        std.sys.Env.Test.set("WHATFAST_APP_DIR", "whatfast-blood")
+        assert wf.model.app_dir_name() == "whatfast-blood"
+        std.sys.Env.Test.unset("WHATFAST_APP_DIR")
+
+        // Without fixed override on Windows the LOCALAPPDATA/APPDATA roots apply.
+        if std.os.windows() {
+            std.sys.Env.Test.unset("WHATFAST_DATA_DIR")
+            std.sys.Env.Test.unset("WHATFAST_CONFIG_DIR")
+            std.sys.Env.Test.set("LOCALAPPDATA", "C:/Local")
+            std.sys.Env.Test.set("APPDATA", "C:/Roaming")
+            std.sys.Env.Test.set("WHATFAST_PROFILE", "work")
+            assert wf.model.data_root() == wf.model.join_path("C:/Local", "whatfast")
+            assert wf.model.config_root() == wf.model.join_path("C:/Roaming", "whatfast")
+            assert wf.model.profiles_dir() == wf.model.profiles_folder(wf.model.join_path("C:/Local", "whatfast"))
+            assert wf.model.profiles_dir() == wf.model.profiles_folder(wf.model.data_root())
+            assert wf.model.data_dir() == wf.model.join_path(wf.model.profiles_folder(wf.model.data_root()), "work")
+            assert wf.model.config_dir() == wf.model.join_path(wf.model.profiles_folder(wf.model.config_root()), "work")
+            assert wf.model.settings_path() == wf.model.join_path(wf.model.config_dir(), "settings.json")
+            assert wf.model.favorites_path() == wf.model.join_path(wf.model.config_dir(), "favorites.json")
+            assert wf.model.starred_path() == wf.model.join_path(wf.model.config_dir(), "starred.json")
+            assert wf.model.recent_emojis_path() == wf.model.join_path(wf.model.data_dir(), "recent_emojis.json")
+            assert wf.model.stickers_dir() == wf.model.join_path(wf.model.data_dir(), "stickers")
+            assert wf.model.media_cache_dir() == wf.model.join_path(wf.model.data_dir(), "media")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Emoji picker
+// ---------------------------------------------------------------------------
+
+priv fn emoji_has(items: Vec<wf.model.Emoji>, glyph: str) -> bool {
+    for i in 0..items.len() {
+        if items[i].emoji == glyph {
+            return true
+        }
+    }
+    false
+}
+
+test "emoji: catalog, categories, search and recents" {
+    assert wf.model.emoji_count() == 673
+    assert wf.model.emoji_count_for(.Faces) > 90
+    assert wf.model.emoji_count_for(.Recent) == 0
+    assert wf.model.emoji_count_for(.All) == 673
+    assert wf.model.EmojiCategory.all().len() == 9
+    assert wf.model.EmojiCategory.label(.Recent) == "🕘"
+    assert wf.model.EmojiCategory.key(.Animals) == "animals"
+
+    let faces = wf.model.filtered(.Faces, "HEART")
+    assert faces.len() > 0
+    assert emoji_has(faces, "🥰")
+    let rocket = wf.model.filtered(.All, "rocket")
+    assert emoji_has(rocket, "🚀")
+    let symbols = wf.model.filtered(.Symbols, "heart")
+    assert emoji_has(symbols, "❤️")
+    assert wf.model.filtered(.Recent, "").len() == 0
+    assert wf.model.filtered(.Travel, "zzzz").len() == 0
+    let by_glyph = wf.model.emoji_by_char("🚀")
+    match by_glyph {
+        .Some(entry) => {
+            assert entry.emoji == "🚀"
+            assert entry.name == "rocket"
+            assert entry.category == wf.model.EmojiCategory.Travel
+        },
+        .None => assert false,
+    }
+    assert wf.model.emoji_by_char("not-an-emoji") is .None
+
+    let recent = vec_of(["🚀", "😀", "🚀", "  ", "unknown"])
+    let shown = wf.model.filtered_with_recent(.Recent, "", recent)
+    assert shown.len() == 3
+    assert shown[0].emoji == "🚀"
+    assert shown[1].emoji == "😀"
+    assert shown[2].emoji == "unknown"
+    let only_rocket = wf.model.filtered_with_recent(.Recent, "ROCK", recent)
+    assert only_rocket.len() == 1 && only_rocket[0].emoji == "🚀"
+    let non_recent = wf.model.filtered_with_recent(.Faces, "heart", recent)
+    assert emoji_has(non_recent, "🥰")
+
+    let remembered = wf.model.remember_emoji(recent, "🔥")
+    assert remembered.len() == 4
+    assert remembered[0] == "🔥"
+    assert remembered[1] == "🚀"
+    assert remembered[2] == "😀"
+    assert remembered[3] == "unknown"
+    let again = wf.model.remember_emoji(remembered, "🚀")
+    assert again[0] == "🚀"
+    assert again[1] == "🔥"
+    assert again.len() == 4
+    let empty = wf.model.remember_emoji([], "😀")
+    assert empty.len() == 1 && empty[0] == "😀"
+
+    // Cap at MAX_RECENT_EMOJIS.
+    let many: Vec<str> = []
+    for i in 0..20 {
+        let item = std.text.with_capacity(8)
+        item.push_u64(i)
+        many.push(item)
+    }
+    let capped = wf.model.remember_emoji(many, "head")
+    assert capped.len() == 16u64
+    assert capped[0] == "head"
+    assert capped[1] == "0"
+    assert capped[15] == "14"
+}
+
+test "emoji: recent file save, load, legacy and corrupt" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-model-emoji")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = std.path.join(dir, "nested/recent_emojis.json")
+        let list = vec_of(["😀", "🚀", "😀", "", "❤️"])
+        assert wf.model.load_recent_emojis_from(path).len() == 0
+        wf.model.save_recent_emojis_to(path, list)?
+        let loaded = wf.model.load_recent_emojis_from(path)
+        assert loaded.len() == 3
+        assert loaded[0] == "😀"
+        assert loaded[1] == "🚀"
+        assert loaded[2] == "❤️"
+        assert std.sys.Fs.read_text(path)? == "[\"😀\",\"🚀\",\"❤️\"]"
+        let corrupt = std.path.join(dir, "broken.json")
+        std.sys.write_text(corrupt, "[bad")?
+        assert wf.model.load_recent_emojis_from(corrupt).len() == 0
+
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", dir)
+        wf.model.save_recent_emojis(vec_of(["🔥"]))?
+        let env_loaded = wf.model.load_recent_emojis()
+        assert env_loaded.len() == 1 && env_loaded[0] == "🔥"
+        // Legacy file is read when the new one is missing.
+        let legacy_dir = std.path.join(dir, "legacy")
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", legacy_dir)
+        let legacy_path = wf.model.recent_emojis_legacy_path()
+        wf.model.save_recent_emojis_to(legacy_path, vec_of(["😎"]))?
+        let from_legacy = wf.model.load_recent_emojis()
+        assert from_legacy.len() == 1 && from_legacy[0] == "😎"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stickers
+// ---------------------------------------------------------------------------
+
+test "sticker: limits, WebP animation and library helpers" {
+    assert wf.model.sticker_dimensions_valid(512u32, 512u32)
+    assert !wf.model.sticker_dimensions_valid(0u32, 512u32)
+    assert !wf.model.sticker_dimensions_valid(512u32, 0u32)
+    assert !wf.model.sticker_dimensions_valid(20000u32, 20000u32)
+    assert wf.model.sticker_source_valid(512u32, 512u32, 100u64)
+    assert !wf.model.sticker_source_valid(512u32, 512u32, 0u64)
+    assert !wf.model.sticker_source_valid(512u32, 512u32, 33_554_433u64)
+    assert wf.model.sticker_static_fits(102_400u64)
+    assert !wf.model.sticker_static_fits(102_401u64)
+    assert wf.model.sticker_animated_fits(512_000u64)
+    assert !wf.model.sticker_animated_fits(512_001u64)
+    assert wf.model.sticker_dimensions_valid(10000u32, 10000u32)
+
+    let plain: [u8; 12] = ['R', 'I', 'F', 'F', 0u8, 0u8, 0u8, 0u8, 'W', 'E', 'B', 'P']
+    assert !wf.model.webp_is_animated(plain)
+    let junk: [u8; 12] = ['N', 'O', 'P', 'E', 0u8, 0u8, 0u8, 0u8, 'W', 'E', 'B', 'P']
+    assert !wf.model.webp_is_animated(junk)
+    let anim: [u8; 20] = ['R', 'I', 'F', 'F', 0u8, 0u8, 0u8, 0u8, 'W', 'E', 'B', 'P', 'A', 'N', 'I', 'M', 0u8, 0u8, 0u8, 0u8]
+    assert wf.model.webp_is_animated(anim)
+    let vp8x_off: [u8; 21] = ['R', 'I', 'F', 'F', 0u8, 0u8, 0u8, 0u8, 'W', 'E', 'B', 'P', 'V', 'P', '8', 'X', 1u8, 0u8, 0u8, 0u8, 0u8]
+    assert !wf.model.webp_is_animated(vp8x_off)
+    let vp8x_on: [u8; 21] = ['R', 'I', 'F', 'F', 0u8, 0u8, 0u8, 0u8, 'W', 'E', 'B', 'P', 'V', 'P', '8', 'X', 1u8, 0u8, 0u8, 0u8, 2u8]
+    assert wf.model.webp_is_animated(vp8x_on)
+    let truncated: [u8; 20] = ['R', 'I', 'F', 'F', 0u8, 0u8, 0u8, 0u8, 'W', 'E', 'B', 'P', 'A', 'N', 'I', 'M', 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert !wf.model.webp_is_animated(truncated)
+    assert wf.model.can_keep_animated_webp(anim, 512u32, 512u32)
+    assert !wf.model.can_keep_animated_webp(anim, 256u32, 256u32)
+    assert !wf.model.can_keep_animated_webp(plain, 512u32, 512u32)
+
+    // Sticker library helpers.
+    let packs: Vec<wf.protocol.StickerPack> = []
+    let p1_stickers: Vec<wf.protocol.Sticker> = []
+    p1_stickers.push(wf.protocol.Sticker { id: "s1", local_path: "a.webp", favorite: true, last_used_ms: 100 })
+    p1_stickers.push(wf.protocol.Sticker { id: "s2", local_path: "b.webp", last_used_ms: 300 })
+    packs.push(wf.protocol.StickerPack { id: "p1", name: "Pack 1", stickers: p1_stickers })
+    let p2_stickers: Vec<wf.protocol.Sticker> = []
+    p2_stickers.push(wf.protocol.Sticker { id: "s3", local_path: "c.webp", favorite: true, last_used_ms: 200 })
+    p2_stickers.push(wf.protocol.Sticker { id: "s4", local_path: "d.webp" })
+    packs.push(wf.protocol.StickerPack { id: "p2", name: "Pack 2", stickers: p2_stickers })
+
+    assert wf.model.sticker_pack_count(packs) == 4u64
+    match wf.model.find_sticker_pack(packs, "p2") {
+        .Some(pack) => assert pack.name == "Pack 2",
+        .None => assert false,
+    }
+    assert wf.model.find_sticker_pack(packs, "nope") is .None
+    let sticker = match wf.model.find_sticker(packs, "s3") {
+        .Some(found) => found,
+        .None => {
+            assert false
+            wf.protocol.Sticker {}
+        },
+    }
+    assert sticker.local_path == "c.webp"
+    assert wf.model.find_sticker(packs, "nope") is .None
+    let favs = wf.model.favorite_stickers(packs)
+    assert favs.len() == 2 && favs[0].id == "s1" && favs[1].id == "s3"
+    let recent = wf.model.recent_stickers(packs, 2u64)
+    assert recent.len() == 2
+    assert recent[0].id == "s2" && recent[1].id == "s3"
+    assert wf.model.recent_stickers(packs, 0u64).len() == 0
+    assert wf.model.recent_stickers(packs, 10u64).len() == 3
+
+    // Sound sticker metadata.
+    let silent = wf.protocol.ImageContent { sticker: true }
+    assert !wf.model.sticker_has_sound(silent)
+    assert !wf.model.is_sound_sticker(silent)
+    let sound = wf.protocol.ImageContent {
+        sticker: true,
+        audio_local_path: "voice.opus",
+        audio_mime_type: "audio/ogg",
+        audio_file_size: 1234u64,
+        audio_duration_seconds: 7u32,
+        audio_downloadable: true,
+    }
+    assert wf.model.sticker_has_sound(sound)
+    assert wf.model.is_sound_sticker(sound)
+    assert wf.model.sticker_sound_path(sound) == "voice.opus"
+    let meta = wf.model.sticker_sound_metadata("chat", "msg", sound)
+    assert meta.chat_id == "chat"
+    assert meta.message_id == "msg"
+    assert meta.local_path == "voice.opus"
+    assert meta.mime_type == "audio/ogg"
+    assert meta.file_size == 1234u64
+    assert meta.duration_seconds == 7u32
+    assert meta.downloadable
+}

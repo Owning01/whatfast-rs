@@ -1,0 +1,14 @@
+/// The data model of Whatfast in Blood: profile paths, settings, the chat
+/// store, favorites, starred messages, the emoji catalog and the sticker
+/// helpers. Every module lives in `namespace wf.model` so callers reach the
+/// whole API as `wf.model.<Type>` / `wf.model.<fn>`.
+namespace wf.model
+
+/// How many conversations one page of the column of chats asks for.
+pub const CHAT_PAGE_SIZE: u32 = 40u32
+
+/// How many messages one page of a thread asks for.
+pub const MESSAGE_PAGE_SIZE: u32 = 50u32
+
+/// How many messages of a thread the model keeps loaded.
+pub const MAX_ACTIVE_MESSAGES: u64 = 2_000u64

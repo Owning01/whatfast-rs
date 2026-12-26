@@ -1,0 +1,13 @@
+Package {
+    name: "wf.wa"
+    version: "0.2.32"
+    entry: "wf.wa.main"
+    deps: [
+        Dep { name: "wf.core", source: .Path { path: "../core" } }
+        Dep { name: "wf.protocol", source: .Path { path: "../protocol" } }
+        Dep { name: "wf.auto", source: .Path { path: "../auto" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "wf.agents", source: .Path { path: "../agents" } }
+        Dep { name: "wf.platform", source: .Path { path: "../platform" }, allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

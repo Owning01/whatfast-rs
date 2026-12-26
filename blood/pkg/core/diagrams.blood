@@ -1,0 +1,1485 @@
+namespace wf.core.diagrams
+
+/// The most nodes a diagram may carry: a longer one is cut, not drawn.
+pub const MAX_NODES: u64 = 60
+
+/// The most edges of a diagram, for the same reason.
+pub const MAX_EDGES: u64 = 120
+
+/// A diagram of a message.
+pub enum Diagram {
+    /// A flow chart: boxes and arrows.
+    Flow { flow: FlowChart }
+    /// A sequence diagram: columns and arrows in time order.
+    Sequence { sequence: Sequence }
+    /// A diagram of entities and their relations.
+    Entities { entities: Entities }
+}
+
+/// Where a flow chart grows.
+@derive(Copy, Eq)
+pub enum Direction {
+    /// The first layer on top: `TD` and `TB`.
+    TopDown
+    /// The first layer at the left: `LR`.
+    LeftRight
+}
+
+/// The outline of a node of a flow chart.
+@derive(Copy, Eq)
+pub enum NodeShape {
+    /// `A[text]`
+    Rect
+    /// `A(text)`
+    Round
+    /// `A{text}`
+    Diamond
+}
+
+/// One node of a flow chart.
+pub struct FlowNode {
+    /// The identifier the edges use.
+    pub id: str
+    /// The text inside the box.
+    pub label: str
+    /// The outline of the box.
+    pub shape: NodeShape
+}
+
+/// One arrow of a flow chart.
+pub struct FlowEdge {
+    /// The node the arrow leaves.
+    pub from: str
+    /// The node the arrow reaches.
+    pub to: str
+    /// The text over the arrow, empty when it has none.
+    pub label: str
+    /// Whether the line is dashed (`-.->`).
+    pub dashed: bool
+}
+
+/// A flow chart.
+pub struct FlowChart {
+    /// Where the chart grows.
+    pub direction: Direction
+    /// The nodes, in the order they appear.
+    pub nodes: Vec<FlowNode>
+    /// The arrows, in the order they appear.
+    pub edges: Vec<FlowEdge>
+    /// Whether the parser cut something out.
+    pub truncated: bool
+}
+
+/// One arrow of a sequence diagram.
+pub struct SequenceMessage {
+    /// The column the arrow leaves.
+    pub from: u64
+    /// The column the arrow reaches.
+    pub to: u64
+    /// The text over the arrow.
+    pub text: str
+    /// Whether the line is dashed.
+    pub dashed: bool
+}
+
+/// A sequence diagram.
+pub struct Sequence {
+    /// The columns, in the order they appear.
+    pub participants: Vec<str>
+    /// The arrows, in the order of the text.
+    pub messages: Vec<SequenceMessage>
+}
+
+/// One entity of a diagram of entities.
+pub struct Entity {
+    /// The name of the entity.
+    pub name: str
+    /// Its attributes, as the file spells them: `string id`.
+    pub attributes: Vec<str>
+}
+
+/// One relation of a diagram of entities.
+pub struct EntityRelation {
+    /// The entity at the left.
+    pub from: u64
+    /// The entity at the right.
+    pub to: u64
+    /// The text of the relation.
+    pub label: str
+}
+
+/// A diagram of entities.
+pub struct Entities {
+    /// The entities, in the order they appear.
+    pub entities: Vec<Entity>
+    /// The relations, in the order they appear.
+    pub relations: Vec<EntityRelation>
+}
+
+priv struct FlowArrow {
+    left: str
+    right: str
+    label: str
+    dashed: bool
+}
+
+priv fn find_opt_str(haystack: str, needle: str) -> Option<u64> {
+    let found = try {
+        haystack.find(needle)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    .Some(found)
+}
+
+priv fn split_once_opt(s: str, sep: str) -> Option<(str, str)> {
+    let at = find_opt_str(s, sep)
+    if at is .None {
+        return .None
+    }
+    let pos = at ?? return .None
+    .Some((s[0..pos].clone(), s[pos + sep.len()..s.len()].clone()))
+}
+
+priv fn contains_str(items: [str], value: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == value {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn node_index(chart: FlowChart, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < chart.nodes.len() {
+        if chart.nodes[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Reads the body of a fence as a diagram.
+pub fn parse(text: str) -> Option<Diagram> {
+    let raw_lines = std.text.lines(text)
+    let lines: Vec<str> = []
+    for line in move raw_lines {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() && !trimmed.starts_with("%%") {
+            lines.push(trimmed)
+        }
+    }
+    if lines.len() == 0 {
+        return .None
+    }
+    let header = std.text.ascii_lower_str(lines[0])
+    if header.starts_with("flowchart") || header.starts_with("graph") {
+        let chart = parse_flow(header, lines[1..lines.len()])
+        if chart is .None {
+            return .None
+        }
+        return .Some(Diagram.Flow { flow: chart ?? return .None })
+    }
+    if header.starts_with("sequencediagram") {
+        let sequence = parse_sequence(lines[1..lines.len()])
+        if sequence is .None {
+            return .None
+        }
+        return .Some(Diagram.Sequence { sequence: sequence ?? return .None })
+    }
+    if header.starts_with("erdiagram") {
+        let entities = parse_entities(lines[1..lines.len()])
+        if entities is .None {
+            return .None
+        }
+        return .Some(Diagram.Entities { entities: entities ?? return .None })
+    }
+    .None
+}
+
+/// Reads a flow chart. The lines it does not know are skipped.
+priv fn parse_flow(header: str, lines: [str]) -> Option<FlowChart> {
+    let direction = if header.ends_with("lr") || header.ends_with("rl") {
+        Direction.LeftRight
+    } else {
+        Direction.TopDown
+    }
+    let chart = FlowChart {
+        direction
+        nodes: []
+        edges: []
+        truncated: false
+    }
+    let li: u64 = 0
+    while li < lines.len() {
+        let line = lines[li]
+        let lowered = std.text.ascii_lower_str(line)
+        let skip = lowered.starts_with("subgraph")
+            || lowered == "end"
+            || lowered.starts_with("style ")
+            || lowered.starts_with("classdef")
+            || lowered.starts_with("class ")
+            || lowered.starts_with("linkstyle")
+            || lowered.starts_with("click ")
+            || lowered.starts_with("direction ")
+        if !skip {
+            let statements = split_statements(line)
+            for statement in move statements {
+                read_flow_statement(mut chart, statement)
+            }
+        }
+        li += 1
+    }
+    if chart.nodes.is_empty() {
+        return .None
+    }
+    .Some(chart)
+}
+
+/// The arrows of a line, when it has one.
+priv fn flow_arrow(line: str) -> Option<FlowArrow> {
+    let marks: [(str, bool); 8] = [
+        ("-.-.->", true),
+        ("-..->", true),
+        ("-.->", true),
+        ("-->", false),
+        ("==>", false),
+        ("->>", false),
+        ("---", false),
+        ("--", false),
+    ]
+    for mark in marks {
+        let found = find_opt_str(line, mark.0)
+        if found is .None {
+            continue
+        }
+        let index = found ?? continue
+        let left = line[0..index].trim()
+        let rest = line[index + mark.0.len()..line.len()].trim()
+        let label: str = ""
+        let right = rest.clone()
+        if rest.starts_with("|") {
+            let after = rest[1..rest.len()].clone()
+            let end_opt = find_opt_str(after, "|")
+            if end_opt is .Some(end) {
+                label = after[0..end].trim()
+                right = after[end + 1..after.len()].trim()
+            }
+        }
+        if left.is_empty() || right.is_empty() {
+            return .None
+        }
+        return .Some(FlowArrow {
+            left
+            right
+            label
+            dashed: mark.1
+        })
+    }
+    .None
+}
+
+/// Reads one statement: an arrow, or the declaration of a node.
+priv fn read_flow_statement(mut chart: FlowChart, statement: str) {
+    if statement.is_empty() {
+        return
+    }
+    let arrow = flow_arrow(statement)
+    if arrow is .Some(found_arrow) {
+        let from_opt = read_node(mut chart, found_arrow.left)
+        if from_opt is .None {
+            return
+        }
+        let from = from_opt ?? return
+        let to_opt = read_node(mut chart, found_arrow.right)
+        if to_opt is .None {
+            return
+        }
+        let to = to_opt ?? return
+        if chart.edges.len() < MAX_EDGES {
+            chart.edges.push(FlowEdge {
+                from
+                to
+                label: found_arrow.label.clone()
+                dashed: found_arrow.dashed
+            })
+        } else {
+            chart.truncated = true
+        }
+        return
+    }
+    let ignored = read_node(mut chart, statement)
+}
+
+/// Splits a line into the statements it carries: Mermaid ends one with `;`.
+priv fn split_statements(line: str) -> Vec<str> {
+    let parts = line.split(";")
+    let out: Vec<str> = []
+    for part in move parts {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+priv fn find_open_bracket(token: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < token.len() {
+        let byte = token.byte(i)
+        if byte == 91 || byte == 40 || byte == 123 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The identifier of a node, and its box.
+priv fn read_node(mut chart: FlowChart, token: str) -> Option<str> {
+    let trimmed = token.trim().clone()
+    let bracket = find_open_bracket(trimmed)
+    let id_part: str = ""
+    let shape: NodeShape = NodeShape.Rect
+    let label: str = ""
+    if bracket is .Some(index) {
+        id_part = trimmed[0..index].trim().clone()
+        let opening_byte = trimmed.byte(index)
+        let closing_byte: u8 = if opening_byte == 91 {
+            93
+        } else if opening_byte == 40 {
+            41
+        } else {
+            125
+        }
+        shape = if opening_byte == 40 {
+            NodeShape.Round
+        } else if opening_byte == 123 {
+            NodeShape.Diamond
+        } else {
+            NodeShape.Rect
+        }
+        let inner_raw = trimmed[index + 1..trimmed.len()].clone()
+        let inner_end = inner_raw.trim_end()
+        let inner: str = ""
+        if inner_end.len() > 0 && inner_end.byte(inner_end.len() - 1) == closing_byte {
+            inner = inner_end[0..inner_end.len() - 1].clone()
+        } else {
+            inner = inner_end.clone()
+        }
+        label = unquote(inner.trim())
+    } else {
+        id_part = trimmed.clone()
+        shape = NodeShape.Rect
+        label = trimmed.clone()
+    }
+    let id_opt = clean_id(id_part)
+    if id_opt is .None {
+        return .None
+    }
+    let id = id_opt ?? return .None
+    let existing = node_index(chart, id)
+    if existing is .None {
+        if chart.nodes.len() >= MAX_NODES {
+            chart.truncated = true
+            return .None
+        }
+        chart.nodes.push(FlowNode {
+            id: id.clone()
+            label: label.trim()
+            shape
+        })
+    } else {
+        let idx = existing ?? return .None
+        let existing_label = chart.nodes[idx].label.clone()
+        let existing_id = chart.nodes[idx].id.clone()
+        let trimmed_label = label.trim()
+        if existing_label == existing_id
+            && !trimmed_label.is_empty()
+            && trimmed_label != id
+        {
+            chart.nodes[idx].label = trimmed_label.clone()
+            chart.nodes[idx].shape = shape
+        }
+    }
+    .Some(id)
+}
+
+/// The identifier of a node: letters, digits, `_`, `-` and `.`.
+priv fn clean_id(token: str) -> Option<str> {
+    let trimmed = token.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let id: str = ""
+    for character in trimmed.chars() {
+        let allowed = std.text.is_alphanumeric(character)
+            || character == '_'
+            || character == '-'
+            || character == '.'
+            || character == ':'
+        if allowed {
+            id.push_char(character)
+        } else {
+            break
+        }
+    }
+    if id.is_empty() {
+        return .None
+    }
+    .Some(id)
+}
+
+/// The text between double quotes, when the file spells it that way.
+priv fn unquote(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.len() >= 2 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
+        return trimmed[1..trimmed.len() - 1].clone()
+    }
+    trimmed.clone()
+}
+
+priv struct Alias {
+    id: str
+    name: str
+}
+
+/// Reads a sequence diagram.
+priv fn parse_sequence(lines: [str]) -> Option<Sequence> {
+    let sequence = Sequence {
+        participants: []
+        messages: []
+    }
+    let aliases: Vec<Alias> = []
+    let li: u64 = 0
+    while li < lines.len() {
+        let line = lines[li]
+        let lowered = std.text.ascii_lower_str(line)
+        if lowered.starts_with("participant ") || lowered.starts_with("actor ") {
+            let rest: str = if lowered.starts_with("participant ") {
+                line[12..line.len()].trim()
+            } else {
+                line[6..line.len()].trim()
+            }
+            let id_part: str = rest.clone()
+            let name_part: str = rest.clone()
+            let split = split_once_opt(rest, " as ")
+            if split is .Some(pair) {
+                id_part = pair.0.trim()
+                name_part = pair.1.trim()
+            }
+            let id_opt = clean_id(id_part)
+            if id_opt is .Some(id) {
+                push_participant(mut sequence, name_part)
+                aliases.push(Alias { id, name: name_part.clone() })
+            }
+            li += 1
+            continue
+        }
+        let skip = lowered.starts_with("note ")
+            || lowered.starts_with("alt ")
+            || lowered.starts_with("else")
+            || lowered == "end"
+            || lowered.starts_with("loop ")
+            || lowered.starts_with("opt ")
+            || lowered.starts_with("activate ")
+            || lowered.starts_with("deactivate ")
+            || lowered.starts_with("rect ")
+            || lowered.starts_with("autonumber")
+        if !skip {
+            let split = split_once_opt(line, ":")
+            if split is .Some(pair) {
+                let arrow_part = pair.0.trim()
+                let text = pair.1.trim()
+                let parsed = sequence_arrow(arrow_part)
+                if parsed is .Some(found_arrow) {
+                    let from_opt = clean_id(found_arrow.0)
+                    let to_opt = clean_id(found_arrow.1)
+                    if from_opt is .Some(from_id) && to_opt is .Some(to_id) {
+                        let from_label = alias_label(aliases, from_id)
+                        let to_label = alias_label(aliases, to_id)
+                        push_participant(mut sequence, from_label)
+                        push_participant(mut sequence, to_label)
+                        let from_index = participant_index(sequence.participants, from_label) ?? 0
+                        let to_index = participant_index(sequence.participants, to_label) ?? from_index
+                        if sequence.messages.len() < MAX_EDGES {
+                            sequence.messages.push(SequenceMessage {
+                                from: from_index
+                                to: to_index
+                                text
+                                dashed: found_arrow.2
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        li += 1
+    }
+    if sequence.participants.is_empty() || sequence.messages.is_empty() {
+        return .None
+    }
+    .Some(sequence)
+}
+
+priv fn alias_label(aliases: [Alias], id: str) -> str {
+    let i: u64 = 0
+    while i < aliases.len() {
+        if aliases[i].id == id {
+            return aliases[i].name.clone()
+        }
+        i += 1
+    }
+    id.clone()
+}
+
+priv fn participant_index(participants: [str], name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < participants.len() {
+        if participants[i] == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Adds a column when the diagram does not have it yet.
+priv fn push_participant(mut sequence: Sequence, name: str) {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || contains_str(sequence.participants, trimmed) {
+        return
+    }
+    sequence.participants.push(trimmed)
+}
+
+/// The two ends of an arrow of a sequence diagram, and whether it is dashed.
+priv fn sequence_arrow(arrow: str) -> Option<(str, str, bool)> {
+    let marks: [(str, bool); 8] = [
+        ("-->>", true),
+        ("--x", true),
+        ("--)", true),
+        ("->>", false),
+        ("--->", false),
+        ("-)", false),
+        ("-->", false),
+        ("->", false),
+    ]
+    for mark in marks {
+        let found = find_opt_str(arrow, mark.0)
+        if found is .Some(index) {
+            let from = arrow[0..index].trim()
+            let to = arrow[index + mark.0.len()..arrow.len()].trim()
+            if !from.is_empty() && !to.is_empty() {
+                return .Some((from.clone(), to.clone(), mark.1))
+            }
+        }
+    }
+    .None
+}
+
+priv fn char_in_set(character: std.text.Char, set: str) -> bool {
+    for candidate in set.chars() {
+        if candidate == character {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_start_cut(value: str, cut: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for character in value.chars() {
+        chars.push(character)
+    }
+    let start: u64 = 0
+    while start < chars.len() && char_in_set(chars[start], cut) {
+        start += 1
+    }
+    let out: str = ""
+    let i = start
+    while i < chars.len() {
+        out.push_char(chars[i])
+        i += 1
+    }
+    out
+}
+
+priv fn trim_end_cut(value: str, cut: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for character in value.chars() {
+        chars.push(character)
+    }
+    let end = chars.len()
+    while end > 0 && char_in_set(chars[end - 1], cut) {
+        end -= 1
+    }
+    let out: str = ""
+    let i: u64 = 0
+    while i < end {
+        out.push_char(chars[i])
+        i += 1
+    }
+    out
+}
+
+/// Reads a diagram of entities.
+priv fn parse_entities(lines: [str]) -> Option<Entities> {
+    let entities = Entities { entities: [], relations: [] }
+    let open_name: str = ""
+    let open_attrs: Vec<str> = []
+    let has_open: bool = false
+    let li: u64 = 0
+    while li < lines.len() {
+        let line = lines[li]
+        if has_open {
+            if line == "}" {
+                entities.entities.push(Entity {
+                    name: open_name.clone()
+                    attributes: open_attrs.clone()
+                })
+                open_name = ""
+                open_attrs = []
+                has_open = false
+            } else if open_attrs.len() < 40 {
+                open_attrs.push(line.clone())
+            }
+            li += 1
+            continue
+        }
+        if line.ends_with("{") {
+            let name = line[0..line.len() - 1].trim()
+            let cleaned = clean_id(name)
+            if cleaned is .Some(id) {
+                open_name = id
+                open_attrs = []
+                has_open = true
+            }
+            li += 1
+            continue
+        }
+        let split = split_once_opt(line, "--")
+        if split is .Some(pair) {
+            let left_raw = pair.0
+            let right_raw = pair.1
+            let colon = split_once_opt(right_raw, ":")
+            if colon is .Some(colon_pair) {
+                let label = colon_pair.1.trim()
+                let left = trim_end_cut(left_raw, "|o{}>< ")
+                let right = trim_start_cut(colon_pair.0, "|o{}>< ")
+                let from_opt = clean_id(left)
+                let to_opt = clean_id(right)
+                if from_opt is .Some(from_id) && to_opt is .Some(to_id) {
+                    let from_index = entity_index(mut entities, from_id)
+                    let to_index = entity_index(mut entities, to_id)
+                    if entities.relations.len() < MAX_EDGES {
+                        entities.relations.push(EntityRelation {
+                            from: from_index
+                            to: to_index
+                            label
+                        })
+                    }
+                }
+            }
+        }
+        li += 1
+    }
+    if has_open {
+        entities.entities.push(Entity {
+            name: open_name
+            attributes: open_attrs
+        })
+    }
+    if entities.entities.is_empty() {
+        return .None
+    }
+    .Some(entities)
+}
+
+/// The index of an entity, adding it when the relations name it first.
+priv fn entity_index(mut entities: Entities, name: str) -> u64 {
+    let i: u64 = 0
+    while i < entities.entities.len() {
+        if entities.entities[i].name == name {
+            return i
+        }
+        i += 1
+    }
+    entities.entities.push(Entity {
+        name: name.clone()
+        attributes: []
+    })
+    entities.entities.len() - 1
+}
+
+// --------------------------------------------------------------- layout
+
+/// The width the window gives to one character of a label, before the scale.
+pub const CHAR_WIDTH: f32 = 7.2
+
+/// The height of one line of a label, before the scale.
+pub const LINE_HEIGHT: f32 = 18.0
+
+/// The air inside a box, at each side.
+pub const BOX_PADDING: f32 = 12.0
+
+/// The smallest box of a flow chart.
+pub const MIN_BOX_WIDTH: f32 = 76.0
+
+/// The widest box of a flow chart.
+pub const MAX_BOX_WIDTH: f32 = 260.0
+
+/// The air between two boxes of the same layer.
+pub const NODE_GAP: f32 = 28.0
+
+/// The air between two layers.
+pub const LAYER_GAP: f32 = 66.0
+
+/// A point of the drawing, in pixels and before the scale of the interface.
+@derive(Copy)
+pub struct Point {
+    /// From the left edge of the drawing.
+    pub x: f32
+    /// From the top edge of the drawing.
+    pub y: f32
+}
+
+/// The outline of a box, as the window draws it.
+@derive(Copy, Eq)
+pub enum Shape {
+    /// A plain rectangle.
+    Rect
+    /// A rectangle with round corners.
+    Round
+    /// A rhombus.
+    Diamond
+    /// The box of a participant of a sequence diagram.
+    Column
+    /// The box of an entity: a header and its attributes.
+    Card
+}
+
+/// A box of the drawing.
+pub struct LaidBox {
+    /// The left edge.
+    pub x: f32
+    /// The top edge.
+    pub y: f32
+    /// The width.
+    pub w: f32
+    /// The height.
+    pub h: f32
+    /// The title of the box.
+    pub label: str
+    /// The lines under the title, one per attribute.
+    pub lines: Vec<str>
+    /// The outline.
+    pub shape: Shape
+}
+
+/// One straight run of an arrow.
+@derive(Copy)
+pub struct LaidSegment {
+    /// The start.
+    pub from: Point
+    /// The end.
+    pub to: Point
+    /// Whether the segment is dashed.
+    pub dashed: bool
+}
+
+/// An arrow of the drawing: its segments, its head and its label.
+pub struct LaidArrow {
+    /// The segments, in the order the line goes.
+    pub segments: Vec<LaidSegment>
+    /// Where the head of the arrow points, when it has one.
+    pub head: Option<Point>
+    /// The text of the arrow, empty when it has none.
+    pub label: str
+    /// Where the label goes.
+    pub label_at: Option<Point>
+}
+
+/// A line of text of the drawing that is not inside a box.
+pub struct LaidText {
+    /// The left edge.
+    pub x: f32
+    /// The top edge.
+    pub y: f32
+    /// The text.
+    pub text: str
+}
+
+/// A diagram, placed in pixels.
+pub struct Layout {
+    /// The width the drawing needs.
+    pub width: f32
+    /// The height the drawing needs.
+    pub height: f32
+    /// The boxes.
+    pub boxes: Vec<LaidBox>
+    /// The arrows.
+    pub arrows: Vec<LaidArrow>
+    /// The loose lines of text.
+    pub texts: Vec<LaidText>
+    /// Whether the diagram is not complete.
+    pub truncated: bool
+}
+
+/// Places a diagram at the widths its labels need.
+pub fn layout(diagram: Diagram) -> Layout {
+    match diagram {
+        .Flow { flow } => layout_flow(flow),
+        .Sequence { sequence } => layout_sequence(sequence),
+        .Entities { entities } => layout_entities(entities),
+    }
+}
+
+priv fn fmax32(left: f32, right: f32) -> f32 {
+    if left > right {
+        left
+    } else if right > left {
+        right
+    } else if left == 0.0 && right == 0.0 && std.f32.copysign(1.0, left) < 0.0 {
+        right
+    } else {
+        left
+    }
+}
+
+priv fn abs32(value: f32) -> f32 {
+    if value < 0.0 {
+        -value
+    } else {
+        value
+    }
+}
+
+priv fn clamp32(value: f32, low: f32, high: f32) -> f32 {
+    if value < low {
+        low
+    } else if value > high {
+        high
+    } else {
+        value
+    }
+}
+
+/// The width of a label, clamped to the box it lives in.
+priv fn label_width(label: str) -> f32 {
+    let count = std.text.char_count(label)
+    let characters: f32 = if count < 3 { 3.0 } else { count.to_f32() }
+    clamp32(
+        characters * CHAR_WIDTH + BOX_PADDING * 2.0,
+        MIN_BOX_WIDTH,
+        MAX_BOX_WIDTH
+    )
+}
+
+/// The depth of every node: zero for a root, one more than its parent.
+priv fn flow_depths(chart: FlowChart) -> Vec<u64> {
+    let nodes = chart.nodes.len()
+    let depths: Vec<u64> = []
+    let z: u64 = 0
+    while z < nodes {
+        depths.push(0)
+        z += 1
+    }
+    let incoming: Vec<u64> = []
+    let zi: u64 = 0
+    while zi < nodes {
+        incoming.push(0)
+        zi += 1
+    }
+    let ei: u64 = 0
+    while ei < chart.edges.len() {
+        let edge = chart.edges[ei]
+        let from_opt = node_index(chart, edge.from)
+        let to_opt = node_index(chart, edge.to)
+        if from_opt is .Some(_) && to_opt is .Some(to) {
+            incoming[to] += 1
+        }
+        ei += 1
+    }
+    let changed: bool = true
+    let rounds: u64 = 0
+    while changed && rounds < nodes {
+        changed = false
+        rounds += 1
+        let index: u64 = 0
+        while index < nodes {
+            if incoming[index] == 0 {
+                index += 1
+                continue
+            }
+            let node_id = chart.nodes[index].id.clone()
+            let best: Option<u64> = .None
+            let edge_index: u64 = 0
+            while edge_index < chart.edges.len() {
+                let edge = chart.edges[edge_index]
+                if edge.to == node_id {
+                    let parent_opt = node_index(chart, edge.from)
+                    if parent_opt is .Some(parent) && parent != index {
+                        let candidate = depths[parent] + 1
+                        if best is .Some(value) {
+                            if candidate > value {
+                                best = .Some(candidate)
+                            }
+                        } else {
+                            best = .Some(candidate)
+                        }
+                    }
+                }
+                edge_index += 1
+            }
+            if best is .Some(value) {
+                if value > depths[index] {
+                    depths[index] = if value < nodes { value } else { nodes }
+                    changed = true
+                }
+            }
+            index += 1
+        }
+    }
+    depths
+}
+
+/// Places a flow chart by layers.
+priv fn layout_flow(chart: FlowChart) -> Layout {
+    let depths = flow_depths(chart)
+    let max_depth: u64 = 0
+    let di: u64 = 0
+    while di < depths.len() {
+        if depths[di] > max_depth {
+            max_depth = depths[di]
+        }
+        di += 1
+    }
+    let layers = max_depth + 1
+    let members: Vec<Vec<u64>> = []
+    let ml: u64 = 0
+    while ml < layers {
+        let empty: Vec<u64> = []
+        members.push(empty)
+        ml += 1
+    }
+    let ni: u64 = 0
+    while ni < chart.nodes.len() {
+        let depth = depths[ni]
+        members[depth].push(ni)
+        ni += 1
+    }
+    let sizes: Vec<(f32, f32)> = []
+    let si: u64 = 0
+    while si < chart.nodes.len() {
+        let label = chart.nodes[si].label.clone()
+        let width = label_width(label)
+        let chars = std.text.char_count(label).to_f32()
+        let raw_rows = chars * CHAR_WIDTH / (width - BOX_PADDING * 2.0)
+        let rows = fmax32(std.f32.ceil(raw_rows), 1.0)
+        sizes.push((width, rows * LINE_HEIGHT + BOX_PADDING * 2.0))
+        si += 1
+    }
+    let layer_extent: Vec<f32> = []
+    let li: u64 = 0
+    while li < members.len() {
+        let indices = members[li]
+        let total: f32 = 0.0
+        let k: u64 = 0
+        while k < indices.len() {
+            total += sizes[indices[k]].0
+            k += 1
+        }
+        let gaps: u64 = if indices.len() > 0 { indices.len() - 1 } else { 0 }
+        layer_extent.push(total + NODE_GAP * gaps.to_f32())
+        li += 1
+    }
+    let across: f32 = 0.0
+    let le: u64 = 0
+    while le < layer_extent.len() {
+        across = fmax32(across, layer_extent[le])
+        le += 1
+    }
+    let along: f32 = 0.0
+    let mj: u64 = 0
+    while mj < members.len() {
+        let indices = members[mj]
+        let band: f32 = 0.0
+        let k: u64 = 0
+        while k < indices.len() {
+            band = fmax32(band, sizes[indices[k]].1)
+            k += 1
+        }
+        along += band
+        mj += 1
+    }
+    let layer_count: u64 = if layers > 0 { layers - 1 } else { 0 }
+    along += LAYER_GAP * layer_count.to_f32()
+    let wide = chart.direction == Direction.LeftRight
+    let width: f32 = if wide { along } else { across }
+    let height: f32 = if wide { across } else { along }
+
+    let boxes: Vec<LaidBox> = []
+    let centers: Vec<Point> = []
+    let ci: u64 = 0
+    while ci < chart.nodes.len() {
+        centers.push(Point { x: 0.0, y: 0.0 })
+        ci += 1
+    }
+    let offset: f32 = 0.0
+    let depth_index: u64 = 0
+    while depth_index < members.len() {
+        let indices = members[depth_index]
+        let band: f32 = 0.0
+        let bk: u64 = 0
+        while bk < indices.len() {
+            band = fmax32(band, sizes[indices[bk]].1)
+            bk += 1
+        }
+        let along_offset: f32 = (across - layer_extent[depth_index]) / 2.0
+        let ik: u64 = 0
+        while ik < indices.len() {
+            let index = indices[ik]
+            let box_width = sizes[index].0
+            let box_height = sizes[index].1
+            let x: f32 = if wide { offset } else { along_offset }
+            let y: f32 = if wide { along_offset } else { offset }
+            let node_shape = chart.nodes[index].shape
+            let shape: Shape = match node_shape {
+                .Rect => Shape.Rect,
+                .Round => Shape.Round,
+                .Diamond => Shape.Diamond,
+            }
+            let box_h: f32 = if wide { band } else { box_height }
+            boxes.push(LaidBox {
+                x
+                y
+                w: box_width
+                h: box_h
+                label: chart.nodes[index].label.clone()
+                lines: []
+                shape
+            })
+            centers[index] = Point {
+                x: x + box_width / 2.0
+                y: y + box_h / 2.0
+            }
+            along_offset += sizes[index].1 + NODE_GAP
+            ik += 1
+        }
+        offset += band + LAYER_GAP
+        depth_index += 1
+    }
+
+    let arrows: Vec<LaidArrow> = []
+    let ei: u64 = 0
+    while ei < chart.edges.len() {
+        let edge = chart.edges[ei]
+        let from_opt = node_index(chart, edge.from)
+        let to_opt = node_index(chart, edge.to)
+        if from_opt is .Some(from) && to_opt is .Some(to) {
+            let sx = boxes[from].x
+            let sy = boxes[from].y
+            let sw = boxes[from].w
+            let sh = boxes[from].h
+            let tx = boxes[to].x
+            let ty = boxes[to].y
+            let tw = boxes[to].w
+            let th = boxes[to].h
+            let segments: Vec<LaidSegment> = []
+            if from == to {
+                let right = sx + sw
+                let top = sy + sh / 2.0 - 8.0
+                segments.push(LaidSegment {
+                    from: Point { x: right, y: top }
+                    to: Point { x: right + 18.0, y: top }
+                    dashed: edge.dashed
+                })
+                segments.push(LaidSegment {
+                    from: Point { x: right + 18.0, y: top }
+                    to: Point { x: right + 18.0, y: top + 22.0 }
+                    dashed: edge.dashed
+                })
+                segments.push(LaidSegment {
+                    from: Point { x: right + 18.0, y: top + 22.0 }
+                    to: Point { x: right, y: top + 22.0 }
+                    dashed: edge.dashed
+                })
+            } else if wide {
+                let from_right = from > to
+                let start = Point {
+                    x: if from_right { sx } else { sx + sw }
+                    y: sy + sh / 2.0
+                }
+                let end = Point {
+                    x: if from_right { tx + tw } else { tx }
+                    y: ty + th / 2.0
+                }
+                let crossed = cross_segments(start, end, true, edge.dashed)
+                for segment in move crossed {
+                    segments.push(segment)
+                }
+            } else {
+                let downwards = to > from || ty >= sy
+                let start = Point {
+                    x: sx + sw / 2.0
+                    y: if downwards { sy + sh } else { sy }
+                }
+                let end = Point {
+                    x: tx + tw / 2.0
+                    y: if downwards { ty } else { ty + th }
+                }
+                let crossed = cross_segments(start, end, false, edge.dashed)
+                for segment in move crossed {
+                    segments.push(segment)
+                }
+            }
+            let head: Option<Point> = if segments.len() > 0 {
+                .Some(segments[segments.len() - 1].to)
+            } else {
+                .None
+            }
+            let label_at: Option<Point> = if !edge.label.is_empty() {
+                let last = if segments.len() > 0 {
+                    segments[segments.len() - 1]
+                } else {
+                    LaidSegment {
+                        from: Point { x: 0.0, y: 0.0 }
+                        to: Point { x: 0.0, y: 0.0 }
+                        dashed: false
+                    }
+                }
+                .Some(Point {
+                    x: (last.from.x + last.to.x) / 2.0 + 4.0
+                    y: (last.from.y + last.to.y) / 2.0 - LINE_HEIGHT
+                })
+            } else {
+                .None
+            }
+            arrows.push(LaidArrow {
+                segments
+                head
+                label: edge.label.clone()
+                label_at
+            })
+        }
+        ei += 1
+    }
+
+    Layout {
+        width: fmax32(width, MIN_BOX_WIDTH)
+        height: fmax32(height, LINE_HEIGHT)
+        boxes
+        arrows
+        texts: []
+        truncated: chart.truncated
+    }
+}
+
+/// The segments of an arrow between two points that do not share a side.
+priv fn cross_segments(start: Point, end: Point, horizontal: bool, dashed: bool) -> Vec<LaidSegment> {
+    let straight = if horizontal {
+        abs32(start.y - end.y) < 0.5
+    } else {
+        abs32(start.x - end.x) < 0.5
+    }
+    let segments: Vec<LaidSegment> = []
+    if straight {
+        segments.push(LaidSegment { from: start, to: end, dashed })
+        return segments
+    }
+    if horizontal {
+        let middle = (start.x + end.x) / 2.0
+        segments.push(LaidSegment {
+            from: start
+            to: Point { x: middle, y: start.y }
+            dashed
+        })
+        segments.push(LaidSegment {
+            from: Point { x: middle, y: start.y }
+            to: Point { x: middle, y: end.y }
+            dashed
+        })
+        segments.push(LaidSegment {
+            from: Point { x: middle, y: end.y }
+            to: end
+            dashed
+        })
+    } else {
+        let middle = (start.y + end.y) / 2.0
+        segments.push(LaidSegment {
+            from: start
+            to: Point { x: start.x, y: middle }
+            dashed
+        })
+        segments.push(LaidSegment {
+            from: Point { x: start.x, y: middle }
+            to: Point { x: end.x, y: middle }
+            dashed
+        })
+        segments.push(LaidSegment {
+            from: Point { x: end.x, y: middle }
+            to: end
+            dashed
+        })
+    }
+    segments
+}
+
+/// The width of the column of a participant.
+priv fn column_width(name: str) -> f32 {
+    fmax32(label_width(name), 110.0)
+}
+
+/// Places a sequence diagram: one column per participant, one row per arrow.
+priv fn layout_sequence(sequence: Sequence) -> Layout {
+    let widths: Vec<f32> = []
+    let pi: u64 = 0
+    while pi < sequence.participants.len() {
+        widths.push(column_width(sequence.participants[pi]))
+        pi += 1
+    }
+    let centers: Vec<f32> = []
+    let x: f32 = 0.0
+    let wi: u64 = 0
+    while wi < widths.len() {
+        let w = widths[wi]
+        centers.push(x + w / 2.0)
+        x += w + NODE_GAP
+        wi += 1
+    }
+    let width = x - NODE_GAP
+    let header = LINE_HEIGHT + BOX_PADDING * 2.0
+    let row = LINE_HEIGHT * 1.8
+    let first_row = header + row
+    let height = first_row + row * sequence.messages.len().to_f32()
+
+    let boxes: Vec<LaidBox> = []
+    let bi: u64 = 0
+    while bi < sequence.participants.len() {
+        boxes.push(LaidBox {
+            x: centers[bi] - widths[bi] / 2.0
+            y: 0.0
+            w: widths[bi]
+            h: header
+            label: sequence.participants[bi].clone()
+            lines: []
+            shape: Shape.Column
+        })
+        bi += 1
+    }
+    let arrows: Vec<LaidArrow> = []
+    let ci: u64 = 0
+    while ci < centers.len() {
+        let center = centers[ci]
+        let segments: Vec<LaidSegment> = []
+        segments.push(LaidSegment {
+            from: Point { x: center, y: header }
+            to: Point { x: center, y: height }
+            dashed: true
+        })
+        arrows.push(LaidArrow {
+            segments
+            head: .None
+            label: ""
+            label_at: .None
+        })
+        ci += 1
+    }
+    let mi: u64 = 0
+    while mi < sequence.messages.len() {
+        let message = sequence.messages[mi]
+        let y = first_row + row * mi.to_f32() + row / 2.0
+        let from = centers[message.from]
+        let to = centers[message.to]
+        let segments: Vec<LaidSegment> = []
+        if message.from == message.to {
+            segments.push(LaidSegment {
+                from: Point { x: from, y }
+                to: Point { x: from + 26.0, y }
+                dashed: message.dashed
+            })
+            segments.push(LaidSegment {
+                from: Point { x: from + 26.0, y }
+                to: Point { x: from + 26.0, y: y + 12.0 }
+                dashed: message.dashed
+            })
+            segments.push(LaidSegment {
+                from: Point { x: from + 26.0, y: y + 12.0 }
+                to: Point { x: from, y: y + 12.0 }
+                dashed: message.dashed
+            })
+        } else {
+            segments.push(LaidSegment {
+                from: Point { x: from, y }
+                to: Point { x: to, y }
+                dashed: message.dashed
+            })
+        }
+        let head: Option<Point> = if segments.len() > 0 {
+            .Some(segments[segments.len() - 1].to)
+        } else {
+            .None
+        }
+        let label_at: Option<Point> = .Some(Point {
+            x: (from + to) / 2.0
+            y: y - LINE_HEIGHT
+        })
+        arrows.push(LaidArrow {
+            segments
+            head
+            label: message.text.clone()
+            label_at
+        })
+        mi += 1
+    }
+    Layout {
+        width
+        height
+        boxes
+        arrows
+        texts: []
+        truncated: false
+    }
+}
+
+/// Places a diagram of entities: two columns of cards.
+priv fn layout_entities(entities: Entities) -> Layout {
+    let cards: Vec<(f32, f32)> = []
+    let ei: u64 = 0
+    while ei < entities.entities.len() {
+        let entity = entities.entities[ei]
+        let width = label_width(entity.name)
+        let ai: u64 = 0
+        while ai < entity.attributes.len() {
+            width = fmax32(width, label_width(entity.attributes[ai]))
+            ai += 1
+        }
+        let rows = entity.attributes.len().to_f32()
+        cards.push((width, LINE_HEIGHT * (rows + 1.0) + BOX_PADDING * 2.0))
+        ei += 1
+    }
+    let columns: u64 = if entities.entities.len() > 1 { 2 } else { 1 }
+    let column_widths: Vec<f32> = []
+    let cw: u64 = 0
+    while cw < columns {
+        column_widths.push(0.0)
+        cw += 1
+    }
+    let ci: u64 = 0
+    while ci < cards.len() {
+        let col = ci % columns
+        column_widths[col] = fmax32(column_widths[col], cards[ci].0)
+        ci += 1
+    }
+    let gap = NODE_GAP * 2.0
+    let width: f32 = 0.0
+    let sumi: u64 = 0
+    while sumi < column_widths.len() {
+        width += column_widths[sumi]
+        sumi += 1
+    }
+    let extra_columns: u64 = if columns > 0 { columns - 1 } else { 0 }
+    width += gap * extra_columns.to_f32()
+
+    let boxes: Vec<LaidBox> = []
+    let column_heights: Vec<f32> = []
+    let ch: u64 = 0
+    while ch < columns {
+        column_heights.push(0.0)
+        ch += 1
+    }
+    let bi: u64 = 0
+    while bi < entities.entities.len() {
+        let entity = entities.entities[bi]
+        let column = bi % columns
+        let card_height = cards[bi].1
+        let x: f32 = gap * column.to_f32()
+        let sumx: u64 = 0
+        while sumx < column {
+            x += column_widths[sumx]
+            sumx += 1
+        }
+        boxes.push(LaidBox {
+            x
+            y: column_heights[column]
+            w: column_widths[column]
+            h: card_height
+            label: entity.name.clone()
+            lines: entity.attributes.clone()
+            shape: Shape.Card
+        })
+        column_heights[column] += card_height + LAYER_GAP / 2.0
+        bi += 1
+    }
+    let height: f32 = 0.0
+    let hh: u64 = 0
+    while hh < column_heights.len() {
+        height = fmax32(height, column_heights[hh])
+        hh += 1
+    }
+
+    let arrows: Vec<LaidArrow> = []
+    let ri: u64 = 0
+    while ri < entities.relations.len() {
+        let relation = entities.relations[ri]
+        if relation.from < boxes.len() && relation.to < boxes.len() {
+            let fx = boxes[relation.from].x
+            let fy = boxes[relation.from].y
+            let fw = boxes[relation.from].w
+            let fh = boxes[relation.from].h
+            let tx = boxes[relation.to].x
+            let ty = boxes[relation.to].y
+            let th = boxes[relation.to].h
+            let start = Point { x: fx + fw, y: fy + fh / 2.0 }
+            let end = Point { x: tx, y: ty + th / 2.0 }
+            let segments: Vec<LaidSegment> = []
+            if abs32(start.x - end.x) < 0.5 && abs32(start.y - end.y) < 0.5 {
+                segments.push(LaidSegment {
+                    from: start
+                    to: Point { x: start.x + 18.0, y: start.y }
+                    dashed: false
+                })
+            } else {
+                let crossed = cross_segments(start, end, true, false)
+                for segment in move crossed {
+                    segments.push(segment)
+                }
+            }
+            let head: Option<Point> = if segments.len() > 0 {
+                .Some(segments[segments.len() - 1].to)
+            } else {
+                .None
+            }
+            let label_at: Option<Point> = if !relation.label.is_empty() {
+                let label_chars = std.text.char_count(relation.label).to_f32()
+                .Some(Point {
+                    x: (start.x + end.x) / 2.0 - label_chars * CHAR_WIDTH / 2.0
+                    y: (start.y + end.y) / 2.0 - LINE_HEIGHT
+                })
+            } else {
+                .None
+            }
+            arrows.push(LaidArrow {
+                segments
+                head
+                label: relation.label.clone()
+                label_at
+            })
+        }
+        ri += 1
+    }
+    Layout {
+        width: fmax32(width, MIN_BOX_WIDTH)
+        height: fmax32(height, LINE_HEIGHT)
+        boxes
+        arrows
+        texts: []
+        truncated: false
+    }
+}

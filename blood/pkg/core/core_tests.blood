@@ -1,0 +1,2503 @@
+/// Tests for `wf.core`: types, themes, phones, WhatsApp formatting,
+/// markdown, diagrams, message formatting, workspace, keyboard tabs, image
+/// crop geometry, roster performance and grouping.
+namespace wf.core.tests
+
+priv fn approx(a: f64, b: f64) -> bool {
+    let diff = a - b
+    if diff < 0.0 {
+        diff = -diff
+    }
+    diff < 0.0001
+}
+
+priv fn approx32(a: f32, b: f32) -> bool {
+    let diff = a - b
+    if diff < 0.0 {
+        diff = -diff
+    }
+    diff < 0.0001
+}
+
+priv fn sample_chat(title: str, phone: str, preview: str, from_me: bool) -> wf.core.types.Chat {
+    wf.core.types.Chat {
+        id: "chat-1"
+        kind: wf.core.types.ChatKind.Direct
+        title: title.clone()
+        avatar_path: ""
+        last_message_preview: preview.clone()
+        last_message_timestamp_ms: 1791832200000
+        unread_count: 2
+        muted: false
+        pinned: true
+        archived: false
+        favorite: .Some(true)
+        blocked: .None
+        mute_until_ms: .None
+        phone_number: phone.clone()
+        contact_name: "Contacto"
+        push_name: "Push"
+        business_name: ""
+        last_message_from_me: from_me
+        transport_jid: "5493816041868@s.whatsapp.net"
+    }
+}
+
+priv fn sample_chat_summary() -> wf.core.types.Chat {
+    sample_chat("Juan", "5493816041868", "Hola", false)
+}
+
+priv fn gmsg(
+    id: str,
+    from_me: bool,
+    sender: str,
+    timestamp: i64,
+    content: wf.core.grouping.GroupContent,
+) -> wf.core.grouping.GroupingMessage {
+    wf.core.grouping.GroupingMessage {
+        id: id.clone()
+        from_me
+        sender_id: sender.clone()
+        timestamp_ms: timestamp
+        utc_offset_minutes: 0
+        revoked: false
+        is_zap: false
+        expires_at_ms: 0
+        reply_to_message_id: ""
+        content: content.clone()
+    }
+}
+
+priv fn photo(id: str, sender: str, timestamp: i64, caption: str) -> wf.core.grouping.GroupingMessage {
+    gmsg(id, false, sender, timestamp, .Image { sticker: false, caption: caption.clone() })
+}
+
+priv fn active_zap(id: str, sender: str, timestamp: i64, expires: i64) -> wf.core.grouping.GroupingMessage {
+    let message = gmsg(id, false, sender, timestamp, .Image { sticker: false, caption: "" })
+    message.is_zap = true
+    message.expires_at_ms = expires
+    message
+}
+
+priv fn roster_person(id: str, name: str, admin: bool, super_admin: bool) -> wf.core.performance.ChatParticipant {
+    wf.core.performance.ChatParticipant {
+        participant_id: id.clone()
+        display_name: name.clone()
+        phone_number: ""
+        is_admin: admin
+        is_super_admin: super_admin
+        is_me: false
+    }
+}
+
+priv fn invalid_rotation_label() -> str {
+    let got = try {
+        let size = wf.core.media_crop.rotated_size(
+            wf.core.media_crop.PixelSize { width: -1.0, height: 5.0 },
+            wf.core.media_crop.Rotation.Deg0,
+        )?
+        "none"
+    } catch {
+        wf.core.media_crop.InvalidSourceSize { label, .. } => label
+    }
+    got
+}
+
+priv fn invalid_rotation_message() -> str {
+    let got = try {
+        let size = wf.core.media_crop.rotated_size(
+            wf.core.media_crop.PixelSize { width: -1.0, height: 5.0 },
+            wf.core.media_crop.Rotation.Deg0,
+        )?
+        "none"
+    } catch {
+        wf.core.media_crop.InvalidSourceSize { message, .. } => message
+    }
+    got
+}
+
+priv fn exists_for_candidates(id: str) -> bool {
+    id == "a" || id == "b" || id == "c" || id == "selected"
+}
+
+// ---------------------------------------------------------------- types
+
+test "types wire codes and summaries match the bridge contract" {
+    assert wf.core.types.ChatKind.Unspecified.as_wire() == 0
+    assert wf.core.types.ChatKind.Direct.as_wire() == 1
+    assert wf.core.types.ChatKind.Group.as_wire() == 2
+    assert wf.core.types.ChatKind.Other.as_wire() == 3
+    assert wf.core.types.ChatKind.from_wire(0) == wf.core.types.ChatKind.Unspecified
+    assert wf.core.types.ChatKind.from_wire(1) == wf.core.types.ChatKind.Direct
+    assert wf.core.types.ChatKind.from_wire(2) == wf.core.types.ChatKind.Group
+    assert wf.core.types.ChatKind.from_wire(3) == wf.core.types.ChatKind.Other
+    assert wf.core.types.ChatKind.from_wire(99) == wf.core.types.ChatKind.Unspecified
+
+    assert wf.core.types.MessageStatus.Unspecified.as_wire() == 0
+    assert wf.core.types.MessageStatus.Pending.as_wire() == 1
+    assert wf.core.types.MessageStatus.Sent.as_wire() == 2
+    assert wf.core.types.MessageStatus.Delivered.as_wire() == 3
+    assert wf.core.types.MessageStatus.Read.as_wire() == 4
+    assert wf.core.types.MessageStatus.Failed.as_wire() == 5
+    assert wf.core.types.MessageStatus.from_wire(1) == wf.core.types.MessageStatus.Pending
+    assert wf.core.types.MessageStatus.from_wire(4) == wf.core.types.MessageStatus.Read
+    assert wf.core.types.MessageStatus.from_wire(5) == wf.core.types.MessageStatus.Failed
+    assert wf.core.types.MessageStatus.from_wire(77) == wf.core.types.MessageStatus.Unspecified
+
+    let chat = sample_chat_summary()
+    let summary = chat.summary()
+    assert summary.id == "chat-1"
+    assert summary.title == "Juan"
+    assert summary.kind == wf.core.types.ChatKind.Direct
+    assert summary.unread_count == 2
+    assert summary.pinned && !summary.muted && !summary.archived
+    assert summary.phone_number == "5493816041868"
+    assert summary.transport_jid == "5493816041868@s.whatsapp.net"
+    let free_summary = wf.core.types.chat_summary(chat)
+    assert free_summary.id == "chat-1"
+    assert free_summary.last_message_preview == "Hola"
+
+    let reaction = wf.core.types.Reaction {
+        chat_id: "chat-1"
+        message_id: "m1"
+        sender_id: "s1"
+        emoji: "ok"
+        timestamp_ms: 100
+        from_me: true
+        sender_name: "Yo"
+        sender_phone_number: ""
+        sender_avatar_path: ""
+    }
+    let message = wf.core.types.Message {
+        id: "m1"
+        chat_id: "chat-1"
+        sender_id: "s1"
+        sender_name: "Juan"
+        from_me: false
+        timestamp_ms: 1791832200000
+        status: wf.core.types.MessageStatus.Delivered
+        edited: true
+        revoked: false
+        expires_at_ms: 0
+        sender_phone_number: "5493816041868"
+        sender_avatar_path: ""
+        reactions: [reaction.clone()]
+        reply_to_message_id: "m0"
+        reply_to_chat_id: "chat-1"
+        forwarding_score: 1
+        mention_texts: []
+        content: .Some(wf.core.types.MessageContent.Text(wf.core.types.TextContent {
+            text: "hola"
+            link_preview: .None
+        }))
+    }
+    let message_summary = message.summary()
+    assert message_summary.id == "m1"
+    assert message_summary.chat_id == "chat-1"
+    assert message_summary.status == 3
+    assert message_summary.edited && !message_summary.revoked
+    assert message_summary.reactions.len() == 1
+    assert message_summary.reactions[0].emoji == "ok"
+    assert message_summary.reply_to_message_id == "m0"
+    if message_summary.content is .Some(content) {
+        match content {
+            .Text(text) => {
+                assert text.text == "hola"
+                assert text.link_preview is .None
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    let free_message = wf.core.types.message_summary(message)
+    assert free_message.id == "m1"
+    if free_message.content is .Some(_content) {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------- theme
+
+test "theme catalog keeps the nine builtin themes in order" {
+    let themes = wf.core.theme.builtin_themes()
+    assert themes.len() == 9
+    assert wf.core.theme.builtin_theme_count() == 9
+    let ids = [
+        "throwback-graphite",
+        "classic-messages",
+        "vercel-dark",
+        "vercel-light",
+        "vercel-mono",
+        "midnight",
+        "emerald",
+        "whatsapp-dark",
+        "whatsapp-light",
+    ]
+    let names = [
+        "Throwback Graphite",
+        "Classic Messages",
+        "Vercel Dark",
+        "Vercel Light",
+        "Vercel Mono",
+        "Midnight",
+        "Emerald",
+        "WhatsApp Dark",
+        "WhatsApp Light",
+    ]
+    for i in 0..9 {
+        assert themes[i].id == ids[i]
+        assert themes[i].name == names[i]
+        if themes[i].builtin is .Some(flag) {
+            assert flag
+        } else {
+            assert false
+        }
+    }
+    assert themes[0].appearance == wf.core.theme.ThemeAppearance.Dark
+    assert themes[0].visual_style == wf.core.theme.ThemeVisualStyle.Skeuomorphic
+    assert themes[1].appearance == wf.core.theme.ThemeAppearance.Light
+    assert themes[1].visual_style == wf.core.theme.ThemeVisualStyle.Skeuomorphic
+    assert themes[2].appearance == wf.core.theme.ThemeAppearance.Dark
+    assert themes[2].visual_style == wf.core.theme.ThemeVisualStyle.Modern
+    assert themes[7].appearance == wf.core.theme.ThemeAppearance.Dark
+    assert themes[8].appearance == wf.core.theme.ThemeAppearance.Light
+
+    let default = wf.core.theme.default_theme()
+    assert wf.core.theme.DEFAULT_THEME_ID == "vercel-dark"
+    assert default.id == "vercel-dark"
+    assert default.name == "Vercel Dark"
+    if wf.core.theme.find_builtin_theme("whatsapp-dark") is .Some(theme) {
+        assert theme.id == "whatsapp-dark"
+        assert theme.name == "WhatsApp Dark"
+        assert theme.appearance == wf.core.theme.ThemeAppearance.Dark
+        assert theme.tokens.get(.BgApp) == "#161717"
+        assert theme.tokens.get(.BorderFocus) == "#21c063"
+        assert theme.tokens.get(.Accent) == "#21c063"
+        assert theme.tokens.get(.BubbleOutBg) == "#144d37"
+        assert theme.tokens.get(.ShadowLg) == "0 16px 48px rgba(0, 0, 0, 0.65)"
+    } else {
+        assert false
+    }
+    if wf.core.theme.find_builtin_theme("whatsapp-light") is .Some(light) {
+        assert light.name == "WhatsApp Light"
+        assert light.tokens.get(.BgApp) == "#ffffff"
+        assert light.tokens.get(.Accent) == "#00a884"
+        assert light.tokens.get(.BgOverlay) == "rgba(11, 20, 26, 0.4)"
+    } else {
+        assert false
+    }
+    assert wf.core.theme.find_builtin_theme("does-not-exist") is .None
+}
+
+test "theme tokens expose their CSS names and can be read and set" {
+    assert wf.core.theme.THEME_TOKENS.len() == 30
+    assert wf.core.theme.ThemeToken.BgApp.as_str() == "bg-app"
+    assert wf.core.theme.ThemeToken.BubbleOutBg.as_str() == "bubble-out-bg"
+    assert wf.core.theme.ThemeToken.ShadowLg.as_str() == "shadow-lg"
+    assert wf.core.theme.ThemeToken.QuoteBar.as_str() == "quote-bar"
+    let tokens = wf.core.theme.vercel_dark()
+    assert tokens.get(.BgApp) == "#000000"
+    assert tokens.get(.BgPanel) == "#0a0a0a"
+    assert tokens.get(.BorderFocus) == "#0072f5"
+    assert tokens.get(.Fg) == "#ededed"
+    tokens.set(.Accent, "#123456")
+    assert tokens.get(.Accent) == "#123456"
+    assert tokens.get(.BgApp) == "#000000"
+    let light = wf.core.theme.vercel_light()
+    assert light.get(.BgApp) == "#ffffff"
+    let json = wf.core.theme.tokens_json(tokens)
+    assert json.starts_with("{\"bg-app\":\"#000000\",\"bg-panel\":\"#0a0a0a\"")
+    assert json.contains("\"accent\":\"#123456\"")
+    assert json.ends_with("}")
+}
+
+test "theme serialization, clone and normalization" {
+    let theme = wf.core.theme.default_theme()
+    let exported = wf.core.theme.export_theme(theme)
+    assert exported.starts_with("{\n  \"id\": \"vercel-dark\",\n  \"name\": \"Vercel Dark\"")
+    assert exported.contains("\"appearance\": \"dark\"")
+    assert exported.contains("\"visualStyle\": \"modern\"")
+    assert exported.contains("\"bg-app\": \"#000000\"")
+    assert exported.ends_with("  }\n}")
+
+    let copy = wf.core.theme.clone_theme(theme, "Mi copia")
+    assert copy.id.starts_with("custom-")
+    assert copy.id.len() > 7
+    assert copy.name == "Mi copia"
+    assert copy.appearance == wf.core.theme.ThemeAppearance.Dark
+    assert copy.visual_style == wf.core.theme.ThemeVisualStyle.Modern
+    assert copy.builtin is .None
+    assert copy.tokens.get(.Accent) == theme.tokens.get(.Accent)
+
+    let raw = "{\"id\":\" my-theme \",\"name\":\" Mi Tema \",\"appearance\":\"light\",\"visualStyle\":\"skeuomorphic\",\"tokens\":{\"accent\":\" #ff0000 \",\"bg-app\":\"bad;value\",\"fg\":\"url(x)\"}}"
+    let normalized = wf.core.theme.normalize_theme(raw)
+    if normalized is .Some(custom) {
+        assert custom.id == "my-theme"
+        assert custom.name == "Mi Tema"
+        assert custom.appearance == wf.core.theme.ThemeAppearance.Light
+        assert custom.visual_style == wf.core.theme.ThemeVisualStyle.Skeuomorphic
+        assert custom.builtin is .None
+        assert custom.tokens.get(.Accent) == "#ff0000"
+        assert custom.tokens.get(.BgApp) == "#000000"
+        assert custom.tokens.get(.Fg) == "#ededed"
+    } else {
+        assert false
+    }
+
+    assert wf.core.theme.normalize_theme("not json") is .None
+    assert wf.core.theme.normalize_theme("[]") is .None
+    assert wf.core.theme.normalize_theme("\"hi\"") is .None
+    let empty = wf.core.theme.normalize_theme("{}")
+    if empty is .Some(custom) {
+        assert custom.id == "custom-${wf.core.theme.hash(wf.core.theme.tokens_json(wf.core.theme.vercel_dark()))}"
+        assert custom.name == "Custom theme"
+        assert custom.appearance == wf.core.theme.ThemeAppearance.Dark
+        assert custom.visual_style == wf.core.theme.ThemeVisualStyle.Modern
+        assert custom.tokens.get(.Accent) == "#0072f5"
+    } else {
+        assert false
+    }
+    let based = wf.core.theme.normalize_theme_with_base("{}", wf.core.theme.find_builtin_theme("whatsapp-light") ?? wf.core.theme.default_theme())
+    if based is .Some(custom) {
+        assert custom.tokens.get(.Accent) == "#00a884"
+        assert custom.tokens.get(.BgApp) == "#ffffff"
+    } else {
+        assert false
+    }
+}
+
+test "theme token safety, hash and UTF-16 helpers" {
+    assert wf.core.theme.is_safe_token_value("#ff0000")
+    assert wf.core.theme.is_safe_token_value("rgba(0, 0, 0, 0.72)")
+    assert wf.core.theme.is_safe_token_value("0 1px 2px rgba(0, 0, 0, 0.5)")
+    assert wf.core.theme.is_safe_token_value("transparent")
+    assert !wf.core.theme.is_safe_token_value("")
+    assert !wf.core.theme.is_safe_token_value("red; color: blue")
+    assert !wf.core.theme.is_safe_token_value("url(x)")
+    assert !wf.core.theme.is_safe_token_value("expression(1)")
+    assert !wf.core.theme.is_safe_token_value("image")
+    assert !wf.core.theme.is_safe_token_value("@import x")
+    assert !wf.core.theme.is_safe_token_value("var(--x)")
+    assert !wf.core.theme.is_safe_token_value("a{color:red}")
+    assert !wf.core.theme.is_safe_token_value("a<b")
+    assert wf.core.theme.has_forbidden_keyword("URL(x)")
+    assert wf.core.theme.has_forbidden_keyword("var (x)")
+    assert !wf.core.theme.has_forbidden_keyword("variable")
+
+    assert wf.core.theme.hash("") == "ztntfp"
+    assert wf.core.theme.hash("hello") == "m3bicr"
+    assert wf.core.theme.to_base36(0) == "0"
+    assert wf.core.theme.to_base36(35) == "z"
+    assert wf.core.theme.to_base36(36) == "10"
+    assert wf.core.theme.to_base36(2166136261) == "ztntfp"
+
+    assert wf.core.theme.js_trim("  hola \n") == "hola"
+    assert wf.core.theme.js_utf16_len("hola") == 4
+    assert wf.core.theme.js_utf16_len("🎤") == 2
+    assert wf.core.theme.js_utf16_len("a🎤") == 3
+    assert wf.core.theme.js_slice_utf16("hola", 2) == "ho"
+    assert wf.core.theme.js_slice_utf16("a🎤b", 2) == "a"
+    assert wf.core.theme.js_slice_utf16("a🎤b", 3) == "a🎤"
+    assert wf.core.theme.js_is_whitespace(32)
+    assert wf.core.theme.js_is_whitespace(0xFEFF)
+    assert !wf.core.theme.js_is_whitespace(65)
+}
+
+// ---------------------------------------------------------------- phone
+
+test "phone digits and country formatting" {
+    assert wf.core.phone.digits("+54 (9) 381-604-1868") == "5493816041868"
+    assert wf.core.phone.digits("sin numeros") == ""
+    assert wf.core.phone.format("  ") == ""
+    assert wf.core.phone.format("123") == "123"
+    assert wf.core.phone.format("+54 9 381 604-1868") == "+54 9 381 604-1868"
+    assert wf.core.phone.format("5493816041868") == "+54 9 381 604-1868"
+    assert wf.core.phone.format("+5493816041868") == "+54 9 381 604-1868"
+    assert wf.core.phone.format("541138160418") == "+54 11 3816-0418"
+    assert wf.core.phone.format("5511987654321") == "+55 11 98765-4321"
+    assert wf.core.phone.format("551132349876") == "+55 11 3234-9876"
+    assert wf.core.phone.format("14155552671") == "+1 415-555-2671"
+    assert wf.core.phone.format("+14155552671") == "+1 415-555-2671"
+    assert wf.core.phone.format("34612345678") == "+34 612 34 56 78"
+    assert wf.core.phone.format("33612345678") == "+33 6 12 34 56 78"
+    assert wf.core.phone.format("493012345678") == "+49 301 234 5678"
+    assert wf.core.phone.format("99912345678") == "99912345678"
+}
+
+test "JID parsing, classification and normalization" {
+    assert wf.core.phone.jid_user(" 12345:2@s.whatsapp.net ") == "12345"
+    assert wf.core.phone.jid_user("abc") == "abc"
+    assert wf.core.phone.jid_user("") == ""
+    assert wf.core.phone.jid_server("12345:2@S.WHATSAPP.NET") == "s.whatsapp.net"
+    assert wf.core.phone.jid_server("12345") == ""
+    assert wf.core.phone.is_group_jid("123@g.us")
+    assert wf.core.phone.is_group_jid("123@G.US")
+    assert !wf.core.phone.is_group_jid("123@s.whatsapp.net")
+    assert wf.core.phone.is_lid_jid("123@lid")
+    assert wf.core.phone.is_newsletter_jid("123@newsletter")
+    assert wf.core.phone.is_status_jid(" status@broadcast ")
+    assert wf.core.phone.is_broadcast_jid("123@broadcast")
+    assert wf.core.phone.is_direct_jid("123@s.whatsapp.net")
+    assert wf.core.phone.is_direct_jid("123@c.us")
+    assert !wf.core.phone.is_direct_jid("123@g.us")
+    assert !wf.core.phone.is_direct_jid("123@lid")
+
+    assert wf.core.phone.normalize_jid("  123:4@S.WHATSAPP.NET ") == "123@s.whatsapp.net"
+    assert wf.core.phone.normalize_jid("12345") == "12345"
+    assert wf.core.phone.normalize_jid("12345678") == "12345678@s.whatsapp.net"
+    assert wf.core.phone.normalize_jid("123") == "123"
+    assert wf.core.phone.normalize_jid("") == ""
+    assert wf.core.phone.format_jid("5493816041868@s.whatsapp.net") == "+54 9 381 604-1868"
+    assert wf.core.phone.format_jid("123456-789@g.us") == "Group 123456-789"
+    assert wf.core.phone.format_jid("123@newsletter") == "Channel 123"
+    assert wf.core.phone.format_jid("123:4@lid") == "123:4@lid"
+    assert wf.core.phone.format_jid("status@broadcast") == "Status"
+    assert wf.core.phone.format_jid("123@s.whatsapp.net") == "123@s.whatsapp.net"
+    assert wf.core.phone.format_jid("abc@x") == "abc@x"
+    assert wf.core.phone.format_jid("") == ""
+}
+// --------------------------------------------------- WhatsApp formatting
+
+priv fn wa_options() -> wf.core.whatsapp_formatting.WhatsAppParseOptions {
+    wf.core.whatsapp_formatting.WhatsAppParseOptions.default()
+}
+
+priv fn first_href(source: str) -> str {
+    let blocks = wf.core.whatsapp_formatting.parse_whatsapp_text(source, wa_options())
+    let index: u64 = 0
+    while index < blocks.len() {
+        let segments = blocks[index].segments()
+        let s: u64 = 0
+        while s < segments.len() {
+            match segments[s].clone() {
+                .Link { href, .. } => return href.clone()
+                _ => {}
+            }
+            s += 1
+        }
+        index += 1
+    }
+    ""
+}
+
+priv fn first_link_text(source: str) -> str {
+    let blocks = wf.core.whatsapp_formatting.parse_whatsapp_text(source, wa_options())
+    let index: u64 = 0
+    while index < blocks.len() {
+        let segments = blocks[index].segments()
+        let s: u64 = 0
+        while s < segments.len() {
+            match segments[s].clone() {
+                .Link { text, .. } => return text.clone()
+                _ => {}
+            }
+            s += 1
+        }
+        index += 1
+    }
+    ""
+}
+
+test "WhatsApp inline delimiters, nesting and code styles" {
+    let bold = wf.core.whatsapp_formatting.parse_whatsapp_text("hola *mundo*", wa_options())
+    assert bold.len() == 1
+    let bold_segments = bold[0].segments()
+    assert bold_segments.len() == 2
+    assert bold_segments[0].text() == "hola "
+    assert bold_segments[0].styles().len() == 0
+    assert bold_segments[1].text() == "mundo"
+    assert bold_segments[1].styles().len() == 1
+    assert bold_segments[1].styles()[0] == wf.core.whatsapp_formatting.WhatsAppInlineStyle.Bold
+
+    let mixed = wf.core.whatsapp_formatting.parse_whatsapp_text("_cursiva_ ~tachado~", wa_options())
+    assert mixed.len() == 1
+    let mixed_segments = mixed[0].segments()
+    assert mixed_segments.len() == 3
+    assert mixed_segments[0].text() == "cursiva"
+    assert mixed_segments[0].styles()[0] == wf.core.whatsapp_formatting.WhatsAppInlineStyle.Italic
+    assert mixed_segments[1].text() == " "
+    assert mixed_segments[1].styles().len() == 0
+    assert mixed_segments[2].text() == "tachado"
+    assert mixed_segments[2].styles()[0] == wf.core.whatsapp_formatting.WhatsAppInlineStyle.Strikethrough
+
+    let nested = wf.core.whatsapp_formatting.parse_whatsapp_text("*_x_*", wa_options())
+    let nested_segments = nested[0].segments()
+    assert nested_segments.len() == 1
+    assert nested_segments[0].text() == "x"
+    let nested_styles = nested_segments[0].styles()
+    assert nested_styles.len() == 2
+    assert nested_styles[0] == wf.core.whatsapp_formatting.WhatsAppInlineStyle.Bold
+    assert nested_styles[1] == wf.core.whatsapp_formatting.WhatsAppInlineStyle.Italic
+
+    let spoiler = wf.core.whatsapp_formatting.parse_whatsapp_text("||secreto||", wa_options())
+    let spoiler_segments = spoiler[0].segments()
+    assert spoiler_segments.len() == 1
+    assert spoiler_segments[0].text() == "secreto"
+    assert spoiler_segments[0].styles()[0] == wf.core.whatsapp_formatting.WhatsAppInlineStyle.Spoiler
+
+    let inline_code = wf.core.whatsapp_formatting.parse_whatsapp_text("`x = 1`", wa_options())
+    let code_segments = inline_code[0].segments()
+    assert code_segments[0].text() == "x = 1"
+    assert code_segments[0].styles()[0] == wf.core.whatsapp_formatting.WhatsAppInlineStyle.InlineCode
+
+    let triple_inline = wf.core.whatsapp_formatting.parse_whatsapp_text("```code```", wa_options())
+    assert triple_inline.len() == 1
+    let triple_segments = triple_inline[0].segments()
+    assert triple_segments[0].text() == "code"
+    assert triple_segments[0].styles()[0] == wf.core.whatsapp_formatting.WhatsAppInlineStyle.Monospace
+
+    let no_bold = wf.core.whatsapp_formatting.parse_whatsapp_text("a*b*", wa_options())
+    let plain_segments = no_bold[0].segments()
+    assert plain_segments.len() == 1
+    assert plain_segments[0].text() == "a*b*"
+    assert plain_segments[0].styles().len() == 0
+
+    assert wf.core.whatsapp_formatting.parse_whatsapp_text("", wa_options()).len() == 0
+}
+
+test "WhatsApp block lines: quotes, lists, blank lines and code fences" {
+    let source = "> cita\n- item\n1. uno\n12. doce\n\nfinal"
+    let blocks = wf.core.whatsapp_formatting.parse_whatsapp_text(source, wa_options())
+    assert blocks.len() == 6
+    match blocks[0].clone() {
+        .Quote { segments } => {
+            assert segments.len() == 1
+            assert segments[0].text() == "cita"
+        }
+        _ => assert false
+    }
+    match blocks[1].clone() {
+        .BulletListItem { segments } => {
+            assert segments.len() == 1
+            assert segments[0].text() == "item"
+        }
+        _ => assert false
+    }
+    match blocks[2].clone() {
+        .NumberedListItem { number, segments } => {
+            assert number == 1
+            assert segments[0].text() == "uno"
+        }
+        _ => assert false
+    }
+    match blocks[3].clone() {
+        .NumberedListItem { number, segments } => {
+            assert number == 12
+            assert segments[0].text() == "doce"
+        }
+        _ => assert false
+    }
+    match blocks[4].clone() {
+        .BlankLine => {}
+        _ => assert false
+    }
+    match blocks[5].clone() {
+        .Paragraph { segments } => {
+            assert segments.len() == 1
+            assert segments[0].text() == "final"
+        }
+        _ => assert false
+    }
+
+    let fenced = "antes\n```\nlinea 1\nlinea 2\n```\ndespues"
+    let fenced_blocks = wf.core.whatsapp_formatting.parse_whatsapp_text(fenced, wa_options())
+    assert fenced_blocks.len() == 3
+    match fenced_blocks[0].clone() {
+        .Paragraph { segments } => { assert segments[0].text() == "antes" }
+        _ => assert false
+
+    }
+    match fenced_blocks[1].clone() {
+        .CodeBlock { text } => { assert text == "linea 1\nlinea 2" }
+        _ => assert false
+
+    }
+    match fenced_blocks[2].clone() {
+        .Paragraph { segments } => { assert segments[0].text() == "despues" }
+        _ => assert false
+
+    }
+
+    let inline_fence = "a ```x``` b"
+    let inline_blocks = wf.core.whatsapp_formatting.parse_whatsapp_text(inline_fence, wa_options())
+    assert inline_blocks.len() == 1
+    let inline_segments = inline_blocks[0].segments()
+    assert inline_segments.len() == 3
+    assert inline_segments[0].text() == "a "
+    assert inline_segments[1].text() == "x"
+    assert inline_segments[1].styles()[0] == wf.core.whatsapp_formatting.WhatsAppInlineStyle.Monospace
+    assert inline_segments[2].text() == " b"
+}
+
+test "WhatsApp mentions normalize, sort longest first and respect boundaries" {
+    let options = wf.core.whatsapp_formatting.WhatsAppParseOptions {
+        mentions: .Some(["@Ana", "Ana Maria", "  ", "@Ana"])
+    }
+    let source = "@Ana Maria y @AnaX y @Ana!"
+    let blocks = wf.core.whatsapp_formatting.parse_whatsapp_text(source, options)
+    assert blocks.len() == 1
+    let segments = blocks[0].segments()
+    assert segments.len() == 4
+    match segments[0].clone() {
+        .Mention { text, mention, styles } => {
+            assert text == "@Ana Maria"
+            assert mention == "Ana Maria"
+            assert styles.len() == 0
+        }
+        _ => assert false
+    }
+    assert segments[1].text() == " y @AnaX y "
+    match segments[2].clone() {
+        .Mention { text, mention, .. } => {
+            assert text == "@Ana"
+            assert mention == "Ana"
+        }
+        _ => assert false
+    }
+    assert segments[3].text() == "!"
+}
+
+test "WhatsApp link detection, punctuation and URL normalization" {
+    let sentence = wf.core.whatsapp_formatting.parse_whatsapp_text("Mira https://example.com.", wa_options())
+    assert sentence.len() == 1
+    let sentence_segments = sentence[0].segments()
+    assert sentence_segments.len() == 3
+    assert sentence_segments[0].text() == "Mira "
+    match sentence_segments[1].clone() {
+        .Link { text, href, styles } => {
+            assert text == "https://example.com"
+            assert href == "https://example.com/"
+            assert styles.len() == 0
+        }
+        _ => assert false
+    }
+    assert sentence_segments[2].text() == "."
+
+    let normalized = "https://EXAMPLE.com:443/a/../b?x=1#Frag"
+    assert first_link_text(normalized) == normalized
+    assert first_href(normalized) == "https://example.com/b?x=1#Frag"
+    assert first_href("http://example.com:80/") == "http://example.com/"
+    assert first_href("http://example.com:8080/a") == "http://example.com:8080/a"
+    assert first_href("https://user:pass@example.com/path") == "https://user:pass@example.com/path"
+    assert first_href("https://127.0.0.1/test") == "https://127.0.0.1/test"
+    assert first_href("https://[2001:DB8::1]/") == "https://[2001:db8::1]/"
+    assert first_href("https://münchen.de") == "https://xn--mnchen-3ya.de/"
+
+    let parens = wf.core.whatsapp_formatting.parse_whatsapp_text("(https://example.com/a)", wa_options())
+    let paren_segments = parens[0].segments()
+    assert paren_segments.len() == 3
+    assert paren_segments[0].text() == "("
+    assert paren_segments[1].text() == "https://example.com/a"
+    assert paren_segments[2].text() == ")"
+
+    let with_span = "https://example.com/a?x=1&y=2#top"
+    assert first_href(with_span) == with_span
+    assert first_href("no hay enlace aqui") == ""
+    assert wf.core.whatsapp_formatting.js_trim("  hola \n") == "hola"
+}
+
+// -------------------------------------------------------------- markdown
+
+test "markdown parses headings, paragraphs, rules and fences" {
+    let blocks = wf.core.markdown.parse("# Hola\n\nTexto\nsegunda linea\n\n## Dos\n\n###### Seis\n\n---")
+    assert blocks.len() == 5
+    match blocks[0].clone() {
+        .Heading { level, text } => {
+            assert level == 1
+            assert text == "Hola"
+        }
+        _ => assert false
+    }
+    match blocks[1].clone() {
+        .Paragraph { lines } => {
+            assert lines.len() == 2
+            assert lines[0] == "Texto"
+            assert lines[1] == "segunda linea"
+        }
+        _ => assert false
+    }
+    match blocks[2].clone() {
+        .Heading { level, text } => {
+            assert level == 2
+            assert text == "Dos"
+        }
+        _ => assert false
+    }
+    match blocks[3].clone() {
+        .Heading { level, text } => {
+            assert level == 6
+            assert text == "Seis"
+        }
+        _ => assert false
+    }
+    match blocks[4].clone() {
+        .Rule => {}
+        _ => assert false
+    }
+    assert blocks.len() == 5
+
+    let not_headings = wf.core.markdown.parse("#hola\n\n####### siete")
+    assert not_headings.len() == 2
+    match not_headings[0].clone() {
+        .Paragraph { lines } => { assert lines[0] == "#hola" }
+        _ => assert false
+
+    }
+    match not_headings[1].clone() {
+        .Paragraph { lines } => { assert lines[0] == "####### siete" }
+        _ => assert false
+
+    }
+
+    let rules = wf.core.markdown.parse("***\n\n___\n\n- - -")
+    assert rules.len() == 3
+    match rules[0].clone() {
+        .Rule => {}
+        _ => assert false
+    }
+    match rules[1].clone() {
+        .Rule => {}
+        _ => assert false
+    }
+    match rules[2].clone() {
+        .Rule => {}
+        _ => assert false
+    }
+
+    let fenced = wf.core.markdown.parse("```rust\nlet x = 1;\n```")
+    assert fenced.len() == 1
+    match fenced[0].clone() {
+        .Code { language, text } => {
+            assert language == "rust"
+            assert text == "let x = 1;"
+        }
+        _ => assert false
+
+    }
+}
+
+test "markdown parses lists, quotes and aligned tables" {
+    let blocks = wf.core.markdown.parse("- uno\n* dos\n+ tres\n\n3. tres\n4. cuatro\n\n> uno\n> dos\n\n| A | B | C | D |\n| :--- | ---: | :---: | --- |\n| 1 | 2 | 3 | 4 |")
+    assert blocks.len() == 4
+    match blocks[0].clone() {
+        .List { ordered, start, items } => {
+            assert !ordered
+            assert start == 1
+            assert items.len() == 3
+            assert items[0] == "uno"
+            assert items[1] == "dos"
+            assert items[2] == "tres"
+        }
+        _ => assert false
+    }
+    match blocks[1].clone() {
+        .List { ordered, start, items } => {
+            assert ordered
+            assert start == 3
+            assert items.len() == 2
+            assert items[0] == "tres"
+            assert items[1] == "cuatro"
+        }
+        _ => assert false
+    }
+    match blocks[2].clone() {
+        .Quote { lines } => {
+            assert lines.len() == 2
+            assert lines[0] == "uno"
+            assert lines[1] == "dos"
+        }
+        _ => assert false
+    }
+    match blocks[3].clone() {
+        .Table { table } => {
+            assert table.header.len() == 4
+            assert table.header[0] == "A"
+            assert table.header[3] == "D"
+            assert table.align.len() == 4
+            assert table.align[0] == wf.core.markdown.Align.Left
+            assert table.align[1] == wf.core.markdown.Align.Right
+            assert table.align[2] == wf.core.markdown.Align.Center
+            assert table.align[3] == wf.core.markdown.Align.Default
+            assert table.rows.len() == 1
+            assert table.rows[0].len() == 4
+            assert table.rows[0][0] == "1"
+            assert table.rows[0][3] == "4"
+        }
+        _ => assert false
+
+    }
+}
+
+test "markdown detects document blocks and renders HTML parts" {
+    assert !wf.core.markdown.has_blocks("hola\nmundo")
+    assert !wf.core.markdown.has_blocks("hola *mundo*")
+    assert wf.core.markdown.has_blocks("# hola")
+    assert wf.core.markdown.has_blocks("- item")
+    assert wf.core.markdown.has_blocks("> cita")
+    assert wf.core.markdown.has_blocks("---")
+    assert wf.core.markdown.has_blocks("```\ncode\n```")
+    assert wf.core.markdown.has_blocks("| A |\n| --- |\n| 1 |")
+    assert wf.core.markdown.parts("hola", wa_options()) is .None
+
+    let simple = wf.core.markdown.parts("# Hola", wa_options())
+    if simple is .Some(parts) {
+        assert parts.len() == 1
+        match parts[0].clone() {
+            .Html { html } => { assert html == "<h1>Hola</h1>" }
+            _ => assert false
+
+        }
+    } else {
+        assert false
+    }
+
+    let styled = wf.core.markdown.parts("# T\n\nTexto *fuerte* y _cursiva_ y `codigo`", wa_options())
+    if styled is .Some(parts) {
+        assert parts.len() == 1
+        match parts[0].clone() {
+            .Html { html } => {
+                assert html == "<h1>T</h1><p>Texto <strong>fuerte</strong> y <em>cursiva</em> y <code>codigo</code></p>"
+            }
+            _ => assert false
+
+        }
+    } else {
+        assert false
+    }
+
+    let linked = wf.core.markdown.parts("# T\n\nMira https://example.com.", wa_options())
+    if linked is .Some(parts) {
+        match parts[0].clone() {
+            .Html { html } => {
+                assert html == "<h1>T</h1><p>Mira <a href=\"https://example.com/\">https://example.com</a>.</p>"
+            }
+            _ => assert false
+
+        }
+    } else {
+        assert false
+    }
+
+    let mention_options = wf.core.whatsapp_formatting.WhatsAppParseOptions { mentions: .Some(["Ana"]) }
+    let mentioned = wf.core.markdown.parts("# T\n\nHola @Ana!", mention_options)
+    if mentioned is .Some(parts) {
+        match parts[0].clone() {
+            .Html { html } => { assert html == "<h1>T</h1><p>Hola <a href=\"#\">@Ana</a>!</p>" }
+            _ => assert false
+
+        }
+    } else {
+        assert false
+    }
+
+    let escaped = wf.core.markdown.parts("# <script>&\"", wa_options())
+    if escaped is .Some(parts) {
+        match parts[0].clone() {
+            .Html { html } => { assert html == "<h1>&lt;script&gt;&amp;&quot;</h1>" }
+            _ => assert false
+
+        }
+    } else {
+        assert false
+    }
+    assert wf.core.markdown.escape_html("a & <b> \"c\"") == "a &amp; &lt;b&gt; &quot;c&quot;"
+}
+
+test "markdown renders quotes, lists, tables, rules and code fences" {
+    let source = "# T\n\n> cita\n\n- uno\n- dos\n\n3. tres\n4. cuatro\n\n| A | B |\n| --- | --- |\n| 1 |  |"
+    let result = wf.core.markdown.parts(source, wa_options())
+    if result is .Some(parts) {
+        assert parts.len() == 1
+        match parts[0].clone() {
+            .Html { html } => {
+                assert html == "<h1>T</h1><blockquote>cita</blockquote><ul><li>uno</li><li>dos</li></ul><ol start=\"3\"><li>tres</li><li>cuatro</li></ol><table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>&#8203;</td></tr></tbody></table>"
+            }
+            _ => assert false
+
+        }
+    } else {
+        assert false
+    }
+
+    let code = wf.core.markdown.parts("```\n<a>&\n```", wa_options())
+    if code is .Some(parts) {
+        match parts[0].clone() {
+            .Html { html } => { assert html == "<pre>&lt;a&gt;&amp;</pre>" }
+            _ => assert false
+
+        }
+    } else {
+        assert false
+    }
+
+    let rule = wf.core.markdown.parts("---", wa_options())
+    if rule is .Some(parts) {
+        match parts[0].clone() {
+            .Html { html } => {
+                assert html.starts_with("<p>─")
+                assert html.ends_with("─</p>")
+                assert std.text.char_count(html) == 31
+            }
+            _ => assert false
+
+        }
+    } else {
+        assert false
+    }
+}
+
+test "markdown diagram fences become diagram parts and bad fences fall back" {
+    let source = "```mermaid\nflowchart TD\nA[Inicio] --> B[Fin]\n```"
+    let result = wf.core.markdown.parts(source, wa_options())
+    if result is .Some(parts) {
+        assert parts.len() == 1
+        match parts[0].clone() {
+            .Diagram { diagram } => {
+                match diagram {
+                    .Flow { flow } => {
+                        assert flow.direction == wf.core.diagrams.Direction.TopDown
+                        assert flow.nodes.len() == 2
+                        assert flow.nodes[0].id == "A"
+                        assert flow.nodes[0].label == "Inicio"
+                        assert flow.nodes[1].label == "Fin"
+                        assert flow.edges.len() == 1
+                        assert flow.edges[0].from == "A"
+                        assert flow.edges[0].to == "B"
+                    }
+                    _ => assert false
+
+                }
+            }
+            _ => assert false
+
+        }
+    } else {
+        assert false
+    }
+
+    let bad = wf.core.markdown.parts("```mermaid\nnot a diagram\n```", wa_options())
+    if bad is .Some(parts) {
+        match parts[0].clone() {
+            .Html { html } => { assert html == "<pre>not a diagram</pre>" }
+            _ => assert false
+
+        }
+    } else {
+        assert false
+    }
+}
+// ------------------------------------------------------------- diagrams
+
+test "diagrams parse flow charts, sequence diagrams and entity models" {
+    assert wf.core.diagrams.MAX_NODES == 60
+    assert wf.core.diagrams.MAX_EDGES == 120
+    assert wf.core.diagrams.parse("") is .None
+    assert wf.core.diagrams.parse("flowchart TD") is .None
+    assert wf.core.diagrams.parse("classDiagram\nA <|-- B") is .None
+
+    let flow_text = "flowchart TD\n  A[Inicio] --> B{Listo?}\n  B -->|Si| C(Fin)\n  C -.-> A"
+    let parsed = wf.core.diagrams.parse(flow_text)
+    if parsed is .Some(diagram) {
+        match diagram.clone() {
+            .Flow { flow } => {
+                assert flow.direction == wf.core.diagrams.Direction.TopDown
+                assert !flow.truncated
+                assert flow.nodes.len() == 3
+                assert flow.nodes[0].id == "A"
+                assert flow.nodes[0].label == "Inicio"
+                assert flow.nodes[0].shape == wf.core.diagrams.NodeShape.Rect
+                assert flow.nodes[1].id == "B"
+                assert flow.nodes[1].label == "Listo?"
+                assert flow.nodes[1].shape == wf.core.diagrams.NodeShape.Diamond
+                assert flow.nodes[2].id == "C"
+                assert flow.nodes[2].label == "Fin"
+                assert flow.nodes[2].shape == wf.core.diagrams.NodeShape.Round
+                assert flow.edges.len() == 3
+                assert flow.edges[0].from == "A"
+                assert flow.edges[0].to == "B"
+                assert flow.edges[0].label == ""
+                assert !flow.edges[0].dashed
+                assert flow.edges[1].label == "Si"
+                assert !flow.edges[1].dashed
+                assert flow.edges[2].from == "C"
+                assert flow.edges[2].to == "A"
+                assert flow.edges[2].dashed
+            }
+            _ => assert false
+        }
+        let laid = wf.core.diagrams.layout(diagram)
+        assert laid.boxes.len() == 3
+        assert laid.arrows.len() == 3
+        assert laid.texts.len() == 0
+        assert !laid.truncated
+        assert laid.width >= 76.0
+        assert laid.height > 0.0
+        assert laid.boxes[0].shape == wf.core.diagrams.Shape.Rect
+        assert laid.boxes[1].shape == wf.core.diagrams.Shape.Diamond
+        assert laid.boxes[2].shape == wf.core.diagrams.Shape.Round
+        if laid.arrows[0].head is .Some(head) {
+            assert head.x >= 0.0 && head.y >= 0.0
+        } else {
+            assert false
+        }
+        assert laid.arrows[1].label == "Si"
+        if laid.arrows[1].label_at is .Some(at) {
+            assert at.x > 0.0
+        } else {
+            assert false
+        }
+        assert laid.arrows[2].segments.len() > 0
+        assert laid.arrows[2].segments[0].dashed
+    } else {
+        assert false
+    }
+
+    let chain = wf.core.diagrams.parse("flowchart TD\nA --> B\nB --> C")
+    if chain is .Some(diagram) {
+        let laid = wf.core.diagrams.layout(diagram)
+        assert laid.boxes.len() == 3
+        assert laid.boxes[0].y < laid.boxes[1].y
+        assert laid.boxes[1].y < laid.boxes[2].y
+    } else {
+        assert false
+    }
+
+    let lr = wf.core.diagrams.parse("flowchart LR\nA --> B")
+    if lr is .Some(diagram) {
+        match diagram.clone() {
+            .Flow { flow } => assert flow.direction == wf.core.diagrams.Direction.LeftRight,
+            _ => assert false
+        }
+        let laid = wf.core.diagrams.layout(diagram)
+        assert laid.boxes.len() == 2
+        assert laid.boxes[0].x < laid.boxes[1].x
+    } else {
+        assert false
+    }
+    if wf.core.diagrams.parse("graph TB\nX --> Y") is .Some(diagram) {
+        match diagram {
+            .Flow { flow } => assert flow.direction == wf.core.diagrams.Direction.TopDown,
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    if wf.core.diagrams.parse("flowchart TD\nA\nA[Real]") is .Some(diagram) {
+        match diagram {
+            .Flow { flow } => {
+                assert flow.nodes.len() == 1
+                assert flow.nodes[0].label == "Real"
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+
+    let sequence_text = "sequenceDiagram\n  participant A as Alice\n  actor B as Bob\n  Note over A: hola\n  A->>B: Hola\n  B-->>A: Adios\n  A->>A: Nota"
+    let sequence_parsed = wf.core.diagrams.parse(sequence_text)
+    if sequence_parsed is .Some(diagram) {
+        match diagram.clone() {
+            .Sequence { sequence } => {
+                assert sequence.participants.len() == 2
+                assert sequence.participants[0] == "Alice"
+                assert sequence.participants[1] == "Bob"
+                assert sequence.messages.len() == 3
+                assert sequence.messages[0].from == 0
+                assert sequence.messages[0].to == 1
+                assert sequence.messages[0].text == "Hola"
+                assert !sequence.messages[0].dashed
+                assert sequence.messages[1].from == 1
+                assert sequence.messages[1].to == 0
+                assert sequence.messages[1].text == "Adios"
+                assert sequence.messages[1].dashed
+                assert sequence.messages[2].from == 0
+                assert sequence.messages[2].to == 0
+                assert sequence.messages[2].text == "Nota"
+            }
+            _ => assert false
+        }
+        let laid = wf.core.diagrams.layout(diagram)
+        assert laid.boxes.len() == 2
+        assert laid.boxes[0].shape == wf.core.diagrams.Shape.Column
+        assert laid.boxes[0].label == "Alice"
+        assert laid.arrows.len() == 5
+        assert laid.arrows[0].head is .None
+        assert laid.arrows[0].segments[0].dashed
+        if laid.arrows[2].head is .Some(head) {
+            assert head.x > 0.0
+        } else {
+            assert false
+        }
+        assert laid.arrows[2].label == "Hola"
+        if laid.arrows[2].label_at is .Some(at) {
+            assert at.x > 0.0
+        } else {
+            assert false
+        }
+        assert laid.width > 0.0
+        assert laid.height > 0.0
+    } else {
+        assert false
+    }
+    assert wf.core.diagrams.parse("sequenceDiagram\nparticipant A\n") is .None
+
+    let entity_text = "erDiagram\n  CUSTOMER {\n    string id\n    string name\n  }\n  ORDER {\n    int id\n  }\n  CUSTOMER -- ORDER : places"
+    let entity_parsed = wf.core.diagrams.parse(entity_text)
+    if entity_parsed is .Some(diagram) {
+        match diagram.clone() {
+            .Entities { entities } => {
+                assert entities.entities.len() == 2
+                assert entities.entities[0].name == "CUSTOMER"
+                assert entities.entities[0].attributes.len() == 2
+                assert entities.entities[0].attributes[0] == "string id"
+                assert entities.entities[0].attributes[1] == "string name"
+                assert entities.entities[1].name == "ORDER"
+                assert entities.entities[1].attributes.len() == 1
+                assert entities.relations.len() == 1
+                assert entities.relations[0].from == 0
+                assert entities.relations[0].to == 1
+                assert entities.relations[0].label == "places"
+            }
+            _ => assert false
+        }
+        let laid = wf.core.diagrams.layout(diagram)
+        assert laid.boxes.len() == 2
+        assert laid.boxes[0].shape == wf.core.diagrams.Shape.Card
+        assert laid.boxes[0].label == "CUSTOMER"
+        assert laid.boxes[0].lines.len() == 2
+        assert laid.boxes[1].shape == wf.core.diagrams.Shape.Card
+        assert laid.arrows.len() == 1
+        assert laid.arrows[0].label == "places"
+        if laid.arrows[0].head is .Some(head) {
+            assert head.x >= 0.0
+        } else {
+            assert false
+        }
+        if laid.arrows[0].label_at is .Some(at) {
+            assert at.x >= 0.0
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if wf.core.diagrams.parse("erDiagram\nA -- B : link") is .Some(diagram) {
+        match diagram {
+            .Entities { entities } => {
+                assert entities.entities.len() == 2
+                assert entities.entities[0].name == "A"
+                assert entities.entities[1].name == "B"
+                assert entities.entities[0].attributes.len() == 0
+                assert entities.relations.len() == 1
+                assert entities.relations[0].label == "link"
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    assert wf.core.diagrams.parse("erDiagram") is .None
+}
+
+// -------------------------------------------------------- message_format
+
+priv fn lts(epoch_ms: i64, offset: i32) -> wf.core.message_format.LocalTimestamp {
+    wf.core.message_format.LocalTimestamp.new(epoch_ms, offset)
+}
+
+test "message_format renders time, day and chat labels in three locales" {
+    let en = wf.core.message_format.DateLocale.EnUs
+    let es = wf.core.message_format.DateLocale.EsEs
+    let zh = wf.core.message_format.DateLocale.ZhCn
+    let t19_10 = 1791832200000
+    let t00_05 = 1791763500000
+    let t23_59_59 = 1791849599000
+    let t00_00 = 1791849600000
+    let t23_30 = 1791847800000
+    let t12_00 = 1791806400000
+    let t11_12 = 1791720000000
+    let t08_12 = 1791460800000
+    let t06_12 = 1791288000000
+    let t05_12 = 1791201600000
+    let t01_30 = 1791855000000
+    let t09_30 = 1790769600000
+    let t_feb29 = 1709208000000
+
+    assert wf.core.message_format.format_time(lts(t19_10, 0), en) == "7:10 PM"
+    assert wf.core.message_format.format_time(lts(t19_10, 0), es) == "19:10"
+    assert wf.core.message_format.format_time(lts(t19_10, 0), zh) == "19:10"
+    assert wf.core.message_format.format_time(lts(t00_05, 0), en) == "12:05 AM"
+    assert wf.core.message_format.format_time(lts(t00_05, 0), es) == "00:05"
+    assert wf.core.message_format.format_time(lts(t19_10, 60), en) == "8:10 PM"
+    assert wf.core.message_format.format_time(lts(0, 0), en) == ""
+    assert wf.core.message_format.format_time(lts(t12_00, 0), en) == "12:00 PM"
+
+    let now = lts(t23_30, 0)
+    assert wf.core.message_format.format_chat_time(lts(t19_10, 0), now, en) == "7:10 PM"
+    assert wf.core.message_format.format_chat_time(lts(t19_10, 0), now, es) == "19:10"
+    assert wf.core.message_format.format_chat_time(lts(t11_12, 0), now, en) == "Yesterday"
+    assert wf.core.message_format.format_chat_time(lts(t11_12, 0), now, es) == "Ayer"
+    assert wf.core.message_format.format_chat_time(lts(t11_12, 0), now, zh) == "昨天"
+    assert wf.core.message_format.format_chat_time(lts(t08_12, 0), now, en) == "Thu"
+    assert wf.core.message_format.format_chat_time(lts(t08_12, 0), now, es) == "jue"
+    assert wf.core.message_format.format_chat_time(lts(t08_12, 0), now, zh) == "周四"
+    assert wf.core.message_format.format_chat_time(lts(t06_12, 0), now, en) == "Tue"
+    assert wf.core.message_format.format_chat_time(lts(t05_12, 0), now, en) == "10/05/26"
+    assert wf.core.message_format.format_chat_time(lts(t05_12, 0), now, es) == "05/10/26"
+    assert wf.core.message_format.format_chat_time(lts(t05_12, 0), now, zh) == "26/10/05"
+    assert wf.core.message_format.format_chat_time(lts(t09_30, 0), now, en) == "09/30/26"
+    assert wf.core.message_format.format_chat_time(lts(t_feb29, 0), now, en) == "02/29/24"
+    assert wf.core.message_format.format_chat_time(lts(0, 0), now, en) == ""
+
+    assert wf.core.message_format.format_day(lts(t19_10, 0), now, en) == "Today"
+    assert wf.core.message_format.format_day(lts(t19_10, 0), now, es) == "Hoy"
+    assert wf.core.message_format.format_day(lts(t19_10, 0), now, zh) == "今天"
+    assert wf.core.message_format.format_day(lts(t11_12, 0), now, en) == "Yesterday"
+    assert wf.core.message_format.format_day(lts(t11_12, 0), now, es) == "Ayer"
+    assert wf.core.message_format.format_day(lts(t11_12, 0), now, zh) == "昨天"
+    assert wf.core.message_format.format_day(lts(t08_12, 0), now, en) == "Thursday, October 8"
+    assert wf.core.message_format.format_day(lts(t08_12, 0), now, es) == "jueves, 8 de octubre"
+    assert wf.core.message_format.format_day(lts(t08_12, 0), now, zh) == "10月8日星期四"
+    assert wf.core.message_format.format_day(lts(t_feb29, 0), now, en) == "Thursday, February 29"
+
+    assert wf.core.message_format.day_key(lts(t19_10, 0)) == "2026-9-12"
+    assert wf.core.message_format.day_key(lts(t23_30, 30)) == "2026-9-13"
+    assert wf.core.message_format.day_key(lts(t01_30, -120)) == "2026-9-12"
+    assert wf.core.message_format.day_key(lts(t23_59_59, 0)) == "2026-9-12"
+    assert wf.core.message_format.day_key(lts(t00_00, 0)) == "2026-9-13"
+}
+
+test "message_format bubble labels, day pills and previews" {
+    let en = wf.core.message_format.DateLocale.EnUs
+    let t19_10 = 1791832200000
+    let t00_05 = 1791763500000
+    let t23_30 = 1791847800000
+    let t11_12 = 1791720000000
+    let t01_30 = 1791855000000
+    let t23_59_59 = 1791849599000
+
+    assert wf.core.message_format.bubble_time_label(t19_10, 0) == "19:10"
+    assert wf.core.message_format.bubble_time_label(t00_05, 0) == "00:05"
+    assert wf.core.message_format.bubble_time_label(t23_30, 30) == "00:00"
+    assert wf.core.message_format.bubble_time_label(t01_30, -120) == "23:30"
+
+    assert wf.core.message_format.message_day_label(t19_10, t23_30, 0, 0, en) == "Today"
+    assert wf.core.message_format.message_day_label(t11_12, t23_30, 0, 0, en) == "Yesterday"
+    assert wf.core.message_format.message_day_label(t23_59_59, 1791849600000, 0, 0, en) == "Yesterday"
+
+    assert wf.core.message_format.chat_time_label(t19_10, t23_30, 0, 0, en) == "19:10"
+    assert wf.core.message_format.chat_time_label(t23_30, t23_30, 30, 30, en) == "00:00"
+    assert wf.core.message_format.chat_time_label(t11_12, t23_30, 0, 0, en) == "Yesterday"
+
+    assert wf.core.message_format.preview_text("  hola \n mundo  ", 50) == "hola mundo"
+    assert wf.core.message_format.preview_text("hola", 4) == "hola"
+    assert wf.core.message_format.preview_text("abcdef", 3) == "abc…"
+    assert wf.core.message_format.message_preview("hola", true) == "This message was deleted"
+    assert wf.core.message_format.message_preview("   ", false) == "Media message"
+    assert wf.core.message_format.message_preview("hola   mundo", false) == "hola mundo"
+
+    assert wf.core.message_format.chat_preview("Message deleted") == "This message was deleted"
+    assert wf.core.message_format.chat_preview("This message was deleted") == "This message was deleted"
+    assert wf.core.message_format.chat_preview("One-time message") == "One-time message"
+    assert wf.core.message_format.chat_preview("Voice message") == "Voice message"
+    assert wf.core.message_format.chat_preview("🎤 Voice message") == "🎤 Voice message"
+    assert wf.core.message_format.chat_preview("Hola") == "Hola"
+
+    assert wf.core.message_format.chat_subtitle(sample_chat("Juan", "5493816041868", "Hola", false)) == "Hola"
+    assert wf.core.message_format.chat_subtitle(sample_chat("Juan", "5493816041868", "Hola", true)) == "You: Hola"
+    assert wf.core.message_format.chat_subtitle(sample_chat("Juan", "5493816041868", "Message deleted", true)) == "You: This message was deleted"
+    assert wf.core.message_format.chat_subtitle(sample_chat("Juan", "5493816041868", "", false)) == "+54 9 381 604-1868"
+    assert wf.core.message_format.chat_subtitle(sample_chat("Juan", "5493816041868", "", true)) == "+54 9 381 604-1868"
+    assert wf.core.message_format.chat_subtitle(sample_chat("+54 9 381 604-1868", "5493816041868", "", false)) == "No messages yet"
+    assert wf.core.message_format.chat_subtitle(sample_chat("Juan", "", "", false)) == "No messages yet"
+}
+
+test "message_format sizes, durations, clocks and Zap labels" {
+    assert wf.core.message_format.fixed_decimal(1.25, 1) == "1.2"
+    assert wf.core.message_format.fixed_decimal(1.75, 1) == "1.8"
+    assert wf.core.message_format.fixed_decimal(2.0, 1) == "2.0"
+    assert wf.core.message_format.format_bytes(0) == ""
+    assert wf.core.message_format.format_bytes(1) == "1 B"
+    assert wf.core.message_format.format_bytes(512) == "512 B"
+    assert wf.core.message_format.format_bytes(1023) == "1023 B"
+    assert wf.core.message_format.format_bytes(1024) == "1.0 KB"
+    assert wf.core.message_format.format_bytes(1536) == "1.5 KB"
+    assert wf.core.message_format.format_bytes(10240) == "10 KB"
+    assert wf.core.message_format.format_bytes(1048576) == "1.0 MB"
+    assert wf.core.message_format.format_bytes(1572864) == "1.5 MB"
+    assert wf.core.message_format.format_bytes(1073741824) == "1.0 GB"
+    assert wf.core.message_format.format_bytes(10737418240) == "10 GB"
+
+    assert wf.core.message_format.format_duration(0) == ""
+    assert wf.core.message_format.format_duration(7) == "0:07"
+    assert wf.core.message_format.format_duration(59) == "0:59"
+    assert wf.core.message_format.format_duration(60) == "1:00"
+    assert wf.core.message_format.format_duration(61) == "1:01"
+    assert wf.core.message_format.format_duration(3600) == "1:00:00"
+    assert wf.core.message_format.format_duration(3661) == "1:01:01"
+    assert wf.core.message_format.format_duration(86399) == "23:59:59"
+
+    assert wf.core.message_format.format_clock(0.0) == "0:00"
+    assert wf.core.message_format.format_clock(7.0) == "0:07"
+    assert wf.core.message_format.format_clock(59.6) == "1:00"
+    assert wf.core.message_format.format_clock(65.2) == "1:05"
+    assert wf.core.message_format.format_clock(-5.0) == "0:00"
+    assert wf.core.message_format.format_clock(3661.4) == "61:01"
+
+    assert wf.core.message_format.ZAP_TTL_MS == 86400000
+    assert wf.core.message_format.zap_expires_at_ms(1000, 0, true) == 86401000
+    assert wf.core.message_format.zap_expires_at_ms(1000, 5000, true) == 5000
+    assert wf.core.message_format.zap_expires_at_ms(1000, 0, false) == 0
+    assert wf.core.message_format.zap_expires_at_ms(1000, 5000, false) == 5000
+    assert wf.core.message_format.zap_expired_at(5000, 5000, true)
+    assert !wf.core.message_format.zap_expired_at(5000, 4999, true)
+    assert !wf.core.message_format.zap_expired_at(5000, 9000, false)
+    assert !wf.core.message_format.zap_expired_at(0, 9000, true)
+    assert wf.core.message_format.zap_active_at(false, true, 5000, 4999)
+    assert !wf.core.message_format.zap_active_at(true, true, 5000, 4999)
+    assert !wf.core.message_format.zap_active_at(false, false, 5000, 4999)
+    assert !wf.core.message_format.zap_active_at(false, true, 5000, 5000)
+
+    assert wf.core.message_format.zap_remaining_label(45000000, 0) == "12h"
+    assert wf.core.message_format.zap_remaining_label(82800000, 0) == "23h"
+    assert wf.core.message_format.zap_remaining_label(2700000, 0) == "45m"
+    assert wf.core.message_format.zap_remaining_label(30001, 0) == "1m"
+    assert wf.core.message_format.zap_remaining_label(60001, 0) == "2m"
+    assert wf.core.message_format.zap_remaining_label(1000, 1000) == "Zap expired"
+    assert wf.core.message_format.zap_remaining_label(1000, 2000) == "Zap expired"
+
+    assert wf.core.message_format.zap_viewer_expiry_label(30000, 0) == "Expires in 1m"
+    assert wf.core.message_format.zap_viewer_expiry_label(3600000, 0) == "Expires in 1h"
+    assert wf.core.message_format.zap_viewer_expiry_label(5400000, 0) == "Expires in 1h 30m"
+    assert wf.core.message_format.zap_viewer_expiry_label(7200000, 0) == "Expires in 2h"
+    assert wf.core.message_format.zap_viewer_expiry_label(0, 0) == "Zap expired"
+    assert wf.core.message_format.zap_viewer_expiry_label(1000, 2000) == "Zap expired"
+}
+// ------------------------------------------------------------- workspace
+
+priv fn pane(id: str, tabs: [str], active: str) -> wf.core.workspace.Pane {
+    wf.core.workspace.Pane {
+        id: id.clone()
+        tab_chat_ids: tabs.to_vec()
+        active_chat_id: active.clone()
+    }
+}
+
+priv fn str_vec_eq(items: [str], expected: [str]) -> bool {
+    if items.len() != expected.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] != expected[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "workspace tabs: open, select and close keep the strip sane" {
+    assert wf.core.workspace.MAX_RECENT_CHATS == 10
+    assert wf.core.workspace.WORKSPACE_STORAGE_KEY == "whatfast-workspace"
+
+    let empty = wf.core.workspace.empty_pane("p1")
+    assert empty.id == "p1"
+    assert empty.tab_chat_ids.len() == 0
+    assert empty.active_chat_id == ""
+
+    let opened_a = wf.core.workspace.open_tab(empty, "a")
+    assert str_vec_eq(opened_a.tab_chat_ids, ["a"])
+    assert opened_a.active_chat_id == "a"
+    let opened_b = wf.core.workspace.open_tab(opened_a, "b")
+    assert str_vec_eq(opened_b.tab_chat_ids, ["a", "b"])
+    assert opened_b.active_chat_id == "b"
+    let focused_a = wf.core.workspace.open_tab(opened_b, "a")
+    assert str_vec_eq(focused_a.tab_chat_ids, ["a", "b"])
+    assert focused_a.active_chat_id == "a"
+
+    let selected_new = wf.core.workspace.select_tab(pane("p1", ["a", "b"], "a"), "c")
+    assert str_vec_eq(selected_new.tab_chat_ids, ["c", "b"])
+    assert selected_new.active_chat_id == "c"
+    let selected_existing = wf.core.workspace.select_tab(pane("p1", ["a", "b"], "a"), "b")
+    assert str_vec_eq(selected_existing.tab_chat_ids, ["a", "b"])
+    assert selected_existing.active_chat_id == "b"
+    let selected_empty = wf.core.workspace.select_tab(empty, "x")
+    assert str_vec_eq(selected_empty.tab_chat_ids, ["x"])
+    assert selected_empty.active_chat_id == "x"
+
+    let closed_mid = wf.core.workspace.close_tab(pane("p1", ["a", "b", "c"], "b"), "b")
+    assert str_vec_eq(closed_mid.tab_chat_ids, ["a", "c"])
+    assert closed_mid.active_chat_id == "c"
+    let closed_first = wf.core.workspace.close_tab(pane("p1", ["a", "b", "c"], "a"), "a")
+    assert str_vec_eq(closed_first.tab_chat_ids, ["b", "c"])
+    assert closed_first.active_chat_id == "b"
+    let closed_last = wf.core.workspace.close_tab(pane("p1", ["a", "b", "c"], "c"), "c")
+    assert str_vec_eq(closed_last.tab_chat_ids, ["a", "b"])
+    assert closed_last.active_chat_id == "b"
+    let closed_inactive = wf.core.workspace.close_tab(pane("p1", ["a", "b", "c"], "c"), "b")
+    assert str_vec_eq(closed_inactive.tab_chat_ids, ["a", "c"])
+    assert closed_inactive.active_chat_id == "c"
+    let closed_missing = wf.core.workspace.close_tab(pane("p1", ["a"], "a"), "zzz")
+    assert str_vec_eq(closed_missing.tab_chat_ids, ["a"])
+    assert closed_missing.active_chat_id == "a"
+    let closed_only = wf.core.workspace.close_tab(pane("p1", ["a"], "a"), "a")
+    assert closed_only.tab_chat_ids.len() == 0
+    assert closed_only.active_chat_id == ""
+}
+
+test "workspace moves tabs within and across panes and closes panes" {
+    let panes = [pane("p1", ["a", "b", "c"], "a"), pane("p2", ["x"], "x")]
+    let reordered = wf.core.workspace.move_tab_between_panes(panes, "b", "p1", "p1", 0)
+    assert reordered.len() == 2
+    assert str_vec_eq(reordered[0].tab_chat_ids, ["b", "a", "c"])
+    assert reordered[0].active_chat_id == "b"
+    assert str_vec_eq(reordered[1].tab_chat_ids, ["x"])
+
+    let to_front = wf.core.workspace.move_tab_between_panes(panes, "c", "p1", "p1", -5)
+    assert str_vec_eq(to_front[0].tab_chat_ids, ["c", "a", "b"])
+    assert to_front[0].active_chat_id == "c"
+    let to_end = wf.core.workspace.move_tab_between_panes(panes, "a", "p1", "p1", 99)
+    assert str_vec_eq(to_end[0].tab_chat_ids, ["b", "c", "a"])
+    assert to_end[0].active_chat_id == "a"
+
+    let two_panes = [pane("p1", ["a", "b"], "a"), pane("p2", ["x", "y"], "x")]
+    let cross = wf.core.workspace.move_tab_between_panes(two_panes, "b", "p1", "p2", 1)
+    assert str_vec_eq(cross[0].tab_chat_ids, ["a"])
+    assert cross[0].active_chat_id == "a"
+    assert str_vec_eq(cross[1].tab_chat_ids, ["x", "b", "y"])
+    assert cross[1].active_chat_id == "b"
+    let cross_active = wf.core.workspace.move_tab_between_panes(two_panes, "a", "p1", "p2", 0)
+    assert str_vec_eq(cross_active[0].tab_chat_ids, ["b"])
+    assert cross_active[0].active_chat_id == "b"
+    assert str_vec_eq(cross_active[1].tab_chat_ids, ["a", "x", "y"])
+    assert cross_active[1].active_chat_id == "a"
+
+    assert wf.core.workspace.same_pane_drop_index(["a", "b", "c"], "b", 3) == 2
+    assert wf.core.workspace.same_pane_drop_index(["a", "b", "c"], "b", 1) == 1
+    assert wf.core.workspace.same_pane_drop_index(["a", "b", "c"], "zzz", 2) == 2
+    assert wf.core.workspace.same_pane_drop_index(["a", "b", "c"], "a", 0) == 0
+
+    let workspace_panes = [pane("p1", ["a", "b"], "a"), pane("p2", ["c"], "c")]
+    let close_a = wf.core.workspace.close_tab_in_workspace(workspace_panes, "a", "p1")
+    assert close_a.panes.len() == 2
+    assert str_vec_eq(close_a.panes[0].tab_chat_ids, ["b"])
+    assert close_a.panes[0].active_chat_id == "b"
+    assert close_a.removed_pane_id is .None
+    let close_c = wf.core.workspace.close_tab_in_workspace(workspace_panes, "c", "p2")
+    assert close_c.panes.len() == 1
+    assert close_c.panes[0].id == "p1"
+    if close_c.removed_pane_id is .Some(removed) {
+        assert removed == "p2"
+    } else {
+        assert false
+    }
+    let close_absent = wf.core.workspace.close_tab_in_workspace(workspace_panes, "zzz", "p1")
+    assert close_absent.panes.len() == 2
+    assert close_absent.removed_pane_id is .None
+    let close_bad_pane = wf.core.workspace.close_tab_in_workspace(workspace_panes, "a", "p9")
+    assert close_bad_pane.panes.len() == 2
+    assert close_bad_pane.removed_pane_id is .None
+
+    let lone = [pane("p1", ["a"], "a")]
+    let close_lone = wf.core.workspace.close_tab_in_workspace(lone, "a", "p1")
+    assert close_lone.panes.len() == 1
+    assert close_lone.panes[0].tab_chat_ids.len() == 0
+    assert close_lone.panes[0].active_chat_id == ""
+    assert close_lone.removed_pane_id is .None
+}
+
+test "workspace remaps, deduplicates chats and finds panes" {
+    let remapped = wf.core.workspace.remap_pane_chat_id(pane("p1", ["old", "x"], "old"), "old", "new")
+    assert str_vec_eq(remapped.tab_chat_ids, ["new", "x"])
+    assert remapped.active_chat_id == "new"
+    let remapped_inactive = wf.core.workspace.remap_pane_chat_id(pane("p1", ["old", "x"], "x"), "old", "new")
+    assert str_vec_eq(remapped_inactive.tab_chat_ids, ["new", "x"])
+    assert remapped_inactive.active_chat_id == "x"
+    let merged = wf.core.workspace.remap_pane_chat_id(pane("p1", ["old", "new", "x"], "old"), "old", "new")
+    assert str_vec_eq(merged.tab_chat_ids, ["new", "x"])
+    assert merged.active_chat_id == "new"
+    let untouched = wf.core.workspace.remap_pane_chat_id(pane("p1", ["x"], "x"), "old", "new")
+    assert str_vec_eq(untouched.tab_chat_ids, ["x"])
+    assert untouched.active_chat_id == "x"
+
+    let panes = [pane("p1", ["a", "b"], "a"), pane("p2", ["b", "c"], "b"), pane("p3", ["c"], "c")]
+    if wf.core.workspace.pane_containing_chat(panes, "b") is .Some(found) {
+        assert found.id == "p1"
+    } else {
+        assert false
+    }
+    assert wf.core.workspace.pane_containing_chat(panes, "zzz") is .None
+
+    let unique = wf.core.workspace.unique_chat_panes(panes)
+    assert unique.len() == 3
+    assert str_vec_eq(unique[0].tab_chat_ids, ["a", "b"])
+    assert unique[0].active_chat_id == "a"
+    assert str_vec_eq(unique[1].tab_chat_ids, ["c"])
+    assert unique[1].active_chat_id == "c"
+    assert unique[2].tab_chat_ids.len() == 0
+    assert unique[2].active_chat_id == ""
+    let repaired_active = wf.core.workspace.unique_chat_panes([pane("p1", ["a", "b"], "missing")])
+    assert repaired_active[0].active_chat_id == "a"
+}
+
+test "workspace recent candidates, switcher and eviction follow the oracle" {
+    let candidates_a = wf.core.workspace.recent_chat_candidates(["a", "missing", "b"], exists_for_candidates, ["c", "a"], "a")
+    assert str_vec_eq(candidates_a, ["a", "b"])
+    let candidates_b = wf.core.workspace.recent_chat_candidates(["a", "missing", "b"], exists_for_candidates, ["c", "a"], "b")
+    assert str_vec_eq(candidates_b, ["b", "a"])
+    let candidates_c = wf.core.workspace.recent_chat_candidates(["a", "missing", "b"], exists_for_candidates, ["c", "a"], "c")
+    assert str_vec_eq(candidates_c, ["c", "a", "b"])
+    let candidates_selected = wf.core.workspace.recent_chat_candidates(["a", "missing", "b"], exists_for_candidates, ["c", "a"], "selected")
+    assert str_vec_eq(candidates_selected, ["selected", "a", "b"])
+    let candidates_none = wf.core.workspace.recent_chat_candidates(["a", "missing", "b"], exists_for_candidates, ["c", "a"], "missing")
+    assert str_vec_eq(candidates_none, ["a", "b"])
+    let candidates_empty = wf.core.workspace.recent_chat_candidates([], exists_for_candidates, ["a", "b", "c"], "")
+    assert str_vec_eq(candidates_empty, ["a", "b", "c"])
+    let many_visible = ["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11"]
+    let capped = wf.core.workspace.recent_chat_candidates([], exists_for_candidates, many_visible, "")
+    assert capped.len() == 10
+    assert capped[0] == "v0"
+    assert capped[9] == "v9"
+
+    assert wf.core.workspace.open_switcher([], false, false) is .None
+    assert wf.core.workspace.open_switcher(["a"], false, false) is .None
+    if wf.core.workspace.open_switcher(["a", "b", "c"], false, false) is .Some(switcher) {
+        assert switcher.chat_ids.len() == 3
+        assert switcher.highlighted == 0
+    } else {
+        assert false
+    }
+    if wf.core.workspace.open_switcher(["a", "b", "c"], false, true) is .Some(switcher) {
+        assert switcher.highlighted == 1
+    } else {
+        assert false
+    }
+    if wf.core.workspace.open_switcher(["a", "b", "c"], true, false) is .Some(switcher) {
+        assert switcher.highlighted == 2
+    } else {
+        assert false
+    }
+    if wf.core.workspace.open_switcher(["a", "b", "c"], false, false) is .Some(switcher) {
+        let forward = wf.core.workspace.cycle_switcher(switcher, false)
+        assert forward.highlighted == 1
+        let backward = wf.core.workspace.cycle_switcher(switcher, true)
+        assert backward.highlighted == 2
+        let wrapped = wf.core.workspace.cycle_switcher(wf.core.workspace.Switcher {
+            chat_ids: ["a", "b", "c"].to_vec()
+            highlighted: 2
+        }, false)
+        assert wrapped.highlighted == 0
+    } else {
+        assert false
+    }
+
+    let open: Set<str> = Set.new()
+    open.insert_str_view("a")
+    open.insert_str_view("b")
+    open.insert_str_view("c")
+    let focus: Map<str, i64> = Map.new()
+    focus.insert_str_view("a", 1)
+    focus.insert_str_view("b", 2)
+    focus.insert_str_view("c", 3)
+    let protected_none: Set<str> = Set.new()
+    let evicted = wf.core.workspace.conversations_to_evict(["a", "b", "c", "d"], open, focus, 2, protected_none)
+    assert evicted.len() == 2
+    assert evicted[0] == "d"
+    assert evicted[1] == "a"
+    let evicted_only_closed: Set<str> = Set.new()
+    let evicted_small = wf.core.workspace.conversations_to_evict(["a", "b", "c", "d"], open, focus, 3, evicted_only_closed)
+    assert evicted_small.len() == 1
+    assert evicted_small[0] == "d"
+
+    let protected: Set<str> = Set.new()
+    protected.insert_str_view("a")
+    protected.insert_str_view("b")
+    let protected_open: Set<str> = Set.new()
+    protected_open.insert_str_view("a")
+    protected_open.insert_str_view("b")
+    let focus_two: Map<str, i64> = Map.new()
+    focus_two.insert_str_view("a", 1)
+    focus_two.insert_str_view("b", 2)
+    let over_cap = wf.core.workspace.conversations_to_evict(["a", "b"], protected_open, focus_two, 1, protected)
+    assert over_cap.len() == 0
+    let partial_protected: Set<str> = Set.new()
+    partial_protected.insert_str_view("b")
+    let evicted_protected = wf.core.workspace.conversations_to_evict(["a", "b", "c", "d"], open, focus, 2, partial_protected)
+    assert evicted_protected.len() == 2
+    assert evicted_protected[0] == "d"
+    assert evicted_protected[1] == "a"
+}
+
+test "workspace snapshot serializes, parses, repairs and rejects garbage" {
+    let snapshot = wf.core.workspace.WorkspaceSnapshot {
+        panes: [pane("p1", ["a", "b"], "b"), pane("p2", ["c"], "c")]
+        focused_pane_id: "p1"
+    }
+    let serialized = wf.core.workspace.serialize_workspace_snapshot(snapshot)
+    assert serialized == "{\"panes\":[{\"id\":\"p1\",\"tabChatIds\":[\"a\",\"b\"],\"activeChatId\":\"b\"},{\"id\":\"p2\",\"tabChatIds\":[\"c\"],\"activeChatId\":\"c\"}],\"focusedPaneId\":\"p1\"}"
+    if wf.core.workspace.parse_workspace_snapshot(serialized) is .Some(parsed) {
+        assert parsed.panes.len() == 2
+        assert parsed.focused_pane_id == "p1"
+        assert str_vec_eq(parsed.panes[0].tab_chat_ids, ["a", "b"])
+        assert parsed.panes[0].active_chat_id == "b"
+        assert str_vec_eq(parsed.panes[1].tab_chat_ids, ["c"])
+    } else {
+        assert false
+    }
+
+    let tricky = wf.core.workspace.WorkspaceSnapshot {
+        panes: [pane("p\\\"1", ["a\\nb"], "a\\nb")]
+        focused_pane_id: "p\\\"1"
+    }
+    let tricky_raw = wf.core.workspace.serialize_workspace_snapshot(tricky)
+    if wf.core.workspace.parse_workspace_snapshot(tricky_raw) is .Some(parsed) {
+        assert parsed.panes[0].id == "p\\\"1"
+        assert parsed.panes[0].active_chat_id == "a\\nb"
+    } else {
+        assert false
+    }
+
+    let repaired_raw = "{\"panes\":[{\"id\":\"p1\",\"tabChatIds\":[\"a\",\"b\",\"a\",\"\"],\"activeChatId\":\"missing\"},{\"id\":\"p2\",\"tabChatIds\":[\"b\",\"c\"],\"activeChatId\":\"b\"}],\"focusedPaneId\":\"nope\"}"
+    if wf.core.workspace.parse_workspace_snapshot(repaired_raw) is .Some(parsed) {
+        assert parsed.panes.len() == 2
+        assert str_vec_eq(parsed.panes[0].tab_chat_ids, ["a", "b"])
+        assert parsed.panes[0].active_chat_id == "a"
+        assert str_vec_eq(parsed.panes[1].tab_chat_ids, ["c"])
+        assert parsed.panes[1].active_chat_id == "c"
+        assert parsed.focused_pane_id == "p1"
+    } else {
+        assert false
+    }
+
+    assert wf.core.workspace.parse_workspace_snapshot("not json") is .None
+    assert wf.core.workspace.parse_workspace_snapshot("null") is .None
+    assert wf.core.workspace.parse_workspace_snapshot("{}") is .None
+    assert wf.core.workspace.parse_workspace_snapshot("{\"panes\":[]}") is .None
+    assert wf.core.workspace.parse_workspace_snapshot("{\"panes\":{}}") is .None
+    assert wf.core.workspace.parse_workspace_snapshot("{\"panes\":[{\"tabChatIds\":[]}]}") is .None
+    assert wf.core.workspace.parse_workspace_snapshot("{\"panes\":[{\"id\":\"\",\"tabChatIds\":[]}]}") is .None
+    assert wf.core.workspace.parse_workspace_snapshot("{\"panes\":[{\"id\":\"p1\",\"tabChatIds\":{}}]}") is .None
+    assert wf.core.workspace.parse_workspace_snapshot("{\"panes\":[{\"id\":\"p1\",\"tabChatIds\":[]},{\"id\":\"p1\",\"tabChatIds\":[]}]}") is .None
+    assert wf.core.workspace.parse_workspace_snapshot("{\"panes\":[{\"id\":\"p1\",\"tabChatIds\":[]},{\"id\":\"p2\",\"tabChatIds\":[]},{\"id\":\"p3\",\"tabChatIds\":[]}]}") is .None
+    assert wf.core.workspace.parse_workspace_snapshot("{\"panes\":[1]}") is .None
+}
+
+// ---------------------------------------------------------- tab_keyboard
+
+priv fn kb_input(key: str, alt_key: bool, shift_key: bool, platform_modifier: bool) -> wf.core.tab_keyboard.TabKeyboardInput {
+    wf.core.tab_keyboard.TabKeyboardInput {
+        key: key.clone()
+        alt_key
+        shift_key
+        platform_modifier
+    }
+}
+
+test "tab keyboard gestures translate to reorder, move, close and boundaries" {
+    let panes = [pane("p1", ["a", "b", "c"], "a"), pane("p2", ["x", "y"], "x")]
+    let delete_cmd = wf.core.tab_keyboard.tab_keyboard_command(kb_input("Delete", false, false, false), panes, "p1", "a")
+    if delete_cmd is .Some(command) {
+        match command {
+            .Close => {}
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    assert wf.core.tab_keyboard.tab_keyboard_command(kb_input("Delete", true, false, false), panes, "p1", "a") is .None
+    assert wf.core.tab_keyboard.tab_keyboard_command(kb_input("Delete", false, false, true), panes, "p1", "a") is .None
+    assert wf.core.tab_keyboard.tab_keyboard_command(kb_input("ArrowLeft", false, false, false), panes, "p1", "a") is .None
+
+    let reorder = wf.core.tab_keyboard.tab_keyboard_command(kb_input("ArrowRight", true, true, false), panes, "p1", "a")
+    if reorder is .Some(command) {
+        match command {
+            .Reorder { index, direction } => {
+                assert index == 1
+                assert direction == wf.core.tab_keyboard.TabDirection.Right
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    let first = wf.core.tab_keyboard.tab_keyboard_command(kb_input("ArrowLeft", true, true, false), panes, "p1", "a")
+    if first is .Some(command) {
+        match command {
+            .Boundary { message } => assert message == "Tab is already first in this pane",
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    let last = wf.core.tab_keyboard.tab_keyboard_command(kb_input("ArrowRight", true, true, false), panes, "p1", "c")
+    if last is .Some(command) {
+        match command {
+            .Boundary { message } => assert message == "Tab is already last in this pane",
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    assert wf.core.tab_keyboard.tab_keyboard_command(kb_input("ArrowUp", true, true, false), panes, "p1", "a") is .None
+
+    let move_right = wf.core.tab_keyboard.tab_keyboard_command(kb_input("ArrowRight", false, true, true), panes, "p1", "a")
+    if move_right is .Some(command) {
+        match command {
+            .MovePane { pane_id, index, direction } => {
+                assert pane_id == "p2"
+                assert index == 0
+                assert direction == wf.core.tab_keyboard.TabDirection.Right
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    let move_left = wf.core.tab_keyboard.tab_keyboard_command(kb_input("ArrowLeft", false, true, true), panes, "p2", "y")
+    if move_left is .Some(command) {
+        match command {
+            .MovePane { pane_id, index, direction } => {
+                assert pane_id == "p1"
+                assert index == 1
+                assert direction == wf.core.tab_keyboard.TabDirection.Left
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    let no_left = wf.core.tab_keyboard.tab_keyboard_command(kb_input("ArrowLeft", false, true, true), panes, "p1", "a")
+    if no_left is .Some(command) {
+        match command {
+            .Boundary { message } => assert message == "There is no pane to the left",
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    let no_right = wf.core.tab_keyboard.tab_keyboard_command(kb_input("ArrowRight", false, true, true), panes, "p2", "x")
+    if no_right is .Some(command) {
+        match command {
+            .Boundary { message } => assert message == "There is no pane to the right",
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    assert wf.core.tab_keyboard.tab_keyboard_command(kb_input("ArrowRight", false, true, true), panes, "p9", "a") is .None
+    assert wf.core.tab_keyboard.tab_keyboard_command(kb_input("ArrowRight", false, true, true), panes, "p1", "zzz") is .None
+    assert wf.core.tab_keyboard.tab_keyboard_command(kb_input("ArrowUp", false, true, true), panes, "p1", "a") is .None
+}
+// ------------------------------------------------------------ media_crop
+
+priv fn psize(w: f64, h: f64) -> wf.core.media_crop.PixelSize {
+    wf.core.media_crop.PixelSize { width: w, height: h }
+}
+
+priv fn rect(x: f64, y: f64, w: f64, h: f64) -> wf.core.media_crop.CropRect {
+    wf.core.media_crop.CropRect { x, y, width: w, height: h }
+}
+
+priv fn safe_normalize(
+    input: wf.core.media_crop.CropRect,
+    source: wf.core.media_crop.PixelSize,
+) -> wf.core.media_crop.CropRect {
+    let out = try {
+        wf.core.media_crop.normalize_crop_rect(input, source)?
+    } catch {
+        _ => wf.core.media_crop.CropRect { x: -999.0, y: -999.0, width: -999.0, height: -999.0 }
+    }
+    out
+}
+
+priv fn safe_rotated_size(
+    source: wf.core.media_crop.PixelSize,
+    rotation: wf.core.media_crop.Rotation,
+) -> wf.core.media_crop.PixelSize {
+    let out = try {
+        wf.core.media_crop.rotated_size(source, rotation)?
+    } catch {
+        _ => wf.core.media_crop.PixelSize { width: -999.0, height: -999.0 }
+    }
+    out
+}
+
+priv fn safe_rotated_crop(
+    input: wf.core.media_crop.CropRect,
+    source: wf.core.media_crop.PixelSize,
+    rotation: wf.core.media_crop.Rotation,
+) -> wf.core.media_crop.CropRect {
+    let out = try {
+        wf.core.media_crop.crop_in_rotated_space(input, source, rotation)?
+    } catch {
+        _ => wf.core.media_crop.CropRect { x: -999.0, y: -999.0, width: -999.0, height: -999.0 }
+    }
+    out
+}
+
+priv fn safe_plan(
+    source: wf.core.media_crop.PixelSize,
+    input: wf.core.media_crop.CropRect,
+    rotation: wf.core.media_crop.Rotation,
+) -> wf.core.media_crop.EditPlan {
+    let out = try {
+        wf.core.media_crop.plan_edit(source, input, rotation)?
+    } catch {
+        _ => wf.core.media_crop.EditPlan {
+            rotation: wf.core.media_crop.Rotation.Deg0
+            crop: rect(-999.0, -999.0, -999.0, -999.0)
+            output: psize(-999.0, -999.0)
+        }
+    }
+    out
+}
+
+test "media crop normalizes rectangles and validates the source size" {
+    let source = psize(100.0, 50.0)
+    let same = safe_normalize(rect(10.0, 5.0, 20.0, 10.0), source)
+    assert approx(same.x, 10.0)
+    assert approx(same.y, 5.0)
+    assert approx(same.width, 20.0)
+    assert approx(same.height, 10.0)
+
+    let neg = safe_normalize(rect(30.0, 20.0, -10.0, -5.0), source)
+    assert approx(neg.x, 20.0)
+    assert approx(neg.y, 15.0)
+    assert approx(neg.width, 10.0)
+    assert approx(neg.height, 5.0)
+
+    let partial = safe_normalize(rect(-5.0, -5.0, 20.0, 20.0), source)
+    assert approx(partial.x, 0.0)
+    assert approx(partial.y, 0.0)
+    assert approx(partial.width, 20.0)
+    assert approx(partial.height, 20.0)
+
+    let beyond = safe_normalize(rect(90.0, 40.0, 50.0, 50.0), source)
+    assert approx(beyond.x, 90.0)
+    assert approx(beyond.y, 40.0)
+    assert approx(beyond.width, 10.0)
+    assert approx(beyond.height, 10.0)
+
+    let outside = safe_normalize(rect(100.0, 0.0, 10.0, 10.0), source)
+    assert approx(outside.x, 0.0)
+    assert approx(outside.y, 0.0)
+    assert approx(outside.width, 1.0)
+    assert approx(outside.height, 1.0)
+
+    let rounded = safe_normalize(rect(0.5, 0.5, 2.5, 2.5), source)
+    assert approx(rounded.x, 1.0)
+    assert approx(rounded.y, 1.0)
+    assert approx(rounded.width, 3.0)
+    assert approx(rounded.height, 3.0)
+
+    let zero = safe_normalize(rect(10.0, 10.0, 0.0, 0.0), source)
+    assert approx(zero.x, 10.0)
+    assert approx(zero.y, 10.0)
+    assert approx(zero.width, 1.0)
+    assert approx(zero.height, 1.0)
+
+    assert invalid_rotation_label() == "source"
+    assert invalid_rotation_message() == "source size must not be negative, received -1x5"
+}
+
+test "media crop rotates rectangles, builds plans and wraps angles" {
+    let source = psize(100.0, 50.0)
+    let base = rect(10.0, 5.0, 20.0, 10.0)
+
+    let r90 = safe_rotated_size(source, wf.core.media_crop.Rotation.Deg90)
+    assert approx(r90.width, 50.0)
+    assert approx(r90.height, 100.0)
+    let r270 = safe_rotated_size(source, wf.core.media_crop.Rotation.Deg270)
+    assert approx(r270.width, 50.0)
+    assert approx(r270.height, 100.0)
+    let r180 = safe_rotated_size(source, wf.core.media_crop.Rotation.Deg180)
+    assert approx(r180.width, 100.0)
+    assert approx(r180.height, 50.0)
+    let r0 = safe_rotated_size(source, wf.core.media_crop.Rotation.Deg0)
+    assert approx(r0.width, 100.0)
+    assert approx(r0.height, 50.0)
+
+    let c0 = safe_rotated_crop(base, source, wf.core.media_crop.Rotation.Deg0)
+    assert approx(c0.x, 10.0) && approx(c0.y, 5.0) && approx(c0.width, 20.0) && approx(c0.height, 10.0)
+    let c90 = safe_rotated_crop(base, source, wf.core.media_crop.Rotation.Deg90)
+    assert approx(c90.x, 35.0) && approx(c90.y, 10.0) && approx(c90.width, 10.0) && approx(c90.height, 20.0)
+    let c180 = safe_rotated_crop(base, source, wf.core.media_crop.Rotation.Deg180)
+    assert approx(c180.x, 70.0) && approx(c180.y, 35.0) && approx(c180.width, 20.0) && approx(c180.height, 10.0)
+    let c270 = safe_rotated_crop(base, source, wf.core.media_crop.Rotation.Deg270)
+    assert approx(c270.x, 5.0) && approx(c270.y, 70.0) && approx(c270.width, 10.0) && approx(c270.height, 20.0)
+
+    let plan = safe_plan(source, base, wf.core.media_crop.Rotation.Deg90)
+    assert plan.rotation == wf.core.media_crop.Rotation.Deg90
+    assert approx(plan.crop.x, 35.0)
+    assert approx(plan.crop.y, 10.0)
+    assert approx(plan.crop.width, 10.0)
+    assert approx(plan.crop.height, 20.0)
+    assert approx(plan.output.width, 10.0)
+    assert approx(plan.output.height, 20.0)
+
+    let angles = wf.core.media_crop.rotation_angles()
+    assert angles.len() == 4
+    assert angles[0].degrees() == 0
+    assert angles[1].degrees() == 90
+    assert angles[2].degrees() == 180
+    assert angles[3].degrees() == 270
+    assert wf.core.media_crop.Rotation.from_number(90.0) == wf.core.media_crop.Rotation.Deg90
+    assert wf.core.media_crop.Rotation.from_number(45.0) == wf.core.media_crop.Rotation.Deg0
+
+    assert wf.core.media_crop.parse_rotation(0.0) == wf.core.media_crop.Rotation.Deg0
+    assert wf.core.media_crop.parse_rotation(90.0) == wf.core.media_crop.Rotation.Deg90
+    assert wf.core.media_crop.parse_rotation(180.0) == wf.core.media_crop.Rotation.Deg180
+    assert wf.core.media_crop.parse_rotation(270.0) == wf.core.media_crop.Rotation.Deg270
+    assert wf.core.media_crop.parse_rotation(360.0) == wf.core.media_crop.Rotation.Deg0
+    assert wf.core.media_crop.parse_rotation(-90.0) == wf.core.media_crop.Rotation.Deg270
+    assert wf.core.media_crop.parse_rotation(450.0) == wf.core.media_crop.Rotation.Deg90
+    assert wf.core.media_crop.parse_rotation(45.0) == wf.core.media_crop.Rotation.Deg90
+    assert wf.core.media_crop.parse_rotation(44.9) == wf.core.media_crop.Rotation.Deg0
+    assert wf.core.media_crop.parse_rotation(std.f64.from_bits(0x7ff8_0000_0000_0000)) == wf.core.media_crop.Rotation.Deg0
+    assert wf.core.media_crop.parse_rotation(std.f64.from_bits(0x7ff0_0000_0000_0000)) == wf.core.media_crop.Rotation.Deg0
+
+    assert wf.core.media_crop.js_number_to_string(12.5) == "12.5"
+    assert wf.core.media_crop.js_number_to_string(-1.0) == "-1"
+    assert wf.core.media_crop.js_number_to_string(42.0) == "42"
+    assert wf.core.media_crop.js_number_to_string(std.f64.from_bits(0x7ff8_0000_0000_0000)) == "NaN"
+    assert wf.core.media_crop.js_number_to_string(std.f64.from_bits(0x7ff0_0000_0000_0000)) == "Infinity"
+    assert wf.core.media_crop.js_number_to_string(std.f64.from_bits(0xfff0_0000_0000_0000)) == "-Infinity"
+}
+
+// ----------------------------------------------------------- performance
+
+test "participant roster rows expose flat and sectioned layouts" {
+    assert wf.core.performance.PARTICIPANT_ROW_HEIGHT == 54
+    assert wf.core.performance.PARTICIPANT_HEADER_HEIGHT == 30
+    let alice = roster_person("u1", "Alice", true, false)
+    let bob = roster_person("u2", "Bob", false, true)
+    let carol = roster_person("u3", "Carol", false, false)
+    let people = [alice.clone(), bob.clone(), carol.clone()]
+
+    let flat = wf.core.performance.participant_roster_rows(people, false)
+    assert flat.len() == 3
+    match flat[0].clone() {
+        .Participant { key, participant, position } => {
+            assert key == "u1"
+            assert participant.display_name == "Alice"
+            assert position == 1
+        }
+        _ => assert false
+    }
+    match flat[1].clone() {
+        .Participant { key, position, .. } => {
+            assert key == "u2"
+            assert position == 2
+        }
+        _ => assert false
+    }
+    match flat[2].clone() {
+        .Participant { key, position, .. } => {
+            assert key == "u3"
+            assert position == 3
+        }
+        _ => assert false
+    }
+
+    let sectioned = wf.core.performance.participant_roster_rows(people, true)
+    assert sectioned.len() == 5
+    match sectioned[0].clone() {
+        .Header { key, label } => {
+            assert key == "admins"
+            assert label == "ADMINS — 2"
+        }
+        _ => assert false
+    }
+    match sectioned[1].clone() {
+        .Participant { key, participant, position } => {
+            assert key == "u1"
+            assert participant.display_name == "Alice"
+            assert position == 1
+        }
+        _ => assert false
+    }
+    match sectioned[2].clone() {
+        .Participant { key, participant, position } => {
+            assert key == "u2"
+            assert participant.display_name == "Bob"
+            assert position == 2
+        }
+        _ => assert false
+    }
+    match sectioned[3].clone() {
+        .Header { key, label } => {
+            assert key == "members"
+            assert label == "MEMBERS — 1"
+        }
+        _ => assert false
+    }
+    match sectioned[4].clone() {
+        .Participant { key, participant, position } => {
+            assert key == "u3"
+            assert participant.display_name == "Carol"
+            assert position == 3
+        }
+        _ => assert false
+    }
+
+    assert wf.core.performance.participant_roster_rows([], true).len() == 0
+    let members_only = wf.core.performance.participant_roster_rows([carol.clone()], true)
+    assert members_only.len() == 2
+    match members_only[0].clone() {
+        .Header { key, label } => {
+            assert key == "members"
+            assert label == "MEMBERS — 1"
+        }
+        _ => assert false
+    }
+    let admins_only = wf.core.performance.participant_roster_rows([alice.clone()], true)
+    assert admins_only.len() == 2
+    match admins_only[0].clone() {
+        .Header { key, label } => {
+            assert key == "admins"
+            assert label == "ADMINS — 1"
+        }
+        _ => assert false
+    }
+}
+
+// -------------------------------------------------------------- grouping
+
+test "grouping message text and album captions mirror the model" {
+    let ts = 1791832200000
+    let text_msg = gmsg("m", false, "s", ts, .Text { text: "hola" })
+    assert wf.core.grouping.message_text(text_msg) == "hola"
+    assert wf.core.grouping.album_caption(text_msg) == "hola"
+
+    let revoked = gmsg("r", false, "s", ts, .Text { text: "hola" })
+    revoked.revoked = true
+    assert wf.core.grouping.message_text(revoked) == "This message was deleted"
+
+    let image = gmsg("i", false, "s", ts, .Image { sticker: false, caption: "foto" })
+    assert wf.core.grouping.message_text(image) == "foto"
+    assert wf.core.grouping.album_caption(image) == "foto"
+
+    let attachment_cap = gmsg("a1", false, "s", ts, .Attachment {
+        kind: "document"
+        caption: "cap"
+        file_name: "file.pdf"
+        mime_type: "application/pdf"
+        voice_note: false
+    })
+    assert wf.core.grouping.message_text(attachment_cap) == "cap"
+    assert wf.core.grouping.album_caption(attachment_cap) == "cap"
+    let attachment_file = gmsg("a2", false, "s", ts, .Attachment {
+        kind: "document"
+        caption: ""
+        file_name: "file.pdf"
+        mime_type: "application/pdf"
+        voice_note: false
+    })
+    assert wf.core.grouping.message_text(attachment_file) == "file.pdf"
+    assert wf.core.grouping.album_caption(attachment_file) == ""
+    let attachment_kind = gmsg("a3", false, "s", ts, .Attachment {
+        kind: "audio"
+        caption: ""
+        file_name: ""
+        mime_type: "audio/ogg"
+        voice_note: true
+    })
+    assert wf.core.grouping.message_text(attachment_kind) == "audio"
+    assert wf.core.grouping.album_caption(attachment_kind) == ""
+
+    let unsupported = gmsg("u", false, "s", ts, .Unsupported { type_name: "x", fallback_text: "fallback" })
+    assert wf.core.grouping.message_text(unsupported) == "fallback"
+    let other = gmsg("o", false, "s", ts, .Other { text: "otro" })
+    assert wf.core.grouping.message_text(other) == "otro"
+    let none = gmsg("n", false, "s", ts, .None)
+    assert wf.core.grouping.message_text(none) == "Unsupported message"
+}
+
+test "grouping groups three consecutive photos and leaves shorter runs single" {
+    let base = 1791832200000
+    let m1 = photo("m1", "s", base, "")
+    let m2 = photo("m2", "s", base + 1000, "")
+    let m3 = photo("m3", "s", base + 2000, "")
+    let m4 = photo("m4", "s", base + 3000, "")
+    let three = [m1.clone(), m2.clone(), m3.clone()]
+    let rows = wf.core.grouping.group_messages(three, base + 4000)
+    assert rows.len() == 1
+    match rows[0].clone() {
+        .PhotoAlbum { group } => {
+            assert group.indices.len() == 3
+            assert group.indices[0] == 0
+            assert group.indices[1] == 1
+            assert group.indices[2] == 2
+        }
+        _ => assert false
+    }
+    assert rows[0].first_message_index() == 0
+    assert rows[0].len() == 3
+    let albums = wf.core.grouping.photo_albums(three, base + 4000)
+    assert albums.len() == 1
+    assert albums[0].indices.len() == 3
+    assert wf.core.grouping.zap_stacks(three, base + 4000).len() == 0
+    let ids = wf.core.grouping.row_ids_for_message(three, base + 4000, "m2")
+    assert str_vec_eq(ids, ["m1", "m2", "m3"])
+    let missing_ids = wf.core.grouping.row_ids_for_message(three, base + 4000, "nope")
+    assert missing_ids.len() == 0
+
+    let two = [m1.clone(), m2.clone()]
+    let rows_two = wf.core.grouping.group_messages(two, base + 4000)
+    assert rows_two.len() == 2
+    match rows_two[0].clone() {
+        .Single { index } => assert index == 0,
+        _ => assert false
+    }
+    match rows_two[1].clone() {
+        .Single { index } => assert index == 1,
+        _ => assert false
+    }
+    assert wf.core.grouping.photo_albums(two, base + 4000).len() == 0
+    let single_ids = wf.core.grouping.row_ids_for_message(two, base + 4000, "m1")
+    assert str_vec_eq(single_ids, ["m1"])
+
+    let four = [m1.clone(), m2.clone(), m3.clone(), m4.clone()]
+    let rows_four = wf.core.grouping.group_messages(four, base + 5000)
+    assert rows_four.len() == 1
+    match rows_four[0].clone() {
+        .PhotoAlbum { group } => assert group.indices.len() == 4,
+        _ => assert false
+    }
+
+    let cap_route = [
+        photo("c1", "s", base, ""),
+        photo("c2", "s", base + 1000, "cap"),
+        photo("c3", "s", base + 2000, ""),
+    ]
+    let cap_rows = wf.core.grouping.group_messages(cap_route, base + 3000)
+    assert cap_rows.len() == 1
+    match cap_rows[0].clone() {
+        .PhotoAlbum { group } => assert group.indices.len() == 3,
+        _ => assert false
+    }
+}
+
+test "grouping photo albums break on sender, gap, day, reply and captions" {
+    let base = 1791832200000
+    let conflict = [
+        photo("c1", "s", base, "a"),
+        photo("c2", "s", base + 1000, "b"),
+        photo("c3", "s", base + 2000, "b"),
+    ]
+    let conflict_rows = wf.core.grouping.group_messages(conflict, base + 3000)
+    assert conflict_rows.len() == 3
+    for i in 0..3 {
+        match conflict_rows[i].clone() {
+            .Single { index } => assert index == i,
+            _ => assert false
+        }
+    }
+
+    let reply2 = photo("r2", "s", base + 1000, "")
+    reply2.reply_to_message_id = "quoted"
+    let with_reply = [photo("r1", "s", base, ""), reply2, photo("r3", "s", base + 2000, "")]
+    let reply_rows = wf.core.grouping.group_messages(with_reply, base + 3000)
+    assert reply_rows.len() == 3
+    match reply_rows[0].clone() {
+        .Single { index } => assert index == 0,
+        _ => assert false
+    }
+
+    let different_sender = [photo("s1", "a", base, ""), photo("s2", "b", base + 1000, ""), photo("s3", "a", base + 2000, "")]
+    let sender_rows = wf.core.grouping.group_messages(different_sender, base + 3000)
+    assert sender_rows.len() == 3
+
+    let exact_gap = [photo("g1", "s", base, ""), photo("g2", "s", base + 60000, ""), photo("g3", "s", base + 120000, "")]
+    let exact_rows = wf.core.grouping.group_messages(exact_gap, base + 130000)
+    assert exact_rows.len() == 1
+    match exact_rows[0].clone() {
+        .PhotoAlbum { group } => assert group.indices.len() == 3,
+        _ => assert false
+    }
+    let over_gap = [photo("h1", "s", base, ""), photo("h2", "s", base + 60001, ""), photo("h3", "s", base + 120001, "")]
+    let over_rows = wf.core.grouping.group_messages(over_gap, base + 130000)
+    assert over_rows.len() == 3
+
+    let day_end = 1791849599000
+    let across_day = [
+        photo("d1", "s", day_end, ""),
+        photo("d2", "s", day_end + 1000, ""),
+        photo("d3", "s", day_end + 2000, ""),
+    ]
+    let day_rows = wf.core.grouping.group_messages(across_day, day_end + 3000)
+    assert day_rows.len() == 3
+
+    let sticker = gmsg("st", false, "s", base + 1000, .Image { sticker: true, caption: "" })
+    let with_sticker = [photo("x1", "s", base, ""), sticker, photo("x3", "s", base + 2000, "")]
+    assert wf.core.grouping.group_messages(with_sticker, base + 3000).len() == 3
+
+    let zap_photo = photo("zp", "s", base, "")
+    zap_photo.is_zap = true
+    assert !wf.core.grouping.is_album_photo(zap_photo)
+    let revoked_photo = photo("rv", "s", base, "")
+    revoked_photo.revoked = true
+    assert !wf.core.grouping.is_album_photo(revoked_photo)
+    let view_once = gmsg("vo", false, "s", base, .Unsupported { type_name: "view_once", fallback_text: "" })
+    assert wf.core.grouping.is_view_once_message(view_once)
+    assert !wf.core.grouping.is_album_photo(view_once)
+    let album_placeholder = gmsg("ap", false, "s", base, .Unsupported { type_name: "album", fallback_text: "" })
+    assert wf.core.grouping.is_album_placeholder(album_placeholder)
+    assert !wf.core.grouping.is_album_photo(album_placeholder)
+    assert wf.core.grouping.is_album_photo(photo("ok", "s", base, ""))
+}
+
+test "grouping hides album placeholders with nearby children" {
+    let ts = 1791832200000
+    let placeholder = gmsg("al", false, "s", ts, .Unsupported { type_name: "album", fallback_text: "" })
+    let p1 = photo("p1", "s", ts + 1000, "")
+    let p2 = photo("p2", "s", ts + 2000, "")
+    let p3 = photo("p3", "s", ts + 3000, "")
+    let with_children = [placeholder.clone(), p1.clone(), p2.clone(), p3.clone()]
+    assert wf.core.grouping.album_placeholder_has_children(with_children, 0)
+    let rows = wf.core.grouping.group_messages(with_children, ts + 4000)
+    assert rows.len() == 1
+    match rows[0].clone() {
+        .PhotoAlbum { group } => {
+            assert group.indices.len() == 3
+            assert group.indices[0] == 1
+            assert group.indices[1] == 2
+            assert group.indices[2] == 3
+        }
+        _ => assert false
+    }
+
+    let text_after = gmsg("t", false, "s", ts + 1000, .Text { text: "hola" })
+    let alone = [placeholder.clone(), text_after]
+    assert !wf.core.grouping.album_placeholder_has_children(alone, 0)
+    let alone_rows = wf.core.grouping.group_messages(alone, ts + 2000)
+    assert alone_rows.len() == 2
+    match alone_rows[0].clone() {
+        .Single { index } => assert index == 0,
+        _ => assert false
+    }
+
+    let before = [photo("bp", "s", ts, ""), placeholder.clone()]
+    assert wf.core.grouping.album_placeholder_has_children(before, 1)
+    let before_rows = wf.core.grouping.group_messages(before, ts + 1000)
+    assert before_rows.len() == 1
+    match before_rows[0].clone() {
+        .Single { index } => assert index == 0,
+        _ => assert false
+    }
+
+    let edge = [placeholder.clone(), photo("ep", "s", ts + 15000, "")]
+    assert wf.core.grouping.album_placeholder_has_children(edge, 0)
+    let far = [placeholder.clone(), photo("fp", "s", ts + 15001, "")]
+    assert !wf.core.grouping.album_placeholder_has_children(far, 0)
+    let other_sender = [placeholder.clone(), photo("op", "other", ts + 1000, "")]
+    assert !wf.core.grouping.album_placeholder_has_children(other_sender, 0)
+    let video = gmsg("v", false, "s", ts + 500, .Attachment {
+        kind: "video"
+        caption: ""
+        file_name: ""
+        mime_type: "video/mp4"
+        voice_note: false
+    })
+    assert wf.core.grouping.album_placeholder_has_children([placeholder.clone(), video], 0)
+    let sticker = gmsg("st", false, "s", ts + 500, .Image { sticker: true, caption: "" })
+    assert !wf.core.grouping.album_placeholder_has_children([placeholder.clone(), sticker], 0)
+    assert !wf.core.grouping.album_placeholder_has_children([placeholder], 5)
+}
+
+test "grouping Zap visibility and expiry match the 24 hour rule" {
+    let ts = 1791832200000
+    let zap = active_zap("z", "s", ts, ts + 5000)
+    assert wf.core.grouping.ZAP_TTL_MS == 86400000
+    assert wf.core.grouping.ALBUM_WINDOW_MS == 15000
+    assert wf.core.grouping.zap_expires_at_ms(zap) == ts + 5000
+    let fallback = active_zap("f", "s", ts, 0)
+    assert wf.core.grouping.zap_expires_at_ms(fallback) == ts + 86400000
+    assert wf.core.grouping.zap_expiry(ts, 0, true) == ts + 86400000
+    assert wf.core.grouping.zap_expiry(ts, ts + 999, true) == ts + 999
+    assert wf.core.grouping.zap_expiry(ts, 0, false) == 0
+    let plain = gmsg("p", false, "s", ts, .Text { text: "hola" })
+    assert wf.core.grouping.zap_expires_at_ms(plain) == 0
+    let plain_expiring = gmsg("pe", false, "s", ts, .Text { text: "hola" })
+    plain_expiring.expires_at_ms = ts + 5000
+    assert wf.core.grouping.zap_expires_at_ms(plain_expiring) == ts + 5000
+
+    assert wf.core.grouping.zap_expired_at(zap, ts + 5000)
+    assert !wf.core.grouping.zap_expired_at(zap, ts + 4999)
+    assert wf.core.grouping.zap_expired_at(fallback, ts + 86400000)
+    assert !wf.core.grouping.zap_expired_at(fallback, ts + 86399999)
+    assert !wf.core.grouping.zap_expired_at(plain, ts + 999999)
+    assert wf.core.grouping.zap_active_at(zap, ts + 4999)
+    assert !wf.core.grouping.zap_active_at(zap, ts + 5000)
+    assert !wf.core.grouping.zap_active_at(plain, ts)
+    let revoked = active_zap("rv", "s", ts, ts + 5000)
+    revoked.revoked = true
+    assert !wf.core.grouping.zap_active_at(revoked, ts)
+
+    let visual = active_zap("v", "s", ts, ts + 5000)
+    assert wf.core.grouping.zap_is_active_visual(visual, ts)
+    assert !wf.core.grouping.zap_is_active_visual(visual, ts + 5000)
+    assert !wf.core.grouping.zap_is_active_visual(revoked, ts)
+    let sticker = active_zap("st", "s", ts, ts + 5000)
+    sticker.content = .Image { sticker: true, caption: "" }
+    assert !wf.core.grouping.zap_is_active_visual(sticker, ts)
+    let video = active_zap("vi", "s", ts, ts + 5000)
+    video.content = .Attachment {
+        kind: "video"
+        caption: ""
+        file_name: ""
+        mime_type: "video/mp4"
+        voice_note: false
+    }
+    assert wf.core.grouping.zap_is_active_visual(video, ts)
+    let audio = active_zap("au", "s", ts, ts + 5000)
+    audio.content = .Attachment {
+        kind: "audio"
+        caption: ""
+        file_name: ""
+        mime_type: "audio/ogg"
+        voice_note: true
+    }
+    assert !wf.core.grouping.zap_is_active_visual(audio, ts)
+    let image_attachment = active_zap("ia", "s", ts, ts + 5000)
+    image_attachment.content = .Attachment {
+        kind: "image"
+        caption: ""
+        file_name: ""
+        mime_type: "image/jpeg"
+        voice_note: false
+    }
+    assert !wf.core.grouping.zap_is_active_visual(image_attachment, ts)
+    let text_zap = active_zap("tz", "s", ts, ts + 5000)
+    text_zap.content = .Text { text: "hola" }
+    assert !wf.core.grouping.zap_is_active_visual(text_zap, ts)
+}
+
+test "grouping stacks active Zaps and keeps expired or revoked ones single" {
+    let base = 1791832200000
+    let z1 = active_zap("z1", "s", base, base + 5000)
+    let z2 = active_zap("z2", "s", base + 1000, base + 3000)
+    let pair = [z1.clone(), z2.clone()]
+    let rows = wf.core.grouping.group_messages(pair, base + 1000)
+    assert rows.len() == 1
+    match rows[0].clone() {
+        .ZapStack { group } => {
+            assert group.indices.len() == 2
+            assert group.indices[0] == 0
+            assert group.indices[1] == 1
+            assert group.expires_at_ms == base + 3000
+        }
+        _ => assert false
+    }
+    assert rows[0].first_message_index() == 0
+    assert rows[0].len() == 2
+    let stacks = wf.core.grouping.zap_stacks(pair, base + 1000)
+    assert stacks.len() == 1
+    assert stacks[0].indices.len() == 2
+    assert stacks[0].expires_at_ms == base + 3000
+    assert wf.core.grouping.photo_albums(pair, base + 1000).len() == 0
+    let ids = wf.core.grouping.row_ids_for_message(pair, base + 1000, "z2")
+    assert str_vec_eq(ids, ["z1", "z2"])
+
+    let fallback_min = active_zap("fm", "s", base + 1000, 0)
+    let mixed = [z1.clone(), fallback_min]
+    let mixed_rows = wf.core.grouping.group_messages(mixed, base + 1000)
+    assert mixed_rows.len() == 1
+    match mixed_rows[0].clone() {
+        .ZapStack { group } => assert group.expires_at_ms == base + 5000,
+        _ => assert false
+    }
+
+    let expired = active_zap("exp", "s", base, base + 500)
+    let z3 = active_zap("z3", "s", base + 2000, base + 7000)
+    let with_expired = [expired, z2.clone(), z3]
+    let expired_rows = wf.core.grouping.group_messages(with_expired, base + 1000)
+    assert expired_rows.len() == 2
+    match expired_rows[0].clone() {
+        .Single { index } => assert index == 0,
+        _ => assert false
+    }
+    match expired_rows[1].clone() {
+        .ZapStack { group } => {
+            assert group.indices.len() == 2
+            assert group.indices[0] == 1
+            assert group.indices[1] == 2
+            assert group.expires_at_ms == base + 3000
+        }
+        _ => assert false
+    }
+
+    let revoked = active_zap("rev", "s", base, base + 5000)
+    revoked.revoked = true
+    let revoked_rows = wf.core.grouping.group_messages([revoked], base)
+    assert revoked_rows.len() == 1
+    match revoked_rows[0].clone() {
+        .Single { index } => assert index == 0,
+        _ => assert false
+    }
+
+    let sender_a = active_zap("sa", "a", base, base + 5000)
+    let sender_b = active_zap("sb", "b", base + 1000, base + 6000)
+    assert wf.core.grouping.group_messages([sender_a, sender_b], base + 1000).len() == 2
+
+    let sticker = active_zap("st", "s", base, base + 5000)
+    sticker.content = .Image { sticker: true, caption: "" }
+    let sticker_pair = [sticker, z2]
+    assert wf.core.grouping.group_messages(sticker_pair, base + 1000).len() == 2
+
+    let day_end = 1791849599000
+    let dusk = active_zap("d1", "s", day_end, day_end + 100000)
+    let dawn = active_zap("d2", "s", day_end + 1000, day_end + 101000)
+    assert wf.core.grouping.group_messages([dusk, dawn], day_end).len() == 2
+}
+
+test "grouping day keys, clusters and album continuation" {
+    let today = 1791832200000
+    let next_day = 1791849600000
+    let d0 = photo("d0", "s", today, "")
+    let same = photo("same", "s", today + 60000, "")
+    let next = photo("next", "s", next_day, "")
+    let day_pair = [d0.clone(), same.clone()]
+    assert wf.core.grouping.starts_a_day(day_pair, 0)
+    assert !wf.core.grouping.starts_a_day(day_pair, 1)
+    let across = [d0.clone(), next.clone()]
+    assert wf.core.grouping.starts_a_day(across, 0)
+    assert wf.core.grouping.starts_a_day(across, 1)
+    let zero = photo("zero", "s", 0, "")
+    assert !wf.core.grouping.starts_a_day([zero.clone()], 0)
+    assert wf.core.grouping.starts_a_day([zero.clone(), d0.clone()], 1)
+    assert !wf.core.grouping.starts_a_day([d0.clone()], 2)
+
+    let c0 = gmsg("c0", false, "s1", today, .Text { text: "a" })
+    let c1 = gmsg("c1", false, "s1", today + 60000, .Text { text: "b" })
+    let c2 = gmsg("c2", false, "s1", today + 120001, .Text { text: "c" })
+    let c3 = gmsg("c3", false, "s2", today + 120001, .Text { text: "d" })
+    let c4 = gmsg("c4", true, "s2", today + 120001, .Text { text: "e" })
+    let c5 = gmsg("c5", true, "s9", today + 120001, .Text { text: "f" })
+    let c6 = gmsg("c6", true, "s9", today + 121000, .Text { text: "g" })
+    let c7 = gmsg("c7", true, "s9", next_day, .Text { text: "h" })
+    let cluster = [c0, c1, c2, c3, c4, c5, c6, c7]
+    assert wf.core.grouping.starts_cluster(cluster, 0)
+    assert !wf.core.grouping.starts_cluster(cluster, 1)
+    assert wf.core.grouping.starts_cluster(cluster, 2)
+    assert wf.core.grouping.starts_cluster(cluster, 3)
+    assert wf.core.grouping.starts_cluster(cluster, 4)
+    assert !wf.core.grouping.starts_cluster(cluster, 5)
+    assert !wf.core.grouping.starts_cluster(cluster, 6)
+    assert wf.core.grouping.starts_cluster(cluster, 7)
+
+    let album = [photo("p0", "s", today, ""), photo("p1", "s", today + 1000, ""), photo("p2", "s", today + 2000, "")]
+    assert wf.core.grouping.album_continues(album, 0, 1)
+    assert wf.core.grouping.album_continues(album, 1, 2)
+    assert !wf.core.grouping.album_continues(album, 0, 2)
+    assert !wf.core.grouping.album_continues(album, 0, 0)
+    let far = [photo("pf0", "s", today, ""), photo("pf1", "s", today + 61000, "")]
+    assert !wf.core.grouping.album_continues(far, 0, 1)
+    let edge = [photo("pe0", "s", today, ""), photo("pe1", "s", next_day, "")]
+    assert !wf.core.grouping.album_continues(edge, 0, 1)
+}

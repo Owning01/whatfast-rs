@@ -1,0 +1,30 @@
+namespace wf.platform.clipboard
+
+/// Copies UTF-8 text to the Windows clipboard as CF_UNICODETEXT.
+pub fn set_text(text: str) -> bool needs { wf.platform.WinPlatform } {
+    let b = std.bytes.of_str(text)
+    wf.platform.WinPlatform.wf_win_clipboard_set_text(b.view_of()) != 0
+}
+
+/// Reads CF_UNICODETEXT from the clipboard.
+pub fn get_text() -> Option<str> needs { wf.platform.WinPlatform } {
+    let cap: u64 = 1024 * 1024
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let sl = buf.slice_mut(0, cap)
+    let n = wf.platform.WinPlatform.wf_win_clipboard_get_text(mut sl)
+    if n <= 0 {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(buf.view_range(0, n.to_u64())))
+}
+
+/// Whether the clipboard holds a bitmap (CF_DIB, CF_DIBV5 or CF_BITMAP).
+pub fn has_image() -> bool needs { wf.platform.WinPlatform } {
+    wf.platform.WinPlatform.wf_win_clipboard_has_image() != 0
+}
+
+/// Saves the clipboard image as PNG to `path`.
+pub fn save_image_png(path: str) -> bool needs { wf.platform.WinPlatform } {
+    let b = std.bytes.of_str(path)
+    wf.platform.WinPlatform.wf_win_clipboard_save_png(b.view_of()) == 1
+}

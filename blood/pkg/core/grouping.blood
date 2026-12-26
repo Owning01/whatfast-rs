@@ -1,0 +1,470 @@
+namespace wf.core.grouping
+
+/// What a Zap lasts from the moment it is sent: 24 hours.
+pub const ZAP_TTL_MS: i64 = 86_400_000
+
+/// The window in which WhatsApp delivers the photos of one album.
+pub const ALBUM_WINDOW_MS: i64 = 15_000
+
+/// The body of a message, as far as grouping cares.
+pub enum GroupContent {
+    /// A plain text message.
+    Text { text: str }
+    /// A photo or sticker.
+    Image { sticker: bool, caption: str }
+    /// A file, a video, an audio or a voice note.
+    Attachment { kind: str, caption: str, file_name: str, mime_type: str, voice_note: bool }
+    /// A message the client does not know.
+    Unsupported { type_name: str, fallback_text: str }
+    /// Any other kind of message, with the text it shows.
+    Other { text: str }
+    /// A message with no content.
+    None
+}
+
+/// The fields of a message the grouping of bubbles reads.
+pub struct GroupingMessage {
+    pub id: str
+    pub from_me: bool
+    pub sender_id: str
+    pub timestamp_ms: i64
+    /// The UTC offset of the day the message belongs to, in minutes.
+    pub utc_offset_minutes: i32
+    pub revoked: bool
+    pub is_zap: bool
+    pub expires_at_ms: i64
+    pub reply_to_message_id: str
+    pub content: GroupContent
+}
+
+/// A run of three or more consecutive photos of the same sender.
+pub struct PhotoAlbumGroup {
+    pub indices: Vec<u64>
+}
+
+/// A run of two or more active Zaps of the same sender.
+pub struct ZapStackGroup {
+    pub indices: Vec<u64>
+    /// The first expiry of the stack: the minimum of its Zaps.
+    pub expires_at_ms: i64
+}
+
+/// One row of the virtual list of a conversation.
+pub enum GroupingRow {
+    /// A message in its own bubble.
+    Single { index: u64 }
+    /// Three or more photos of the same sender, in one album bubble.
+    PhotoAlbum { group: PhotoAlbumGroup }
+    /// Two or more active Zaps of the same sender, in one stack.
+    ZapStack { group: ZapStackGroup }
+}
+
+pub fn GroupingRow.first_message_index(row: GroupingRow) -> u64 {
+    match row {
+        .Single { index } => index
+        .PhotoAlbum { group } => group.indices[0]
+        .ZapStack { group } => group.indices[0]
+    }
+}
+
+pub fn GroupingRow.len(row: GroupingRow) -> u64 {
+    match row {
+        .Single { .. } => 1
+        .PhotoAlbum { group } => group.indices.len()
+        .ZapStack { group } => group.indices.len()
+    }
+}
+
+// --------------------------------------------------------- message text
+
+/// The text of a message, like whatfast-model's message_text.
+pub fn message_text(message: GroupingMessage) -> str {
+    content_text(message.content.clone(), message.revoked)
+}
+
+priv fn content_text(content: GroupContent, revoked: bool) -> str {
+    if revoked {
+        return "This message was deleted"
+    }
+    match content {
+        .Text { text } => text.clone()
+        .Image { caption, .. } => caption.clone()
+        .Attachment { kind, caption, file_name, .. } => {
+            if !caption.is_empty() {
+                caption.clone()
+            } else if !file_name.is_empty() {
+                file_name.clone()
+            } else {
+                kind.clone()
+            }
+        }
+        .Unsupported { fallback_text, .. } => fallback_text.clone()
+        .Other { text } => text.clone()
+        .None => "Unsupported message"
+    }
+}
+
+/// The text of the bubble: the caption of an attachment, or message_text.
+pub fn album_caption(message: GroupingMessage) -> str {
+    match message.content.clone() {
+        .Attachment { caption, .. } => caption.clone()
+        _ => message_text(message)
+    }
+}
+
+// ------------------------------------------------------------- Zaps
+
+/// When a Zap expires: its own expiry, or 24 hours after its timestamp.
+pub fn zap_expires_at_ms(message: GroupingMessage) -> i64 {
+    zap_expiry(message.timestamp_ms, message.expires_at_ms, message.is_zap)
+}
+
+/// The same rule over plain fields.
+pub fn zap_expiry(timestamp_ms: i64, expires_at_ms: i64, is_zap: bool) -> i64 {
+    if expires_at_ms > 0 {
+        expires_at_ms
+    } else if is_zap {
+        timestamp_ms + ZAP_TTL_MS
+    } else {
+        0
+    }
+}
+
+/// Whether the Zap already served its 24 hours.
+pub fn zap_expired_at(message: GroupingMessage, now_ms: i64) -> bool {
+    let expires = zap_expires_at_ms(message)
+    message.is_zap && expires > 0 && now_ms >= expires
+}
+
+/// Whether the Zap is still active and can be opened.
+pub fn zap_active_at(message: GroupingMessage, now_ms: i64) -> bool {
+    message.is_zap && !message.revoked && !zap_expired_at(message, now_ms)
+}
+
+/// Whether a message is a Zap with a photo or a video that can be opened.
+pub fn zap_is_active_visual(message: GroupingMessage, now_ms: i64) -> bool {
+    if !zap_active_at(message, now_ms) {
+        return false
+    }
+    match message.content.clone() {
+        .Image { sticker, .. } => !sticker
+        .Attachment { mime_type, voice_note, .. } => {
+            !voice_note && mime_type.starts_with("video/")
+        }
+        _ => false,
+    }
+}
+
+// ------------------------------------------------------------- albums
+
+/// Whether the message is a view-once message.
+pub fn is_view_once_message(message: GroupingMessage) -> bool {
+    match message.content.clone() {
+        .Unsupported { type_name, .. } => type_name == "view_once"
+        _ => false,
+    }
+}
+
+/// Whether the message can enter a photo album.
+pub fn is_album_photo(message: GroupingMessage) -> bool {
+    if message.revoked || message.is_zap || is_view_once_message(message) {
+        return false
+    }
+    match message.content.clone() {
+        .Image { sticker, .. } => !sticker
+        _ => false,
+    }
+}
+
+/// Whether the message is the placeholder container of an album.
+pub fn is_album_placeholder(message: GroupingMessage) -> bool {
+    match message.content.clone() {
+        .Unsupported { type_name, .. } => type_name == "album"
+        _ => false,
+    }
+}
+
+priv fn placeholder_is_child(candidate: GroupingMessage, album: GroupingMessage) -> bool {
+    if candidate.from_me != album.from_me {
+        return false
+    }
+    if !album.from_me && candidate.sender_id != album.sender_id {
+        return false
+    }
+    match candidate.content.clone() {
+        .Image { sticker, .. } => !sticker
+        .Attachment { kind, .. } => kind == "video"
+        _ => false,
+    }
+}
+
+/// Whether the placeholder has at least one photo or video near in time.
+pub fn album_placeholder_has_children(messages: [GroupingMessage], index: u64) -> bool {
+    if index >= messages.len() {
+        return false
+    }
+    let album = messages[index]
+    let cursor = index + 1
+    while cursor < messages.len() {
+        let candidate = messages[cursor]
+        if candidate.timestamp_ms - album.timestamp_ms > ALBUM_WINDOW_MS {
+            break
+        }
+        if placeholder_is_child(candidate, album) {
+            return true
+        }
+        cursor += 1
+    }
+    let back = index
+    while back > 0 {
+        back -= 1
+        let previous = messages[back]
+        if album.timestamp_ms - previous.timestamp_ms > ALBUM_WINDOW_MS {
+            break
+        }
+        if placeholder_is_child(previous, album) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn day_key_of(message: GroupingMessage) -> str {
+    wf.core.message_format.day_key(wf.core.message_format.LocalTimestamp.new(
+        message.timestamp_ms,
+        message.utc_offset_minutes,
+    ))
+}
+
+/// Whether the message is the first one of its day.
+pub fn starts_a_day(messages: [GroupingMessage], index: u64) -> bool {
+    if index >= messages.len() {
+        return false
+    }
+    let message = messages[index]
+    if message.timestamp_ms == 0 {
+        return false
+    }
+    let key = day_key_of(message)
+    if index > 0 {
+        let previous = messages[index - 1]
+        if previous.timestamp_ms != 0 {
+            return day_key_of(previous) != key
+        }
+    }
+    true
+}
+
+/// Whether the message begins a new cluster from a sender.
+pub fn starts_cluster(messages: [GroupingMessage], index: u64) -> bool {
+    if index == 0 {
+        return true
+    }
+    if starts_a_day(messages, index) {
+        return true
+    }
+    if index >= messages.len() {
+        return true
+    }
+    let message = messages[index]
+    let previous = messages[index - 1]
+    if message.from_me != previous.from_me {
+        return true
+    }
+    if !message.from_me && message.sender_id != previous.sender_id {
+        return true
+    }
+    let gap = message.timestamp_ms - previous.timestamp_ms
+    let abs_gap = if gap < 0 { -gap } else { gap }
+    abs_gap > 60_000
+}
+
+/// Whether a photo can follow the previous one in the same album.
+pub fn album_continues(messages: [GroupingMessage], previous: u64, current: u64) -> bool {
+    current > 0 && previous + 1 == current && !starts_cluster(messages, current)
+}
+
+priv fn min_expiry(messages: [GroupingMessage], indices: [u64]) -> i64 {
+    let best: i64 = 0
+    let i: u64 = 0
+    while i < indices.len() {
+        let at = indices[i]
+        if at < messages.len() {
+            let expires = zap_expires_at_ms(messages[at])
+            if expires > 0 && (best == 0 || expires < best) {
+                best = expires
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+/// Projects the messages into display rows: photo albums and Zap stacks.
+pub fn group_messages(messages: [GroupingMessage], now_ms: i64) -> Vec<GroupingRow> {
+    let rows: Vec<GroupingRow> = []
+    let index: u64 = 0
+    while index < messages.len() {
+        if zap_is_active_visual(messages[index], now_ms) {
+            let first = messages[index]
+            let from_me = first.from_me
+            let sender_id = first.sender_id.clone()
+            let run: Vec<u64> = []
+            run.push(index)
+            let cursor = index + 1
+            let zap_loop = true
+            while zap_loop && cursor < messages.len() {
+                let candidate = messages[cursor]
+                let stops = !zap_is_active_visual(candidate, now_ms)
+                    || candidate.from_me != from_me
+                    || (!from_me && candidate.sender_id != sender_id)
+                    || starts_a_day(messages, cursor)
+                if stops {
+                    break
+                }
+                run.push(cursor)
+                cursor += 1
+            }
+            let run_len = run.len()
+            if run_len >= 2 {
+                let expires = min_expiry(messages, run)
+                rows.push(GroupingRow.ZapStack {
+                    group: ZapStackGroup {
+                        indices: run.clone()
+                        expires_at_ms: expires
+                    }
+                })
+            } else {
+                rows.push(GroupingRow.Single { index })
+            }
+            index += run_len
+            continue
+        }
+        if !is_album_photo(messages[index]) {
+            if is_album_placeholder(messages[index])
+                && album_placeholder_has_children(messages, index)
+            {
+                index += 1
+                continue
+            }
+            rows.push(GroupingRow.Single { index })
+            index += 1
+            continue
+        }
+        let run: Vec<u64> = []
+        run.push(index)
+        let caption = album_caption(messages[index])
+        let cursor = index + 1
+        let album_loop = true
+        while album_loop && cursor < messages.len() {
+            let previous = run[run.len() - 1]
+            let continues = is_album_photo(messages[cursor])
+                && album_continues(messages, previous, cursor)
+                && messages[cursor].reply_to_message_id.is_empty()
+            if !continues {
+                break
+            }
+            let candidate = album_caption(messages[cursor])
+            if !candidate.is_empty() && !caption.is_empty() && candidate != caption {
+                break
+            }
+            if !candidate.is_empty() && caption.is_empty() {
+                caption = candidate
+            }
+            run.push(cursor)
+            cursor += 1
+        }
+        let run_len = run.len()
+        if run_len >= 3 {
+            rows.push(GroupingRow.PhotoAlbum {
+                group: PhotoAlbumGroup { indices: run }
+            })
+        } else {
+            for message_index in move run {
+                rows.push(GroupingRow.Single { index: message_index })
+            }
+        }
+        index += run_len
+    }
+    rows
+}
+
+/// The rows of the photos and Zaps, without the singles.
+pub fn photo_albums(messages: [GroupingMessage], now_ms: i64) -> Vec<PhotoAlbumGroup> {
+    let rows = group_messages(messages, now_ms)
+    let albums: Vec<PhotoAlbumGroup> = []
+    for row in move rows {
+        match row {
+            .PhotoAlbum { group } => albums.push(group)
+            _ => {}
+        }
+    }
+    albums
+}
+
+/// The rows of the Zaps, without the singles.
+pub fn zap_stacks(messages: [GroupingMessage], now_ms: i64) -> Vec<ZapStackGroup> {
+    let rows = group_messages(messages, now_ms)
+    let stacks: Vec<ZapStackGroup> = []
+    for row in move rows {
+        match row {
+            .ZapStack { group } => stacks.push(group)
+            _ => {}
+        }
+    }
+    stacks
+}
+
+/// The ids of the messages of the row that holds message_id.
+pub fn row_ids_for_message(
+    messages: [GroupingMessage],
+    now_ms: i64,
+    message_id: str,
+) -> Vec<str> {
+    let rows = group_messages(messages, now_ms)
+    for row in move rows {
+        match row {
+            .Single { index } => {
+                if index < messages.len() && messages[index].id == message_id {
+                    return [messages[index].id.clone()]
+                }
+            }
+            .PhotoAlbum { group } => {
+                if row_contains_id(messages, group.indices, message_id) {
+                    return collect_row_ids(messages, group.indices)
+                }
+            }
+            .ZapStack { group } => {
+                if row_contains_id(messages, group.indices, message_id) {
+                    return collect_row_ids(messages, group.indices)
+                }
+            }
+        }
+    }
+    []
+}
+
+priv fn row_contains_id(messages: [GroupingMessage], indices: [u64], message_id: str) -> bool {
+    let i: u64 = 0
+    while i < indices.len() {
+        let at = indices[i]
+        if at < messages.len() && messages[at].id == message_id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn collect_row_ids(messages: [GroupingMessage], indices: [u64]) -> Vec<str> {
+    let ids: Vec<str> = []
+    let i: u64 = 0
+    while i < indices.len() {
+        let at = indices[i]
+        if at < messages.len() {
+            ids.push(messages[at].id.clone())
+        }
+        i += 1
+    }
+    ids
+}

@@ -1,0 +1,303 @@
+﻿namespace wf.core.types
+
+/// The kind of conversation.
+@derive(Copy, Eq)
+pub enum ChatKind {
+    Unspecified
+    Direct
+    Group
+    Other
+}
+
+pub fn ChatKind.as_wire(kind: ChatKind) -> i32 {
+    match kind {
+        .Unspecified => 0
+        .Direct => 1
+        .Group => 2
+        .Other => 3
+    }
+}
+
+pub fn ChatKind.from_wire(value: i32) -> ChatKind {
+    match value {
+        1 => ChatKind.Direct
+        2 => ChatKind.Group
+        3 => ChatKind.Other
+        _ => ChatKind.Unspecified
+    }
+}
+
+/// The delivery state of a message.
+@derive(Copy, Eq)
+pub enum MessageStatus {
+    Unspecified
+    Pending
+    Sent
+    Delivered
+    Read
+    Failed
+}
+
+pub fn MessageStatus.as_wire(status: MessageStatus) -> i32 {
+    match status {
+        .Unspecified => 0
+        .Pending => 1
+        .Sent => 2
+        .Delivered => 3
+        .Read => 4
+        .Failed => 5
+    }
+}
+
+pub fn MessageStatus.from_wire(value: i32) -> MessageStatus {
+    match value {
+        1 => MessageStatus.Pending
+        2 => MessageStatus.Sent
+        3 => MessageStatus.Delivered
+        4 => MessageStatus.Read
+        5 => MessageStatus.Failed
+        _ => MessageStatus.Unspecified
+    }
+}
+
+/// A conversation of the sidebar.
+pub struct Chat {
+    pub id: str
+    pub kind: ChatKind
+    pub title: str
+    pub avatar_path: str
+    pub last_message_preview: str
+    pub last_message_timestamp_ms: i64
+    pub unread_count: u32
+    pub muted: bool
+    pub pinned: bool
+    pub archived: bool
+    pub favorite: Option<bool>
+    pub blocked: Option<bool>
+    pub mute_until_ms: Option<i64>
+    pub phone_number: str
+    pub contact_name: str
+    pub push_name: str
+    pub business_name: str
+    pub last_message_from_me: bool
+    pub transport_jid: str
+}
+
+/// A message of the conversation.
+pub struct Message {
+    pub id: str
+    pub chat_id: str
+    pub sender_id: str
+    pub sender_name: str
+    pub from_me: bool
+    pub timestamp_ms: i64
+    pub status: MessageStatus
+    pub edited: bool
+    pub revoked: bool
+    pub expires_at_ms: i64
+    pub sender_phone_number: str
+    pub sender_avatar_path: str
+    pub reactions: Vec<Reaction>
+    pub reply_to_message_id: str
+    pub reply_to_chat_id: str
+    pub forwarding_score: u32
+    pub mention_texts: Vec<str>
+    pub content: Option<MessageContent>
+}
+
+/// A reaction to a message.
+pub struct Reaction {
+    pub chat_id: str
+    pub message_id: str
+    pub sender_id: str
+    pub emoji: str
+    pub timestamp_ms: i64
+    pub from_me: bool
+    pub sender_name: str
+    pub sender_phone_number: str
+    pub sender_avatar_path: str
+}
+
+/// The content of a message: the externally tagged oneof of the bridge.
+pub enum MessageContent {
+    Text(TextContent)
+    Unsupported(UnsupportedContent)
+    Image(ImageContent)
+    Attachment(AttachmentContent)
+    Contacts(ContactsContent)
+    Location(LocationContent)
+    Poll(PollContent)
+}
+
+pub struct TextContent {
+    pub text: str
+    pub link_preview: Option<LinkPreview>
+}
+
+pub struct LinkPreview {
+    pub url: str
+    pub title: str
+    pub description: str
+    pub jpeg_thumbnail: Vec<u8>
+    pub thumbnail_width: u32
+    pub thumbnail_height: u32
+}
+
+pub struct ImageContent {
+    pub caption: str
+    pub mime_type: str
+    pub local_path: str
+    pub width: u32
+    pub height: u32
+    pub file_size: u64
+    pub downloadable: bool
+    pub sticker: bool
+    pub animated: bool
+    pub thumbnail_path: str
+    pub jpeg_thumbnail: Vec<u8>
+}
+
+pub struct AttachmentContent {
+    pub kind: str
+    pub caption: str
+    pub mime_type: str
+    pub file_name: str
+    pub local_path: str
+    pub file_size: u64
+    pub width: u32
+    pub height: u32
+    pub duration_seconds: f64
+    pub animated: bool
+    pub voice_note: bool
+    pub downloadable: bool
+}
+
+pub struct ContactContent {
+    pub display_name: str
+    pub vcard: str
+}
+
+pub struct ContactsContent {
+    pub contacts: Vec<ContactContent>
+}
+
+pub struct LocationContent {
+    pub latitude: f64
+    pub longitude: f64
+    pub name: str
+    pub address: str
+    pub url: str
+    pub live: bool
+}
+
+pub struct UnsupportedContent {
+    pub type_name: str
+    pub fallback_text: str
+}
+
+pub struct PollVoter {
+    pub user_id: str
+    pub display_name: str
+    pub avatar_path: str
+    pub from_me: bool
+}
+
+pub struct PollOption {
+    pub name: str
+    pub vote_count: u32
+    pub selected_by_me: bool
+    pub voters: Vec<PollVoter>
+}
+
+pub struct PollContent {
+    pub question: str
+    pub options: Vec<PollOption>
+    pub selectable_options_count: u32
+    pub total_voters: u32
+}
+
+/// The fields of a chat that the pure formatters read.
+pub struct ChatSummary {
+    pub id: str
+    pub kind: ChatKind
+    pub title: str
+    pub avatar_path: str
+    pub last_message_preview: str
+    pub last_message_timestamp_ms: i64
+    pub unread_count: u32
+    pub muted: bool
+    pub pinned: bool
+    pub archived: bool
+    pub phone_number: str
+    pub contact_name: str
+    pub push_name: str
+    pub business_name: str
+    pub last_message_from_me: bool
+    pub transport_jid: str
+}
+
+/// The fields of a message that the pure formatters and the poll reducer read.
+pub struct MessageSummary {
+    pub id: str
+    pub chat_id: str
+    pub sender_id: str
+    pub sender_name: str
+    pub from_me: bool
+    pub timestamp_ms: i64
+    pub status: i32
+    pub edited: bool
+    pub revoked: bool
+    pub expires_at_ms: i64
+    pub sender_phone_number: str
+    pub sender_avatar_path: str
+    pub reactions: Vec<Reaction>
+    pub reply_to_message_id: str
+    pub reply_to_chat_id: str
+    pub content: Option<MessageContent>
+}
+
+pub fn Chat.summary(chat: Chat) -> ChatSummary {
+    ChatSummary {
+        id: chat.id.clone()
+        kind: chat.kind
+        title: chat.title.clone()
+        avatar_path: chat.avatar_path.clone()
+        last_message_preview: chat.last_message_preview.clone()
+        last_message_timestamp_ms: chat.last_message_timestamp_ms
+        unread_count: chat.unread_count
+        muted: chat.muted
+        pinned: chat.pinned
+        archived: chat.archived
+        phone_number: chat.phone_number.clone()
+        contact_name: chat.contact_name.clone()
+        push_name: chat.push_name.clone()
+        business_name: chat.business_name.clone()
+        last_message_from_me: chat.last_message_from_me
+        transport_jid: chat.transport_jid.clone()
+    }
+}
+
+pub fn Message.summary(message: Message) -> MessageSummary {
+    MessageSummary {
+        id: message.id.clone()
+        chat_id: message.chat_id.clone()
+        sender_id: message.sender_id.clone()
+        sender_name: message.sender_name.clone()
+        from_me: message.from_me
+        timestamp_ms: message.timestamp_ms
+        status: message.status.as_wire()
+        edited: message.edited
+        revoked: message.revoked
+        expires_at_ms: message.expires_at_ms
+        sender_phone_number: message.sender_phone_number.clone()
+        sender_avatar_path: message.sender_avatar_path.clone()
+        reactions: message.reactions.clone()
+        reply_to_message_id: message.reply_to_message_id.clone()
+        reply_to_chat_id: message.reply_to_chat_id.clone()
+        content: message.content.clone()
+    }
+}
+
+pub fn chat_summary(chat: Chat) -> ChatSummary { chat.summary() }
+
+pub fn message_summary(message: Message) -> MessageSummary { message.summary() }

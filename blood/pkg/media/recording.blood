@@ -1,0 +1,342 @@
+namespace wf.media.recording
+
+/// Shortest voice note worth sending (matches the Rust oracle's 0.4 s).
+pub const MIN_DURATION_MS: u64 = 400
+/// Longest note the composer keeps (five minutes, samples fit in memory).
+pub const MAX_DURATION_MS: u64 = 300_000
+/// Rate of every voice note stream (Opus runs at 48 kHz).
+pub const OPUS_RATE: u32 = 48_000
+
+@derive(Eq)
+pub struct RecordedNote {
+    pub path: str,
+    pub duration_ms: u64,
+}
+
+/// A microphone capture running in an ffmpeg child process.
+pub struct Recorder {
+    pub id: i32,
+    pub path: str,
+    pub closed: bool,
+}
+
+/// Whether a finished note is inside the sendable range.
+pub fn is_sendable_ms(duration_ms: u64) -> bool {
+    duration_ms >= MIN_DURATION_MS && duration_ms <= MAX_DURATION_MS
+}
+
+/// Clamps a requested capture length to the allowed note window.
+pub fn clamp_request_ms(requested_ms: u64) -> u64 {
+    if requested_ms == 0u64 {
+        return MAX_DURATION_MS
+    }
+    if requested_ms > MAX_DURATION_MS {
+        MAX_DURATION_MS
+    } else {
+        requested_ms
+    }
+}
+
+/// Path of a WAV voice note inside the data directory.
+pub fn note_path_in(data_dir: str, stamp_ms: u64) -> str {
+    let folder = wf.platform.path_join(data_dir, "voice-notes")
+    wf.platform.path_join(folder, "nota-${stamp_ms}.wav")
+}
+
+/// Path of an Ogg/Opus voice note inside the data directory.
+pub fn opus_note_path_in(data_dir: str, stamp_ms: u64) -> str {
+    let folder = wf.platform.path_join(data_dir, "voice-notes")
+    wf.platform.path_join(folder, "nota-${stamp_ms}.ogg")
+}
+
+/// File name for a note identified by timestamp and process id.
+pub fn note_name(stamp_ms: u64, pid: u32) -> str {
+    "nota-${stamp_ms}-${pid}.wav"
+}
+
+/// A fresh path for the next note in the current data directory.
+pub fn note_path() -> Option<str> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    wf.platform.WinPlatform,
+} {
+    let now_ns: i64 = std.time.wall_ns()
+    let stamp: u64 = if now_ns < 0i64 { 0u64 } else { (now_ns / 1_000_000i64).to_u64() }
+    let pid: u32 = wf.platform.current_pid()
+    let folder = wf.platform.path_join(wf.platform.data_dir(), "voice-notes")
+    Option.Some(wf.platform.path_join(folder, note_name(stamp, pid)))
+}
+
+/// ffmpeg arguments that record the DirectShow microphone to a file.
+/// WAV uses pcm_s16le; Ogg uses libopus at 32 kbit/s.
+pub fn capture_args(device: str, output: str, duration_ms: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("-hide_banner")
+    out.push("-loglevel")
+    out.push("error")
+    out.push("-y")
+    out.push("-f")
+    out.push("dshow")
+    out.push("-i")
+    out.push("audio=${device}")
+    out.push("-vn")
+    out.push("-ac")
+    out.push("1")
+    out.push("-ar")
+    out.push("48000")
+    if wf.media.audio.extension_of(output.clone()) == "ogg" {
+        out.push("-c:a")
+        out.push("libopus")
+        out.push("-b:a")
+        out.push("32k")
+    } else {
+        out.push("-c:a")
+        out.push("pcm_s16le")
+    }
+    let clamped: u64 = if duration_ms > MAX_DURATION_MS { MAX_DURATION_MS } else { duration_ms }
+    if clamped > 0u64 {
+        out.push("-t")
+        out.push(wf.media.ffmpeg.format_seconds(clamped))
+    }
+    out.push(output.clone())
+    out
+}
+
+fn ensure_parent(path: str) needs { std.sys.Fs } {
+    match wf.platform.path_parent(path) {
+        Option.Some(dir) => {
+            let _ = wf.media.audio.ensure_dir(dir)
+        }
+        Option.None => (),
+    }
+}
+
+/// Starts recording from `device` into `output`. When `max_duration_ms` is
+/// nonzero ffmpeg stops by itself after that long (clamped to five minutes).
+pub fn start(device: str, output: str, max_duration_ms: u64) -> Result<Recorder, str> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+} {
+    let tool = match wf.media.ffmpeg.ffmpeg() {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("ffmpeg is not installed, so the microphone cannot start"),
+    }
+    ensure_parent(output.clone())
+    let args = capture_args(device, output.clone(), max_duration_ms)
+    let id = wf.platform.proc.spawn_args(tool, args, "")
+    if id < 0 {
+        return Result.Err("the microphone could not start")
+    }
+    Result.Ok(Recorder { id, path: output.clone(), closed: false })
+}
+
+/// Starts recording from the first DirectShow microphone.
+pub fn start_default(output: str, max_duration_ms: u64) -> Result<Recorder, str> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+    std.sys.Clock,
+} {
+    let device = match wf.media.audio.default_device() {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("there is no microphone in this device"),
+    }
+    start(device, output, max_duration_ms)
+}
+
+/// True while the capture process is alive.
+pub fn is_running(r: Recorder) -> bool needs { wf.platform.WinPlatform } {
+    !r.closed && r.id >= 0 && wf.platform.proc.alive(r.id)
+}
+
+fn read_stderr(id: i32) -> str needs { wf.platform.WinPlatform } {
+    let buf = std.bytes.Bytes.zeroed(8192)
+    let sl = buf.slice_mut(0, 8192)
+    let n = wf.platform.proc.read_err(id, mut sl)
+    if n <= 0 {
+        return ""
+    }
+    wf.platform.text_slice(buf, n).trim().clone()
+}
+
+fn recorded_duration(path: str) -> u64 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    wf.platform.WinPlatform,
+} {
+    if wf.media.audio.extension_of(path.clone()) == "wav" {
+        match wf.media.audio.wav_duration_ms(path.clone()) {
+            Option.Some(value) => return value,
+            Option.None => (),
+        }
+    }
+    match wf.media.video.probe_duration_ms(path) {
+        Option.Some(value) => value,
+        Option.None => 0u64,
+    }
+}
+
+/// Waits for the child to finish (or timeout), closes it and reports the file.
+pub fn wait(mut r: Recorder, timeout_ms: u64) -> Result<RecordedNote, str> needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    wf.platform.WinPlatform,
+} {
+    if r.closed || r.id < 0 {
+        return Result.Err("the recorder is not running")
+    }
+    let timer = std.time.Timer.start()
+    let exited = false
+    while timer.elapsed_ms() < timeout_ms {
+        if !wf.platform.proc.alive(r.id) {
+            exited = true
+            break
+        }
+        std.time.sleep(std.time.millis(10i64))
+    }
+    let alive = wf.platform.proc.alive(r.id)
+    let code: i32 = wf.platform.proc.exit_code(r.id)
+    let err_text = read_stderr(r.id)
+    let _ = wf.platform.proc.close(r.id)
+    r.id = -1
+    r.closed = true
+    if alive || !exited {
+        return Result.Err("the microphone did not stop in time")
+    }
+    if code != 0i32 {
+        if err_text.is_empty() {
+            return Result.Err("the microphone could not record")
+        }
+        return Result.Err(err_text)
+    }
+    if !wf.platform.is_file(r.path.clone()) {
+        return Result.Err("the voice note could not be saved")
+    }
+    let duration_ms = recorded_duration(r.path.clone())
+    let saved_path = r.path.clone()
+    Result.Ok(RecordedNote { path: saved_path, duration_ms })
+}
+
+/// Asks ffmpeg to finish the current note and waits for the file.
+pub fn stop(mut r: Recorder, timeout_ms: u64) -> Result<RecordedNote, str> needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    wf.platform.WinPlatform,
+} {
+    if r.closed || r.id < 0 {
+        return Result.Err("the recorder is not running")
+    }
+    if wf.platform.proc.alive(r.id) {
+        let _ = wf.platform.proc.write_str(r.id, "q\n")
+    }
+    wait(mut r, timeout_ms)
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+}
+
+/// Kills the capture and deletes the unfinished file.
+pub fn cancel(mut r: Recorder) needs { std.sys.Fs, wf.platform.WinPlatform } {
+    if !r.closed && r.id >= 0 {
+        let _ = wf.platform.proc.kill(r.id)
+        let _ = wf.platform.proc.close(r.id)
+    }
+    r.id = -1
+    r.closed = true
+    remove_quiet(r.path.clone())
+}
+
+/// Records for a fixed time and returns the finished note.
+pub fn record_voice_note(device: str, output: str, duration_ms: u64) -> Result<RecordedNote, str> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Clock,
+    wf.platform.WinPlatform,
+} {
+    let clamped = clamp_request_ms(duration_ms)
+    let r = match start(device, output, clamped) {
+        Result.Ok(value) => value,
+        Result.Err(error) => return Result.Err(error),
+    }
+    wait(mut r, clamped + 10_000u64)
+}
+
+/// Records a note from the default microphone into the data directory.
+pub fn record_default(duration_ms: u64) -> Result<RecordedNote, str> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Clock,
+    wf.platform.WinPlatform,
+} {
+    let device = match wf.media.audio.default_device() {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("there is no microphone in this device"),
+    }
+    let path = match note_path() {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("the data directory is not available"),
+    }
+    record_voice_note(device, path, duration_ms)
+}
+
+/// Mixes channels down to mono and resamples linearly to 48 kHz for Opus.
+pub fn at_opus_rate(samples: [f32], sample_rate: u32, channels: u32) -> Vec<f32> {
+    let ch: u64 = if channels == 0u32 { 1u64 } else { channels.to_u64() }
+    let mono: Vec<f32> = []
+    let i: u64 = 0
+    let n: u64 = samples.len()
+    while i + ch <= n {
+        let sum: f32 = 0.0
+        let j: u64 = 0
+        while j < ch {
+            sum += samples[i + j]
+            j += 1u64
+        }
+        mono.push(sum / ch.to_f32())
+        i += ch
+    }
+    if sample_rate == OPUS_RATE || mono.len() == 0u64 {
+        return mono
+    }
+    if sample_rate == 0u32 {
+        return []
+    }
+    let ratio: f64 = sample_rate.to_f64() / OPUS_RATE.to_f64()
+    let output_len: u64 = (mono.len().to_f64() / ratio).floor().to_u64()
+    let out: Vec<f32> = []
+    for index in 0..output_len {
+        let position: f64 = index.to_f64() * ratio
+        let first: u64 = position.floor().to_u64()
+        let second: u64 = first + 1u64
+        if second >= mono.len() {
+            second = mono.len() - 1u64
+        }
+        let fraction: f32 = (position - first.to_f64()).to_f32()
+        let value: f32 = mono[first] * (1.0 - fraction) + mono[second] * fraction
+        out.push(value)
+    }
+    out
+}
+
+/// Converts signed 16-bit PCM samples to the -1..1 float range of Opus.
+pub fn i16_amplitude(value: i16) -> f32 {
+    value.to_f32() / 32768.0
+}
+
+/// Converts unsigned 8-bit PCM samples to the -1..1 float range.
+pub fn u8_amplitude(value: u8) -> f32 {
+    (value.to_f32() - 128.0) / 128.0
+}

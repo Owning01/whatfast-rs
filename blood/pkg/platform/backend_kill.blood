@@ -1,0 +1,36 @@
+namespace wf.platform.backend_kill
+
+/// Lock files a dead sidecar may leave in the profile directory.
+pub const LOCK_FILES: [str; 2] = ["backend.lock", ".profile.lock"]
+
+/// Full paths of the profile lock files (pure).
+pub fn lock_paths(profile: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..LOCK_FILES.len() {
+        out.push(std.path.join(profile, LOCK_FILES[i]))
+    }
+    out
+}
+
+/// Kills leftover `whatfast-backend*` processes (never the current process).
+pub fn kill_stray_backends() -> u64 needs { wf.platform.WinPlatform } {
+    let n = wf.platform.WinPlatform.wf_win_kill_stray_backends()
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+/// Removes `backend.lock` and `.profile.lock` from `profile`.
+pub fn clean_locks(profile: str) -> u64 needs { std.sys.Fs } {
+    let removed: u64 = 0
+    for path in lock_paths(profile) {
+        let ok = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        if ok { removed += 1 }
+    }
+    removed
+}
+
+/// Kills stray backends and clears the lock files, like `backend_kill.rs`.
+pub fn kill_and_clean(profile: str) -> u64 needs { wf.platform.WinPlatform, std.sys.Fs } {
+    let killed = kill_stray_backends()
+    let _ = clean_locks(profile)
+    killed
+}

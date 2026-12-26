@@ -1,0 +1,4 @@
+Package {
+    name: "wf.assets"
+    version: "0.2.32"
+}

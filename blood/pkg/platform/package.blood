@@ -1,0 +1,11 @@
+Package {
+    name: "wf.platform"
+    version: "0.2.32"
+    ffi: .Some { value: Ffi {
+        symbols: ["wf_win_*"]
+        windows: Link {
+            c_sources: ["win_platform.c"]
+            libs: ["kernel32", "user32", "shell32", "advapi32", "ole32", "comdlg32", "winhttp", "winmm"]
+        }
+    } }
+}

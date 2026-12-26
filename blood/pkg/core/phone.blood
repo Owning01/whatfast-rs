@@ -1,0 +1,322 @@
+﻿namespace wf.core.phone
+
+/// The digits of a number, without the plus, the spaces or the dashes.
+pub fn digits(raw: str) -> str {
+    let out: str = ""
+    for character in raw.chars() {
+        if character >= '0' && character <= '9' {
+            out.push_char(character)
+        }
+    }
+    out
+}
+
+/// The number with the plus, the calling code and the groups of its country.
+pub fn format(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || is_grouped(trimmed) {
+        return trimmed.clone()
+    }
+    let bare = digits(trimmed)
+    if bare.len() < 8 || bare.len() > 15 {
+        return trimmed.clone()
+    }
+    let split = split_country(bare)
+    if split is .Some(parts) {
+        let code = parts.0
+        let national = parts.1
+        return "+$code ${group(code, national)}"
+    }
+    trimmed.clone()
+}
+
+fn is_grouped(number: str) -> bool {
+    number.starts_with("+") && number.contains(" ")
+}
+
+/// The calling code of the number and its national digits.
+fn split_country(bare: str) -> Option<(str, str)> {
+    let index: u64 = 0
+    while index < COUNTRIES.len() {
+        let entry = COUNTRIES[index]
+        let code = entry.0
+        if bare.starts_with(code) {
+            let national = bare[code.len()..].clone()
+            let length = national.len()
+            if length == entry.1 || (entry.2 > 0 && length == entry.2) {
+                return .Some((code.clone(), national))
+            }
+        }
+        index += 1
+    }
+    .None
+}
+
+/// The countries of the table: the calling code and the lengths of the
+/// national number it uses. The longer codes come first.
+const COUNTRIES: [(str, u64, u64); 20] = [
+    ("351", 9, 0),
+    ("353", 9, 0),
+    ("591", 8, 0),
+    ("593", 9, 0),
+    ("595", 9, 0),
+    ("598", 8, 0),
+    ("33", 9, 0),
+    ("34", 9, 0),
+    ("39", 9, 10),
+    ("44", 10, 0),
+    ("49", 10, 11),
+    ("51", 9, 0),
+    ("52", 10, 0),
+    ("53", 8, 0),
+    ("54", 10, 11),
+    ("55", 10, 11),
+    ("56", 9, 0),
+    ("57", 10, 0),
+    ("58", 10, 0),
+    ("1", 10, 0),
+]
+
+/// How each country of the table groups its national digits.
+fn group(code: str, national: str) -> str {
+    if code == "54" {
+        return argentina(national)
+    }
+    if code == "55" {
+        return brazil(national)
+    }
+    if code == "1" {
+        return split(national, [3, 3, 4], "-")
+    }
+    if code == "34" {
+        return split(national, [3, 2, 2, 2], " ")
+    }
+    if code == "33" {
+        return split(national, [1, 2, 2, 2, 2], " ")
+    }
+    if code == "39" {
+        return split(national, [3, 3, 4], " ")
+    }
+    if code == "44" {
+        return split(national, [4, 6], " ")
+    }
+    if code == "49" {
+        return split(national, [3, 3, 4], " ")
+    }
+    if code == "51" {
+        return split(national, [3, 3, 3], " ")
+    }
+    if code == "52" {
+        return split(national, [2, 4, 4], " ")
+    }
+    if code == "53" {
+        return split(national, [1, 3, 4], " ")
+    }
+    if code == "56" {
+        return split(national, [1, 4, 4], " ")
+    }
+    if code == "57" {
+        return split(national, [3, 3, 4], " ")
+    }
+    if code == "58" {
+        return split(national, [3, 3, 4], " ")
+    }
+    if code == "351" {
+        return split(national, [3, 3, 3], " ")
+    }
+    if code == "353" {
+        return split(national, [2, 3, 4], " ")
+    }
+    if code == "591" {
+        return split(national, [4, 4], " ")
+    }
+    if code == "593" {
+        return split(national, [2, 3, 4], " ")
+    }
+    if code == "595" {
+        return split(national, [3, 3, 3], " ")
+    }
+    if code == "598" {
+        return split(national, [2, 3, 3], " ")
+    }
+    national.clone()
+}
+
+/// The Argentine number: the marker of the mobile, the area code and the
+/// number.
+fn argentina(national: str) -> str {
+    let marker = ""
+    let rest = national.clone()
+    if national.starts_with("9") && national.len() == 11 {
+        marker = "9 "
+        rest = national[1..].clone()
+    }
+    if rest.len() != 10 {
+        return national.clone()
+    }
+    let area_size: u64 = if rest.starts_with("11") { 2 } else { 3 }
+    let area = rest[0..area_size].clone()
+    let number = rest[area_size..rest.len()].clone()
+    let groups = ""
+    if number.len() == 8 {
+        groups = "${number[0..4]}-${number[4..8]}"
+    } else if number.len() == 7 {
+        groups = "${number[0..3]}-${number[3..7]}"
+    } else {
+        return national.clone()
+    }
+    "$marker$area $groups"
+}
+
+/// The Brazilian number: two digits of area code and a subscriber of nine
+/// digits (mobile) or eight (landline).
+fn brazil(national: str) -> str {
+    if national.len() < 10 {
+        return national.clone()
+    }
+    let area = national[0..2].clone()
+    let number = national[2..national.len()].clone()
+    let groups = ""
+    if number.len() == 9 {
+        groups = "${number[0..5]}-${number[5..9]}"
+    } else if number.len() == 8 {
+        groups = "${number[0..4]}-${number[4..8]}"
+    } else {
+        return national.clone()
+    }
+    "$area $groups"
+}
+
+/// The national digits in the given sizes, joined with the separator.
+fn split(national: str, sizes: [u64], separator: str) -> str {
+    let total: u64 = 0
+    for size in sizes {
+        total += size
+    }
+    if total != national.len() {
+        return national.clone()
+    }
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    for size in sizes {
+        parts.push(national[at..at + size].clone())
+        at += size
+    }
+    std.text.join(parts, separator)
+}
+
+// ------------------------------------------------------------------ JIDs
+
+priv fn find_opt(haystack: str, needle: str) -> Option<u64> {
+    let found = try {
+        haystack.find(needle)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    .Some(found)
+}
+
+/// The user part of a JID: before the `@`, and before a `:device` suffix.
+pub fn jid_user(jid: str) -> str {
+    let trimmed = jid.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if find_opt(trimmed, "@") is .Some(at) {
+        let head = trimmed[0..at]
+        if find_opt(head, ":") is .Some(device_at) {
+            return head[0..device_at].clone()
+        }
+        return head.clone()
+    }
+    trimmed.clone()
+}
+
+/// The server part of a JID, empty when it has none.
+pub fn jid_server(jid: str) -> str {
+    let trimmed = jid.trim()
+    if find_opt(trimmed, "@") is .Some(at) {
+        let server = trimmed[at + 1..trimmed.len()].clone()
+        return std.text.ascii_lower_str(server)
+    }
+    ""
+}
+
+pub fn is_group_jid(jid: str) -> bool {
+    jid_server(jid) == "g.us"
+}
+
+pub fn is_lid_jid(jid: str) -> bool {
+    jid_server(jid) == "lid"
+}
+
+pub fn is_newsletter_jid(jid: str) -> bool {
+    jid_server(jid) == "newsletter"
+}
+
+pub fn is_status_jid(jid: str) -> bool {
+    jid.trim() == "status@broadcast"
+}
+
+pub fn is_broadcast_jid(jid: str) -> bool {
+    jid_server(jid) == "broadcast"
+}
+
+pub fn is_direct_jid(jid: str) -> bool {
+    let server = jid_server(jid)
+    server == "s.whatsapp.net" || server == "c.us"
+}
+
+/// Normalise a JID: trim, lowercase the server and drop the device suffix.
+pub fn normalize_jid(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if find_opt(trimmed, "@") is .Some(at) {
+        let user = trimmed[0..at].clone()
+        let server = std.text.ascii_lower_str(trimmed[at + 1..trimmed.len()].clone())
+        if find_opt(user, ":") is .Some(device_at) {
+            return "${user[0..device_at]}@$server"
+        }
+        return "$user@$server"
+    }
+    let bare = digits(trimmed)
+    if bare.len() >= 8 && bare.len() <= 15 {
+        return "$bare@s.whatsapp.net"
+    }
+    trimmed.clone()
+}
+
+/// The readable form of a JID: direct numbers are grouped by country; group,
+/// channel, LID and status JIDs keep their shape.
+pub fn format_jid(jid: str) -> str {
+    let trimmed = jid.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if is_direct_jid(trimmed) {
+        let user = jid_user(trimmed)
+        let clean = digits(user)
+        if clean.len() >= 8 && clean.len() <= 15 {
+            let grouped = format(clean)
+            if grouped != clean {
+                return grouped
+            }
+        }
+        return trimmed.clone()
+    }
+    if is_group_jid(trimmed) {
+        return "Group ${jid_user(trimmed)}"
+    }
+    if is_newsletter_jid(trimmed) {
+        return "Channel ${jid_user(trimmed)}"
+    }
+    if is_lid_jid(trimmed) {
+        return trimmed.clone()
+    }
+    if is_status_jid(trimmed) {
+        return "Status"
+    }
+    trimmed.clone()
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "wf.i18n"
+    version: "0.2.32"
+}

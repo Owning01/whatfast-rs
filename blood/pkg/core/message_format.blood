@@ -1,0 +1,562 @@
+namespace wf.core.message_format
+
+/// The locale the date formatters render with.
+@derive(Copy, Eq)
+pub enum DateLocale {
+    EnUs
+    EsEs
+    ZhCn
+}
+
+pub fn DateLocale.default() -> DateLocale { DateLocale.EnUs }
+
+/// An instant plus the offset of the time zone it has to be rendered in.
+@derive(Copy, Eq)
+pub struct LocalTimestamp {
+    pub epoch_ms: i64
+    pub utc_offset_minutes: i32
+}
+
+pub fn LocalTimestamp.new(epoch_ms: i64, utc_offset_minutes: i32) -> LocalTimestamp {
+    LocalTimestamp { epoch_ms, utc_offset_minutes }
+}
+
+/// The calendar fields of an instant, already in the local time zone.
+@derive(Copy, Eq)
+pub struct CivilDateTime {
+    pub year: i64
+    pub month: u32
+    pub day: u32
+    pub hour: u32
+    pub minute: u32
+    pub second: u32
+    pub weekday: u32
+}
+
+priv fn div_euclid(value: i64, divisor: i64) -> i64 {
+    let quotient = value / divisor
+    let remainder = value % divisor
+    if remainder < 0 {
+        quotient - 1
+    } else {
+        quotient
+    }
+}
+
+priv fn rem_euclid(value: i64, divisor: i64) -> i64 {
+    let remainder = value % divisor
+    if remainder < 0 {
+        remainder + divisor
+    } else {
+        remainder
+    }
+}
+
+priv fn two_digits(value: u32) -> str {
+    if value < 10 {
+        "0$value"
+    } else {
+        "$value"
+    }
+}
+
+priv fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let shifted_year = if month <= 2 { year - 1 } else { year }
+    let era = div_euclid(if shifted_year >= 0 { shifted_year } else { shifted_year - 399 }, 400)
+    let year_of_era = shifted_year - era * 400
+    let month_i = month.to_i64()
+    let adjusted_month = if month > 2 { month_i - 3 } else { month_i + 9 }
+    let day_of_year = (153 * adjusted_month + 2) / 5 + day.to_i64() - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    era * 146_097 + day_of_era - 719_468
+}
+
+priv fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468
+    let era = div_euclid(if shifted >= 0 { shifted } else { shifted - 146_096 }, 146_097)
+    let day_of_era = shifted - era * 146_097
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365
+    let year = year_of_era + era * 400
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let month_index = (5 * day_of_year + 2) / 153
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 }
+    let final_year = if month <= 2 { year + 1 } else { year }
+    (final_year, month.to_u32(), day.to_u32())
+}
+
+priv fn civil_from_epoch(epoch_ms: i64, utc_offset_minutes: i32) -> CivilDateTime {
+    let local_ms = epoch_ms + utc_offset_minutes.to_i64() * 60_000
+    let days = div_euclid(local_ms, 86_400_000)
+    let millis_of_day = rem_euclid(local_ms, 86_400_000)
+    let parts = civil_from_days(days)
+    CivilDateTime {
+        year: parts.0
+        month: parts.1
+        day: parts.2
+        hour: (millis_of_day / 3_600_000).to_u32()
+        minute: (millis_of_day / 60_000 % 60).to_u32()
+        second: (millis_of_day / 1_000 % 60).to_u32()
+        weekday: rem_euclid(days + 4, 7).to_u32()
+    }
+}
+
+priv fn previous_day(value: CivilDateTime) -> CivilDateTime {
+    let days = days_from_civil(value.year, value.month, value.day) - 1
+    let parts = civil_from_days(days)
+    CivilDateTime {
+        year: parts.0
+        month: parts.1
+        day: parts.2
+        hour: value.hour
+        minute: value.minute
+        second: value.second
+        weekday: value.weekday
+    }
+}
+
+priv fn same_day(left: CivilDateTime, right: CivilDateTime) -> bool {
+    left.year == right.year && left.month == right.month && left.day == right.day
+}
+
+priv fn format_time_of_day(value: CivilDateTime, locale: DateLocale) -> str {
+    let minute = two_digits(value.minute)
+    match locale {
+        .EnUs => {
+            let raw_hour = value.hour % 12
+            let hour = if raw_hour == 0 { 12 } else { raw_hour }
+            let period = if value.hour < 12 { "AM" } else { "PM" }
+            "$hour:$minute $period"
+        }
+        .EsEs | .ZhCn => "${two_digits(value.hour)}:$minute"
+    }
+}
+
+priv fn format_weekday_short(weekday: u32, locale: DateLocale) -> str {
+    let index = weekday % 7
+    match locale {
+        .EnUs => match index {
+            0 => "Sun"
+            1 => "Mon"
+            2 => "Tue"
+            3 => "Wed"
+            4 => "Thu"
+            5 => "Fri"
+            _ => "Sat"
+        }
+        .EsEs => match index {
+            0 => "dom"
+            1 => "lun"
+            2 => "mar"
+            3 => "mié"
+            4 => "jue"
+            5 => "vie"
+            _ => "sáb"
+        }
+        .ZhCn => match index {
+            0 => "周日"
+            1 => "周一"
+            2 => "周二"
+            3 => "周三"
+            4 => "周四"
+            5 => "周五"
+            _ => "周六"
+        }
+    }
+}
+
+priv fn format_weekday_long(weekday: u32, locale: DateLocale) -> str {
+    let index = weekday % 7
+    match locale {
+        .EnUs => match index {
+            0 => "Sunday"
+            1 => "Monday"
+            2 => "Tuesday"
+            3 => "Wednesday"
+            4 => "Thursday"
+            5 => "Friday"
+            _ => "Saturday"
+        }
+        .EsEs => match index {
+            0 => "domingo"
+            1 => "lunes"
+            2 => "martes"
+            3 => "miércoles"
+            4 => "jueves"
+            5 => "viernes"
+            _ => "sábado"
+        }
+        .ZhCn => match index {
+            0 => "星期日"
+            1 => "星期一"
+            2 => "星期二"
+            3 => "星期三"
+            4 => "星期四"
+            5 => "星期五"
+            _ => "星期六"
+        }
+    }
+}
+
+priv fn month_long(month: u32, locale: DateLocale) -> str {
+    let index = if month == 0 { 0 } else { month - 1 }
+    let safe = if index > 11 { 11 } else { index }
+    match locale {
+        .EnUs => match safe {
+            0 => "January"
+            1 => "February"
+            2 => "March"
+            3 => "April"
+            4 => "May"
+            5 => "June"
+            6 => "July"
+            7 => "August"
+            8 => "September"
+            9 => "October"
+            10 => "November"
+            _ => "December"
+        }
+        .EsEs => match safe {
+            0 => "enero"
+            1 => "febrero"
+            2 => "marzo"
+            3 => "abril"
+            4 => "mayo"
+            5 => "junio"
+            6 => "julio"
+            7 => "agosto"
+            8 => "septiembre"
+            9 => "octubre"
+            10 => "noviembre"
+            _ => "diciembre"
+        }
+        .ZhCn => match safe {
+            0 => "1月"
+            1 => "2月"
+            2 => "3月"
+            3 => "4月"
+            4 => "5月"
+            5 => "6月"
+            6 => "7月"
+            7 => "8月"
+            8 => "9月"
+            9 => "10月"
+            10 => "11月"
+            _ => "12月"
+        }
+    }
+}
+
+priv fn format_short_date(value: CivilDateTime, locale: DateLocale) -> str {
+    let year = rem_euclid(value.year, 100).to_u32()
+    let month = two_digits(value.month)
+    let day = two_digits(value.day)
+    let yy = two_digits(year)
+    match locale {
+        .EnUs => "$month/$day/$yy"
+        .EsEs => "$day/$month/$yy"
+        .ZhCn => "$yy/$month/$day"
+    }
+}
+
+priv fn format_day_long(value: CivilDateTime, locale: DateLocale) -> str {
+    let weekday = format_weekday_long(value.weekday, locale)
+    let month = month_long(value.month, locale)
+    match locale {
+        .EnUs => "$weekday, $month ${value.day}"
+        .EsEs => "$weekday, ${value.day} de $month"
+        .ZhCn => "$month${value.day}日$weekday"
+    }
+}
+
+priv fn today_label(locale: DateLocale) -> str {
+    match locale {
+        .EnUs => "Today"
+        .EsEs => "Hoy"
+        .ZhCn => "今天"
+    }
+}
+
+priv fn yesterday_label(locale: DateLocale) -> str {
+    match locale {
+        .EnUs => "Yesterday"
+        .EsEs => "Ayer"
+        .ZhCn => "昨天"
+    }
+}
+
+/// port: formatTime.
+pub fn format_time(value: LocalTimestamp, locale: DateLocale) -> str {
+    if value.epoch_ms == 0 {
+        return ""
+    }
+    format_time_of_day(civil_from_epoch(value.epoch_ms, value.utc_offset_minutes), locale)
+}
+
+/// port: formatChatTime.
+pub fn format_chat_time(
+    value: LocalTimestamp,
+    now: LocalTimestamp,
+    locale: DateLocale,
+) -> str {
+    if value.epoch_ms == 0 {
+        return ""
+    }
+    let value_civil = civil_from_epoch(value.epoch_ms, value.utc_offset_minutes)
+    let now_civil = civil_from_epoch(now.epoch_ms, now.utc_offset_minutes)
+    if same_day(value_civil, now_civil) {
+        return format_time_of_day(value_civil, locale)
+    }
+    if same_day(value_civil, previous_day(now_civil)) {
+        return yesterday_label(locale)
+    }
+    let age = now.epoch_ms - value.epoch_ms
+    if age < 7 * 86_400_000 {
+        return format_weekday_short(value_civil.weekday, locale)
+    }
+    format_short_date(value_civil, locale)
+}
+
+/// port: formatDay.
+pub fn format_day(value: LocalTimestamp, now: LocalTimestamp, locale: DateLocale) -> str {
+    let value_civil = civil_from_epoch(value.epoch_ms, value.utc_offset_minutes)
+    let now_civil = civil_from_epoch(now.epoch_ms, now.utc_offset_minutes)
+    if same_day(value_civil, now_civil) {
+        return today_label(locale)
+    }
+    if same_day(value_civil, previous_day(now_civil)) {
+        return yesterday_label(locale)
+    }
+    format_day_long(value_civil, locale)
+}
+
+/// port: dayKey.
+pub fn day_key(value: LocalTimestamp) -> str {
+    let civil = civil_from_epoch(value.epoch_ms, value.utc_offset_minutes)
+    let month_zero_based = civil.month - 1
+    "${civil.year}-$month_zero_based-${civil.day}"
+}
+
+// ---------------------------------------------------- bubble & chat labels
+
+/// The hour of a message inside the bubble: 24 hours, zero padded.
+pub fn bubble_time_label(timestamp_ms: i64, utc_offset_minutes: i32) -> str {
+    let local = timestamp_ms + utc_offset_minutes.to_i64() * 60_000
+    let millis = rem_euclid(local, 86_400_000)
+    let hour = (millis / 3_600_000).to_u32()
+    let minute = ((millis / 60_000) % 60).to_u32()
+    "${two_digits(hour)}:${two_digits(minute)}"
+}
+
+/// The day pill label of a message, in the locale of the interface.
+pub fn message_day_label(
+    timestamp_ms: i64,
+    now_ms: i64,
+    utc_offset_minutes: i32,
+    now_offset_minutes: i32,
+    locale: DateLocale,
+) -> str {
+    format_day(
+        LocalTimestamp.new(timestamp_ms, utc_offset_minutes),
+        LocalTimestamp.new(now_ms, now_offset_minutes),
+        locale,
+    )
+}
+
+/// The time of the last message of a conversation, like the sidebar.
+pub fn chat_time_label(
+    timestamp_ms: i64,
+    now_ms: i64,
+    utc_offset_minutes: i32,
+    now_offset_minutes: i32,
+    locale: DateLocale,
+) -> str {
+    let value = LocalTimestamp.new(timestamp_ms, utc_offset_minutes)
+    let now = LocalTimestamp.new(now_ms, now_offset_minutes)
+    if day_key(value) == day_key(now) {
+        return bubble_time_label(timestamp_ms, utc_offset_minutes)
+    }
+    format_chat_time(value, now, locale)
+}
+
+/// Collapse whitespace and cap a preview at max_chars, adding an ellipsis.
+pub fn preview_text(text: str, max_chars: u64) -> str {
+    let flat = std.text.join(text.split_whitespace(), " ")
+    let characters: Vec<std.text.Char> = []
+    for character in flat.chars() {
+        characters.push(character)
+    }
+    if characters.len() <= max_chars {
+        return flat
+    }
+    let out: str = ""
+    let index: u64 = 0
+    while index < max_chars {
+        out.push_char(characters[index])
+        index += 1
+    }
+    out.push("…")
+    out
+}
+
+/// A one-line preview of a message for quoted blocks.
+pub fn message_preview(text: str, revoked: bool) -> str {
+    if revoked {
+        return "This message was deleted"
+    }
+    let flat = std.text.join(text.split_whitespace(), " ")
+    if flat.is_empty() {
+        return "Media message"
+    }
+    preview_text(flat, 96)
+}
+
+/// Normalize the stored preview of the sidebar (English keys).
+pub fn chat_preview(preview: str) -> str {
+    if preview == "Message deleted" || preview == "This message was deleted" {
+        return "This message was deleted"
+    }
+    if preview == "One-time message" {
+        return "One-time message"
+    }
+    if preview == "Voice message" {
+        return "Voice message"
+    }
+    if preview == "🎤 Voice message" {
+        return "🎤 Voice message"
+    }
+    preview.clone()
+}
+
+/// The subtitle of a conversation: preview, or its readable phone number.
+pub fn chat_subtitle(chat: wf.core.types.Chat) -> str {
+    let number = wf.core.phone.format(chat.phone_number)
+    let preview = if !chat.last_message_preview.is_empty() {
+        chat_preview(chat.last_message_preview)
+    } else if !number.is_empty() && number != chat.title {
+        number
+    } else {
+        "No messages yet"
+    }
+    if !chat.last_message_from_me || chat.last_message_preview.is_empty() {
+        return preview
+    }
+    "You: $preview"
+}
+
+// ------------------------------------------------------ sizes and durations
+
+/// Fixed-decimal formatting of a non-negative float, rounding ties to even
+/// like Rust's format!("{:.N}").
+pub fn fixed_decimal(value: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(value, decimals)
+}
+
+/// The size of a file, in the readable form of the oracle.
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes == 0 {
+        return ""
+    }
+    let value = bytes.to_f64()
+    let unit: u64 = 0
+    while value >= 1024.0 && unit < 3 {
+        value = value / 1024.0
+        unit += 1
+    }
+    let labels = ["B", "KB", "MB", "GB"]
+    let label = labels[unit]
+    if value >= 10.0 || unit == 0 {
+        "${fixed_decimal(value, 0)} $label"
+    } else {
+        "${fixed_decimal(value, 1)} $label"
+    }
+}
+
+/// The duration of a file: minutes and seconds, with hours when over one.
+pub fn format_duration(seconds: u32) -> str {
+    if seconds == 0 {
+        return ""
+    }
+    let hours = seconds / 3600
+    let minutes = (seconds % 3600) / 60
+    let rest = seconds % 60
+    if hours > 0 {
+        "$hours:${two_digits(minutes)}:${two_digits(rest)}"
+    } else {
+        "$minutes:${two_digits(rest)}"
+    }
+}
+
+/// The clock of a voice note: 0:07, always with the minute and second.
+pub fn format_clock(seconds: f32) -> str {
+    let safe = if std.f32.is_nan(seconds) || seconds < 0.0 { 0.0 } else { seconds }
+    let total = std.f32.round(safe).to_u32()
+    let minutes = total / 60
+    let rest = total % 60
+    "$minutes:${two_digits(rest)}"
+}
+
+// --------------------------------------------------------------- Zaps
+
+/// What a Zap lasts from the moment it is sent: 24 hours.
+pub const ZAP_TTL_MS: i64 = 86_400_000
+
+/// When a Zap expires: its own expiry, or 24 hours after its timestamp.
+pub fn zap_expires_at_ms(timestamp_ms: i64, expires_at_ms: i64, is_zap: bool) -> i64 {
+    if expires_at_ms > 0 {
+        expires_at_ms
+    } else if is_zap {
+        timestamp_ms + ZAP_TTL_MS
+    } else {
+        0
+    }
+}
+
+/// Whether the Zap already served its 24 hours.
+pub fn zap_expired_at(expires_at_ms: i64, now_ms: i64, is_zap: bool) -> bool {
+    is_zap && expires_at_ms > 0 && now_ms >= expires_at_ms
+}
+
+/// Whether the Zap is still active and can be opened.
+pub fn zap_active_at(revoked: bool, is_zap: bool, expires_at_ms: i64, now_ms: i64) -> bool {
+    is_zap && !revoked && !zap_expired_at(expires_at_ms, now_ms, is_zap)
+}
+
+/// The time left of a Zap in hours or minutes, for the bubble: 23h, 45m,
+/// or the expired label.
+pub fn zap_remaining_label(expires_at_ms: i64, now_ms: i64) -> str {
+    let remaining = if expires_at_ms > now_ms { expires_at_ms - now_ms } else { 0 }
+    if remaining <= 0 {
+        return "Zap expired"
+    }
+    let minutes = (remaining + 59_999) / 60_000
+    let hours = minutes / 60
+    if hours > 0 {
+        return "${hours}h"
+    }
+    let shown = if minutes < 1 { 1 } else { minutes }
+    "${shown}m"
+}
+
+/// The notice of the viewer: how long the Zap has before expiring.
+pub fn zap_viewer_expiry_label(expires_at_ms: i64, now_ms: i64) -> str {
+    let remaining = if expires_at_ms > now_ms { expires_at_ms - now_ms } else { 0 }
+    if remaining <= 0 {
+        return "Zap expired"
+    }
+    let minutes = (remaining + 59_999) / 60_000
+    let hours = minutes / 60
+    let rest = minutes % 60
+    let time = if hours > 0 {
+        if rest > 0 {
+            "${hours}h ${rest}m"
+        } else {
+            "${hours}h"
+        }
+    } else {
+        let shown = if minutes < 1 { 1 } else { minutes }
+        "${shown}m"
+    }
+    "Expires in $time"
+}

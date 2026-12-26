@@ -1,0 +1,244 @@
+namespace wf.auto
+
+/// What an agent may do with the chats its grant covers.
+@derive(Copy, Eq)
+pub enum Scope {
+    Read,
+    Draft,
+    Send,
+}
+
+/// The scope of one stored name, read, draft or send.
+pub fn Scope.parse(text: str) -> Option<Scope> {
+    let name = std.text.ascii_lower_str(text.trim())
+    if name == "read" { return .Some(Scope.Read) }
+    if name == "draft" { return .Some(Scope.Draft) }
+    if name == "send" { return .Some(Scope.Send) }
+    .None
+}
+
+/// The name the database stores.
+pub fn Scope.as_str(scope: Scope) -> str {
+    match scope {
+        .Read => "read",
+        .Draft => "draft",
+        .Send => "send",
+    }
+}
+
+priv fn grant_scope_rank(scope: Scope) -> u8 {
+    match scope {
+        .Read => 0u8,
+        .Draft => 1u8,
+        .Send => 2u8,
+    }
+}
+
+/// Whether this scope reaches the one asked for.
+pub fn Scope.covers(scope: Scope, needed: Scope) -> bool {
+    grant_scope_rank(scope) >= grant_scope_rank(needed)
+}
+
+/// Which chats a grant covers.
+pub enum ChatFilter {
+    All,
+    List { chats: Vec<str> },
+}
+
+/// Every chat, groups included.
+pub fn ChatFilter.all() -> ChatFilter {
+    ChatFilter.All
+}
+
+/// Only these chats.
+pub fn ChatFilter.only(move chats: Vec<str>) -> ChatFilter {
+    ChatFilter.List { chats: chats }
+}
+
+/// Whether the chat is inside the filter.
+pub fn ChatFilter.allows(filter: ChatFilter, chat_id: str, is_group: bool) -> bool {
+    let _ = is_group
+    match filter {
+        .All => true,
+        .List { chats } => {
+            for allowed in chats {
+                if allowed == chat_id { return true }
+            }
+            false
+        },
+    }
+}
+
+priv fn grant_json_quote(text: str) -> str {
+    let out = ""
+    out.push_char(std.text.Char('"'))
+    for character in text.chars() {
+        if character == '"' {
+            out.push("\\\"")
+        } else if character == '\\' {
+            out.push("\\\\")
+        } else if character == '\n' {
+            out.push("\\n")
+        } else if character == '\r' {
+            out.push("\\r")
+        } else if character == '\t' {
+            out.push("\\t")
+        } else {
+            out.push_char(character)
+        }
+    }
+    out.push_char(std.text.Char('"'))
+    out
+}
+
+@derive(std.Json)
+priv struct GrantChatFilterWire {
+    allow: Option<Vec<str>> = .None,
+    groups: bool = false,
+}
+
+/// The filter as the column keeps it.
+pub fn ChatFilter.to_json(filter: ChatFilter) -> str {
+    match filter {
+        .All => "{\"allow\":null,\"groups\":true}",
+        .List { chats } => {
+            let out = "{\"allow\":["
+            let first = true
+            for chat in chats {
+                if !first { out.push(",") }
+                first = false
+                out.push(grant_json_quote(chat))
+            }
+            out.push("],\"groups\":true}")
+            out
+        },
+    }
+}
+
+/// The filter back from its column. A column that cannot be read covers
+/// nothing: the failure has to close the door, never open it.
+pub fn ChatFilter.from_json(text: str) -> ChatFilter {
+    let decoded = try { std.json.decode<GrantChatFilterWire>(text)? } catch {
+        _ => return ChatFilter.List { chats: [] },
+    }
+    match decoded.allow {
+        .Some(chats) => ChatFilter.List { chats: chats },
+        .None => ChatFilter.All,
+    }
+}
+
+/// The hours an agent works in, in minutes of the local day.
+@derive(Copy, Eq)
+pub struct Window {
+    pub start_min: u16,
+    pub end_min: u16,
+}
+
+/// The window of the prudent default: 8:00 to 23:00.
+pub fn Window.prudent() -> Window {
+    Window { start_min: 480u16, end_min: 1380u16 }
+}
+
+/// Reads "08:00-23:00".
+pub fn Window.parse(text: str) -> Option<Window> {
+    let parts = text.trim().split("-")
+    if parts.len() != 2 { return .None }
+    let start = grant_minute_of_day(parts[0])?.to_u16()
+    let end = grant_minute_of_day(parts[1])?.to_u16()
+    .Some(Window { start_min: start, end_min: end })
+}
+
+priv fn grant_minute_of_day(text: str) -> Option<u64> {
+    let parts = text.trim().split(":")
+    if parts.len() != 2 { return .None }
+    let hours = try { std.num.parse_u64(parts[0].trim())? } catch { _ => return .None }
+    let minutes = try { std.num.parse_u64(parts[1].trim())? } catch { _ => return .None }
+    if hours > 24 || minutes > 59 || (hours == 24 && minutes > 0) { return .None }
+    .Some(hours * 60 + minutes)
+}
+
+/// Whether the minute of the local day is inside the window.
+pub fn Window.contains(window: Window, minute_of_day: u16) -> bool {
+    let minute = minute_of_day % 1440u16
+    if window.start_min == window.end_min { return true }
+    if window.start_min < window.end_min {
+        return minute >= window.start_min && minute < window.end_min
+    }
+    // A window that crosses midnight is two stretches of the same day.
+    minute >= window.start_min || minute < window.end_min
+}
+
+/// The minutes from the start of the day that the window opens at.
+pub fn Window.opens_in(window: Window, minute_of_day: u16) -> u32 {
+    let minute: u32 = (minute_of_day % 1440u16).to_u32()
+    let start: u32 = window.start_min.to_u32()
+    if minute <= start { start - minute } else { 1440u32 - minute + start }
+}
+
+priv fn grant_pad2(value: u16) -> str {
+    if value < 10 { "0${value}" } else { "${value}" }
+}
+
+/// The window as HH:MM-HH:MM.
+pub fn Window.to_str(window: Window) -> str {
+    let open_h = grant_pad2(window.start_min / 60u16)
+    let open_m = grant_pad2(window.start_min % 60u16)
+    let close_h = grant_pad2(window.end_min / 60u16)
+    let close_m = grant_pad2(window.end_min % 60u16)
+    "$open_h:$open_m-$close_h:$close_m"
+}
+
+/// Everything one agent may do.
+pub struct Grant {
+    pub scope: Scope,
+    pub chats: ChatFilter,
+    pub per_hour: u16,
+    pub window: Option<Window>,
+    pub humanize: bool,
+}
+
+/// Reads by default: connecting an agent never hands it the pen.
+pub fn Grant.default() -> Grant {
+    Grant {
+        scope: Scope.Read,
+        chats: ChatFilter.List { chats: [] },
+        per_hour: 20u16,
+        window: .Some(Window.prudent()),
+        humanize: true,
+    }
+}
+
+/// The grant of an agent that may read everything and nothing else.
+pub fn Grant.read_all() -> Grant {
+    let grant = Grant.default()
+    grant.chats = ChatFilter.All
+    grant
+}
+
+/// Whether the scope reaches what is needed.
+pub fn Grant.allows_scope(grant: Grant, needed: Scope) -> bool {
+    grant.scope.covers(needed)
+}
+
+/// Whether the chat is covered.
+pub fn Grant.allows_chat(grant: Grant, chat_id: str, is_group: bool) -> bool {
+    grant.chats.allows(chat_id, is_group)
+}
+
+/// Whether the minute of the local day is inside the working hours.
+pub fn Grant.allows_at(grant: Grant, minute_of_day: u16) -> bool {
+    match grant.window {
+        .None => true,
+        .Some(window) => window.contains(minute_of_day),
+    }
+}
+
+/// Whether the chat is covered and the scope reaches what is needed.
+pub fn Grant.allows(grant: Grant, chat_id: str, is_group: bool, needed: Scope) -> bool {
+    grant.allows_scope(needed) && grant.allows_chat(chat_id, is_group)
+}
+
+/// Whether the minute of the local day is inside the working hours.
+pub fn Grant.open_at(grant: Grant, minute_of_day: u16) -> bool {
+    grant.allows_at(minute_of_day)
+}

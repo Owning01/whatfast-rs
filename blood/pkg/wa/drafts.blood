@@ -1,0 +1,253 @@
+namespace wf.wa
+
+// Drafts of the agents and the decision of the user about each one.
+
+fn draft_agent_of(who: Who, named: str) -> str fails { Denied } {
+    match who {
+        .Agent { id, .. } => {
+            if named.is_empty() || named == id {
+                id.clone()
+            } else {
+                fail Denied {
+                    code: "forbidden",
+                    message: "${id} cannot write drafts of ${named}",
+                }
+            }
+        },
+        .User => {
+            let trimmed = named.trim()
+            if trimmed.is_empty() { "usuario".clone() } else { trimmed.clone() }
+        },
+        .Denied(reason) => fail Denied { code: "unauthorized", message: reason.clone() },
+    }
+}
+
+priv fn draft_agent_of_optional(who: Who) -> Option<str> {
+    match who {
+        .Agent { id, .. } => .Some(id.clone()),
+        _ => .None,
+    }
+}
+
+priv fn draft_one_line(text: str) -> str {
+    let trimmed = text.trim()
+    let end: u64 = std.text.find(trimmed.clone(), "\n") ?? trimmed.len()
+    let line = trimmed[0..end].trim().clone()
+    if line.len() <= 200u64 { return line }
+    let out = ""
+    let count: u64 = 0u64
+    for ch in line.chars() {
+        if count >= 200u64 { break }
+        out.push_char(ch)
+        count += 1u64
+    }
+    out
+}
+
+priv fn draft_wire(mut chats: ChatDb, draft: wf.auto.Draft) -> wf.protocol.Draft needs { std.sys.Fs, std.sys.Clock } {
+    let found: Option<wf.protocol.Chat> = try { chats.get_chat(draft.chat_id.clone())? } catch { _ => .None }
+    let chat_title = match found {
+        .Some(chat) => chat.title.clone(),
+        .None => "",
+    }
+    let reply_to = match draft.reply_to.clone() {
+        .Some(id) => id.clone(),
+        .None => "",
+    }
+    let reason = match draft.reason.clone() {
+        .Some(text) => text.clone(),
+        .None => "",
+    }
+    let confidence = match draft.confidence {
+        .Some(value) => value,
+        .None => 0.0,
+    }
+    wf.protocol.Draft {
+        id: draft.id,
+        agent_id: draft.agent_id.clone(),
+        chat_id: draft.chat_id.clone(),
+        chat_title: chat_title,
+        reply_to_message_id: reply_to,
+        text: draft.text.clone(),
+        reason: reason,
+        confidence: confidence,
+        state: wf.auto.DraftState.as_str(draft.state),
+        at_ms: draft.at_ms,
+    }
+}
+
+pub fn draft_propose(guard: Guard, who: Who, request: wf.protocol.DraftProposeRequest, now_ms: i64) -> wf.protocol.RpcResponse needs { std.sys.Fs, std.sys.Clock } fails { Denied } {
+    let agent_id = draft_agent_of(who.clone(), request.agent_id.clone())?
+    let is_group = is_group_jid(request.chat_id.clone())
+    let allowed: bool = match who {
+        .Agent { id, .. } => {
+            let grant = guard.current_grant(id.clone())?
+            grant.allows(request.chat_id.clone(), is_group, .Draft)
+        },
+        _ => true,
+    }
+    if !allowed {
+        fail Denied {
+            code: "forbidden",
+            message: "the grant of this agent does not allow drafts in ${request.chat_id}",
+        }
+    }
+    let text = request.text.trim().clone()
+    if text.is_empty() {
+        fail Denied { code: "invalid_argument", message: "a draft needs a text" }
+    }
+    let confidence: f64 = if request.confidence < 0.0 { 0.0 } else if request.confidence > 1.0 { 1.0 } else { request.confidence }
+    let draft = wf.auto.Draft {
+        id: 0i64,
+        agent_id: agent_id,
+        chat_id: request.chat_id.clone(),
+        reply_to: if request.reply_to_message_id.is_empty() { .None } else { .Some(request.reply_to_message_id.clone()) },
+        text: text,
+        reason: if request.reason.is_empty() { .None } else { .Some(request.reason.clone()) },
+        confidence: .Some(confidence),
+        state: .Proposed,
+        at_ms: now_ms,
+    }
+    let id: i64 = guard.add_draft(draft)?
+    wf.protocol.RpcResponse {
+        result: .Some(wf.protocol.RpcResponse_Result.DraftPropose(wf.protocol.DraftProposeResponse {
+            draft_id: id,
+            state: "proposed",
+        })),
+    }
+}
+
+pub fn draft_list(guard: Guard, mut chats: ChatDb, who: Who, request: wf.protocol.DraftListRequest) -> wf.protocol.RpcResponse needs { std.sys.Fs, std.sys.Clock } fails { Denied } {
+    let limit: u32 = if request.limit < 1u32 { 1u32 } else if request.limit > 200u32 { 200u32 } else { request.limit }
+    let states: std.Vec<wf.auto.DraftState> = []
+    match wf.auto.DraftState.parse(request.state.trim()) {
+        .Some(state) => states.push(state),
+        .None => {
+            states.push(.Proposed)
+            states.push(.Approved)
+            states.push(.Failed)
+        },
+    }
+    let me = draft_agent_of_optional(who)
+    let drafts: std.Vec<wf.protocol.Draft> = []
+    for si in 0..states.len() {
+        let rows = guard.list_drafts(states[si], limit)?
+        for row in rows {
+            let mine: bool = match me.clone() {
+                .Some(agent) => row.agent_id == agent,
+                .None => true,
+            }
+            if mine {
+                drafts.push(draft_wire(mut chats, row.clone()))
+            }
+        }
+    }
+    // newest first
+    let sorted: u64 = 0u64
+    while sorted < drafts.len() {
+        let best = sorted
+        let scan = sorted + 1u64
+        while scan < drafts.len() {
+            if drafts[scan].id > drafts[best].id { best = scan }
+            scan += 1u64
+        }
+        if best != sorted {
+            let tmp = drafts[sorted].clone()
+            drafts[sorted] = drafts[best].clone()
+            drafts[best] = tmp
+        }
+        sorted += 1u64
+    }
+    let out: std.Vec<wf.protocol.Draft> = []
+    let take: u64 = if drafts.len() < limit.to_u64() { drafts.len() } else { limit.to_u64() }
+    for i in 0..take { out.push(drafts[i].clone()) }
+    wf.protocol.RpcResponse {
+        result: .Some(wf.protocol.RpcResponse_Result.DraftList(wf.protocol.DraftListResponse {
+            drafts: out,
+        })),
+    }
+}
+
+pub fn draft_decide(guard: Guard, mut chats: ChatDb, who: Who, request: wf.protocol.DraftDecideRequest) -> wf.protocol.RpcResponse needs { std.sys.Fs, std.sys.Clock } fails { Denied } {
+    let found = guard.draft(request.draft_id)?
+    let draft = match found {
+        .Some(row) => row,
+        .None => fail Denied {
+            code: "not_found",
+            message: "the draft ${request.draft_id} does not exist",
+        },
+    }
+    match draft_agent_of_optional(who) {
+        .Some(me) => {
+            if draft.agent_id != me {
+                fail Denied { code: "forbidden", message: "this draft belongs to another agent" }
+            }
+        },
+        .None => (),
+    }
+    let next: wf.auto.DraftState = if request.send { .Approved } else { .Discarded }
+    if !draft.state.may_advance(next) {
+        fail Denied {
+            code: "failed_precondition",
+            message: "the draft ${draft.id} is ${wf.auto.DraftState.as_str(draft.state)}, which cannot become ${wf.auto.DraftState.as_str(next)}",
+        }
+    }
+    if !guard.set_draft_state(draft.id, next)? {
+        fail Denied {
+            code: "failed_precondition",
+            message: "the draft ${draft.id} changed while it was decided",
+        }
+    }
+    let updated = draft
+    updated.state = next
+    let wire = draft_wire(mut chats, updated)
+    wf.protocol.RpcResponse {
+        result: .Some(wf.protocol.RpcResponse_Result.DraftDecide(wf.protocol.DraftDecideResponse {
+            draft: .Some(wire),
+            error: "",
+        })),
+    }
+}
+
+pub fn draft_finish(guard: Guard, mut chats: ChatDb, who: Who, request: wf.protocol.DraftFinishRequest) -> wf.protocol.RpcResponse needs { std.sys.Fs, std.sys.Clock } fails { Denied } {
+    let found = guard.draft(request.draft_id)?
+    let draft = match found {
+        .Some(row) => row,
+        .None => fail Denied {
+            code: "not_found",
+            message: "the draft ${request.draft_id} does not exist",
+        },
+    }
+    match draft_agent_of_optional(who) {
+        .Some(me) => {
+            if draft.agent_id != me {
+                fail Denied { code: "forbidden", message: "this draft belongs to another agent" }
+            }
+        },
+        .None => (),
+    }
+    if draft.state != .Approved && draft.state != .Sending {
+        fail Denied {
+            code: "failed_precondition",
+            message: "the draft ${draft.id} is ${wf.auto.DraftState.as_str(draft.state)}, not approved",
+        }
+    }
+    let next: wf.auto.DraftState = if request.sent { .Sent } else { .Failed }
+    if !guard.set_draft_state(draft.id, next)? {
+        fail Denied {
+            code: "failed_precondition",
+            message: "the draft ${draft.id} changed while it was finishing",
+        }
+    }
+    let updated = draft
+    updated.state = next
+    if !request.sent && !request.error.trim().is_empty() {
+        updated.reason = .Some(draft_one_line(request.error.clone()))
+    }
+    let wire = draft_wire(mut chats, updated)
+    wf.protocol.RpcResponse {
+        result: .Some(wf.protocol.RpcResponse_Result.DraftFinish(wf.protocol.DraftFinishResponse {
+            draft: .Some(wire),
+        })),
+    }
+}

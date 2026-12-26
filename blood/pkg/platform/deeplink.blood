@@ -1,0 +1,433 @@
+namespace wf.platform.deeplink
+
+/// Kind of a WhatsApp link, matching whatfast-platform deeplink.rs.
+@derive(Eq, Copy)
+pub enum LinkKind {
+    Chat,
+    Share,
+    GroupInvite,
+    Channel,
+    Resolve,
+}
+
+/// A WhatsApp link, already classified.
+@derive(Eq)
+pub struct Link {
+    pub kind: LinkKind,
+    pub phone: str,
+    pub text: str,
+    pub code: str,
+}
+
+/// The file where a second instance leaves its link for the running one.
+pub const PENDING_FILE: str = "pending-url.txt"
+
+priv struct QueryPair {
+    key: str,
+    value: str,
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        Option.Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        Option.Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        Option.Some(b - 'A' + 10u8)
+    } else {
+        Option.None
+    }
+}
+
+/// Decodes query escapes (%20, +) of a value.
+fn percent_decode(value: str) -> str {
+    let bytes: [u8] = value
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b == '%' && i + 2u64 < bytes.len {
+            let high = hex_digit(bytes[i + 1u64])
+            let low = hex_digit(bytes[i + 2u64])
+            if high is Option.Some(h) && low is Option.Some(l) {
+                out.push_byte(h * 16u8 + l)
+                i += 3u64
+                continue
+            }
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn parse_pairs(query: str) -> Vec<QueryPair> {
+    let out: Vec<QueryPair> = []
+    for part in std.text.split(query, "&") {
+        if part.is_empty() {
+            continue
+        }
+        let at: u64 = std.text.find(part, "=") ?? part.len
+        let key: str = part[0..at].clone()
+        let raw: str = if at < part.len {
+            part[at + 1u64..part.len].clone()
+        } else {
+            ""
+        }
+        out.push(QueryPair { key, value: percent_decode(raw) })
+    }
+    out
+}
+
+fn query_get(pairs: Vec<QueryPair>, key: str) -> str {
+    for i in 0..pairs.len() {
+        if pairs[i].key == key {
+            return pairs[i].value.clone()
+        }
+    }
+    ""
+}
+
+fn segment_at(segments: Vec<str>, index: u64) -> str {
+    if index < segments.len() {
+        segments[index].clone()
+    } else {
+        ""
+    }
+}
+
+fn path_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for segment in std.text.split(path, "/") {
+        if segment.is_empty() {
+            continue
+        }
+        out.push(segment.clone())
+    }
+    out
+}
+
+/// The digits of a phone number, without the '+' of the international form.
+fn digits(text: str) -> Option<str> {
+    let out = std.text.with_capacity(text.len)
+    for i in 0..text.len {
+        let b: u8 = std.text.byte(text, i)
+        if b >= '0' && b <= '9' {
+            out.push_byte(b)
+        }
+    }
+    if out.len < 5u64 {
+        Option.None
+    } else {
+        Option.Some(out)
+    }
+}
+
+/// A chat when there is a number, a share when there is only text.
+fn classify(phone: str, text: str) -> Option<Link> {
+    match digits(phone) {
+        Option.Some(number) => {
+            return Option.Some(Link {
+                kind: LinkKind.Chat,
+                phone: number,
+                text: text.clone(),
+                code: "",
+            })
+        }
+        Option.None => (),
+    }
+    if text.trim().is_empty() {
+        return Option.None
+    }
+    Option.Some(Link {
+        kind: LinkKind.Share,
+        phone: "",
+        text: text.clone(),
+        code: "",
+    })
+}
+
+fn channel_link(code: str) -> Link {
+    Link {
+        kind: LinkKind.Channel,
+        phone: "",
+        text: "",
+        code: code.clone(),
+    }
+}
+
+fn resolve_link(code: str) -> Link {
+    Link {
+        kind: LinkKind.Resolve,
+        phone: "",
+        text: "",
+        code: code.clone(),
+    }
+}
+
+fn parse_web(rest: str) -> Option<Link> {
+    let slash: u64 = std.text.find(rest, "/") ?? rest.len
+    let host = std.text.ascii_lower_str(rest[0..slash].clone())
+    let path_and_query: str = if slash < rest.len {
+        rest[slash..rest.len].clone()
+    } else {
+        ""
+    }
+    let q: u64 = std.text.find(path_and_query, "?") ?? path_and_query.len
+    let path: str = path_and_query[0..q].clone()
+    let query: str = if q < path_and_query.len {
+        path_and_query[q + 1u64..path_and_query.len].clone()
+    } else {
+        ""
+    }
+    let pairs = parse_pairs(query)
+    let segments = path_segments(path)
+
+    if host == "chat.whatsapp.com" {
+        let code = segment_at(segments, 0)
+        if code.len < 10u64 {
+            return Option.None
+        }
+        return Option.Some(Link {
+            kind: LinkKind.GroupInvite,
+            phone: "",
+            text: "",
+            code,
+        })
+    }
+    if host == "wa.me" || host == "www.wa.me" {
+        let first = segment_at(segments, 0)
+        if first == "channel" {
+            let code = segment_at(segments, 1)
+            if code.is_empty() {
+                return Option.None
+            }
+            return Option.Some(channel_link(code))
+        }
+        if first == "message" || first == "qr" {
+            let code = segment_at(segments, 1)
+            if code.is_empty() {
+                return Option.None
+            }
+            return Option.Some(resolve_link(code))
+        }
+        let query_phone = query_get(pairs, "phone")
+        let phone: str = if query_phone.is_empty() {
+            first
+        } else {
+            query_phone
+        }
+        return classify(phone, query_get(pairs, "text"))
+    }
+    if host == "api.whatsapp.com" {
+        return classify(query_get(pairs, "phone"), query_get(pairs, "text"))
+    }
+    if host == "whatsapp.com" || host == "www.whatsapp.com" {
+        let first = segment_at(segments, 0)
+        if first == "channel" {
+            let code = segment_at(segments, 1)
+            if code.is_empty() {
+                return Option.None
+            }
+            return Option.Some(channel_link(code))
+        }
+        if first == "send" {
+            return classify(query_get(pairs, "phone"), query_get(pairs, "text"))
+        }
+        return Option.None
+    }
+    if host == "web.whatsapp.com" {
+        if segment_at(segments, 0) == "send" {
+            return classify(query_get(pairs, "phone"), query_get(pairs, "text"))
+        }
+        return Option.None
+    }
+    Option.None
+}
+
+fn parse_scheme(rest: str) -> Option<Link> {
+    let trimmed = rest.trim()
+    let end = wf.platform.strip_trailing_slashes(trimmed).len
+    let base: str = if end == 0 {
+        ""
+    } else {
+        trimmed[0..end].clone()
+    }
+    let q: u64 = std.text.find(base, "?") ?? base.len
+    let head: str = base[0..q].clone()
+    let query: str = if q < base.len {
+        base[q + 1u64..base.len].clone()
+    } else {
+        ""
+    }
+    let pairs = parse_pairs(query)
+    let segments = path_segments(head)
+    let host = std.text.ascii_lower_str(segment_at(segments, 0))
+
+    if host == "send" {
+        let abid = query_get(pairs, "abid")
+        let phone: str = if abid.is_empty() {
+            query_get(pairs, "phone")
+        } else {
+            abid
+        }
+        return classify(phone, query_get(pairs, "text"))
+    }
+    if host == "chat" {
+        let code = query_get(pairs, "code")
+        if code.len < 10u64 {
+            return Option.None
+        }
+        return Option.Some(Link {
+            kind: LinkKind.GroupInvite,
+            phone: "",
+            text: "",
+            code,
+        })
+    }
+    if host == "channel" {
+        let code = segment_at(segments, 1)
+        if code.is_empty() {
+            code = query_get(pairs, "code")
+        }
+        if code.is_empty() {
+            return Option.None
+        }
+        return Option.Some(channel_link(code))
+    }
+    if host == "message" || host == "qr" {
+        let code = segment_at(segments, 1)
+        if code.is_empty() {
+            code = query_get(pairs, "code")
+        }
+        if code.is_empty() {
+            return Option.None
+        }
+        return Option.Some(resolve_link(code))
+    }
+    if !host.is_empty() {
+        let numeric = for i in 0..host.len {
+            let b: u8 = std.text.byte(host, i)
+            if !(b >= '0' && b <= '9') && b != '+' {
+                break false
+            }
+        } else {
+            true
+        }
+        if numeric {
+            return classify(host, query_get(pairs, "text"))
+        }
+        return Option.None
+    }
+    classify(query_get(pairs, "phone"), query_get(pairs, "text"))
+}
+
+/// Reads a WhatsApp link from a URL (http(s) web pages, whatsapp:// scheme,
+/// wa.me, api.whatsapp.com, web.whatsapp.com, chat.whatsapp.com).
+pub fn parse(raw: str) -> Option<Link> {
+    let r = raw.trim()
+    let sep: u64 = std.text.find(r, "://") ?? return Option.None
+    let scheme = std.text.ascii_lower_str(r[0..sep].clone())
+    let rest: str = r[sep + 3u64..r.len].clone()
+    if scheme == "http" || scheme == "https" {
+        parse_web(rest)
+    } else if scheme == "whatsapp" || scheme == "whatsapp-desktop" {
+        parse_scheme(rest)
+    } else {
+        Option.None
+    }
+}
+
+/// The pending-link file inside `profile`.
+pub fn pending_path(profile: str) -> str {
+    wf.platform.path_join(profile, PENDING_FILE)
+}
+
+fn pending_path_default() -> str needs { std.sys.Env } {
+    pending_path(wf.platform.data_dir())
+}
+
+/// Leaves a link for the instance that is already running (atomic temp+rename).
+pub fn queue(raw: str) needs { std.sys.Env, std.sys.Fs } {
+    queue_in(wf.platform.data_dir(), raw)
+}
+
+pub fn queue_in(profile: str, raw: str) needs { std.sys.Fs } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let path = pending_path(profile)
+    let temporary = std.text.concat(path, ".part")
+    let bytes = std.bytes.of_str(trimmed)
+    let wrote = try { std.sys.Fs.write(temporary, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        return
+    }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.rename(temporary, path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Takes the link left by a second instance, one time.
+pub fn take_pending() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    take_pending_in(wf.platform.data_dir())
+}
+
+pub fn take_pending_in(profile: str) -> Option<str> needs { std.sys.Fs } {
+    let path = pending_path(profile)
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(path.clone())?) } catch { _ => Option.None }
+    let text = match text {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        Option.None
+    } else {
+        Option.Some(trimmed.clone())
+    }
+}
+
+/// The link passed to this process in the arguments (or `--url <link>`).
+pub fn url_from_args() -> Option<str> needs { std.sys.Env } {
+    let arguments = std.os.args()
+    let count = arguments.len()
+    for i in 0..count {
+        if arguments[i] == "--url" {
+            if i + 1u64 >= count {
+                return Option.None
+            }
+            let value = arguments[i + 1u64]
+            if parse(value) is Option.Some(_) {
+                return Option.Some(value.clone())
+            }
+            return Option.None
+        }
+    }
+    for i in 0..count {
+        if parse(arguments[i]) is Option.Some(_) {
+            return Option.Some(arguments[i].clone())
+        }
+    }
+    Option.None
+}
+
+/// Registers Whatfast as the handler of whatsapp:// under HKCU.
+pub fn register_scheme() -> bool needs { wf.platform.WinPlatform, std.sys.Process } {
+    match wf.platform.exe_path() {
+        Option.Some(exe) => {
+            let b = std.bytes.of_str(exe)
+            wf.platform.WinPlatform.wf_win_register_scheme(b.view_of()) == 1
+        }
+        Option.None => false,
+    }
+}

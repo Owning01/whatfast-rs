@@ -1,0 +1,2092 @@
+﻿namespace wf.core.whatsapp_formatting
+
+/// The inline styles WhatsApp supports.
+@derive(Copy, Eq)
+pub enum WhatsAppInlineStyle {
+    Bold
+    Italic
+    Strikethrough
+    Monospace
+    InlineCode
+    Spoiler
+}
+
+/// One inline run of a message.
+pub enum WhatsAppInlineSegment {
+    Text { text: str, styles: Vec<WhatsAppInlineStyle> }
+    Link { text: str, href: str, styles: Vec<WhatsAppInlineStyle> }
+    Mention { text: str, mention: str, styles: Vec<WhatsAppInlineStyle> }
+}
+
+pub fn WhatsAppInlineSegment.text(segment: WhatsAppInlineSegment) -> str {
+    match segment {
+        .Text { text, .. } => text.clone()
+        .Link { text, .. } => text.clone()
+        .Mention { text, .. } => text.clone()
+    }
+}
+
+pub fn WhatsAppInlineSegment.styles(segment: WhatsAppInlineSegment) -> Vec<WhatsAppInlineStyle> {
+    match segment {
+        .Text { styles, .. } => styles.clone()
+        .Link { styles, .. } => styles.clone()
+        .Mention { styles, .. } => styles.clone()
+    }
+}
+
+/// One block of a message.
+pub enum WhatsAppTextBlock {
+    Paragraph { segments: Vec<WhatsAppInlineSegment> }
+    Quote { segments: Vec<WhatsAppInlineSegment> }
+    BulletListItem { segments: Vec<WhatsAppInlineSegment> }
+    NumberedListItem { number: u32, segments: Vec<WhatsAppInlineSegment> }
+    CodeBlock { text: str }
+    BlankLine
+}
+
+pub fn WhatsAppTextBlock.segments(block: WhatsAppTextBlock) -> Vec<WhatsAppInlineSegment> {
+    match block {
+        .Paragraph { segments } => segments.clone()
+        .Quote { segments } => segments.clone()
+        .BulletListItem { segments } => segments.clone()
+        .NumberedListItem { segments, .. } => segments.clone()
+        .CodeBlock { .. } => []
+        .BlankLine => []
+    }
+}
+
+/// Options of parse_whatsapp_text.
+pub struct WhatsAppParseOptions {
+    pub mentions: Option<Vec<str>>
+}
+
+pub fn WhatsAppParseOptions.default() -> WhatsAppParseOptions {
+    WhatsAppParseOptions { mentions: .None }
+}
+
+priv struct ParserContext {
+    mentions: Vec<str>
+}
+
+/// Parses WhatsApp's plain-text formatting into render-safe blocks and inline
+/// segments.
+pub fn parse_whatsapp_text(source: str, options: WhatsAppParseOptions) -> Vec<WhatsAppTextBlock> {
+    let raw_mentions: Vec<str> = options.mentions ?? []
+    let context = ParserContext { mentions: normalize_mentions(raw_mentions) }
+    let source_chars: Vec<std.text.Char> = []
+    for character in source.chars() {
+        source_chars.push(character)
+    }
+    let blocks: Vec<WhatsAppTextBlock> = []
+    let normal_start: u64 = 0
+    let search_from: u64 = 0
+
+    while search_from < source_chars.len() {
+        let opening = search_opt(source_chars, "```", search_from)
+        if opening is .None {
+            break
+        }
+        let open_at = opening ?? break
+        let closing = search_opt(source_chars, "```", open_at + 3)
+        if closing is .None {
+            break
+        }
+        let close_at = closing ?? break
+        // Check the content for a newline.
+        let has_newline: bool = false
+        let content_chars: Vec<std.text.Char> = []
+        let ci: u64 = open_at + 3
+        while ci < close_at {
+            content_chars.push(source_chars[ci])
+            if source_chars[ci] == '\n' {
+                has_newline = true
+            }
+            ci += 1
+        }
+        if has_newline
+            && is_block_boundary_before(source_chars, open_at)
+            && is_block_boundary_after(source_chars, close_at + 3)
+        {
+            let content: str = ""
+            for character in content_chars {
+                content.push_char(character)
+            }
+            append_line_blocks(
+                mut blocks,
+                source_chars[normal_start..open_at],
+                context,
+                normal_start > 0,
+            )
+            blocks.push(WhatsAppTextBlock.CodeBlock { text: strip_fence_newlines(content) })
+            normal_start = close_at + 3
+            search_from = normal_start
+            continue
+        }
+        search_from = close_at + 3
+    }
+
+    append_line_blocks(
+        mut blocks,
+        source_chars[normal_start..source_chars.len()],
+        context,
+        normal_start > 0,
+    )
+    blocks
+}
+
+priv fn search_opt(source: [std.text.Char], needle: str, from: u64) -> Option<u64> {
+    match index_of(source, needle, from) {
+        .Some(value) => .Some(value)
+        .None => .None
+    }
+}
+
+priv fn append_line_blocks(
+    mut output: Vec<WhatsAppTextBlock>,
+    source: [std.text.Char],
+    context: ParserContext,
+    chunk_starts_after_code_block: bool,
+) {
+    if source.len() == 0 {
+        return
+    }
+    let ranges: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < source.len() {
+        if source[i] == '\n' {
+            ranges.push((start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    ranges.push((start, source.len()))
+
+    let from: u64 = 0
+    if chunk_starts_after_code_block && ranges.len() > 0 && ranges[0].0 == ranges[0].1 {
+        from = 1
+    }
+    let total = ranges.len()
+    let last_empty = total > from && ranges[total - 1].0 == ranges[total - 1].1
+        && source.len() > 0 && source[source.len() - 1] == '\n'
+    let upper = if last_empty { total - 1 } else { total }
+    let empty_styles: Vec<WhatsAppInlineStyle> = []
+    let r = from
+    while r < upper {
+        let line_start = ranges[r].0
+        let line_end = ranges[r].1
+        if line_start == line_end {
+            output.push(WhatsAppTextBlock.BlankLine)
+        } else {
+            let line = source[line_start..line_end]
+            if line.len() >= 2 && line[0] == '>' && line[1] == ' ' {
+                output.push(WhatsAppTextBlock.Quote {
+                    segments: parse_inline(line[2..line.len()], context, empty_styles)
+                })
+            } else if line.len() >= 2 && line[0] == '-' && line[1] == ' ' {
+                output.push(WhatsAppTextBlock.BulletListItem {
+                    segments: parse_inline(line[2..line.len()], context, empty_styles)
+                })
+            } else if match_numbered_list_item(line) is .Some(item) {
+                let number = item.0
+                let rest_index = item.1
+                output.push(WhatsAppTextBlock.NumberedListItem {
+                    number
+                    segments: parse_inline(line[rest_index..line.len()], context, empty_styles)
+                })
+            } else {
+                output.push(WhatsAppTextBlock.Paragraph {
+                    segments: parse_inline(line, context, empty_styles)
+                })
+            }
+        }
+        r += 1
+    }
+}
+
+priv fn parse_inline(
+    source: [std.text.Char],
+    context: ParserContext,
+    styles: [WhatsAppInlineStyle],
+) -> Vec<WhatsAppInlineSegment> {
+    let output: Vec<WhatsAppInlineSegment> = []
+    let plain_start: u64 = 0
+    let index: u64 = 0
+
+    while index < source.len() {
+        if (starts_with_at(source, "http://", index) || starts_with_at(source, "https://", index)) {
+            let link_opt = read_http_url(source, index)
+            if link_opt is .Some(link) {
+                flush_plain(mut output, source[plain_start..index], styles, context)
+                push_segment(mut output, WhatsAppInlineSegment.Link {
+                    text: link.text.clone()
+                    href: link.href.clone()
+                    styles: styles_to_vec(styles)
+                })
+                index = link.end
+                plain_start = index
+                continue
+            }
+        }
+
+        let code_delimiter = ""
+        let code_length: u64 = 0
+        if starts_with_at(source, "```", index) {
+            code_delimiter = "```"
+            code_length = 3
+        } else if source[index] == '`' {
+            code_delimiter = "`"
+            code_length = 1
+        }
+        if code_length > 0 && is_opening_delimiter(source, index, code_length) {
+            let closing = find_closing_multi_char_delimiter(source, index + code_length, code_delimiter)
+            if closing is .Some(close_at) {
+                flush_plain(mut output, source[plain_start..index], styles, context)
+                let text: str = ""
+                let ci = index + code_length
+                while ci < close_at {
+                    text.push_char(source[ci])
+                    ci += 1
+                }
+                let nested_styles = styles_to_vec(styles)
+                if code_delimiter == "```" {
+                    nested_styles.push(WhatsAppInlineStyle.Monospace)
+                } else {
+                    nested_styles.push(WhatsAppInlineStyle.InlineCode)
+                }
+                push_segment(mut output, WhatsAppInlineSegment.Text { text, styles: nested_styles })
+                index = close_at + code_length
+                plain_start = index
+                continue
+            }
+        }
+
+        if starts_with_at(source, "||", index) && is_opening_delimiter(source, index, 2) {
+            let closing = find_closing_multi_char_delimiter(source, index + 2, "||")
+            if closing is .Some(close_at) {
+                flush_plain(mut output, source[plain_start..index], styles, context)
+                let nested_styles = push_style(styles, WhatsAppInlineStyle.Spoiler)
+                let inner_segments = parse_inline(source[index + 2..close_at], context, nested_styles)
+                for segment in move inner_segments {
+                    push_segment(mut output, segment)
+                }
+                index = close_at + 2
+                plain_start = index
+                continue
+            }
+        }
+
+        let delimiter = source[index]
+        if delimiter_styles(delimiter) is .Some(style) {
+            let resolved_style = delimiter_styles(delimiter) ?? WhatsAppInlineStyle.Bold
+            if is_opening_delimiter(source, index, 1) {
+                let closing = find_closing_style_delimiter(source, index + 1, delimiter)
+                if closing is .Some(close_at) {
+                    flush_plain(mut output, source[plain_start..index], styles, context)
+                    let nested_styles = push_style(styles, resolved_style)
+                    let inner_segments = parse_inline(source[index + 1..close_at], context, nested_styles)
+                    for segment in move inner_segments {
+                        push_segment(mut output, segment)
+                    }
+                    index = close_at + 1
+                    plain_start = index
+                    continue
+                }
+            }
+        }
+
+        index += 1
+    }
+
+    flush_plain(mut output, source[plain_start..source.len()], styles, context)
+    output
+}
+
+priv fn append_lexical_segments(
+    mut output: Vec<WhatsAppInlineSegment>,
+    source: [std.text.Char],
+    styles: [WhatsAppInlineStyle],
+    context: ParserContext,
+) {
+    let plain_start: u64 = 0
+    let index: u64 = 0
+
+    while index < source.len() {
+        if (starts_with_at(source, "http://", index) || starts_with_at(source, "https://", index)) {
+            let link_opt = read_http_url(source, index)
+            if link_opt is .Some(link) {
+                flush_text(mut output, source[plain_start..index], styles)
+                push_segment(mut output, WhatsAppInlineSegment.Link {
+                    text: link.text.clone()
+                    href: link.href.clone()
+                    styles: styles_to_vec(styles)
+                })
+                index = link.end
+                plain_start = index
+                continue
+            }
+        }
+
+        if read_mention(source, index, context.mentions) is .Some(mention) {
+            let found = read_mention(source, index, context.mentions) ?? return
+            flush_text(mut output, source[plain_start..index], styles)
+            push_segment(mut output, WhatsAppInlineSegment.Mention {
+                text: found.text.clone()
+                mention: found.name.clone()
+                styles: styles_to_vec(styles)
+            })
+            index = found.end
+            plain_start = index
+            continue
+        }
+
+        index += 1
+    }
+
+    flush_text(mut output, source[plain_start..source.len()], styles)
+}
+
+priv fn find_closing_style_delimiter(
+    source: [std.text.Char],
+    start: u64,
+    delimiter: std.text.Char,
+) -> Option<u64> {
+    let index = start
+    while index < source.len() {
+        if (starts_with_at(source, "http://", index) || starts_with_at(source, "https://", index)) {
+            let link_opt = read_http_url(source, index)
+            if link_opt is .Some(link) {
+                let link_end = link.end
+                let possible_closing = if link_end > 0 { link_end - 1 } else { 0 }
+                if ends_with_char(link.text, delimiter)
+                    && is_closing_delimiter(source, possible_closing, 1)
+                {
+                    return .Some(possible_closing)
+                }
+                index = link.end
+                continue
+            }
+        }
+        if source[index] == delimiter && is_closing_delimiter(source, index, 1) {
+            return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+priv fn ends_with_char(value: str, character: std.text.Char) -> bool {
+    let last: Option<std.text.Char> = .None
+    for current in value.chars() {
+        last = .Some(current)
+    }
+    if last is .Some(value_char) {
+        return value_char == character
+    }
+    false
+}
+
+priv fn find_closing_multi_char_delimiter(
+    source: [std.text.Char],
+    start: u64,
+    delimiter: str,
+) -> Option<u64> {
+    let delimiter_length = char_count(delimiter)
+    let found = index_of(source, delimiter, start)
+    let searching = true
+    while searching && found is .Some(position) {
+        if is_closing_delimiter(source, position, delimiter_length) {
+            return .Some(position)
+        }
+        let next_start = position + delimiter_length
+        if next_start > source.len() {
+            break
+        }
+        found = index_of(source, delimiter, next_start)
+        if found is .None {
+            break
+        }
+    }
+    .None
+}
+
+priv fn char_count(value: str) -> u64 {
+    let count: u64 = 0
+    for character in value.chars() {
+        count += 1
+    }
+    count
+}
+
+priv fn is_opening_delimiter(source: [std.text.Char], index: u64, length: u64) -> bool {
+    let before: Option<std.text.Char> = .None
+    if index > 0 && index - 1 < source.len() {
+        before = .Some(source[index - 1])
+    }
+    let after: Option<std.text.Char> = .None
+    if index + length < source.len() {
+        after = .Some(source[index + length])
+    }
+    if after is .None {
+        return false
+    }
+    let after_value = after ?? return false
+    if is_whitespace(after_value) {
+        return false
+    }
+    if before is .Some(before_value) && is_word_character(before_value) {
+        return false
+    }
+    true
+}
+
+priv fn is_closing_delimiter(source: [std.text.Char], index: u64, length: u64) -> bool {
+    let before: Option<std.text.Char> = .None
+    if index > 0 && index - 1 < source.len() {
+        before = .Some(source[index - 1])
+    }
+    let after: Option<std.text.Char> = .None
+    if index + length < source.len() {
+        after = .Some(source[index + length])
+    }
+    if before is .None {
+        return false
+    }
+    let before_value = before ?? return false
+    if is_whitespace(before_value) {
+        return false
+    }
+    if after is .Some(after_value) && is_word_character(after_value) {
+        return false
+    }
+    true
+}
+
+/// port: /\s/u.
+priv fn is_whitespace(value: std.text.Char) -> bool {
+    (value >= 9 && value <= 13)
+        || value == 32
+        || value == 160
+        || value == 5760
+        || (value >= 8192 && value <= 8202)
+        || value == 8232
+        || value == 8233
+        || value == 8239
+        || value == 8287
+        || value == 12288
+        || value == 65279
+}
+
+priv fn is_word_character(value: std.text.Char) -> bool {
+    value <= 65535 && std.text.is_alphanumeric(value)
+}
+
+priv struct LinkMatch {
+    text: str
+    href: str
+    end: u64
+}
+
+priv fn read_http_url(source: [std.text.Char], index: u64) -> Option<LinkMatch> {
+    let before: Option<std.text.Char> = .None
+    if index > 0 && index - 1 < source.len() {
+        before = .Some(source[index - 1])
+    }
+    if before is .Some(before_value) {
+        if is_word_character(before_value) || before_value == '@' || before_value == '_' {
+            return .None
+        }
+    }
+    let matched = match_http_url(source[index..source.len()])
+    if matched is .None {
+        return .None
+    }
+    let matched_text = matched ?? return .None
+    let raw = trim_url_punctuation(matched_text)
+    if raw.is_empty() {
+        return .None
+    }
+    let url = parse_url(raw)
+    if url is .None {
+        return .None
+    }
+    let parsed = url ?? return .None
+    if parsed.protocol != "http:" && parsed.protocol != "https:" {
+        return .None
+    }
+    .Some(LinkMatch {
+        text: raw.clone()
+        href: parsed.href.clone()
+        end: index + char_count(raw)
+    })
+}
+
+/// port: /^https?:\/\/[^\s]+/iu.
+priv fn match_http_url(source: [std.text.Char]) -> Option<str> {
+    let scheme_length: u64 = 0
+    if starts_with_at_ignore_case(source, "http://", 0) {
+        scheme_length = 7
+    } else if starts_with_at_ignore_case(source, "https://", 0) {
+        scheme_length = 8
+    } else {
+        return .None
+    }
+    let end = scheme_length
+    while end < source.len() && !is_whitespace(source[end]) {
+        end += 1
+    }
+    if end == scheme_length {
+        return .None
+    }
+    let out: str = ""
+    let i: u64 = 0
+    while i < end {
+        out.push_char(source[i])
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn trim_url_punctuation(value: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for character in value.chars() {
+        chars.push(character)
+    }
+    // Trim trailing . , ! ? ; :
+    let changed = true
+    while changed && chars.len() > 0 {
+        changed = false
+        let last = chars[chars.len() - 1]
+        if last == '.' || last == ',' || last == '!' || last == '?' || last == ';' || last == ':' {
+            chars.truncate(chars.len() - 1)
+            changed = true
+        }
+    }
+    let pairs: [(std.text.Char, std.text.Char); 3] = [
+        (std.text.Char(40u32), std.text.Char(41u32)),
+        (std.text.Char(91u32), std.text.Char(93u32)),
+        (std.text.Char(123u32), std.text.Char(125u32)),
+    ]
+    changed = true
+    while changed {
+        changed = false
+        for pair in pairs {
+            let opening = pair.0
+            let closing = pair.1
+            if chars.len() > 0 && chars[chars.len() - 1] == closing
+                && count_char_vec(chars, closing) > count_char_vec(chars, opening)
+            {
+                chars.truncate(chars.len() - 1)
+                changed = true
+            }
+        }
+    }
+    let out: str = ""
+    for character in chars {
+        out.push_char(character)
+    }
+    out
+}
+
+priv fn count_char_vec(chars: [std.text.Char], character: std.text.Char) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < chars.len() {
+        if chars[i] == character {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+priv struct MentionMatch {
+    text: str
+    name: str
+    end: u64
+}
+
+priv fn read_mention(source: [std.text.Char], index: u64, mentions: [str]) -> Option<MentionMatch> {
+    if index >= source.len() || source[index] != '@' {
+        return .None
+    }
+    let before: Option<std.text.Char> = .None
+    if index > 0 && index - 1 < source.len() {
+        before = .Some(source[index - 1])
+    }
+    if before is .Some(before_value) && is_word_character(before_value) {
+        return .None
+    }
+    let m: u64 = 0
+    while m < mentions.len() {
+        let name = mentions[m]
+        let text = "@$name"
+        if starts_with_at(source, text, index) {
+            let length = char_count(text)
+            let after: Option<std.text.Char> = .None
+            if index + length < source.len() {
+                after = .Some(source[index + length])
+            }
+            if !(after is .Some(after_value) && is_word_character(after_value)) {
+                return .Some(MentionMatch {
+                    text: text.clone()
+                    name: name.clone()
+                    end: index + length
+                })
+            }
+        }
+        m += 1
+    }
+    .None
+}
+
+priv fn normalize_mentions(mentions: [str]) -> Vec<str> {
+    let normalized: Vec<str> = []
+    let i: u64 = 0
+    while i < mentions.len() {
+        let trimmed = js_trim(mentions[i])
+        let stripped = if trimmed.starts_with("@") {
+            trimmed[1..trimmed.len()].clone()
+        } else {
+            trimmed.clone()
+        }
+        if !stripped.is_empty() && !contains_str(normalized, stripped) {
+            normalized.push(stripped)
+        }
+        i += 1
+    }
+    // Stable insertion sort by descending UTF-16 length.
+    let s: u64 = 1
+    while s < normalized.len() {
+        let current = normalized[s].clone()
+        let current_len = utf16_length(current)
+        let j = s
+        while j > 0 && utf16_length(normalized[j - 1]) < current_len {
+            normalized[j] = normalized[j - 1].clone()
+            j -= 1
+        }
+        normalized[j] = current
+        s += 1
+    }
+    normalized
+}
+
+priv fn contains_str(items: [str], value: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == value {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// port: String.prototype.trim, which uses the same set as /\s/u.
+pub fn js_trim(value: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for character in value.chars() {
+        chars.push(character)
+    }
+    let start: u64 = 0
+    while start < chars.len() && is_whitespace(chars[start]) {
+        start += 1
+    }
+    let finish = chars.len()
+    while finish > start && is_whitespace(chars[finish - 1]) {
+        finish -= 1
+    }
+    let out: str = ""
+    let i = start
+    while i < finish {
+        out.push_char(chars[i])
+        i += 1
+    }
+    out
+}
+
+priv fn utf16_length(value: str) -> u64 {
+    let units: u64 = 0
+    for character in value.chars() {
+        if character > 65535 {
+            units += 2
+        } else {
+            units += 1
+        }
+    }
+    units
+}
+
+priv fn is_block_boundary_before(source: [std.text.Char], index: u64) -> bool {
+    index == 0 || source[index - 1] == '\n'
+}
+
+priv fn is_block_boundary_after(source: [std.text.Char], index: u64) -> bool {
+    index == source.len() || source[index] == '\n'
+}
+
+priv fn strip_fence_newlines(value: str) -> str {
+    let start: u64 = 0
+    let end = value.len()
+    if value.starts_with("\n") {
+        start = 1
+    }
+    if end > start && value[start..end].ends_with("\n") {
+        end -= 1
+    }
+    value[start..end].clone()
+}
+
+priv fn styles_to_vec(styles: [WhatsAppInlineStyle]) -> Vec<WhatsAppInlineStyle> {
+    let out: Vec<WhatsAppInlineStyle> = []
+    let i: u64 = 0
+    while i < styles.len() {
+        out.push(styles[i])
+        i += 1
+    }
+    out
+}
+
+priv fn styles_equal(left: [WhatsAppInlineStyle], right: [WhatsAppInlineStyle]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn push_segment(mut output: Vec<WhatsAppInlineSegment>, segment: WhatsAppInlineSegment) {
+    if segment.text().is_empty() {
+        return
+    }
+    if output.len() > 0 {
+        let last_index = output.len() - 1
+        let last = output[last_index].clone()
+        let merged = false
+        match last {
+            .Text { text: previous, styles: previous_styles } => {
+                let probe = segment.clone()
+                match probe {
+                    .Text { text: current, styles: current_styles } => {
+                        if styles_equal(previous_styles, current_styles) {
+                            let whole = "$previous$current"
+                            output[last_index] = WhatsAppInlineSegment.Text {
+                                text: whole
+                                styles: previous_styles
+                            }
+                            merged = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if merged {
+            return
+        }
+    }
+    output.push(segment.clone())
+}
+
+priv fn push_style(
+    styles: [WhatsAppInlineStyle],
+    style: WhatsAppInlineStyle,
+) -> Vec<WhatsAppInlineStyle> {
+    let present: bool = false
+    let i: u64 = 0
+    while i < styles.len() {
+        if styles[i] == style {
+            present = true
+        }
+        i += 1
+    }
+    if present {
+        return styles_to_vec(styles)
+    }
+    let nested = styles_to_vec(styles)
+    nested.push(style)
+    nested
+}
+
+priv fn delimiter_styles(delimiter: std.text.Char) -> Option<WhatsAppInlineStyle> {
+    if delimiter == '*' {
+        return .Some(WhatsAppInlineStyle.Bold)
+    }
+    if delimiter == '_' {
+        return .Some(WhatsAppInlineStyle.Italic)
+    }
+    if delimiter == '~' {
+        return .Some(WhatsAppInlineStyle.Strikethrough)
+    }
+    .None
+}
+
+priv fn flush_plain(
+    mut output: Vec<WhatsAppInlineSegment>,
+    source: [std.text.Char],
+    styles: [WhatsAppInlineStyle],
+    context: ParserContext,
+) {
+    if source.len() == 0 {
+        return
+    }
+    append_lexical_segments(mut output, source, styles, context)
+}
+
+priv fn flush_text(
+    mut output: Vec<WhatsAppInlineSegment>,
+    source: [std.text.Char],
+    styles: [WhatsAppInlineStyle],
+) {
+    if source.len() == 0 {
+        return
+    }
+    let text: str = ""
+    let i: u64 = 0
+    while i < source.len() {
+        text.push_char(source[i])
+        i += 1
+    }
+    push_segment(mut output, WhatsAppInlineSegment.Text { text, styles: styles_to_vec(styles) })
+}
+
+/// port: /^(\d{1,2})\. (.*)$/u.
+priv fn match_numbered_list_item(line: [std.text.Char]) -> Option<(u32, u64)> {
+    let digit_count: u64 = 0
+    while digit_count < 2 && digit_count < line.len()
+        && line[digit_count] >= '0' && line[digit_count] <= '9'
+    {
+        digit_count += 1
+    }
+    if digit_count == 0 || line.len() < digit_count + 2 {
+        return .None
+    }
+    if line[digit_count] != '.' || line[digit_count + 1] != ' ' {
+        return .None
+    }
+    let rest_start = digit_count + 2
+    let r = rest_start
+    while r < line.len() {
+        let c = line[r]
+        if c == '\n' || c == '\r' || c == 8232 || c == 8233 {
+            return .None
+        }
+        r += 1
+    }
+    let number: u32 = 0
+    let d: u64 = 0
+    while d < digit_count {
+        number = number * 10 + (line[d] - '0')
+        d += 1
+    }
+    .Some((number, rest_start))
+}
+
+priv fn starts_with_at(source: [std.text.Char], needle: str, index: u64) -> bool {
+    let position = index
+    for character in needle.chars() {
+        if position >= source.len() || source[position] != character {
+            return false
+        }
+        position += 1
+    }
+    true
+}
+
+priv fn starts_with_at_ignore_case(source: [std.text.Char], needle: str, index: u64) -> bool {
+    let position = index
+    for character in needle.chars() {
+        if position >= source.len() {
+            return false
+        }
+        let source_char = source[position]
+        let source_lower: u32 = if source_char >= 'A' && source_char <= 'Z' {
+            let raw: u32 = source_char
+            raw + 32
+        } else {
+            source_char
+        }
+        let needle_lower: u32 = if character >= 'A' && character <= 'Z' {
+            let raw: u32 = character
+            raw + 32
+        } else {
+            character
+        }
+        if source_lower != needle_lower {
+            return false
+        }
+        position += 1
+    }
+    true
+}
+
+priv fn index_of(source: [std.text.Char], needle: str, from: u64) -> Option<u64> {
+    let needle_chars: Vec<std.text.Char> = []
+    for character in needle.chars() {
+        needle_chars.push(character)
+    }
+    if needle_chars.len() == 0 {
+        return .Some(from)
+    }
+    if source.len() < needle_chars.len() || from > source.len() - needle_chars.len() {
+        return .None
+    }
+    let position = from
+    let limit = source.len() - needle_chars.len()
+    while position <= limit {
+        let matches: bool = true
+        let j: u64 = 0
+        while j < needle_chars.len() {
+            if source[position + j] != needle_chars[j] {
+                matches = false
+                break
+            }
+            j += 1
+        }
+        if matches {
+            return .Some(position)
+        }
+        position += 1
+    }
+    .None
+}
+
+// --------------------------------------------------------------- URL parsing
+
+priv struct ParsedUrl {
+    protocol: str
+    href: str
+}
+
+priv fn find_opt_str(haystack: str, needle: str) -> Option<u64> {
+    let found = try {
+        haystack.find(needle)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    .Some(found)
+}
+
+priv fn rfind_opt_str(haystack: str, needle: str) -> Option<u64> {
+    let found = try {
+        haystack.rfind(needle)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    .Some(found)
+}
+
+priv fn find_any_str(haystack: str, candidates: [str]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let i: u64 = 0
+    while i < candidates.len() {
+        if find_opt_str(haystack, candidates[i]) is .Some(position) {
+            if best is .None || position < (best ?? position) {
+                best = .Some(position)
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn is_ascii_str(value: str) -> bool {
+    for character in value.chars() {
+        if character > 127 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u32_opt(text: str) -> Option<u32> {
+    let parsed = try {
+        std.text.parse_u64(text)?
+    } catch {
+        _ => return .None
+    }
+    if parsed > 4_294_967_295 {
+        return .None
+    }
+    .Some(parsed.to_u32())
+}
+
+priv fn ascii_digit_value(character: std.text.Char) -> Option<u8> {
+    if character >= '0' && character <= '9' {
+        return .Some((character - '0').to_u8())
+    }
+    .None
+}
+
+priv fn hex_value_char(character: std.text.Char) -> Option<u8> {
+    if character >= '0' && character <= '9' {
+        return .Some((character - '0').to_u8())
+    }
+    if character >= 'a' && character <= 'f' {
+        return .Some(((character - 'a') + 10).to_u8())
+    }
+    if character >= 'A' && character <= 'F' {
+        return .Some(((character - 'A') + 10).to_u8())
+    }
+    .None
+}
+
+priv fn hex_value_byte(byte: u8) -> Option<u8> {
+    if byte >= 48 && byte <= 57 {
+        return .Some(byte - 48)
+    }
+    if byte >= 97 && byte <= 102 {
+        return .Some(byte - 97 + 10)
+    }
+    if byte >= 65 && byte <= 70 {
+        return .Some(byte - 65 + 10)
+    }
+    .None
+}
+
+priv fn parse_url(raw: str) -> Option<ParsedUrl> {
+    let cleaned: str = ""
+    for character in raw.chars() {
+        if character != '\t' && character != '\n' && character != '\r' {
+            cleaned.push_char(character)
+        }
+    }
+    let chars: Vec<std.text.Char> = []
+    for character in cleaned.chars() {
+        chars.push(character)
+    }
+    let start: u64 = 0
+    while start < chars.len() && chars[start] <= 32 {
+        start += 1
+    }
+    let finish = chars.len()
+    while finish > start && chars[finish - 1] <= 32 {
+        finish -= 1
+    }
+    let input: str = ""
+    let ci = start
+    while ci < finish {
+        input.push_char(chars[ci])
+        ci += 1
+    }
+
+    let scheme_split = split_scheme(input)
+    if scheme_split is .None {
+        return .None
+    }
+    let scheme_pair = scheme_split ?? return .None
+    let scheme = scheme_pair.0.clone()
+    let rest = scheme_pair.1.clone()
+    if scheme != "http" && scheme != "https" {
+        return .None
+    }
+    let default_port: u32 = if scheme == "http" { 80 } else { 443 }
+
+    // Special authority ignore slashes: skip every slash and backslash.
+    let rest_start: u64 = 0
+    while rest_start < rest.len() {
+        let b = rest[rest_start..rest_start + 1].clone()
+        if b == "/" || b == "\\" {
+            rest_start += 1
+        } else {
+            break
+        }
+    }
+    let after_slashes = rest[rest_start..rest.len()].clone()
+
+    let authority_end = find_any_str(after_slashes, ["/", "\\", "?", "#"])
+    let cut = authority_end ?? after_slashes.len()
+    let authority = after_slashes[0..cut].clone()
+    let remainder = after_slashes[cut..after_slashes.len()].clone()
+
+    let userinfo: Option<str> = .None
+    let host_port = authority.clone()
+    if rfind_opt_str(authority, "@") is .Some(at) {
+        userinfo = .Some(authority[0..at].clone())
+        host_port = authority[at + 1..authority.len()].clone()
+    }
+
+    let host_split = split_host_and_port(host_port)
+    if host_split is .None {
+        return .None
+    }
+    let host_pair = host_split ?? return .None
+    let host_raw = host_pair.0.clone()
+    let port_raw = host_pair.1.clone()
+    let host_opt = parse_host(host_raw)
+    if host_opt is .None {
+        return .None
+    }
+    let host = host_opt ?? return .None
+
+    let port: Option<u32> = .None
+    if port_raw is .Some(port_text) {
+        if !port_text.is_empty() {
+            let all_digits: bool = true
+            for character in port_text.chars() {
+                if character < '0' || character > '9' {
+                    all_digits = false
+                }
+            }
+            if !all_digits {
+                return .None
+            }
+            let value = parse_u32_opt(port_text)
+            if value is .None {
+                return .None
+            }
+            let parsed_port = value ?? return .None
+            if parsed_port > 65535 {
+                return .None
+            }
+            if parsed_port != default_port {
+                port = .Some(parsed_port)
+            }
+        }
+    }
+
+    let pqf = split_path_query_fragment(remainder)
+    let path = pqf.0
+    let query = pqf.1
+    let fragment = pqf.2
+    let encoded_path = serialize_path(parse_path(path))
+
+    let href: str = ""
+    href.push(scheme.clone())
+    href.push("://")
+    if userinfo is .Some(info) {
+        let user = info.clone()
+        let password: Option<str> = .None
+        if find_opt_str(info, ":") is .Some(colon) {
+            user = info[0..colon].clone()
+            password = .Some(info[colon + 1..info.len()].clone())
+        }
+        let has_password: bool = false
+        if password is .Some(pass_text) {
+            if !pass_text.is_empty() {
+                has_password = true
+            }
+        }
+        if !user.is_empty() || has_password {
+            href.push(encode_userinfo(user))
+            if password is .Some(pass_text) {
+                if !pass_text.is_empty() {
+                    href.push(":")
+                    href.push(encode_userinfo(pass_text))
+                }
+            }
+            href.push("@")
+        }
+    }
+    href.push(host)
+    if port is .Some(port_value) {
+        href.push(":")
+        href.push("$port_value")
+    }
+    href.push(encoded_path)
+    if query is .Some(query_text) {
+        href.push("?")
+        href.push(encode_query(query_text))
+    }
+    if fragment is .Some(fragment_text) {
+        href.push("#")
+        href.push(encode_fragment(fragment_text))
+    }
+
+    .Some(ParsedUrl { protocol: "$scheme:", href })
+}
+
+priv fn split_scheme(input: str) -> Option<(str, str)> {
+    let colon = find_opt_str(input, ":")
+    if colon is .None {
+        return .None
+    }
+    let at = colon ?? return .None
+    if at == 0 {
+        return .None
+    }
+    let scheme = input[0..at].clone()
+    let first: bool = false
+    for character in scheme.chars() {
+        if !first {
+            if !((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')) {
+                return .None
+            }
+            first = true
+        } else {
+            if !((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')
+                || (character >= '0' && character <= '9') || character == '+' || character == '-'
+                || character == '.')
+            {
+                return .None
+            }
+        }
+    }
+    let lowered = std.text.ascii_lower_str(scheme)
+    let rest = input[at + 1..input.len()].clone()
+    .Some((lowered, rest))
+}
+
+priv fn split_host_and_port(host_port: str) -> Option<(str, Option<str>)> {
+    if host_port.starts_with("[") {
+        let rest = host_port[1..host_port.len()].clone()
+        let end = find_opt_str(rest, "]")
+        if end is .None {
+            return .None
+        }
+        let close = end ?? return .None
+        let host = "[${rest[0..close]}]"
+        let after = rest[close + 1..rest.len()].clone()
+        if after.starts_with(":") {
+            return .Some((host, .Some(after[1..after.len()].clone())))
+        }
+        if !after.is_empty() {
+            return .None
+        }
+        return .Some((host, .None))
+    }
+    if find_opt_str(host_port, ":") is .Some(position) {
+        let host = host_port[0..position].clone()
+        let port = host_port[position + 1..host_port.len()].clone()
+        return .Some((host, .Some(port)))
+    }
+    .Some((host_port.clone(), .None))
+}
+
+/// port: the path state of the URL parser.
+priv fn parse_path(path: str) -> Vec<str> {
+    let segments: Vec<str> = []
+    let buffer: str = ""
+    let rest = ""
+    if path.starts_with("/") {
+        rest = path[1..path.len()].clone()
+    } else if path.starts_with("\\") {
+        rest = path[1..path.len()].clone()
+    } else {
+        segments.push("")
+        return segments
+    }
+
+    for character in rest.chars() {
+        if character == '/' || character == '\\' {
+            flush_path_segment(mut segments, buffer, true)
+            buffer = ""
+            continue
+        }
+        if in_path_set(character) {
+            push_percent_encoded(mut buffer, character)
+        } else {
+            buffer.push_char(character)
+        }
+    }
+    flush_path_segment(mut segments, buffer, false)
+    segments
+}
+
+priv fn flush_path_segment(mut segments: Vec<str>, buffer: str, terminated: bool) {
+    if is_double_dot_path_segment(buffer) {
+        if segments.len() > 0 {
+            segments.truncate(segments.len() - 1)
+        }
+        if !terminated {
+            segments.push("")
+        }
+        return
+    }
+    if is_single_dot_path_segment(buffer) {
+        if !terminated {
+            segments.push("")
+        }
+        return
+    }
+    segments.push(buffer.clone())
+}
+
+priv fn is_single_dot_path_segment(segment: str) -> bool {
+    segment == "." || std.text.eq_ignore_ascii_case(segment, "%2e")
+}
+
+priv fn is_double_dot_path_segment(segment: str) -> bool {
+    segment == ".."
+        || std.text.eq_ignore_ascii_case(segment, ".%2e")
+        || std.text.eq_ignore_ascii_case(segment, "%2e.")
+        || std.text.eq_ignore_ascii_case(segment, "%2e%2e")
+}
+
+priv fn serialize_path(segments: Vec<str>) -> str {
+    if segments.len() == 0 {
+        return ""
+    }
+    let joined = std.text.join(segments, "/")
+    "/$joined"
+}
+
+priv fn split_path_query_fragment(remainder: str) -> (str, Option<str>, Option<str>) {
+    let path = remainder.clone()
+    let rest = ""
+    if find_any_str(remainder, ["?", "#"]) is .Some(position) {
+        path = remainder[0..position].clone()
+        rest = remainder[position..remainder.len()].clone()
+    }
+    if rest.starts_with("?") {
+        let stripped = rest[1..rest.len()].clone()
+        if find_opt_str(stripped, "#") is .Some(position) {
+            return (
+                path,
+                .Some(stripped[0..position].clone()),
+                .Some(stripped[position + 1..stripped.len()].clone())
+            )
+        }
+        return (path, .Some(stripped), .None)
+    }
+    if rest.starts_with("#") {
+        return (path, .None, .Some(rest[1..rest.len()].clone()))
+    }
+    (path, .None, .None)
+}
+
+/// port: the host parser of the WHATWG URL Standard.
+priv fn parse_host(input: str) -> Option<str> {
+    if input.starts_with("[") {
+        if !input.ends_with("]") {
+            return .None
+        }
+        let inner = input[1..input.len() - 1].clone()
+        let address = parse_ipv6(inner)
+        if address is .None {
+            return .None
+        }
+        return .Some("[${address ?? return .None}]")
+    }
+    if input.is_empty() {
+        return .None
+    }
+    let decoded = percent_decode(input)
+    if decoded is .None {
+        return .None
+    }
+    let ascii_domain = domain_to_ascii(decoded ?? return .None)
+    if ascii_domain is .None {
+        return .None
+    }
+    let domain = ascii_domain ?? return .None
+    if ends_in_a_number(domain) {
+        return parse_ipv4(domain)
+    }
+    .Some(domain)
+}
+
+/// port: the domain parser with beStrict set to false.
+priv fn domain_to_ascii(domain: str) -> Option<str> {
+    let result = ""
+    if is_ascii_str(domain) {
+        result = std.text.ascii_lower_str(domain)
+    } else {
+        let labels: Vec<str> = []
+        let parts = domain.split(".")
+        let i: u64 = 0
+        while i < parts.len() {
+            let label = parts[i]
+            let cleaned: str = ""
+            for character in label.chars() {
+                if !is_ignored_in_domain(character) {
+                    cleaned.push_char(character)
+                }
+            }
+            for character in cleaned.chars() {
+                if is_disallowed_in_domain(character) {
+                    return .None
+                }
+            }
+            labels.push(domain_label_to_ascii(cleaned))
+            i += 1
+        }
+        result = std.text.join(labels, ".")
+    }
+    if result.is_empty() {
+        return .None
+    }
+    for character in result.chars() {
+        if is_forbidden_domain_code_point(character) {
+            return .None
+        }
+    }
+    .Some(result)
+}
+
+priv fn is_ignored_in_domain(character: std.text.Char) -> bool {
+    character == 173 || (character >= 0x180B && character <= 0x180D)
+        || character == 0x200B || character == 0xFEFF
+}
+
+priv fn is_disallowed_in_domain(character: std.text.Char) -> bool {
+    if character <= 31 || (character >= 127 && character <= 159) {
+        return true
+    }
+    if character == 0x2028 || character == 0x2029 || character == 0xFFFD
+        || character == 0x200C || character == 0x200D
+        || (character >= 0x600 && character <= 0x605)
+        || (character >= 0x200E && character <= 0x200F)
+        || (character >= 0x202A && character <= 0x202E)
+        || (character >= 0x2060 && character <= 0x2064)
+        || (character >= 0x2066 && character <= 0x206F)
+        || (character >= 0xFFF9 && character <= 0xFFFB)
+    {
+        return true
+    }
+    character == 0x61C || character == 0x6DD || character == 0x70F
+        || (character >= 0x890 && character <= 0x891) || character == 0x8E2
+        || character == 0x180E || character == 0xE0001
+        || (character >= 0xE0020 && character <= 0xE007F)
+}
+
+priv fn is_forbidden_domain_code_point(character: std.text.Char) -> bool {
+    if character <= 31 {
+        return true
+    }
+    character == 32 || character == 35 || character == 47 || character == 58
+        || character == 60 || character == 62 || character == 63 || character == 64
+        || character == 91 || character == 92 || character == 93 || character == 94
+        || character == 124 || character == 37 || character == 127
+}
+
+/// port: the percent-decoding of a byte sequence.
+priv fn percent_decode(input: str) -> Option<str> {
+    let bytes: Vec<u8> = []
+    let bi: u64 = 0
+    while bi < input.len() {
+        bytes.push(input.byte(bi))
+        bi += 1
+    }
+    let decoded: Vec<u8> = []
+    let index: u64 = 0
+    while index < bytes.len() {
+        let byte = bytes[index]
+        if byte != 37 || index + 2 >= bytes.len() {
+            decoded.push(byte)
+            index += 1
+            continue
+        }
+        let high = hex_value_byte(bytes[index + 1])
+        let low = hex_value_byte(bytes[index + 2])
+        if high is .Some(h) && low is .Some(l) {
+            decoded.push(h * 16 + l)
+            index += 3
+        } else {
+            decoded.push(byte)
+            index += 1
+        }
+    }
+    let text = try {
+        std.text.from_utf8(decoded)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+/// port: the IPv6 parser of the WHATWG URL Standard.
+priv fn parse_ipv6(input: str) -> Option<str> {
+    let characters: Vec<std.text.Char> = []
+    for character in input.chars() {
+        characters.push(character)
+    }
+    let address: Vec<u16> = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let piece_index: u64 = 0
+    let compress: Option<u64> = .None
+    let pointer: u64 = 0
+
+    if characters.len() > 0 && characters[0] == ':' {
+        if characters.len() < 2 || characters[1] != ':' {
+            return .None
+        }
+        pointer = 2
+        piece_index = 1
+        compress = .Some(1)
+    }
+
+    while pointer < characters.len() {
+        if piece_index == 8 {
+            return .None
+        }
+        if characters[pointer] == ':' {
+            if compress is .Some(_) {
+                return .None
+            }
+            pointer += 1
+            piece_index += 1
+            compress = .Some(piece_index)
+            continue
+        }
+
+        let value: u16 = 0
+        let length: u64 = 0
+        while length < 4 {
+            if pointer >= characters.len() {
+                break
+            }
+            let digit_opt = hex_value_char(characters[pointer])
+            if digit_opt is .None {
+                break
+            }
+            let digit = digit_opt ?? break
+            value = value * 16 + digit.to_u16()
+            pointer += 1
+            length += 1
+        }
+
+        if pointer < characters.len() && characters[pointer] == '.' {
+            if length == 0 {
+                return .None
+            }
+            pointer -= length
+            if piece_index > 6 {
+                return .None
+            }
+            let numbers_seen: u64 = 0
+            while pointer < characters.len() {
+                let ipv4_piece: Option<u16> = .None
+                if numbers_seen > 0 {
+                    if characters[pointer] == '.' && numbers_seen < 4 {
+                        pointer += 1
+                    } else {
+                        return .None
+                    }
+                }
+                if pointer >= characters.len()
+                    || !(characters[pointer] >= '0' && characters[pointer] <= '9')
+                {
+                    return .None
+                }
+                while pointer < characters.len()
+                    && characters[pointer] >= '0' && characters[pointer] <= '9'
+                {
+                    let digit = (characters[pointer] - '0').to_u16()
+                    if ipv4_piece is .None {
+                        ipv4_piece = .Some(digit)
+                    } else if ipv4_piece is .Some(0) {
+                        return .None
+                    } else {
+                        let current = ipv4_piece ?? 0
+                        let next = current * 10 + digit
+                        if next > 255 {
+                            return .None
+                        }
+                        ipv4_piece = .Some(next)
+                    }
+                    pointer += 1
+                }
+                if ipv4_piece is .None {
+                    return .None
+                }
+                let piece = ipv4_piece ?? return .None
+                address[piece_index] = address[piece_index] * 256 + piece
+                numbers_seen += 1
+                if numbers_seen == 2 || numbers_seen == 4 {
+                    piece_index += 1
+                }
+            }
+            if numbers_seen != 4 {
+                return .None
+            }
+            break
+        }
+
+        if pointer < characters.len() && characters[pointer] == ':' {
+            pointer += 1
+            if pointer >= characters.len() {
+                return .None
+            }
+        } else if pointer < characters.len() {
+            return .None
+        }
+
+        address[piece_index] = value
+        piece_index += 1
+    }
+
+    if compress is .Some(compress_at) {
+        let swaps = piece_index - compress_at
+        piece_index = 7
+        while piece_index != 0 && swaps > 0 {
+            let swap_left = address[piece_index]
+            let swap_right = address[compress_at + swaps - 1]
+            address[piece_index] = swap_right
+            address[compress_at + swaps - 1] = swap_left
+            piece_index -= 1
+            swaps -= 1
+        }
+    } else if piece_index != 8 {
+        return .None
+    }
+
+    .Some(serialize_ipv6(address))
+}
+
+priv fn hex_lower_u16(value: u16) -> str {
+    if value == 0 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let remaining = value
+    while remaining > 0 {
+        digits.push((remaining & 15).to_u8())
+        remaining = remaining >> 4
+    }
+    let out: str = ""
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        let d = digits[i]
+        if d < 10 {
+            out.push_scalar(48 + d.to_u32())
+        } else {
+            out.push_scalar(97 + d.to_u32() - 10)
+        }
+    }
+    out
+}
+
+/// port: the serialization of an IPv6 address.
+priv fn serialize_ipv6(address: [u16]) -> str {
+    let compress: Option<u64> = .None
+    let longest: u64 = 0
+    let current: u64 = 0
+    let start: u64 = 0
+    let index: u64 = 0
+    while index < 8 {
+        let piece = address[index]
+        if piece == 0 {
+            if current == 0 {
+                start = index
+            }
+            current += 1
+            if current > longest {
+                longest = current
+                compress = .Some(start)
+            }
+        } else {
+            current = 0
+        }
+        index += 1
+    }
+    if longest < 2 {
+        compress = .None
+    }
+
+    let output: str = ""
+    let ignore_zero = false
+    let i: u64 = 0
+    while i < 8 {
+        let piece = address[i]
+        if ignore_zero && piece == 0 {
+            i += 1
+            continue
+        }
+        if ignore_zero {
+            ignore_zero = false
+        }
+        if compress is .Some(c) && c == i {
+            if i == 0 {
+                output.push("::")
+            } else {
+                output.push(":")
+            }
+            ignore_zero = true
+            i += 1
+            continue
+        }
+        output.push(hex_lower_u16(piece))
+        if i != 7 {
+            output.push(":")
+        }
+        i += 1
+    }
+    output
+}
+
+/// port: the "ends in a number" checker.
+priv fn ends_in_a_number(input: str) -> bool {
+    let parts = input.split(".")
+    if parts.len() > 1 && parts[parts.len() - 1] == "" {
+        parts.truncate(parts.len() - 1)
+    } else if parts.len() == 1 && parts[0] == "" {
+        parts.truncate(0)
+    }
+    if parts.len() == 0 {
+        return false
+    }
+    let last = parts[parts.len() - 1]
+    if !last.is_empty() {
+        let all_digits: bool = true
+        for character in last.chars() {
+            if character < '0' || character > '9' {
+                all_digits = false
+            }
+        }
+        if all_digits {
+            return true
+        }
+    }
+    if parse_ipv4_number(last) is .Some(_) {
+        return true
+    }
+    false
+}
+
+priv fn pow_u64(base: u64, exponent: u64) -> u64 {
+    let result: u64 = 1
+    let i: u64 = 0
+    while i < exponent {
+        result = result * base
+        i += 1
+    }
+    result
+}
+
+/// port: the IPv4 parser of the WHATWG URL Standard.
+priv fn parse_ipv4(input: str) -> Option<str> {
+    let parts = input.split(".")
+    if parts.len() > 1 && parts[parts.len() - 1] == "" {
+        parts.truncate(parts.len() - 1)
+    }
+    if parts.len() > 4 {
+        return .None
+    }
+    let numbers: Vec<u64> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let parsed = parse_ipv4_number(parts[i])
+        if parsed is .None {
+            return .None
+        }
+        numbers.push((parsed ?? return .None).0)
+        i += 1
+    }
+    if numbers.len() == 0 {
+        return .None
+    }
+    let last = numbers[numbers.len() - 1]
+    let r: u64 = 0
+    while r + 1 < numbers.len() {
+        if numbers[r] > 255 {
+            return .None
+        }
+        r += 1
+    }
+    if last >= pow_u64(256, 5 - numbers.len()) {
+        return .None
+    }
+    let ipv4 = last
+    let counter: u64 = 0
+    while counter + 1 < numbers.len() {
+        let factor = pow_u64(256, 3 - counter)
+        ipv4 += numbers[counter] * factor
+        counter += 1
+    }
+    let a = (ipv4 >> 24) & 255
+    let b = (ipv4 >> 16) & 255
+    let c = (ipv4 >> 8) & 255
+    let d = ipv4 & 255
+    .Some("$a.$b.$c.$d")
+}
+
+priv fn digit_radix(character: std.text.Char, radix: u32) -> Option<u32> {
+    if character >= '0' && character <= '9' {
+        let value: u32 = character - '0'
+        if value < radix {
+            return .Some(value)
+        }
+        return .None
+    }
+    if character >= 'a' && character <= 'z' {
+        let value: u32 = (character - 'a') + 10
+        if value < radix {
+            return .Some(value)
+        }
+        return .None
+    }
+    if character >= 'A' && character <= 'Z' {
+        let value: u32 = (character - 'A') + 10
+        if value < radix {
+            return .Some(value)
+        }
+        return .None
+    }
+    .None
+}
+
+/// port: the IPv4 number parser.
+priv fn parse_ipv4_number(input: str) -> Option<(u64, bool)> {
+    if input.is_empty() {
+        return .None
+    }
+    let validation_error: bool = false
+    let radix: u32 = 10
+    let rest = input.clone()
+    if input.len() >= 2 && (input.starts_with("0x") || input.starts_with("0X")) {
+        validation_error = true
+        radix = 16
+        rest = input[2..input.len()].clone()
+    } else if input.starts_with("0") {
+        validation_error = true
+        radix = 8
+        rest = input[1..input.len()].clone()
+    }
+    if rest.is_empty() {
+        return .Some((0, validation_error))
+    }
+    let value: u64 = 0
+    for character in rest.chars() {
+        let digit_opt = digit_radix(character, radix)
+        if digit_opt is .None {
+            return .None
+        }
+        let digit = (digit_opt ?? return .None).to_u64()
+        let base = radix.to_u64()
+        if value > (18_446_744_073_709_551_615 - digit) / base {
+            return .None
+        }
+        value = value * base + digit
+    }
+    .Some((value, validation_error))
+}
+
+priv fn domain_label_to_ascii(label: str) -> str {
+    if is_ascii_str(label) {
+        return std.text.ascii_lower_str(label)
+    }
+    let mapped = std.text.lower(label)
+    let encoded = punycode_encode(mapped)
+    if encoded is .Some(text) {
+        return text
+    }
+    std.text.ascii_lower_str(label)
+}
+
+priv fn checked_add_u32(left: u32, right: u32) -> Option<u32> {
+    let sum = left.to_u64() + right.to_u64()
+    if sum > 4_294_967_295 {
+        return .None
+    }
+    .Some(sum.to_u32())
+}
+
+priv fn checked_mul_u32(left: u32, right: u32) -> Option<u32> {
+    let product = left.to_u64() * right.to_u64()
+    if product > 4_294_967_295 {
+        return .None
+    }
+    .Some(product.to_u32())
+}
+
+/// port: the Punycode encoding of RFC 3492.
+priv fn punycode_encode(label: str) -> Option<str> {
+    let code_points: Vec<u32> = []
+    for character in label.chars() {
+        let point: u32 = character
+        code_points.push(point)
+    }
+    let output = "xn--"
+    let basic: Vec<u32> = []
+    let b: u64 = 0
+    while b < code_points.len() {
+        let point = code_points[b]
+        if point < 128 {
+            if point >= 65 && point <= 90 {
+                basic.push(point + 32)
+            } else {
+                basic.push(point)
+            }
+        }
+        b += 1
+    }
+    let basic_count = basic.len()
+    for point in basic {
+        output.push_scalar(point)
+    }
+    if basic_count > 0 {
+        output.push("-")
+    }
+
+    let handled: u64 = basic_count
+    let n: u32 = 128
+    let delta: u32 = 0
+    let bias: u32 = 72
+
+    while handled < code_points.len() {
+        let m_value: Option<u32> = .None
+        let k: u64 = 0
+        while k < code_points.len() {
+            let point = code_points[k]
+            if point >= n {
+                if m_value is .None || point < (m_value ?? point) {
+                    m_value = .Some(point)
+                }
+            }
+            k += 1
+        }
+        if m_value is .None {
+            return .None
+        }
+        let m = m_value ?? return .None
+        let multiplied = checked_mul_u32(m - n, (handled + 1).to_u32())?
+        delta = checked_add_u32(delta, multiplied)?
+        n = m
+
+        let c: u64 = 0
+        while c < code_points.len() {
+            let point = code_points[c]
+            if point < n {
+                delta = checked_add_u32(delta, 1)?
+            }
+            if point != n {
+                c += 1
+                continue
+            }
+            let q = delta
+            let kk: u32 = 36
+            loop {
+                let t: u32 = if kk <= bias {
+                    1
+                } else if kk >= bias + 26 {
+                    26
+                } else {
+                    kk - bias
+                }
+                if q < t {
+                    break
+                }
+                output.push_scalar(punycode_digit(t + (q - t) % (36 - t)))
+                q = (q - t) / (36 - t)
+                kk += 36
+            }
+            output.push_scalar(punycode_digit(q))
+            bias = punycode_adapt(delta, (handled + 1).to_u32(), handled == basic_count)
+            delta = 0
+            handled += 1
+            c += 1
+        }
+
+        delta = checked_add_u32(delta, 1)?
+        let next_n = checked_add_u32(n, 1)?
+        n = next_n
+    }
+
+    .Some(output)
+}
+
+priv fn punycode_digit(value: u32) -> u32 {
+    if value < 26 {
+        97 + value
+    } else {
+        48 + value - 26
+    }
+}
+
+priv fn punycode_adapt(delta: u32, number_of_points: u32, first_time: bool) -> u32 {
+    let adjusted: u32 = if first_time { delta / 700 } else { delta / 2 }
+    let points: u32 = if number_of_points < 1 { 1 } else { number_of_points }
+    adjusted = adjusted + adjusted / points
+    let k: u32 = 0
+    while adjusted > 455 {
+        adjusted = adjusted / 35
+        k = k + 36
+    }
+    k + (((35 + 1) * adjusted) / (adjusted + 38))
+}
+
+priv fn is_c0_control_percent_encoded(character: std.text.Char) -> bool {
+    character <= 31 || character > 126
+}
+
+priv fn in_path_set(character: std.text.Char) -> bool {
+    is_c0_control_percent_encoded(character)
+        || character == ' ' || character == '"' || character == '<' || character == '>'
+        || character == '^' || character == '`' || character == '{' || character == '}'
+}
+
+priv fn in_query_set(character: std.text.Char) -> bool {
+    is_c0_control_percent_encoded(character)
+        || character == ' ' || character == '"' || character == '\'' || character == '<'
+        || character == '>'
+}
+
+priv fn in_fragment_set(character: std.text.Char) -> bool {
+    is_c0_control_percent_encoded(character)
+        || character == ' ' || character == '"' || character == '<' || character == '>'
+        || character == '`'
+}
+
+priv fn in_userinfo_set(character: std.text.Char) -> bool {
+    if is_c0_control_percent_encoded(character) {
+        return true
+    }
+    character == ' ' || character == '"' || character == '<' || character == '>'
+        || character == '^' || character == '`' || character == '{' || character == '}'
+        || character == '/' || character == ':' || character == ';' || character == '='
+        || character == '@' || character == '[' || character == '\\' || character == ']'
+        || character == '|'
+}
+
+priv fn encode_query(query: str) -> str {
+    let result: str = ""
+    for character in query.chars() {
+        if in_query_set(character) {
+            push_percent_encoded(mut result, character)
+        } else {
+            result.push_char(character)
+        }
+    }
+    result
+}
+
+priv fn encode_fragment(fragment: str) -> str {
+    let result: str = ""
+    for character in fragment.chars() {
+        if in_fragment_set(character) {
+            push_percent_encoded(mut result, character)
+        } else {
+            result.push_char(character)
+        }
+    }
+    result
+}
+
+priv fn encode_userinfo(userinfo: str) -> str {
+    let result: str = ""
+    for character in userinfo.chars() {
+        if in_userinfo_set(character) {
+            push_percent_encoded(mut result, character)
+        } else {
+            result.push_char(character)
+        }
+    }
+    result
+}
+
+priv fn hex_upper_digit(value: u8) -> u32 {
+    if value < 10 {
+        48 + value.to_u32()
+    } else {
+        55 + value.to_u32()
+    }
+}
+
+priv fn push_percent_encoded(mut output: str, character: std.text.Char) {
+    let single: str = ""
+    single.push_char(character)
+    let bytes: [u8] = single
+    for byte in bytes {
+        output.push("%")
+        output.push_scalar(hex_upper_digit(byte >> 4))
+        output.push_scalar(hex_upper_digit(byte & 15))
+    }
+}

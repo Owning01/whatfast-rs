@@ -1,0 +1,107 @@
+namespace wf.wa
+
+// Framed bridge transport: 4-byte big-endian length + one encoded Envelope.
+// The contract allows frames up to 16 MiB on this side.
+
+pub const MAX_FRAME_BYTES: u64 = 16_777_216u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FrameError {
+    Closed,
+    Length { length: u32 },
+    Decode,
+    NotARequest,
+    Truncated,
+    Io,
+}
+
+pub fn frame_bytes(env: wf.protocol.Envelope) -> std.Vec<u8> fails { FrameError } {
+    let payload: std.Vec<u8> = wf.protocol.encode_envelope(env)
+    if payload.len() > MAX_FRAME_BYTES {
+        fail FrameError.Length { length: payload.len().to_u32() }
+    }
+    let out: std.Vec<u8> = std.Vec.with_capacity<u8>(payload.len() + 4u64)
+    let len: u32 = payload.len().to_u32()
+    out.push(((len >> 24u32) & 0xffu32).to_u8())
+    out.push(((len >> 16u32) & 0xffu32).to_u8())
+    out.push(((len >> 8u32) & 0xffu32).to_u8())
+    out.push((len & 0xffu32).to_u8())
+    out.push_bytes(payload.view_of())
+    out
+}
+
+pub fn unframe(data: [u8]) -> wf.protocol.Envelope fails { FrameError } {
+    if data.len() < 4u64 {
+        fail FrameError.Truncated
+    }
+    let length: u64 = (data[0].to_u64() << 24u64)
+        | (data[1].to_u64() << 16u64)
+        | (data[2].to_u64() << 8u64)
+        | data[3].to_u64()
+    if length == 0u64 || length > MAX_FRAME_BYTES {
+        fail FrameError.Length { length: length.to_u32() }
+    }
+    if data.len() < 4u64 + length {
+        fail FrameError.Truncated
+    }
+    let end: u64 = 4u64 + length
+    let payload = data[4u64..end]
+    match wf.protocol.decode_envelope(payload) {
+        .Some(env) => env,
+        .None => fail FrameError.Decode,
+    }
+}
+
+priv fn read_exact(mut into: std.bytes.Bytes, need: u64) -> bool needs { std.sys.Stdio } fails { FrameError } {
+    while into.len() < need {
+        let want = need - into.len()
+        let got: u64 = try {
+            std.sys.Stdio.read_in_max(mut into, want)?
+        } catch {
+            _ => fail FrameError.Io,
+        }
+        if got == 0u64 { return false }
+    }
+    true
+}
+
+/// Reads one length-prefixed request envelope from stdin.
+pub fn read_frame() -> wf.protocol.Envelope needs { std.sys.Stdio } fails { FrameError } {
+    let header: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    let got_header = read_exact(mut header, 4u64)?
+    if !got_header {
+        if header.len() == 0u64 { fail FrameError.Closed }
+        fail FrameError.Truncated
+    }
+    let length: u64 = (header.byte(0u64).to_u64() << 24u64)
+        | (header.byte(1u64).to_u64() << 16u64)
+        | (header.byte(2u64).to_u64() << 8u64)
+        | header.byte(3u64).to_u64()
+    if length == 0u64 || length > MAX_FRAME_BYTES {
+        fail FrameError.Length { length: length.to_u32() }
+    }
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(length)
+    let got_payload = read_exact(mut payload, length)?
+    if !got_payload { fail FrameError.Truncated }
+    match wf.protocol.decode_envelope(payload.view_of()) {
+        .Some(env) => {
+            let is_request: bool = match env.body.clone() {
+                .Some(.Request(_)) => true,
+                _ => false,
+            }
+            if !is_request { fail FrameError.NotARequest }
+            env
+        },
+        .None => fail FrameError.Decode,
+    }
+}
+
+/// Writes one envelope to stdout as a length-prefixed frame.
+pub fn write_frame(env: wf.protocol.Envelope) needs { std.sys.Stdio } fails { FrameError } {
+    let frame: std.Vec<u8> = frame_bytes(env)?
+    try {
+        std.sys.Stdio.write_out(frame.view_of())?
+    } catch {
+        _ => fail FrameError.Io,
+    }
+}

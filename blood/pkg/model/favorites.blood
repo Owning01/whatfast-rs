@@ -1,0 +1,152 @@
+/// The favorite conversations of the profile (port of
+/// `crates/whatfast-model/src/favorites.rs` to JSON).
+///
+/// The file is a JSON array of chat ids, sorted so saving an unchanged set
+/// does not rewrite the contents in another order. The replacement is atomic.
+namespace wf.model
+
+/// Reads the favorite conversations of the active profile.
+pub fn load_favorites() -> Set<str> needs { std.sys.Env, std.sys.Fs } {
+    load_favorites_from(favorites_path())
+}
+
+/// Reads a favorites file; a missing or broken file gives an empty set.
+pub fn load_favorites_from(path: str) -> Set<str> needs { std.sys.Fs } {
+    let result = Set.new()
+    if fav_read_opt(path) is .Some(text) {
+        let cleaned = fav_trim_bom(text)
+        let decoded = try {
+            std.json.decode<Vec<str>>(cleaned)?
+        } catch {
+            std.json.Bad { .. } => [],
+        }
+        for i in 0..decoded.len() {
+            let id = decoded[i].trim()
+            if !id.is_empty() {
+                result.insert(id.clone())
+            }
+        }
+    }
+    result
+}
+
+/// Stores the favorites of the active profile atomically.
+pub fn save_favorites(favorites: Set<str>) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    save_favorites_to(favorites_path(), favorites)?
+}
+
+/// Stores a favorites file atomically, one JSON array with sorted ids.
+pub fn save_favorites_to(path: str, favorites: Set<str>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ids = favorite_ids_sorted(favorites)
+    let text = std.json.encode<Vec<str>>(ids)
+    fav_ensure_parent(path)?
+    std.sys.Fs.write_atomic(path, fav_utf8(text))?
+}
+
+/// The ids of the favorites sorted ascending (the order of the JSON file).
+pub fn favorite_ids_sorted(favorites: Set<str>) -> Vec<str> {
+    let ids: Vec<str> = []
+    let items = favorites.items_view()
+    for i in 0..items.len() {
+        ids.push(items[i].clone())
+    }
+    fav_sort_ids(mut ids)
+    ids
+}
+
+/// Whether a conversation is marked as favorite.
+pub fn is_favorite(favorites: Set<str>, chat_id: str) -> bool {
+    favorites.contains_str(chat_id)
+}
+
+/// Marks or unmarks a conversation as favorite; returns whether it is a
+/// favorite after the change.
+pub fn toggle_favorite(mut favorites: Set<str>, chat_id: str) -> bool {
+    if favorites.contains_str(chat_id) {
+        let _ = favorites.remove(chat_id)
+        return false
+    }
+    favorites.insert(chat_id.clone())
+    true
+}
+
+/// Replaces the favorites from a slice of ids.
+pub fn favorites_from_ids(ids: [str]) -> Set<str> {
+    let set = Set.new()
+    for i in 0..ids.len() {
+        let id = ids[i].trim()
+        if !id.is_empty() {
+            set.insert(id.clone())
+        }
+    }
+    set
+}
+
+priv fn fav_str_less(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0..n {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+    }
+    ab.len < bb.len
+}
+
+priv fn fav_sort_ids(mut ids: Vec<str>) {
+    let i: u64 = 1
+    while i < ids.len() {
+        let j: u64 = i
+        while j > 0 {
+            if !fav_str_less(ids[j], ids[j - 1]) {
+                break
+            }
+            ids.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn fav_trim_bom(text: str) -> str {
+    let bytes: [u8] = text
+    if bytes.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return text[3..].clone()
+    }
+    text.clone()
+}
+
+priv fn fav_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }
+}
+
+priv fn fav_utf8(text: str) -> Vec<u8> {
+    let buffer = std.bytes.Bytes.with_capacity(text.len)
+    buffer.push_str(text)
+    std.bytes.Bytes.into_vec(move buffer)
+}
+
+priv fn fav_ensure_parent(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: [u8] = path
+    let last: i64 = -1
+    for i in 0..bytes.len {
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            last = i.to_i64()
+        }
+    }
+    if last <= 0 {
+        return
+    }
+    let cut = last.to_u64()
+    if cut == 2u64 && bytes.len > 1 && bytes[1] == ':' {
+        return
+    }
+    std.sys.Fs.make_dir_all(path[..cut].clone())?
+}

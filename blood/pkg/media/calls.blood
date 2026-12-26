@@ -1,0 +1,733 @@
+namespace wf.media.calls
+
+/// The audio clock of the call engine (16 kHz mono).
+pub const RATE: u32 = 16_000
+/// Samples in one 60 ms engine frame.
+pub const FRAME_SAMPLES: u64 = 960
+/// Bytes of one s16le engine frame (960 samples * 2).
+pub const FRAME_BYTES: u64 = 1_920
+/// How many frames the capture queue holds before dropping the oldest.
+pub const QUEUE_FRAMES: u64 = 8
+
+/// Video geometry shared by both ends of a call.
+pub const WIDTH: u32 = 640
+pub const HEIGHT: u32 = 360
+/// Bytes of one decoded BGRA frame.
+pub const FRAME_PIXEL_BYTES: u64 = 921_600u64
+/// Frames per second of both call video directions.
+pub const FPS: u32 = 15
+
+// ---------------------------------------------------------------------------
+// Sample normalization (all device formats to -1..1)
+// ---------------------------------------------------------------------------
+
+pub fn normalize_f32(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+pub fn normalize_f64(value: f64) -> f32 {
+    if value.is_finite() {
+        value.clamp(-1.0, 1.0).to_f32()
+    } else {
+        0.0
+    }
+}
+
+pub fn normalize_i16(value: i16) -> f32 {
+    value.to_f32() / 32768.0
+}
+
+pub fn normalize_u16(value: u16) -> f32 {
+    (value.to_f32() - 32768.0) / 32768.0
+}
+
+pub fn normalize_i32(value: i32) -> f32 {
+    value.to_f32() / 2147483648.0
+}
+
+pub fn normalize_u32(value: u32) -> f32 {
+    (value.to_f64() - 2147483648.0).to_f32() / 2147483648.0
+}
+
+pub fn normalize_i8(value: i8) -> f32 {
+    value.to_f32() / 128.0
+}
+
+pub fn normalize_u8(value: u8) -> f32 {
+    (value.to_f32() - 128.0) / 128.0
+}
+
+// ---------------------------------------------------------------------------
+// Voice capture DSP (ported from call_audio.rs)
+// ---------------------------------------------------------------------------
+
+/// A Direct Form II Transposed biquad with f64 state.
+pub struct Biquad {
+    pub b0: f64,
+    pub b1: f64,
+    pub b2: f64,
+    pub a1: f64,
+    pub a2: f64,
+    pub x1: f64,
+    pub x2: f64,
+    pub y1: f64,
+    pub y2: f64,
+}
+
+pub fn Biquad.new(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Biquad {
+    Biquad {
+        b0, b1, b2, a1, a2,
+        x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0,
+    }
+}
+
+pub fn Biquad.highpass(frequency: f64, rate: f64, q: f64) -> Biquad {
+    let omega: f64 = std.f64.TAU * frequency / rate
+    let cosine: f64 = omega.cos()
+    let alpha: f64 = omega.sin() / (2.0 * q)
+    let a0: f64 = 1.0 + alpha
+    Biquad.new(
+        ((1.0 + cosine) / 2.0) / a0,
+        -(1.0 + cosine) / a0,
+        ((1.0 + cosine) / 2.0) / a0,
+        (-2.0 * cosine) / a0,
+        (1.0 - alpha) / a0,
+    )
+}
+
+pub fn Biquad.lowpass(frequency: f64, rate: f64, q: f64) -> Biquad {
+    let omega: f64 = std.f64.TAU * frequency / rate
+    let cosine: f64 = omega.cos()
+    let alpha: f64 = omega.sin() / (2.0 * q)
+    let a0: f64 = 1.0 + alpha
+    Biquad.new(
+        ((1.0 - cosine) / 2.0) / a0,
+        (1.0 - cosine) / a0,
+        ((1.0 - cosine) / 2.0) / a0,
+        (-2.0 * cosine) / a0,
+        (1.0 - alpha) / a0,
+    )
+}
+
+/// One sample through the biquad; state lives in the struct.
+pub fn Biquad.process(mut b: Biquad, sample: f64) -> f64 {
+    let out: f64 = b.b0 * sample + b.b1 * b.x1 + b.b2 * b.x2 - b.a1 * b.y1 - b.a2 * b.y2
+    b.x2 = b.x1
+    b.x1 = sample
+    b.y2 = b.y1
+    b.y1 = out
+    out
+}
+
+/// Highpass (DC/rumble) plus two Butterworth lowpass sections chosen from
+/// the device rate.
+pub struct Filters {
+    pub highpass: Biquad,
+    pub has_highpass: bool,
+    pub lowpass_1: Biquad,
+    pub lowpass_2: Biquad,
+    pub has_lowpass: bool,
+}
+
+pub fn Filters.new(rate: u32) -> Filters {
+    let rate_f: f64 = rate.to_f64()
+    let scaled: f64 = 0.42 * rate_f
+    let corner: f64 = if scaled < 7000.0 { scaled } else { 7000.0 }
+    let hp = Biquad.highpass(80.0, rate_f, 0.7071067811865476)
+    let lp1 = Biquad.lowpass(corner, rate_f, 0.5411961)
+    let lp2 = Biquad.lowpass(corner, rate_f, 1.306563)
+    Filters {
+        highpass: hp,
+        has_highpass: rate > 200u32,
+        lowpass_1: lp1,
+        lowpass_2: lp2,
+        has_lowpass: rate > RATE,
+    }
+}
+
+pub fn Filters.apply(mut f: Filters, sample: f32) -> f32 {
+    let value: f64 = sample.to_f64()
+    if f.has_highpass {
+        value = f.highpass.process(value)
+    }
+    if f.has_lowpass {
+        value = f.lowpass_1.process(value)
+        value = f.lowpass_2.process(value)
+    }
+    value.clamp(-4.0, 4.0).to_f32()
+}
+
+/// Device geometry plus the buffers reused across callbacks. It converts
+/// device-rate samples into engine-clock 16 kHz i16 frames of 960 samples.
+pub struct Resampler {
+    pub rate: u32,
+    pub channels: u32,
+    pub filters: Filters,
+    pub carry: Vec<f32>,
+    pub pending: Vec<i16>,
+    pub position: f64,
+    pub muted: bool,
+}
+
+pub fn Resampler.new(rate: u32, channels: u32) -> Resampler {
+    Resampler {
+        rate,
+        channels,
+        filters: Filters.new(rate),
+        carry: [],
+        pending: [],
+        position: 0.0,
+        muted: false,
+    }
+}
+
+pub fn Resampler.set_muted(mut r: Resampler, muted: bool) {
+    r.muted = muted
+}
+
+/// Accepts one device callback worth of normalized f32 samples and appends
+/// the engine-clock samples to `pending`.
+pub fn Resampler.accept(mut r: Resampler, samples: [f32]) {
+    let ch: u64 = if r.channels == 0u32 { 1u64 } else { r.channels.to_u64() }
+    let n: u64 = samples.len()
+    let i: u64 = 0
+    while i + ch <= n {
+        let sum: f64 = 0.0
+        let j: u64 = 0
+        while j < ch {
+            sum += samples[i + j].to_f64()
+            j += 1u64
+        }
+        let mono: f32 = (sum / ch.to_f64()).to_f32()
+        let filtered: f32 = r.filters.apply(mono)
+        r.carry.push(filtered)
+        i += ch
+    }
+    if r.rate == 0u32 {
+        return
+    }
+    let ratio: f64 = r.rate.to_f64() / RATE.to_f64()
+    let guard_limit: u64 = 4_000_000u64
+    let steps: u64 = 0
+    while steps < guard_limit {
+        let index: u64 = r.position.to_u64()
+        if index >= r.carry.len() || index + 1u64 >= r.carry.len() {
+            break
+        }
+        let fraction: f32 = (r.position - index.to_f64()).to_f32()
+        let sample: f32 = r.carry[index] * (1.0 - fraction) + r.carry[index + 1u64] * fraction
+        if r.muted {
+            r.pending.push(0i16)
+        } else {
+            let quantized: i16 = (sample.clamp(-1.0, 1.0) * 32767.0).round().to_i16()
+            r.pending.push(quantized)
+        }
+        r.position += ratio
+        steps += 1u64
+    }
+    let raw_consumed: u64 = r.position.to_u64()
+    let carry_len: u64 = r.carry.len()
+    let consumed: u64 = if raw_consumed > carry_len { carry_len } else { raw_consumed }
+    if consumed > 0u64 {
+        let rest: Vec<f32> = []
+        let k: u64 = consumed
+        while k < r.carry.len() {
+            rest.push(r.carry[k])
+            k += 1u64
+        }
+        r.carry = rest
+        r.position -= consumed.to_f64()
+    }
+    let max_pending: u64 = FRAME_SAMPLES * QUEUE_FRAMES
+    if r.pending.len() > max_pending {
+        let drop: u64 = r.pending.len() - max_pending
+        let rest: Vec<i16> = []
+        let k: u64 = drop
+        while k < r.pending.len() {
+            rest.push(r.pending[k])
+            k += 1u64
+        }
+        r.pending = rest
+    }
+}
+
+pub fn Resampler.pending_frames(r: Resampler) -> u64 {
+    r.pending.len() / FRAME_SAMPLES
+}
+
+/// Removes and returns the oldest complete 960-sample frame.
+pub fn Resampler.take_frame(mut r: Resampler) -> Option<Vec<i16>> {
+    if r.pending.len() < FRAME_SAMPLES {
+        return Option.None
+    }
+    let frame: Vec<i16> = []
+    for i in 0..FRAME_SAMPLES {
+        frame.push(r.pending[i])
+    }
+    let rest: Vec<i16> = []
+    let k: u64 = FRAME_SAMPLES
+    while k < r.pending.len() {
+        rest.push(r.pending[k])
+        k += 1u64
+    }
+    r.pending = rest
+    Option.Some(frame)
+}
+
+pub fn frame_to_f32(frame: [i16]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for sample in frame {
+        out.push(sample.to_f32() / 32768.0)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Live microphone capture through ffmpeg (16 kHz mono s16le pipe)
+// ---------------------------------------------------------------------------
+
+pub fn capture_args(device: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("-hide_banner")
+    out.push("-loglevel")
+    out.push("error")
+    out.push("-nostdin")
+    out.push("-f")
+    out.push("dshow")
+    out.push("-i")
+    out.push("audio=${device}")
+    out.push("-vn")
+    out.push("-ac")
+    out.push("1")
+    out.push("-ar")
+    out.push("16000")
+    out.push("-f")
+    out.push("s16le")
+    out.push("pipe:1")
+    out
+}
+
+pub struct Capture {
+    pub id: i32,
+    pub pending: std.bytes.Bytes,
+    pub muted: bool,
+    pub closed: bool,
+}
+
+pub fn Capture.open_device(device: str) -> Result<Capture, str> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+} {
+    let tool = match wf.media.ffmpeg.ffmpeg() {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("ffmpeg is not installed, so the microphone cannot start"),
+    }
+    let id = wf.platform.proc.spawn_args(tool, capture_args(device), "")
+    if id < 0 {
+        return Result.Err("the microphone could not start")
+    }
+    Result.Ok(Capture {
+        id,
+        pending: std.bytes.Bytes.new(),
+        muted: false,
+        closed: false,
+    })
+}
+
+pub fn Capture.open() -> Result<Capture, str> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Clock,
+    wf.platform.WinPlatform,
+} {
+    let device = match wf.media.audio.default_device() {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("there is no microphone in this device"),
+    }
+    Capture.open_device(device)
+}
+
+pub fn Capture.set_muted(mut c: Capture, muted: bool) {
+    c.muted = muted
+}
+
+pub fn Capture.pump(mut c: Capture, max_reads: u64) -> i32 needs { wf.platform.WinPlatform } {
+    if c.closed || c.id < 0 {
+        return -2
+    }
+    let tmp = std.bytes.Bytes.zeroed(16384)
+    let last: i32 = 0
+    let i: u64 = 0
+    while i < max_reads {
+        let sl = tmp.slice_mut(0, 16384u64)
+        let n = wf.platform.proc.read(c.id, mut sl)
+        last = n
+        if n > 0 {
+            c.pending.push_bytes(tmp.view_range(0, n.to_u64()))
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    last
+}
+
+/// Reads the next 60 ms engine frame, if enough PCM arrived.
+pub fn Capture.poll_frame(mut c: Capture) -> Option<Vec<i16>> needs { wf.platform.WinPlatform } {
+    if c.closed || c.id < 0 {
+        return Option.None
+    }
+    if c.pending.len() < FRAME_BYTES {
+        let _ = c.pump(8u64)
+    }
+    if c.pending.len() < FRAME_BYTES {
+        return Option.None
+    }
+    let frame: Vec<i16> = []
+    for i in 0..FRAME_SAMPLES {
+        let at: u64 = i * 2u64
+        let lo: u16 = c.pending.byte(at).to_u16()
+        let hi: u16 = c.pending.byte(at + 1u64).to_u16()
+        let raw: u16 = lo | (hi << 8u16)
+        if c.muted {
+            frame.push(0i16)
+        } else {
+            frame.push(raw.to_i16())
+        }
+    }
+    let total: u64 = c.pending.len()
+    c.pending.copy_within(0u64, FRAME_BYTES, total - FRAME_BYTES)
+    c.pending.truncate(total - FRAME_BYTES)
+    Option.Some(frame)
+}
+
+pub fn Capture.alive(c: Capture) -> bool needs { wf.platform.WinPlatform } {
+    !c.closed && c.id >= 0 && wf.platform.proc.alive(c.id)
+}
+
+pub fn Capture.close(mut c: Capture) needs { wf.platform.WinPlatform } {
+    if !c.closed && c.id >= 0 {
+        let _ = wf.platform.proc.close(c.id)
+    }
+    c.id = -1
+    c.closed = true
+}
+
+// ---------------------------------------------------------------------------
+// Call video (H.264 640x360 @ 15 fps, ported from call_video.rs)
+// ---------------------------------------------------------------------------
+
+pub fn video_filter() -> str {
+    "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,fps=15"
+}
+
+/// ffmpeg arguments that capture a DirectShow camera as Annex-B H.264.
+pub fn camera_encoder_args(device: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("-hide_banner")
+    out.push("-loglevel")
+    out.push("error")
+    out.push("-nostdin")
+    out.push("-f")
+    out.push("dshow")
+    out.push("-rtbufsize")
+    out.push("64M")
+    out.push("-i")
+    out.push("video=${device}")
+    out.push("-vf")
+    out.push(video_filter())
+    out.push("-c:v")
+    out.push("libx264")
+    out.push("-preset")
+    out.push("ultrafast")
+    out.push("-tune")
+    out.push("zerolatency")
+    out.push("-profile:v")
+    out.push("baseline")
+    out.push("-level")
+    out.push("3.1")
+    out.push("-pix_fmt")
+    out.push("yuv420p")
+    out.push("-g")
+    out.push("15")
+    out.push("-keyint_min")
+    out.push("15")
+    out.push("-sc_threshold")
+    out.push("0")
+    out.push("-b:v")
+    out.push("800k")
+    out.push("-maxrate")
+    out.push("800k")
+    out.push("-bufsize")
+    out.push("800k")
+    out.push("-x264-params")
+    out.push("aud=1:repeat-headers=1")
+    out.push("-f")
+    out.push("h264")
+    out.push("pipe:1")
+    out
+}
+
+/// ffmpeg arguments for screen sharing (gdigrab on Windows, x11grab elsewhere).
+pub fn screen_share_args_for(is_windows: bool, display: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("-hide_banner")
+    out.push("-loglevel")
+    out.push("error")
+    out.push("-nostdin")
+    if is_windows {
+        out.push("-f")
+        out.push("gdigrab")
+        out.push("-framerate")
+        out.push("15")
+        out.push("-i")
+        out.push("desktop")
+    } else {
+        out.push("-f")
+        out.push("x11grab")
+        out.push("-framerate")
+        out.push("15")
+        out.push("-i")
+        out.push(display.clone())
+    }
+    out.push("-vf")
+    out.push(video_filter())
+    out.push("-c:v")
+    out.push("libx264")
+    out.push("-preset")
+    out.push("ultrafast")
+    out.push("-tune")
+    out.push("zerolatency")
+    out.push("-pix_fmt")
+    out.push("yuv420p")
+    out.push("-f")
+    out.push("h264")
+    out.push("pipe:1")
+    out
+}
+
+pub fn screen_share_args() -> Vec<str> needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        screen_share_args_for(true, "")
+    } else {
+        let display = match std.sys.Env.var("DISPLAY") {
+            Option.Some(value) => value,
+            Option.None => ":0.0",
+        }
+        screen_share_args_for(false, display)
+    }
+}
+
+/// ffmpeg arguments that decode peer Annex-B H.264 into BGRA frames.
+pub fn decoder_args() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("-hide_banner")
+    out.push("-loglevel")
+    out.push("error")
+    out.push("-nostdin")
+    out.push("-flags")
+    out.push("low_delay")
+    out.push("-probesize")
+    out.push("32")
+    out.push("-analyzeduration")
+    out.push("0")
+    out.push("-f")
+    out.push("h264")
+    out.push("-i")
+    out.push("pipe:0")
+    out.push("-f")
+    out.push("rawvideo")
+    out.push("-pix_fmt")
+    out.push("bgra")
+    out.push("-s")
+    out.push("640x360")
+    out.push("pipe:1")
+    out
+}
+
+pub struct Camera {
+    pub id: i32,
+    pub produced: bool,
+    pub closed: bool,
+}
+
+pub fn Camera.open_device(device: str) -> Result<Camera, str> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+} {
+    let tool = match wf.media.ffmpeg.ffmpeg() {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("ffmpeg is not installed, so the camera cannot start"),
+    }
+    let id = wf.platform.proc.spawn_args(tool, camera_encoder_args(device), "")
+    if id < 0 {
+        return Result.Err("the camera could not start")
+    }
+    Result.Ok(Camera { id, produced: false, closed: false })
+}
+
+/// Opens the first camera that stays alive through its startup check.
+pub fn Camera.open() -> Result<Camera, str> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Clock,
+    wf.platform.WinPlatform,
+} {
+    let devices = wf.media.video.devices()
+    if devices.len() == 0u64 {
+        return Result.Err("there is no camera in this device")
+    }
+    let limit: u64 = if devices.len() < 4u64 { devices.len() } else { 4u64 }
+    for i in 0..limit {
+        match Camera.open_device(devices[i].clone()) {
+            Result.Ok(cam) => {
+                std.time.sleep(std.time.millis(120i64))
+                if wf.platform.proc.alive(cam.id) {
+                    return Result.Ok(cam)
+                }
+                cam.close()
+            }
+            Result.Err(_) => (),
+        }
+    }
+    Result.Err("the camera could not be opened")
+}
+
+/// Opens the ffmpeg screen-share encoder (gdigrab / x11grab).
+pub fn Camera.open_screen() -> Result<Camera, str> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+} {
+    let tool = match wf.media.ffmpeg.ffmpeg() {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("ffmpeg is required for screen share"),
+    }
+    let id = wf.platform.proc.spawn_args(tool, screen_share_args(), "")
+    if id < 0 {
+        return Result.Err("the screen share could not start")
+    }
+    Result.Ok(Camera { id, produced: false, closed: false })
+}
+
+/// Reads the next H.264 chunk from the encoder without blocking.
+pub fn Camera.try_take(mut c: Camera) -> Option<Vec<u8>> needs { wf.platform.WinPlatform } {
+    if c.closed || c.id < 0 {
+        return Option.None
+    }
+    let tmp = std.bytes.Bytes.zeroed(8192)
+    let sl = tmp.slice_mut(0, 8192u64)
+    let n = wf.platform.proc.read(c.id, mut sl)
+    if n > 0 {
+        c.produced = true
+        return Option.Some(tmp.view_range(0, n.to_u64()).to_vec())
+    }
+    Option.None
+}
+
+pub fn Camera.alive(c: Camera) -> bool needs { wf.platform.WinPlatform } {
+    !c.closed && c.id >= 0 && wf.platform.proc.alive(c.id)
+}
+
+/// True when no device ever produced a frame.
+pub fn Camera.failed(c: Camera) -> bool needs { wf.platform.WinPlatform } {
+    !c.produced && !Camera.alive(c)
+}
+
+/// True when the camera streamed and then stopped.
+pub fn Camera.ended(c: Camera) -> bool needs { wf.platform.WinPlatform } {
+    c.produced && !Camera.alive(c)
+}
+
+pub fn Camera.close(mut c: Camera) needs { wf.platform.WinPlatform } {
+    if !c.closed && c.id >= 0 {
+        let _ = wf.platform.proc.kill(c.id)
+        let _ = wf.platform.proc.close(c.id)
+    }
+    c.id = -1
+    c.closed = true
+}
+
+/// Decoder pipe: access units in, BGRA frames of 640x360 out.
+pub struct Decoder {
+    pub id: i32,
+    pub pending: std.bytes.Bytes,
+    pub closed: bool,
+}
+
+pub fn Decoder.open() -> Result<Decoder, str> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+} {
+    let tool = match wf.media.ffmpeg.ffmpeg() {
+        Option.Some(value) => value,
+        Option.None => return Result.Err("ffmpeg is not installed, so the video cannot be decoded"),
+    }
+    let id = wf.platform.proc.spawn_args(tool, decoder_args(), "")
+    if id < 0 {
+        return Result.Err("the decoder did not start")
+    }
+    Result.Ok(Decoder { id, pending: std.bytes.Bytes.new(), closed: false })
+}
+
+/// Hands one Annex-B access unit to the decoder.
+pub fn Decoder.push(d: Decoder, access_unit: [u8]) -> i32 needs { wf.platform.WinPlatform } {
+    if d.closed || d.id < 0 {
+        return -2
+    }
+    wf.platform.proc.write(d.id, access_unit)
+}
+
+/// Returns the next complete BGRA frame when one is ready.
+pub fn Decoder.try_take(mut d: Decoder) -> Option<Vec<u8>> needs { wf.platform.WinPlatform } {
+    if d.closed || d.id < 0 {
+        return Option.None
+    }
+    if d.pending.len() < FRAME_PIXEL_BYTES {
+        let tmp = std.bytes.Bytes.zeroed(131072)
+        let reads: u64 = 0
+        while d.pending.len() < FRAME_PIXEL_BYTES && reads < 64u64 {
+            let sl = tmp.slice_mut(0, 131072u64)
+            let n = wf.platform.proc.read(d.id, mut sl)
+            if n <= 0 {
+                break
+            }
+            d.pending.push_bytes(tmp.view_range(0, n.to_u64()))
+            reads += 1u64
+        }
+    }
+    if d.pending.len() < FRAME_PIXEL_BYTES {
+        return Option.None
+    }
+    let frame: Vec<u8> = d.pending.view_range(0, FRAME_PIXEL_BYTES).to_vec()
+    let total: u64 = d.pending.len()
+    d.pending.copy_within(0u64, FRAME_PIXEL_BYTES, total - FRAME_PIXEL_BYTES)
+    d.pending.truncate(total - FRAME_PIXEL_BYTES)
+    Option.Some(frame)
+}
+
+pub fn Decoder.alive(d: Decoder) -> bool needs { wf.platform.WinPlatform } {
+    !d.closed && d.id >= 0 && wf.platform.proc.alive(d.id)
+}
+
+pub fn Decoder.close(mut d: Decoder) needs { wf.platform.WinPlatform } {
+    if !d.closed && d.id >= 0 {
+        let _ = wf.platform.proc.kill(d.id)
+        let _ = wf.platform.proc.close(d.id)
+    }
+    d.id = -1
+    d.closed = true
+}

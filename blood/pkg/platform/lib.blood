@@ -1,0 +1,200 @@
+namespace wf.platform
+
+// Win32 bridge implemented in win_platform.c (compiled by clang through the
+// package FFI on Windows). Every function returns an i32 status, a count, or a
+// handle index; negative values are errors. On non-Windows hosts the C file
+// provides safe stubs, so the package checks everywhere.
+
+pub shareable extern service WinPlatform {
+    fn wf_win_current_pid() -> u32 = "wf_win_current_pid";
+
+    // Sidecar processes with piped stdin/stdout/stderr (non-blocking reads).
+    fn wf_win_proc_spawn(exe: [u8], args: [u8], cwd: [u8]) -> i32 = "wf_win_proc_spawn";
+    fn wf_win_proc_write(id: i32, bytes: [u8]) -> i32 = "wf_win_proc_write";
+    fn wf_win_proc_read(id: i32, mut out: [u8]) -> i32 = "wf_win_proc_read";
+    fn wf_win_proc_read_err(id: i32, mut out: [u8]) -> i32 = "wf_win_proc_read_err";
+    fn wf_win_proc_alive(id: i32) -> i32 = "wf_win_proc_alive";
+    fn wf_win_proc_exit_code(id: i32) -> i32 = "wf_win_proc_exit_code";
+    fn wf_win_proc_kill(id: i32) -> i32 = "wf_win_proc_kill";
+    fn wf_win_proc_close(id: i32) -> i32 = "wf_win_proc_close";
+
+    // Local named pipe client (IPC / MCP).
+    fn wf_win_pipe_connect(name: [u8], timeout_ms: i32) -> i32 = "wf_win_pipe_connect";
+    fn wf_win_pipe_read(id: i32, mut out: [u8]) -> i32 = "wf_win_pipe_read";
+    fn wf_win_pipe_write(id: i32, bytes: [u8]) -> i32 = "wf_win_pipe_write";
+    fn wf_win_pipe_close(id: i32) -> i32 = "wf_win_pipe_close";
+
+    // Stray whatfast-backend processes.
+    fn wf_win_kill_stray_backends() -> i32 = "wf_win_kill_stray_backends";
+
+    // Single instance lock.
+    fn wf_win_instance_lock(path: [u8]) -> i32 = "wf_win_instance_lock";
+    fn wf_win_instance_release(path: [u8]) -> i32 = "wf_win_instance_release";
+    fn wf_win_instance_is_running(path: [u8]) -> i32 = "wf_win_instance_is_running";
+    fn wf_win_show_running_instance(path: [u8]) -> i32 = "wf_win_show_running_instance";
+
+    // Clipboard.
+    fn wf_win_clipboard_set_text(text: [u8]) -> i32 = "wf_win_clipboard_set_text";
+    fn wf_win_clipboard_get_text(mut out: [u8]) -> i32 = "wf_win_clipboard_get_text";
+    fn wf_win_clipboard_has_image() -> i32 = "wf_win_clipboard_has_image";
+    fn wf_win_clipboard_save_png(path: [u8]) -> i32 = "wf_win_clipboard_save_png";
+
+    // Native dialogs and shell.
+    fn wf_win_open_file_dialog(title: [u8], filter: [u8], mut out: [u8]) -> i32 = "wf_win_open_file_dialog";
+    fn wf_win_save_file_dialog(title: [u8], default_name: [u8], filter: [u8], mut out: [u8]) -> i32 = "wf_win_save_file_dialog";
+    fn wf_win_open_url(url: [u8]) -> i32 = "wf_win_open_url";
+    fn wf_win_reveal_file(path: [u8]) -> i32 = "wf_win_reveal_file";
+
+    // Notifications, time zone and window.
+    fn wf_win_notify_balloon(title: [u8], body: [u8]) -> i32 = "wf_win_notify_balloon";
+    fn wf_win_local_utc_offset_min(epoch_ms: i64) -> i32 = "wf_win_local_utc_offset_min";
+    fn wf_win_window_flash() -> i32 = "wf_win_window_flash";
+
+    // WinHTTP GET.
+    fn wf_win_http_get(url: [u8], mut out: [u8]) -> i32 = "wf_win_http_get";
+    fn wf_win_http_to_file(url: [u8], path: [u8], max_bytes: i64) -> i32 = "wf_win_http_to_file";
+    fn wf_win_http_last_error(mut out: [u8]) -> i32 = "wf_win_http_last_error";
+
+    // WAV playback (winmm PlaySound).
+    fn wf_win_play_sound(path: [u8], mode: i32) -> i32 = "wf_win_play_sound";
+
+    // whatsapp:// protocol registration under HKCU.
+    fn wf_win_register_scheme(exe: [u8]) -> i32 = "wf_win_register_scheme";
+}
+
+pub fn current_pid() -> u32 needs { WinPlatform } {
+    WinPlatform.wf_win_current_pid()
+}
+
+/// Decodes the first `n` bytes of a UTF-8 output buffer.
+pub fn text_slice(buf: std.bytes.Bytes, n: i32) -> str {
+    if n <= 0 {
+        return ""
+    }
+    std.text.from_utf8_lossy(buf.view_range(0, n.to_u64()))
+}
+
+/// Last WinHTTP failure reason ("HTTP 404", "connect failed (12029)", ...).
+pub fn http_last_error() -> str needs { WinPlatform } {
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let sl = buf.slice_mut(0, 1024)
+    let n = WinPlatform.wf_win_http_last_error(mut sl)
+    text_slice(buf, n)
+}
+
+/// WAV playback: mode 0 sync, 1 async, 2 stop.
+pub fn play_sound(path: str, mode: i32) -> bool needs { WinPlatform } {
+    let b = std.bytes.of_str(path)
+    let v = b.view_of()
+    WinPlatform.wf_win_play_sound(v, mode) != 0
+}
+
+/// Joins a path with the host path flavor (handles both '\\' and '/').
+pub fn path_join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+/// Parent directory of a host path, or None for empty paths and roots.
+pub fn path_parent(path: str) -> Option<str> {
+    match std.path.parent_view_in(std.path.host_flavor(), path) {
+        Option.Some(v) => Option.Some(v.to_owned()),
+        Option.None => Option.None,
+    }
+}
+
+/// Final component of a host path, or None for empty paths and roots.
+pub fn path_file_name(path: str) -> Option<str> {
+    match std.path.file_name_view_in(std.path.host_flavor(), path) {
+        Option.Some(v) => Option.Some(v.to_owned()),
+        Option.None => Option.None,
+    }
+}
+
+/// Splits a PATH-style list (';' on Windows, ':' elsewhere).
+pub fn split_path_list(raw: str) -> Vec<str> {
+    std.path.split_paths_in(std.path.host_flavor(), raw)
+}
+
+/// Removes trailing path separators from a path, keeping the root.
+pub fn strip_trailing_slashes(p: str) -> str {
+    let t = p.trim()
+    let end = std.path.trim_dir_in(std.path.host_flavor(), t).len
+    if end == 0 {
+        return t.clone()
+    }
+    t[0..end].clone()
+}
+
+/// Data directory of this profile (whatfast-model paths.rs): WHATFAST_DATA_DIR,
+/// else LOCALAPPDATA/whatfast (Windows), with WHATFAST_PROFILE splitting into
+/// profiles/<name> unless the folder was fixed by the variable.
+pub fn resolve_data_dir(
+    fixed_dir: Option<str>,
+    local_appdata: Option<str>,
+    temp_dir: Option<str>,
+    profile: Option<str>,
+) -> str {
+    match fixed_dir {
+        Option.Some(value) => return value.clone(),
+        Option.None => (),
+    }
+    let base: str = match local_appdata {
+        Option.Some(value) => value.clone(),
+        Option.None => match temp_dir {
+            Option.Some(value) => value.clone(),
+            Option.None => ".",
+        },
+    }
+    let root = path_join(base, "whatfast")
+    match profile {
+        Option.Some(name) => {
+            let trimmed = name.trim()
+            if trimmed.is_empty() {
+                root
+            } else {
+                path_join(path_join(root, "profiles"), trimmed.clone())
+            }
+        }
+        Option.None => root,
+    }
+}
+
+/// Directory of local data for the current profile.
+pub fn data_dir() -> str needs { std.sys.Env } {
+    let fixed = std.sys.Env.var("WHATFAST_DATA_DIR")
+    let local = std.sys.Env.var("LOCALAPPDATA")
+    let temp = match std.sys.Env.var("TEMP") {
+        Option.Some(v) => Option.Some(v),
+        Option.None => std.sys.Env.var("TMP"),
+    }
+    let profile = std.sys.Env.var("WHATFAST_PROFILE")
+    resolve_data_dir(fixed, local, temp, profile)
+}
+
+/// Path of the running executable, when the platform answers.
+pub fn exe_path() -> Option<str> needs { std.sys.Process } {
+    try { Option.Some(std.sys.Process.self_path()?) } catch { _ => Option.None }
+}
+
+/// Directory that contains the running executable.
+pub fn exe_dir() -> Option<str> needs { std.sys.Process } {
+    match exe_path() {
+        Option.Some(path) => path_parent(path),
+        Option.None => Option.None,
+    }
+}
+
+/// Whether `path` names a regular file.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(path)?) } catch { _ => Option.None }
+    match st {
+        Option.Some(value) => value.kind is .File,
+        Option.None => false,
+    }
+}
+
+/// Whether `path` exists (file, directory or link).
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+

@@ -1,0 +1,9 @@
+Package {
+    name: "wf.mcp"
+    version: "0.2.32"
+    deps: [
+        Dep { name: "wf.protocol", source: .Path { path: "../protocol" } }
+        Dep { name: "wf.platform", source: .Path { path: "../platform" }, allow_ffi: true }
+        Dep { name: "wf.agents", source: .Path { path: "../agents" } }
+    ]
+}

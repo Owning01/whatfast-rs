@@ -1,0 +1,411 @@
+/// Pure logic tests for wf.media: ffmpeg discovery, ffmpeg arguments,
+/// duration parsing, WAV containers, recording helpers and call DSP.
+namespace wf.media.tests
+
+fn some_u64(value: Option<u64>, expected: u64) -> bool {
+    match value {
+        Option.Some(v) => v == expected,
+        Option.None => false,
+    }
+}
+
+fn close32(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.0001
+}
+
+fn close64(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.0001
+}
+
+test "ffmpeg candidates respect override, exe folder and PATH order" {
+    let cs = wf.media.ffmpeg.candidates(
+        Option.Some("C:/tools/ffmpeg.exe"),
+        Option.Some("C:/app"),
+        ["C:/a", "C:/b"],
+    )
+    assert cs.len() == 7
+    assert cs[0] == "C:/tools/ffmpeg.exe"
+    assert cs[1] == wf.platform.path_join("C:/app", "ffmpeg.exe")
+    assert cs[2] == wf.platform.path_join("C:/app", "ffmpeg")
+    assert cs[3] == wf.platform.path_join("C:/a", "ffmpeg.exe")
+    assert cs[4] == wf.platform.path_join("C:/a", "ffmpeg")
+    assert cs[5] == wf.platform.path_join("C:/b", "ffmpeg.exe")
+    assert cs[6] == wf.platform.path_join("C:/b", "ffmpeg")
+
+    let blank = wf.media.ffmpeg.candidates(Option.Some("   "), Option.None, [])
+    assert blank.len() == 0
+
+    let probes = wf.media.ffmpeg.probe_candidates(
+        Option.Some(wf.platform.path_join("C:/app", "ffmpeg.exe")),
+        ["C:/a"],
+    )
+    assert probes.len() == 4
+    assert probes[0] == wf.platform.path_join("C:/app", "ffprobe.exe")
+    assert probes[1] == wf.platform.path_join("C:/app", "ffprobe")
+    assert probes[2] == wf.platform.path_join("C:/a", "ffprobe.exe")
+    assert probes[3] == wf.platform.path_join("C:/a", "ffprobe")
+
+    assert wf.media.ffmpeg.format_seconds(0) == "0.000"
+    assert wf.media.ffmpeg.format_seconds(1250) == "1.250"
+    assert wf.media.ffmpeg.format_seconds(500) == "0.500"
+    assert wf.media.ffmpeg.format_seconds(5) == "0.005"
+    assert wf.media.ffmpeg.format_seconds(12_345) == "12.345"
+    assert wf.media.ffmpeg.exit_ok(0) && !wf.media.ffmpeg.exit_ok(1)
+}
+
+test "video duration and clock parsing follow ffmpeg output" {
+    assert some_u64(wf.media.video.parse_seconds_ms("12.345678"), 12_345)
+    assert some_u64(wf.media.video.parse_seconds_ms("12"), 12_000)
+    assert some_u64(wf.media.video.parse_seconds_ms("0.5"), 500)
+    assert some_u64(wf.media.video.parse_seconds_ms("123.4"), 123_400)
+    assert wf.media.video.parse_seconds_ms("bad") is Option.None
+    assert wf.media.video.parse_seconds_ms(".5") is Option.None
+    assert wf.media.video.parse_seconds_ms("") is Option.None
+    assert wf.media.video.parse_seconds_ms("1.2x") is Option.None
+
+    assert some_u64(wf.media.video.parse_clock_ms("01:02:03.5"), 3_723_500)
+    assert some_u64(wf.media.video.parse_clock_ms("02:03.25"), 123_250)
+    assert some_u64(wf.media.video.parse_clock_ms("45.5"), 45_500)
+    assert wf.media.video.parse_clock_ms("a:b:c") is Option.None
+    assert wf.media.video.parse_clock_ms("1:2:3:4") is Option.None
+
+    let stderr = "  Duration: 00:01:02.50, start: 0.000000, bitrate: 640 kb/s\n"
+    assert some_u64(wf.media.video.parse_duration_line(stderr), 62_500)
+    assert some_u64(wf.media.video.parse_duration_line("Duration: 00:00:10.25, bitrate"), 10_250)
+    assert wf.media.video.parse_duration_line("no duration here") is Option.None
+}
+
+test "video dshow devices and ffmpeg arguments match the oracle" {
+    let list = "[dshow @ 0000] \"Integrated Camera\" (video)\n[dshow @ 0000] \"Microphone (Realtek)\" (audio)\n[dshow @ 0000] \"OBS Virtual Camera\" (video)\n"
+    let videos = wf.media.video.parse_video_devices(list)
+    assert videos.len() == 2
+    assert videos[0] == "Integrated Camera"
+    assert videos[1] == "OBS Virtual Camera"
+    let audios = wf.media.video.parse_audio_devices(list)
+    assert audios.len() == 1
+    assert audios[0] == "Microphone (Realtek)"
+
+    let list_args = wf.media.video.dshow_list_args()
+    assert list_args.len() == 7
+    assert list_args[0] == "-hide_banner" && list_args[1] == "-list_devices"
+    assert list_args[2] == "true" && list_args[3] == "-f"
+    assert list_args[4] == "dshow" && list_args[5] == "-i" && list_args[6] == "dummy"
+
+    let seek = wf.media.video.seek_args("/clip.mp4", 1250u64, 320u32, 180u32)
+    assert seek.len() == 17
+    assert seek[0] == "-hide_banner" && seek[1] == "-loglevel"
+    assert seek[2] == "error" && seek[3] == "-nostdin"
+    assert seek[4] == "-ss" && seek[5] == "1.250"
+    assert seek[6] == "-i" && seek[7] == "/clip.mp4"
+    assert seek[8] == "-frames:v" && seek[9] == "1"
+    assert seek[10] == "-vf" && seek[11] == "scale=320:180"
+    assert seek[12] == "-pix_fmt" && seek[13] == "bgra"
+    assert seek[14] == "-f" && seek[15] == "rawvideo" && seek[16] == "pipe:1"
+
+    let poster = wf.media.video.poster_args("in.mp4", "out.jpg")
+    assert poster.len() == 15
+    assert poster[10] == "-vf" && poster[11] == "scale=480:-2"
+    assert poster[12] == "-q:v" && poster[13] == "5"
+    assert poster[14] == "out.jpg"
+
+    let photo = wf.media.video.webcam_photo_args("Cam", "p.jpg")
+    assert photo.len() == 13
+    assert photo[6] == "-i" && photo[7] == "video=Cam"
+    assert photo[10] == "-q:v" && photo[11] == "2"
+    assert photo[12] == "p.jpg"
+
+    assert wf.media.video.clamp_capture_ms(50) == 100
+    assert wf.media.video.clamp_capture_ms(5000) == 5000
+    assert wf.media.video.clamp_capture_ms(12_000) == 12_000
+    assert wf.media.video.clamp_capture_ms(99_999) == 12_000
+
+    let clip = wf.media.video.webcam_video_args("Cam", "o.mp4", 99_999)
+    assert clip.len() == 17
+    assert clip[7] == "video=Cam"
+    assert clip[8] == "-t" && clip[9] == "12.000"
+    assert clip[10] == "-c:v" && clip[11] == "libx264"
+    assert clip[12] == "-preset" && clip[13] == "ultrafast"
+    assert clip[14] == "-pix_fmt" && clip[15] == "yuv420p"
+    assert clip[16] == "o.mp4"
+}
+
+test "audio WAV containers parse back and playback plans route transcode" {
+    let samples: Vec<i16> = []
+    for _ in 0..4800 {
+        samples.push(0i16)
+    }
+    let bytes = wf.media.audio.pcm_wav_bytes(48000u32, 1u16, samples.view_of())
+    assert bytes.len() == 9644
+    assert std.text.byte(std.text.from_utf8_lossy(bytes.view_of()), 0) == 'R'
+    match wf.media.audio.parse_wav_info(bytes.view_of()) {
+        Option.Some(info) => {
+            assert info.sample_rate == 48000
+            assert info.channels == 1
+            assert info.bits_per_sample == 16
+            assert info.data_bytes == 9600
+            assert info.duration_ms == 100
+        }
+        Option.None => assert false,
+    }
+    assert wf.media.audio.parse_wav_info("not a wav file") is Option.None
+    let tiny = wf.media.audio.wav_header(16000u32, 1u16, 16u16, 1000u32)
+    assert tiny.len() == 44
+    match wf.media.audio.parse_wav_info(tiny.view_of()) {
+        Option.Some(info) => {
+            assert info.sample_rate == 16000
+            assert info.data_bytes == 0
+            assert info.duration_ms == 0
+        }
+        Option.None => assert false,
+    }
+
+    assert wf.media.audio.extension_of("clip.MP4") == "mp4"
+    assert wf.media.audio.extension_of("folder.v1/clip") == ""
+    assert wf.media.audio.extension_of("a/b.OGG") == "ogg"
+    assert wf.media.audio.extension_of("file") == ""
+    assert wf.media.audio.extension_of("file.") == ""
+    assert wf.media.audio.is_wav("note.WAV")
+
+    let plan_ogg = wf.media.audio.playback_plan("C:/voz/nota.ogg", "C:/cache")
+    assert !plan_ogg.direct
+    assert plan_ogg.source == "C:/voz/nota.ogg"
+    assert std.text.ends_with(plan_ogg.wav_path, "playback.wav")
+    let plan_wav = wf.media.audio.playback_plan("C:/voz/nota.WAV", "C:/cache")
+    assert plan_wav.direct
+    assert plan_wav.wav_path == "C:/voz/nota.WAV"
+
+    let args = wf.media.audio.transcode_args("in.webm", "out.wav")
+    assert args.len() == 14
+    assert args[1] == "-loglevel" && args[2] == "error"
+    assert args[4] == "-i" && args[5] == "in.webm"
+    assert args[6] == "-vn" && args[7] == "-ac" && args[8] == "1"
+    assert args[9] == "-ar" && args[10] == "44100"
+    assert args[11] == "-c:a" && args[12] == "pcm_s16le"
+    assert args[13] == "out.wav"
+}
+
+test "recording thresholds, ffmpeg args and Opus resampling" {
+    assert !wf.media.recording.is_sendable_ms(399)
+    assert wf.media.recording.is_sendable_ms(400)
+    assert wf.media.recording.is_sendable_ms(300_000)
+    assert !wf.media.recording.is_sendable_ms(300_001)
+    assert wf.media.recording.clamp_request_ms(0) == 300_000
+    assert wf.media.recording.clamp_request_ms(1500) == 1500
+    assert wf.media.recording.clamp_request_ms(400_000) == 300_000
+
+    let wav_path = wf.media.recording.note_path_in("C:/data", 123u64)
+    assert std.text.contains(wav_path.clone(), "voice-notes")
+    assert std.text.ends_with(wav_path, "nota-123.wav")
+    let ogg_path = wf.media.recording.opus_note_path_in("C:/data", 123u64)
+    assert std.text.ends_with(ogg_path, "nota-123.ogg")
+    assert wf.media.recording.note_name(5u64, 7u32) == "nota-5-7.wav"
+
+    let ogg_args = wf.media.recording.capture_args("Mic (USB)", "out.ogg", 1500u64)
+    assert ogg_args.len() == 20
+    assert ogg_args[0] == "-hide_banner"
+    assert ogg_args[5] == "dshow"
+    assert ogg_args[7] == "audio=Mic (USB)"
+    assert ogg_args[9] == "-ac" && ogg_args[10] == "1"
+    assert ogg_args[11] == "-ar" && ogg_args[12] == "48000"
+    assert ogg_args[13] == "-c:a" && ogg_args[14] == "libopus"
+    assert ogg_args[15] == "-b:a" && ogg_args[16] == "32k"
+    assert ogg_args[17] == "-t" && ogg_args[18] == "1.500"
+    assert ogg_args[19] == "out.ogg"
+
+    let wav_args = wf.media.recording.capture_args("Mic", "out.wav", 0u64)
+    assert wav_args.len() == 16
+    assert wav_args[13] == "-c:a" && wav_args[14] == "pcm_s16le"
+    assert wav_args[15] == "out.wav"
+    let clamped = wf.media.recording.capture_args("Mic", "out.wav", 400_000u64)
+    assert clamped[15] == "-t" && clamped[16] == "300.000"
+    assert clamped[17] == "out.wav"
+
+    let stereo = wf.media.recording.at_opus_rate([1.0f32, -1.0f32, 0.5f32, 0.5f32], 48_000u32, 2u32)
+    assert stereo.len() == 2
+    assert close32(stereo[0], 0.0)
+    assert close32(stereo[1], 0.5)
+
+    let up = wf.media.recording.at_opus_rate([0.0f32, 0.5f32, 1.0f32, 0.5f32], 24_000u32, 1u32)
+    assert up.len() == 8
+    assert close32(up[0], 0.0)
+    assert close32(up[1], 0.25)
+    assert close32(up[2], 0.5)
+    assert close32(up[3], 0.75)
+    assert close32(up[4], 1.0)
+    assert close32(up[5], 0.75)
+    assert close32(up[6], 0.5)
+    assert close32(up[7], 0.5)
+
+    assert close32(wf.media.recording.i16_amplitude(16384i16), 0.5)
+    assert close32(wf.media.recording.u8_amplitude(255u8), 127.0 / 128.0)
+}
+
+test "call normalization scales every device sample format" {
+    assert close32(wf.media.calls.normalize_f32(2.0), 1.0)
+    assert close32(wf.media.calls.normalize_f32(-2.0), -1.0)
+    assert close32(wf.media.calls.normalize_f32(std.f32.NAN), 0.0)
+    assert close32(wf.media.calls.normalize_f64(0.5), 0.5)
+    assert close32(wf.media.calls.normalize_f64(std.f64.INFINITY), 0.0)
+    assert close32(wf.media.calls.normalize_i16(16384i16), 0.5)
+    assert close32(wf.media.calls.normalize_i16(-32768i16), -1.0)
+    assert close32(wf.media.calls.normalize_u16(32768u16), 0.0)
+    assert wf.media.calls.normalize_i16(32767i16) > 0.99
+    assert wf.media.calls.normalize_i32(-1073741824i32) < -0.49
+    assert close32(wf.media.calls.normalize_u32(2147483648u32), 0.0)
+    assert close32(wf.media.calls.normalize_i8(-128i8), -1.0)
+    assert close32(wf.media.calls.normalize_u8(255u8), 127.0 / 128.0)
+}
+
+test "call filters remove DC and choose stages by device rate" {
+    let f48 = wf.media.calls.Filters.new(48000u32)
+    assert f48.has_highpass && f48.has_lowpass
+    let settled: f32 = 0.5
+    for _ in 0..4000 {
+        settled = f48.apply(0.5f32)
+    }
+    assert settled.abs() < 0.01
+
+    let f16 = wf.media.calls.Filters.new(16000u32)
+    assert f16.has_highpass && !f16.has_lowpass
+    let f32 = wf.media.calls.Filters.new(32000u32)
+    assert f32.has_highpass && f32.has_lowpass
+    let flow = wf.media.calls.Filters.new(100u32)
+    assert !flow.has_highpass && !flow.has_lowpass
+
+    let hp = wf.media.calls.Biquad.highpass(80.0, 48000.0, 0.7071067811865476)
+    assert close64(hp.b1, -2.0 * hp.b0)
+    let lp = wf.media.calls.Biquad.lowpass(7000.0, 48000.0, 0.5411961)
+    assert lp.b0 > 0.0 && lp.a1 < 0.0
+    let bounded = wf.media.calls.Filters.new(48000u32)
+    assert bounded.apply(100.0f32).abs() <= 4.0
+}
+
+test "call resampler yields 960-sample frames, caps queue and honors mute" {
+    let rs = wf.media.calls.Resampler.new(16000u32, 1u32)
+    let zeros: Vec<f32> = []
+    for _ in 0..960 {
+        zeros.push(0.0f32)
+    }
+    rs.accept(zeros.view_of())
+    assert rs.pending_frames() == 0
+    rs.accept(zeros.view_of())
+    assert rs.pending_frames() == 1
+    match rs.take_frame() {
+        Option.Some(frame) => {
+            assert frame.len() == 960
+            assert frame[0] == 0i16 && frame[959] == 0i16
+        }
+        Option.None => assert false,
+    }
+    assert rs.take_frame() is Option.None
+
+    let muted = wf.media.calls.Resampler.new(16000u32, 1u32)
+    muted.set_muted(true)
+    let tone: Vec<f32> = []
+    for _ in 0..1920 {
+        tone.push(0.5f32)
+    }
+    muted.accept(tone.view_of())
+    match muted.take_frame() {
+        Option.Some(frame) => {
+            let nonzero = false
+            for sample in frame {
+                if sample != 0i16 {
+                    nonzero = true
+                }
+            }
+            assert !nonzero
+        }
+        Option.None => assert false,
+    }
+
+    let capped = wf.media.calls.Resampler.new(16000u32, 1u32)
+    let many: Vec<f32> = []
+    for _ in 0..9600 {
+        many.push(0.0f32)
+    }
+    capped.accept(many.view_of())
+    assert capped.pending_frames() == wf.media.calls.QUEUE_FRAMES
+    assert capped.take_frame() is Option.Some
+
+    let stereo = wf.media.calls.Resampler.new(16000u32, 2u32)
+    let pair: Vec<f32> = []
+    for _ in 0..960 {
+        pair.push(0.25f32)
+        pair.push(-0.25f32)
+    }
+    stereo.accept(pair.view_of())
+    stereo.accept(pair.view_of())
+    assert stereo.pending_frames() >= 1
+
+    let floats = wf.media.calls.frame_to_f32([0i16, 16384i16, -32768i16])
+    assert close32(floats[0], 0.0)
+    assert close32(floats[1], 0.5)
+    assert close32(floats[2], -1.0)
+}
+
+test "call audio capture args and video geometry match the engine" {
+    assert wf.media.calls.RATE == 16000
+    assert wf.media.calls.FRAME_SAMPLES == 960
+    assert wf.media.calls.FRAME_BYTES == 1920
+    assert wf.media.calls.QUEUE_FRAMES == 8
+    assert wf.media.calls.WIDTH == 640
+    assert wf.media.calls.HEIGHT == 360
+    assert wf.media.calls.FRAME_PIXEL_BYTES == 921_600
+    assert wf.media.calls.FPS == 15
+
+    let cap = wf.media.calls.capture_args("Mic")
+    assert cap.len() == 16
+    assert cap[0] == "-hide_banner" && cap[1] == "-loglevel"
+    assert cap[2] == "error" && cap[3] == "-nostdin"
+    assert cap[4] == "-f" && cap[5] == "dshow"
+    assert cap[6] == "-i" && cap[7] == "audio=Mic"
+    assert cap[8] == "-vn" && cap[9] == "-ac" && cap[10] == "1"
+    assert cap[11] == "-ar" && cap[12] == "16000"
+    assert cap[13] == "-f" && cap[14] == "s16le" && cap[15] == "pipe:1"
+
+    assert wf.media.calls.video_filter() == "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,fps=15"
+    let cam = wf.media.calls.camera_encoder_args("Cam")
+    assert cam.len() == 41
+    assert cam[0] == "-hide_banner" && cam[1] == "-loglevel"
+    assert cam[4] == "-f" && cam[5] == "dshow"
+    assert cam[6] == "-rtbufsize" && cam[7] == "64M"
+    assert cam[8] == "-i" && cam[9] == "video=Cam"
+    assert cam[10] == "-vf" && cam[11] == wf.media.calls.video_filter()
+    assert cam[12] == "-c:v" && cam[13] == "libx264"
+    assert cam[14] == "-preset" && cam[15] == "ultrafast"
+    assert cam[16] == "-tune" && cam[17] == "zerolatency"
+    assert cam[18] == "-profile:v" && cam[19] == "baseline"
+    assert cam[20] == "-level" && cam[21] == "3.1"
+    assert cam[22] == "-pix_fmt" && cam[23] == "yuv420p"
+    assert cam[24] == "-g" && cam[25] == "15"
+    assert cam[26] == "-keyint_min" && cam[27] == "15"
+    assert cam[28] == "-sc_threshold" && cam[29] == "0"
+    assert cam[30] == "-b:v" && cam[31] == "800k"
+    assert cam[32] == "-maxrate" && cam[33] == "800k"
+    assert cam[34] == "-bufsize" && cam[35] == "800k"
+    assert cam[36] == "-x264-params" && cam[37] == "aud=1:repeat-headers=1"
+    assert cam[38] == "-f" && cam[39] == "h264" && cam[40] == "pipe:1"
+
+    let dec = wf.media.calls.decoder_args()
+    assert dec.len() == 21
+    assert dec[4] == "-flags" && dec[5] == "low_delay"
+    assert dec[6] == "-probesize" && dec[7] == "32"
+    assert dec[8] == "-analyzeduration" && dec[9] == "0"
+    assert dec[10] == "-f" && dec[11] == "h264"
+    assert dec[12] == "-i" && dec[13] == "pipe:0"
+    assert dec[14] == "-f" && dec[15] == "rawvideo"
+    assert dec[16] == "-pix_fmt" && dec[17] == "bgra"
+    assert dec[18] == "-s" && dec[19] == "640x360" && dec[20] == "pipe:1"
+
+    let screen = wf.media.calls.screen_share_args_for(true, "")
+    assert screen.len() == 23
+    assert screen[4] == "-f" && screen[5] == "gdigrab"
+    assert screen[6] == "-framerate" && screen[7] == "15"
+    assert screen[8] == "-i" && screen[9] == "desktop"
+    assert screen[10] == "-vf" && screen[11] == wf.media.calls.video_filter()
+    assert screen[18] == "-pix_fmt" && screen[19] == "yuv420p"
+    assert screen[20] == "-f" && screen[21] == "h264" && screen[22] == "pipe:1"
+    let x11 = wf.media.calls.screen_share_args_for(false, ":99")
+    assert x11[5] == "x11grab" && x11[9] == ":99"
+}

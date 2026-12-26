@@ -1,0 +1,201 @@
+// Entry points and options of the Whatfast MCP server (port of
+// crates/whatfast-mcp/src/lib.rs).
+//
+// An agent harness (Claude Code, Codex, Cursor, OpenCode, Pi, Hermes) starts
+// this process as its MCP server and speaks JSON-RPC over stdio. Every tool
+// call becomes one request on the local bridge; the backend answers it with
+// the same envelopes the desktop uses. The agent never touches the WhatsApp
+// session: it only sees chats and messages.
+
+namespace wf.mcp
+
+/// Version of this server, the same as the package.
+pub const VERSION: str = "0.2.32"
+
+/// How long a backend this process started stays alive after the last call.
+pub const IDLE_EXIT_SECONDS: u64 = 600
+
+/// What a missing argument prints.
+pub const USAGE: str = "usage: whatfast mcp --agent <id> [--data-dir <path>] [--backend <path>]"
+
+/// What the command line of the server says.
+pub struct Options {
+    /// The agent this connection belongs to: `claude-code`, `codex`. It names
+    /// the grants and, later, the log of the agent.
+    pub agent: str,
+    /// The profile directory: the same one the desktop resolves.
+    pub data_dir: str,
+    /// The executable of the backend, when the server has to start one.
+    pub backend: str,
+}
+
+/// Runs the server over the process streams and returns the exit code.
+///
+/// The arguments arrive without the program name: `mcp --agent <id>
+/// [--data-dir <path>] [--backend <path>]`.
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    wf.platform.WinPlatform,
+} {
+    match parse(args) {
+        .Ok(.Some(options)) => serve(options),
+        .Ok(.None) => 0,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("whatfast mcp: ${message}")
+            2
+        },
+    }
+}
+
+/// Reads the command line. `Ok(None)` means it only asked for something that
+/// was already printed, like the version.
+pub fn parse(args: Vec<str>) -> Result<Option<Options>, str> needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let agent: Option<str> = .None
+    let data_dir: Option<str> = .None
+    let backend: Option<str> = .None
+    let index: u64 = 0
+    while index < args.len() {
+        let argument: str = args[index].clone()
+        let pair: Option<std.text.Pair> = try {
+            .Some(std.text.split_once(argument.clone(), "=")?)
+        } catch {
+            _ => .None,
+        }
+        let flag: str = match pair {
+            .Some(value) => value.before.clone(),
+            .None => argument.clone(),
+        }
+        let inline: Option<str> = match pair {
+            .Some(value) => .Some(value.after.clone()),
+            .None => .None,
+        }
+        if flag == "--agent" {
+            let value = flag_value(args, index, inline, "--agent")?
+            agent = .Some(value.0)
+            index = value.1
+        } else if flag == "--data-dir" {
+            let value = flag_value(args, index, inline, "--data-dir")?
+            data_dir = .Some(value.0)
+            index = value.1
+        } else if flag == "--backend" {
+            let value = flag_value(args, index, inline, "--backend")?
+            backend = .Some(value.0)
+            index = value.1
+        } else if flag == "--version" {
+            print_stdout_line("whatfast mcp ${VERSION}")
+            return .Ok(.None)
+        } else if flag == "--help" || flag == "-h" {
+            print_stdout_line(USAGE.clone())
+            return .Ok(.None)
+        } else {
+            return .Err("unknown argument ${flag}")
+        }
+        index += 1
+    }
+    let agent_id: str = match agent {
+        .Some(value) => value,
+        .None => return .Err("--agent is required"),
+    }
+    let data: str = match data_dir {
+        .Some(value) => value,
+        .None => match default_data_dir() {
+            .Some(value) => value,
+            .None => return .Err("the profile directory could not be resolved: pass --data-dir"),
+        },
+    }
+    let backend_path: str = match backend {
+        .Some(value) => value,
+        .None => match default_backend(agent_id.clone()) {
+            .Some(value) => value,
+            .None => return .Err("the backend executable was not found next to the application: pass --backend"),
+        },
+    }
+    .Ok(.Some(Options { agent: agent_id, data_dir: data, backend: backend_path }))
+}
+
+priv fn flag_value(
+    args: Vec<str>,
+    index: u64,
+    inline: Option<str>,
+    flag: str,
+) -> Result<(str, u64), str> {
+    match inline {
+        .Some(value) => .Ok((value.clone(), index)),
+        .None => {
+            if index + 1 >= args.len() {
+                .Err("${flag} needs a value")
+            } else {
+                .Ok((args[index + 1].clone(), index + 1))
+            }
+        },
+    }
+}
+
+priv fn print_stdout_line(line: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(line)
+    bytes.push_byte('\n')
+    let _ = try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The profile directory of the desktop, resolved the same way it does:
+/// `WHATFAST_DATA_DIR` first, then the platform folder.
+pub fn default_data_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("WHATFAST_DATA_DIR") is .Some(value) {
+        return .Some(value)
+    }
+    if std.os.windows() {
+        if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(base) {
+            return .Some(std.path.join(base, "whatfast"))
+        }
+        return .None
+    }
+    if std.os.macos() {
+        if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+            return .Some(std.path.join(home, "Library/Application Support/whatfast"))
+        }
+        return .None
+    }
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(base) {
+        return .Some(std.path.join(base, "whatfast"))
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return .Some(std.path.join(home, ".local/share/whatfast"))
+    }
+    .None
+}
+
+/// The backend this application ships: the same name the desktop looks for.
+pub fn default_backend(agent: str) -> Option<str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let _ = agent
+    if std.sys.Env.var_non_empty("WHATFAST_BACKEND") is .Some(path) {
+        return .Some(path)
+    }
+    let .Some(dir) = wf.platform.exe_dir() else { return .None }
+    let name: str = if std.os.windows() { "whatfast-backend.exe" } else { "whatfast-backend" }
+    let candidate: str = std.path.join(dir, name)
+    if wf.platform.path_exists(candidate.clone()) {
+        .Some(candidate)
+    } else {
+        .None
+    }
+}

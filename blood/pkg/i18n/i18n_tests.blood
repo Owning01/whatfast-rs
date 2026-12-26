@@ -1,0 +1,111 @@
+/// Tests for `wf.i18n`: locale metadata, the embedded fallback and the real
+/// JSON dictionaries of `locales/` (`en`, `es`, `zh`).
+namespace wf.i18n.tests
+
+test "locale codes, names and lookup ignore ASCII case" {
+    let en: wf.i18n.Locale = .En
+    let es: wf.i18n.Locale = .Es
+    let zh: wf.i18n.Locale = .Zh
+    assert en.code() == "en"
+    assert es.code() == "es"
+    assert zh.code() == "zh"
+    assert en.display_name() == "English"
+    assert es.display_name() == "Español"
+    assert zh.display_name() == "中文"
+    assert wf.i18n.Locale.from_code("en") == en
+    assert wf.i18n.Locale.from_code("ES") == es
+    assert wf.i18n.Locale.from_code("Zh") == zh
+    assert wf.i18n.Locale.from_code("fr") == en
+    assert wf.i18n.Locale.from_code("") == en
+    assert wf.i18n.Locale.try_from_code("es") == .Some(es)
+    assert wf.i18n.Locale.try_from_code("ZH") == .Some(zh)
+    assert wf.i18n.Locale.try_from_code("de") is .None
+    assert wf.i18n.DEFAULT_LOCALE == en
+    let all = wf.i18n.languages()
+    assert all.len() == 3
+    assert all[0] == en && all[1] == es && all[2] == zh
+}
+
+test "fallback catalog has the critical strings in three languages" {
+    let c = wf.i18n.Catalog.fallback()
+    assert wf.i18n.locale(c) == .En
+    assert wf.i18n.key_count(c) == 11
+    assert c.t("Settings") == "Settings"
+    assert c.t("Type a message") == "Type a message"
+    assert c.t("a key that is not translated") == "a key that is not translated"
+    assert c.t_args("You: {preview}", [("preview", "hola")]) == "You: hola"
+
+    wf.i18n.set_locale(mut c, .Es)
+    assert wf.i18n.locale(c) == .Es
+    assert c.t("Settings") == "Ajustes"
+    assert c.t("Type a message") == "Escribí un mensaje"
+    assert c.t_args("You: {preview}", [("preview", "hola")]) == "Vos: hola"
+
+    wf.i18n.set_locale(mut c, .Zh)
+    assert wf.i18n.locale(c) == .Zh
+    assert c.t("Settings") == "设置"
+    assert c.t("Pattern") == "图案"
+    assert c.t("Type a message") == "输入消息"
+    assert c.t_args("You: {preview}", [("preview", "hola")]) == "我：hola"
+    assert wf.i18n.key_count(c) == 11
+}
+
+test "load_default loads the real en, es and zh dictionaries from the package locales" {
+    provide { std.sys.Host } {
+        let c = wf.i18n.load_default("pkg/i18n")
+        assert wf.i18n.key_count_for(c, .En) > 800
+        assert wf.i18n.key_count_for(c, .Es) > 800
+        assert wf.i18n.key_count_for(c, .Zh) > 800
+        assert wf.i18n.key_count_for(c, .En) == 990
+        assert wf.i18n.key_count_for(c, .Es) == 1021
+        assert wf.i18n.key_count_for(c, .Zh) == 993
+
+        assert wf.i18n.locale(c) == .En
+        assert c.t("Settings") == "Settings"
+        assert c.t("Pattern") == "Pattern"
+        assert c.t("Type a message") == "Type a message"
+        assert c.t_args("Delete {count} messages?", [("count", "3")]) == "Delete 3 messages?"
+
+        wf.i18n.set_locale(mut c, .Es)
+        assert wf.i18n.locale(c) == .Es
+        assert wf.i18n.key_count(c) > 800
+        assert c.t("Settings") == "Ajustes"
+        assert c.t("Pattern") == "Patrón"
+        assert c.t("Type a message") == "Escribí un mensaje"
+        assert c.t("Retry") == "Reintentar"
+        assert c.t_args("You: {preview}", [("preview", "hola")]) == "Vos: hola"
+
+        wf.i18n.set_locale(mut c, .Zh)
+        assert wf.i18n.locale(c) == .Zh
+        assert wf.i18n.key_count(c) > 800
+        assert c.t("Settings") == "设置"
+        assert c.t("Pattern") == "图案"
+        assert c.t("Type a message") == "输入消息"
+        assert c.t("Retry") == "重试"
+        assert c.t_args("You: {preview}", [("preview", "hola")]) == "我：hola"
+        assert c.t_args("{hours}h {minutes}m", [("hours", "2"), ("minutes", "5")]) == "2小时5分钟"
+        assert c.t("not a real key") == "not a real key"
+    }
+}
+
+test "load_default also finds the Rust oracle locales through ../crates/whatfast-i18n/locales" {
+    provide { std.sys.Host } {
+        let c = wf.i18n.load_default("..")
+        assert wf.i18n.key_count_for(c, .En) > 800
+        assert wf.i18n.key_count_for(c, .Es) > 800
+        assert wf.i18n.key_count_for(c, .Zh) > 800
+        assert c.t("Settings") == "Settings"
+        wf.i18n.set_locale(mut c, .Es)
+        assert c.t("Settings") == "Ajustes"
+    }
+}
+
+test "load_from_dir reads an explicit locale folder" {
+    provide { std.sys.Host } {
+        let c = wf.i18n.load_from_dir("pkg/i18n/locales")
+        assert wf.i18n.key_count(c) > 800
+        assert c.t("Settings") == "Settings"
+        wf.i18n.set_locale(mut c, .Zh)
+        assert c.t("Send") == "发送"
+    }
+}

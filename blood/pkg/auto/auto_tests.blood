@@ -1,0 +1,607 @@
+namespace wf.auto.tests
+
+test "grant windows parse and contain normal and night stretches" {
+    let .Some(day) = wf.auto.Window.parse("09:00-18:00") else { assert false; return }
+    assert day.start_min == 540 && day.end_min == 1080
+    assert day.contains(540) && day.contains(600) && day.contains(1079)
+    assert !day.contains(0) && !day.contains(539) && !day.contains(1080) && !day.contains(1439)
+    let .Some(night) = wf.auto.Window.parse("22:00-06:00") else { assert false; return }
+    assert night.start_min == 1320 && night.end_min == 360
+    assert night.contains(1320) && night.contains(1439) && night.contains(0) && night.contains(359)
+    assert !night.contains(360) && !night.contains(600) && !night.contains(1319)
+    let .Some(all_day) = wf.auto.Window.parse("00:00-00:00") else { assert false; return }
+    assert all_day.contains(0) && all_day.contains(777) && all_day.contains(1439)
+    assert wf.auto.Window.parse("25:00-06:00") is .None
+    assert wf.auto.Window.parse("8:70-10:00") is .None
+    assert wf.auto.Window.parse("09:00") is .None
+    assert wf.auto.Window.parse("abc") is .None
+    assert day.to_str() == "09:00-18:00"
+    assert night.to_str() == "22:00-06:00"
+    assert day.opens_in(480) == 60
+    assert night.opens_in(1200) == 120
+    assert night.opens_in(1320) == 0
+}
+
+test "grant scopes, chat filters, windows and json round trip" {
+    assert wf.auto.Scope.parse(" READ ") is .Some(.Read)
+    assert wf.auto.Scope.parse("Draft") is .Some(.Draft)
+    assert wf.auto.Scope.parse("send") is .Some(.Send)
+    assert wf.auto.Scope.parse("admin") is .None
+    assert wf.auto.Scope.Read.as_str() == "read"
+    assert wf.auto.Scope.Read.covers(.Read)
+    assert !wf.auto.Scope.Read.covers(.Draft)
+    assert wf.auto.Scope.Draft.covers(.Read) && !wf.auto.Scope.Draft.covers(.Send)
+    assert wf.auto.Scope.Send.covers(.Send) && wf.auto.Scope.Send.covers(.Draft)
+
+    let chats: Vec<str> = []
+    chats.push("a@s.whatsapp.net")
+    let list = wf.auto.ChatFilter.List { chats: chats }
+    assert list.allows("a@s.whatsapp.net", false)
+    assert !list.allows("b@s.whatsapp.net", false)
+    assert wf.auto.ChatFilter.All.allows("anything", true)
+    let json = list.to_json()
+    let back = wf.auto.ChatFilter.from_json(json)
+    assert back.allows("a@s.whatsapp.net", false)
+    assert !back.allows("other", false)
+    let all_back = wf.auto.ChatFilter.from_json(wf.auto.ChatFilter.All.to_json())
+    assert all_back.allows("x", true)
+    let broken = wf.auto.ChatFilter.from_json("not json")
+    assert !broken.allows("a@s.whatsapp.net", false)
+
+    let grant = wf.auto.Grant.default()
+    assert grant.scope == .Read
+    assert grant.per_hour == 20
+    assert grant.humanize
+    assert grant.allows_scope(.Read) && !grant.allows_scope(.Draft) && !grant.allows_scope(.Send)
+    assert !grant.allows_chat("a@s.whatsapp.net", false)
+    assert grant.allows_at(480) && grant.allows_at(1380 - 1)
+    assert !grant.allows_at(479) && !grant.allows_at(1380)
+    let read_all = wf.auto.Grant.read_all()
+    assert read_all.allows_chat("a@s.whatsapp.net", true)
+    assert read_all.allows("a@s.whatsapp.net", true, .Read)
+    assert !read_all.allows("a@s.whatsapp.net", true, .Send)
+    let open = wf.auto.Grant {
+        scope: .Send,
+        chats: wf.auto.ChatFilter.All,
+        per_hour: 0,
+        window: .None,
+        humanize: false,
+    }
+    assert open.allows("x", true, .Send)
+    assert open.allows_at(3)
+}
+priv fn test_skip_reason(decision: wf.auto.AutoReplyDecision) -> Option<wf.auto.AutoReplySkipReason> {
+    match decision {
+        .Skip { reason } => .Some(reason),
+        .Reply { .. } => .None,
+    }
+}
+
+test "autoreply normalizes accents, case and whitespace" {
+    assert wf.auto.normalize_for_match("  ¿Cuánto   SALE? ") == "¿cuanto sale?"
+    assert wf.auto.normalize_for_match("ÑANDÚ áéíóú ü") == "nandu aeiou u"
+    assert wf.auto.normalize_for_match("Café\n\tCON leche") == "cafe con leche"
+    assert wf.auto.normalize_for_match("") == ""
+    assert wf.auto.normalize_for_match("   ") == ""
+    assert wf.auto.normalize_for_match("CANCIÓN") == "cancion"
+}
+
+test "autoreply rules follow priority, replace the name and honour match modes" {
+    let cfg = wf.auto.AutoReplyConfig {
+        enabled: true,
+        delay_secs: 2,
+        quote_reply: true,
+    }
+    let rules: Vec<wf.auto.AutoReplyRule> = []
+    let late = wf.auto.AutoReplyRule {
+        id: 2,
+        enabled: true,
+        priority: 5,
+        name: "late",
+        triggers: "precio",
+        reply_text: "texto tarde",
+    }
+    let early = wf.auto.AutoReplyRule {
+        id: 1,
+        enabled: true,
+        priority: 1,
+        name: "price",
+        triggers: "precio, costo\nvalor",
+        match_mode: .Contains,
+        reply_text: "Hola {nombre}, el precio es fijo {name}",
+    }
+    let disabled = wf.auto.AutoReplyRule {
+        id: 3,
+        enabled: false,
+        priority: 0,
+        name: "off",
+        triggers: "precio",
+        reply_text: "no debe salir",
+    }
+    rules.push(late)
+    rules.push(disabled)
+    rules.push(early)
+    let decision = wf.auto.evaluate_message(
+        cfg,
+        rules,
+        "chat@s.whatsapp.net",
+        false,
+        false,
+        false,
+        "  Ana  ",
+        "¿Cuál es el PRECIO?",
+        600,
+    )
+    match decision {
+        .Reply { rule_id, rule_name, text, delay_secs, quote_reply, is_away } => {
+            assert rule_id == 1
+            assert rule_name == "price"
+            assert text == "Hola Ana, el precio es fijo Ana"
+            assert delay_secs == 2
+            assert quote_reply
+            assert !is_away
+        },
+        .Skip { .. } => assert false,
+    }
+    let exact = wf.auto.AutoReplyRule {
+        id: 4,
+        enabled: true,
+        priority: 0,
+        name: "exact",
+        triggers: "hola",
+        match_mode: .Exact,
+        reply_text: "buenas",
+    }
+    let starts = wf.auto.AutoReplyRule {
+        id: 5,
+        enabled: true,
+        priority: 0,
+        name: "starts",
+        triggers: "hola",
+        match_mode: .StartsWith,
+        reply_text: "arranca",
+    }
+    let exact_rules: Vec<wf.auto.AutoReplyRule> = []
+    exact_rules.push(exact)
+    let hits_exact = wf.auto.evaluate_message(cfg, exact_rules, "c", false, false, false, "N", "hola!", 600)
+    assert test_skip_reason(hits_exact) == .Some(.NoMatch)
+    let hits_exact2 = wf.auto.evaluate_message(cfg, exact_rules, "c", false, false, false, "N", "hola", 600)
+    match hits_exact2 {
+        .Reply { rule_id, .. } => assert rule_id == 4,
+        .Skip { .. } => assert false,
+    }
+    let starts_rules: Vec<wf.auto.AutoReplyRule> = []
+    starts_rules.push(starts)
+    let hits_starts = wf.auto.evaluate_message(cfg, starts_rules, "c", false, false, false, "N", "hola que tal", 600)
+    match hits_starts {
+        .Reply { rule_id, .. } => assert rule_id == 5,
+        .Skip { .. } => assert false,
+    }
+}
+test "autoreply skips disabled, excluded, archived, muted and empty messages" {
+    let no_rules: Vec<wf.auto.AutoReplyRule> = []
+    let off = wf.auto.AutoReplyConfig { enabled: false }
+    assert test_skip_reason(wf.auto.evaluate_message(off, no_rules, "c", false, false, false, "N", "hola", 600)) == .Some(.Disabled)
+    let direct = wf.auto.AutoReplyConfig { enabled: true }
+    assert test_skip_reason(wf.auto.evaluate_message(direct, no_rules, "g@g.us", true, false, false, "N", "hola", 600)) == .Some(.ScopeExcluded)
+    let chosen_chats: Vec<str> = []
+    chosen_chats.push("ok@s.whatsapp.net")
+    let chosen = wf.auto.AutoReplyConfig {
+        enabled: true,
+        scope: .Chosen,
+        chosen_chats: chosen_chats,
+    }
+    assert test_skip_reason(wf.auto.evaluate_message(chosen, no_rules, "other@s.whatsapp.net", false, false, false, "N", "hola", 600)) == .Some(.ScopeExcluded)
+    assert test_skip_reason(wf.auto.evaluate_message(chosen, no_rules, "ok@s.whatsapp.net", false, false, false, "N", "hola", 600)) == .Some(.NoMatch)
+    let any_scope = wf.auto.AutoReplyConfig {
+        enabled: true,
+        scope: .All,
+    }
+    assert test_skip_reason(wf.auto.evaluate_message(any_scope, no_rules, "g@g.us", true, false, false, "N", "hola", 600)) == .Some(.NoMatch)
+    let skip_gates = wf.auto.AutoReplyConfig { enabled: true }
+    assert test_skip_reason(wf.auto.evaluate_message(skip_gates, no_rules, "c", false, true, false, "N", "hola", 600)) == .Some(.Archived)
+    assert test_skip_reason(wf.auto.evaluate_message(skip_gates, no_rules, "c", false, false, true, "N", "hola", 600)) == .Some(.Muted)
+    assert test_skip_reason(wf.auto.evaluate_message(skip_gates, no_rules, "c", false, false, false, "N", "   ", 600)) == .Some(.EmptyText)
+    let allow_archived = wf.auto.AutoReplyConfig {
+        enabled: true,
+        skip_archived: false,
+        skip_muted: false,
+    }
+    assert test_skip_reason(wf.auto.evaluate_message(allow_archived, no_rules, "c", false, true, true, "N", "hola", 600)) == .Some(.NoMatch)
+}
+
+test "autoreply away schedule uses the window and replaces the name" {
+    let no_rules: Vec<wf.auto.AutoReplyRule> = []
+    let outside = wf.auto.AutoReplyConfig {
+        enabled: true,
+        away_enabled: true,
+        away_message: "Estoy fuera, {nombre}",
+        away_schedule: .OutsideWindow,
+        away_window: "09:00-18:00",
+        delay_secs: 20,
+        quote_reply: false,
+    }
+    let night = wf.auto.evaluate_message(outside, no_rules, "c", false, false, false, "Luis", "hola", 20 * 60)
+    match night {
+        .Reply { rule_id, rule_name, text, delay_secs, quote_reply, is_away } => {
+            assert rule_id == 0
+            assert rule_name.is_empty()
+            assert text == "Estoy fuera, Luis"
+            assert delay_secs == 10
+            assert !quote_reply
+            assert is_away
+        },
+        .Skip { .. } => assert false,
+    }
+    assert test_skip_reason(wf.auto.evaluate_message(outside, no_rules, "c", false, false, false, "Luis", "hola", 12 * 60)) == .Some(.OutsideSchedule)
+    let inside = wf.auto.AutoReplyConfig {
+        enabled: true,
+        away_enabled: true,
+        away_message: "En horario",
+        away_schedule: .InsideWindow,
+        away_window: "09:00-18:00",
+    }
+    match wf.auto.evaluate_message(inside, no_rules, "c", false, false, false, "L", "hola", 10 * 60) {
+        .Reply { is_away, text, .. } => { assert is_away && text == "En horario" },
+        .Skip { .. } => assert false,
+    }
+    assert test_skip_reason(wf.auto.evaluate_message(inside, no_rules, "c", false, false, false, "L", "hola", 20 * 60)) == .Some(.OutsideSchedule)
+    let always = wf.auto.AutoReplyConfig {
+        enabled: true,
+        away_enabled: true,
+        away_message: "Siempre {name}",
+        away_schedule: .Always,
+    }
+    match wf.auto.evaluate_message(always, no_rules, "c", false, false, false, "Mia", "hola", 3 * 60) {
+        .Reply { is_away, rule_id, text, .. } => { assert is_away && rule_id == 0 && text == "Siempre Mia" },
+        .Skip { .. } => assert false,
+    }
+}
+test "cron parses five fields and computes the next turn" {
+    assert wf.auto.Cron.parse("0 20 * * *") is .Some
+    assert wf.auto.Cron.parse("0 20 * *") is .None
+    assert wf.auto.Cron.parse("60 20 * * *") is .None
+    assert wf.auto.Cron.parse("*/0 * * * *") is .None
+    assert wf.auto.Cron.parse("0 0 32 * *") is .None
+    assert wf.auto.Cron.parse("0 0 * 13 *") is .None
+    assert wf.auto.Cron.parse("0 0 * * 8") is .None
+    let start: i64 = 20454 * 86_400_000
+    assert wf.auto.next_at("0 20 * * *", start, 0) == .Some(start + 20 * 3_600_000)
+    let at_20 = start + 20 * 3_600_000
+    assert wf.auto.next_at("0 20 * * *", at_20, 0) == .Some(at_20 + 86_400_000)
+    let inside_hour = start + 10 * 3_600_000 + 7 * 60_000
+    assert wf.auto.next_at("*/15 * * * *", inside_hour, 0) == .Some(start + 10 * 3_600_000 + 15 * 60_000)
+    assert wf.auto.next_at("5,35 8-9 * * *", start, 0) == .Some(start + 8 * 3_600_000 + 5 * 60_000)
+    assert wf.auto.next_at("0 9 * * *", start, -180) == .Some(start + 12 * 3_600_000)
+    assert wf.auto.next_at("0 9 * * 4", start, 0) == .Some(start + 9 * 3_600_000)
+    assert wf.auto.next_at("0 9 * * 5", start, 0) == .Some(start + 86_400_000 + 9 * 3_600_000)
+    assert wf.auto.next_at("0 0 15 * 1", start, 0) == .Some(start + 4 * 86_400_000)
+    assert wf.auto.next_at_secs("0 20 * * *", 20454 * 86_400, 0) == .Some(20454 * 86_400 + 20 * 3_600)
+    assert wf.auto.next_at("bogus", start, 0) is .None
+}
+
+test "defer_to_window waits for opening and keeps open instants" {
+    let start: i64 = 20454 * 86_400_000
+    let .Some(day) = wf.auto.Window.parse("09:00-18:00") else { assert false; return }
+    assert wf.auto.defer_to_window(start + 10 * 3_600_000, .Some(day), 0) == start + 10 * 3_600_000
+    assert wf.auto.defer_to_window(start + 3 * 3_600_000, .Some(day), 0) == start + 9 * 3_600_000
+    assert wf.auto.defer_to_window(start + 19 * 3_600_000, .Some(day), 0) == start + 86_400_000 + 9 * 3_600_000
+    assert wf.auto.defer_to_window(start + 3 * 3_600_000, .None, 0) == start + 3 * 3_600_000
+    let .Some(night) = wf.auto.Window.parse("22:00-06:00") else { assert false; return }
+    assert wf.auto.defer_to_window(start + 3 * 3_600_000, .Some(night), 0) == start + 3 * 3_600_000
+    assert wf.auto.defer_to_window(start + 12 * 3_600_000, .Some(night), 0) == start + 22 * 3_600_000
+}
+test "humanize typing time clamps and splits natural text" {
+    let prudent = wf.auto.Pace.prudent()
+    assert wf.auto.typing_ms("hola", prudent) == 1_500
+    let hundred = ""
+    for _ in 0..100 {
+        hundred.push("a")
+    }
+    assert wf.auto.typing_ms(hundred, prudent) == 4_500
+    let thousand = ""
+    for _ in 0..1000 {
+        thousand.push("b")
+    }
+    assert wf.auto.typing_ms(thousand, prudent) == 6_000
+    let empty_split = wf.auto.split("")
+    assert empty_split.is_empty()
+    let one = wf.auto.split("  hola mundo  ")
+    assert one.len() == 1 && one[0] == "hola mundo"
+}
+test "humanize plan is seeded, deterministic and respects pace" {
+    let instant = wf.auto.Pace.instant()
+    let p = wf.auto.plan("Hola. Como estas?", instant, 7)
+    assert p.len() == 1
+    assert p.steps[0].text == "Hola. Como estas?"
+    assert p.steps[0].wait_ms == 0
+    assert !p.is_empty()
+    let empty = wf.auto.plan("   ", instant, 7)
+    assert empty.is_empty()
+    assert empty.len() == 0
+
+    let prudent = wf.auto.Pace.prudent()
+    let a = wf.auto.plan("Hola", prudent, 99)
+    let b = wf.auto.plan("Hola", prudent, 99)
+    assert a.steps[0].wait_ms == b.steps[0].wait_ms
+    assert a.steps[0].wait_ms >= 1_500 && a.steps[0].wait_ms <= 1_801
+    let c = wf.auto.plan("Hola", prudent, 100)
+    assert c.steps[0].wait_ms >= 1_500 && c.steps[0].wait_ms <= 1_801
+
+    let split_pace = wf.auto.Pace {
+        per_char_ms: 0,
+        min_ms: 0,
+        max_ms: 0,
+        gap_min_ms: 0,
+        gap_max_ms: 0,
+        chunk_chars: 80,
+    }
+    let long_text = ""
+    for _ in 0..120 {
+        long_text.push("Frase de prueba con varias palabras para cortar. ")
+    }
+    let parts = wf.auto.split(long_text)
+    assert parts.len() > 1
+    assert parts[0].ends_with(".")
+    let multi = wf.auto.plan(long_text, split_pace, 5)
+    assert multi.len() > 1
+    let waits = multi.waits_ms()
+    for step in multi.steps {
+        assert step.wait_ms == 0
+        assert !step.text.is_empty()
+    }
+    assert waits.len() == multi.len()
+    let texts = multi.parts()
+    assert texts[0] == multi.steps[0].text
+}
+
+test "humanize jitter never sticks and stays in bounds" {
+    let j1 = wf.auto.Jitter.new(0)
+    let first = j1.next_u64()
+    let second = j1.next_u64()
+    assert first != second
+    assert first != 0
+    let j2 = wf.auto.Jitter.new(42)
+    for _ in 0..50 {
+        let value = j2.between(800, 1800)
+        assert value >= 800 && value <= 1800
+    }
+    let fixed = wf.auto.Jitter.new(1)
+    assert fixed.between(5, 5) == 5
+    assert fixed.between(9, 2) == 9
+}
+test "ask prompt keeps the newest context and labels the chat" {
+    let history: Vec<str> = []
+    history.push("Ana: viejo")
+    history.push("Ana: nuevo")
+    let prompt = wf.auto.question_prompt("Chat Uno", history, "  ¿Precio?  ")
+    assert prompt.contains("Mensajes recientes del chat:")
+    assert prompt.contains("Ana: viejo")
+    assert prompt.contains("Ana: nuevo")
+    assert prompt.contains("Chat: Chat Uno")
+    assert prompt.contains("Pedido del usuario: ¿Precio?")
+    let empty_history: Vec<str> = []
+    let bare = wf.auto.question_prompt("Otro", empty_history, "Hola")
+    assert !bare.contains("Mensajes recientes")
+    assert bare.contains("Chat: Otro")
+}
+
+test "local zone offsets stay within plausible bounds" {
+    provide { std.sys.Host } {
+        let now = wf.auto.offset_now()
+        assert now >= -720 && now <= 840
+        let old = wf.auto.offset_minutes(1_700_000_000_000)
+        assert old >= -720 && old <= 840
+    }
+}
+test "db stores agents, grants, drafts, schedules, calls and autoreply state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-auto")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.r#test.TempDir.path(tmp), "agents.db")
+        let db = wf.auto.open(path)?
+        defer wf.auto.close(move db)
+
+        let grant = wf.auto.Grant.default()
+        wf.auto.connect_agent(mut db, "claude-code", "desktop", grant, "secret", 1_000)?
+        wf.auto.connect_agent(mut db, "claude-code", "desktop", grant, "secret", 1_000)?
+        let agents = wf.auto.list_agents(mut db)?
+        assert agents.len() == 1
+        assert agents[0].id == "claude-code" && agents[0].live()
+        assert agents[0].grant.scope == .Read
+        assert wf.auto.authorize(mut db, "claude-code", "secret")?
+        assert !wf.auto.authorize(mut db, "claude-code", "wrong")?
+        assert !wf.auto.authorize(mut db, "missing", "secret")?
+
+        let changed = wf.auto.Grant {
+            scope: .Send,
+            chats: wf.auto.ChatFilter.All,
+            per_hour: 5,
+            window: .None,
+            humanize: false,
+        }
+        wf.auto.set_grant(mut db, "claude-code", changed)?
+        match wf.auto.agent(mut db, "claude-code")? {
+            .Some(row) => {
+                assert row.grant.scope == .Send
+                assert row.grant.chats.allows("anything", true)
+                assert row.grant.per_hour == 5
+                assert row.grant.window is .None
+                assert !row.grant.humanize
+            },
+            .None => assert false,
+        }
+        let grants = wf.auto.list_grants(mut db)?
+        assert grants.len() == 1
+        assert grants[0].agent_id == "claude-code"
+        assert grants[0].grant.scope == .Send
+
+        let draft_id = wf.auto.create_draft(mut db, wf.auto.Draft {
+            agent_id: "claude-code",
+            chat_id: "c1@s.whatsapp.net",
+            text: "hola",
+            confidence: .Some(0.75),
+            at_ms: 500,
+        })?
+        assert draft_id == 1
+        let proposed = wf.auto.list_drafts(mut db, .Proposed, 10)?
+        assert proposed.len() == 1 && proposed[0].text == "hola"
+        assert proposed[0].confidence == .Some(0.75)
+        assert !wf.auto.decide_draft(mut db, draft_id, .Sent)?
+        assert wf.auto.decide_draft(mut db, draft_id, .Approved)?
+        assert wf.auto.decide_draft(mut db, draft_id, .Sending)?
+        assert wf.auto.decide_draft(mut db, draft_id, .Sent)?
+        assert !wf.auto.decide_draft(mut db, draft_id, .Approved)?
+        match wf.auto.draft(mut db, draft_id)? {
+            .Some(row) => assert row.state == .Sent,
+            .None => assert false,
+        }
+                let sched_id = wf.auto.upsert_schedule(mut db, wf.auto.Schedule {
+            agent_id: "claude-code",
+            chat_id: "c1@s.whatsapp.net",
+            kind: .Cron,
+            cron: .Some("0 20 * * *"),
+            prompt: "resumen",
+            output: .Draft,
+            window: wf.auto.Window.parse("09:00-18:00"),
+            next_at_ms: .Some(500),
+            paused: false,
+        })?
+        assert sched_id > 0
+        let schedules = wf.auto.list_schedules(mut db)?
+        assert schedules.len() == 1
+        assert schedules[0].id == sched_id
+        assert schedules[0].kind == .Cron
+        assert schedules[0].cron == .Some("0 20 * * *")
+        assert schedules[0].output == .Draft
+        assert wf.auto.due(mut db, 400)?.len() == 0
+        assert wf.auto.due(mut db, 600)?.len() == 1
+        let updated_id = wf.auto.upsert_schedule(mut db, wf.auto.Schedule {
+            id: sched_id,
+            agent_id: "claude-code",
+            chat_id: "c2@s.whatsapp.net",
+            kind: .Once,
+            at_ms: .Some(900),
+            prompt: "otro",
+            output: .Send,
+            next_at_ms: .Some(900),
+            paused: true,
+        })?
+        assert updated_id == sched_id
+        match wf.auto.schedule(mut db, sched_id)? {
+            .Some(row) => {
+                assert row.kind == .Once
+                assert row.chat_id == "c2@s.whatsapp.net"
+                assert row.output == .Send
+                assert row.paused
+            },
+            .None => assert false,
+        }
+        assert wf.auto.due(mut db, 1_000)?.len() == 0
+        wf.auto.pause_schedule(mut db, sched_id, false)?
+        assert wf.auto.due(mut db, 1_000)?.len() == 1
+        wf.auto.delete_schedule(mut db, sched_id)?
+        assert wf.auto.list_schedules(mut db)?.len() == 0
+
+        wf.auto.log_call(mut db, wf.auto.Call {
+            agent_id: "claude-code",
+            tool: "messages_read",
+            chat_id: .Some("c1@s.whatsapp.net"),
+            ok: true,
+            ms: 12,
+            bytes: 34,
+        }, 900)?
+        wf.auto.log_call(mut db, wf.auto.Call {
+            agent_id: "claude-code",
+            tool: "message_send",
+            ok: false,
+            ms: 5,
+            bytes: 0,
+            detail: .Some("forbidden"),
+        }, 950)?
+        let calls = wf.auto.list_calls(mut db, "claude-code", 10)?
+        assert calls.len() == 2
+        assert calls[0].tool == "message_send" && !calls[0].ok
+        assert calls[0].detail == .Some("forbidden")
+        assert calls[1].tool == "messages_read" && calls[1].ok
+        assert calls[1].chat_id == .Some("c1@s.whatsapp.net")
+                let default_cfg = wf.auto.get_autoreply_config(mut db)?
+        assert !default_cfg.enabled
+        assert default_cfg.scope == .Direct
+        assert default_cfg.away_window == "09:00-18:00"
+        assert default_cfg.delay_secs == 2
+        assert default_cfg.quote_reply
+        let chosen: Vec<str> = []
+        chosen.push("chosen@s.whatsapp.net")
+        let cfg = wf.auto.AutoReplyConfig {
+            enabled: true,
+            scope: .Chosen,
+            chosen_chats: chosen,
+            away_enabled: true,
+            away_message: "Ausente {nombre}",
+            away_schedule: .OutsideWindow,
+            away_cooldown_secs: 3600,
+            delay_secs: 4,
+            quote_reply: false,
+        }
+        wf.auto.save_autoreply_config(mut db, cfg)?
+        let loaded = wf.auto.get_autoreply_config(mut db)?
+        assert loaded.enabled && loaded.scope == .Chosen
+        assert loaded.chosen_chats.len() == 1
+        assert loaded.chosen_chats[0] == "chosen@s.whatsapp.net"
+        assert loaded.away_enabled && loaded.away_message == "Ausente {nombre}"
+        assert loaded.away_schedule == .OutsideWindow
+        assert loaded.away_cooldown_secs == 3600
+        assert loaded.delay_secs == 4 && !loaded.quote_reply
+
+        let rule_id = wf.auto.upsert_autoreply_rule(mut db, wf.auto.AutoReplyRule {
+            enabled: true,
+            priority: 3,
+            name: "FAQ",
+            triggers: "precio, costo",
+            match_mode: .Contains,
+            reply_text: "Sale {nombre}",
+            cooldown_secs: 60,
+        }, 2_000)?
+        assert rule_id == 1
+        let rules = wf.auto.list_autoreply_rules(mut db)?
+        assert rules.len() == 1
+        assert rules[0].id == rule_id && rules[0].name == "FAQ"
+        assert rules[0].match_mode == .Contains && rules[0].created_ms == 2_000
+        let same_id = wf.auto.upsert_autoreply_rule(mut db, wf.auto.AutoReplyRule {
+            id: rule_id,
+            enabled: false,
+            priority: 1,
+            name: "FAQ2",
+            triggers: "precio",
+            match_mode: .Exact,
+            reply_text: "Nuevo",
+            cooldown_secs: 30,
+        }, 3_000)?
+        assert same_id == rule_id
+        let rules2 = wf.auto.list_autoreply_rules(mut db)?
+        assert rules2.len() == 1 && rules2[0].name == "FAQ2" && !rules2[0].enabled
+        assert rules2[0].match_mode == .Exact
+        let key = "rule:${rule_id}"
+        assert wf.auto.claim_autoreply_cooldown(mut db, "chat1", key, 60, 10_000)?
+        assert !wf.auto.claim_autoreply_cooldown(mut db, "chat1", key, 60, 20_000)?
+        assert !wf.auto.claim_autoreply_cooldown(mut db, "chat1", key, 60, 69_999)?
+        assert wf.auto.claim_autoreply_cooldown(mut db, "chat1", key, 60, 70_000)?
+        assert wf.auto.claim_autoreply_cooldown(mut db, "chat2", key, 60, 10_000)?
+        let log = wf.auto.list_autoreply_log(mut db)?
+        assert log.len() == 2
+        assert log[0].chat_id == "chat1" && log[0].last_sent_ms == 70_000
+        assert log[1].chat_id == "chat2"
+        let chat_log = wf.auto.list_autoreply_log_for_chat(mut db, "chat1")?
+        assert chat_log.len() == 1 && chat_log[0].rule_key == key
+        wf.auto.delete_autoreply_rule(mut db, rule_id)?
+        let rules_after = wf.auto.list_autoreply_rules(mut db)?
+        assert rules_after.len() == 0
+        let log_after = wf.auto.list_autoreply_log(mut db)?
+        assert log_after.len() == 0
+        wf.auto.revoke(mut db, "claude-code", 9_999)?
+        let revoked = wf.auto.list_agents(mut db)?
+        assert !revoked[0].live()
+        assert !wf.auto.authorize(mut db, "claude-code", "secret")?
+    }
+}

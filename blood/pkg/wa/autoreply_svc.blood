@@ -1,0 +1,136 @@
+namespace wf.wa
+
+// Respuestas automaticas del perfil, disparadas por mensajes entrantes.
+
+pub const AUTOREPLY_FRESH_MS: i64 = 120_000i64
+
+pub struct AutoReplyPlan {
+    pub text: str = "",
+    pub quote_reply: bool = false,
+    pub delay_secs: u8 = 0u8,
+    pub rule_key: str = "",
+    pub is_away: bool = false,
+    pub rule_id: i64 = 0i64,
+}
+
+pub fn autoreply_text_of(message: wf.protocol.Message) -> Option<str> {
+    let found: Option<str> = match message.content.clone() {
+        .Some(.Text(text)) => {
+            let trimmed = text.text.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+        },
+        .Some(.Image(image)) => {
+            let trimmed = image.caption.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+        },
+        _ => .None,
+    }
+    found
+}
+
+pub fn autoreply_ignored_chat(chat_id: str) -> bool {
+    chat_id.is_empty()
+        || chat_id == "status@broadcast"
+        || std.text.ends_with(chat_id.clone(), "@newsletter")
+        || std.text.ends_with(chat_id.clone(), "@broadcast")
+}
+
+pub fn autoreply_is_group(chat: Option<wf.protocol.Chat>, chat_id: str) -> bool {
+    if is_group_jid(chat_id.clone()) { return true }
+    match chat {
+        .Some(row) => is_group_jid(row.transport_jid.clone()) || is_group_jid(row.id.clone()),
+        .None => false,
+    }
+}
+
+priv fn autoreply_cooldown_of(decision: wf.auto.AutoReplyDecision, cfg: wf.auto.AutoReplyConfig, rules: std.Vec<wf.auto.AutoReplyRule>) -> i64 {
+    match decision {
+        .Reply { rule_id, is_away, .. } => {
+            if is_away { return cfg.away_cooldown_secs }
+            for rule in rules {
+                if rule.id == rule_id { return rule.cooldown_secs }
+            }
+            300i64
+        },
+        .Skip { .. } => 300i64,
+    }
+}
+
+priv fn autoreply_clamp_delay(delay: u8) -> u8 {
+    if delay < 1u8 { 1u8 } else if delay > 10u8 { 10u8 } else { delay }
+}
+
+pub fn autoreply_plan(guard: Guard, mut chats: ChatDb, message: wf.protocol.Message, now_ms: i64) -> Option<AutoReplyPlan> needs { std.sys.Fs, std.sys.Clock } {
+    if message.from_me || message.revoked { return .None }
+    let chat_id = message.chat_id.clone()
+    if autoreply_ignored_chat(chat_id.clone()) { return .None }
+    if message.timestamp_ms <= 0i64 { return .None }
+    if now_ms > message.timestamp_ms && now_ms - message.timestamp_ms > AUTOREPLY_FRESH_MS { return .None }
+    let text = match autoreply_text_of(message.clone()) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let cfg = match guard.autoreply_config() {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    if !cfg.enabled { return .None }
+    let chat_found: Option<wf.protocol.Chat> = try { chats.get_chat(chat_id.clone())? } catch { _ => .None }
+    let chat = match chat_found {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let is_group = autoreply_is_group(.Some(chat.clone()), chat_id.clone())
+    let is_archived = chat.archived
+    let is_muted = chat.muted || chat.mute_until_ms > now_ms
+    let rules = guard.autoreply_rules()
+    let offset = wf.auto.offset_now()
+    let minute_of_day = local_minute(now_ms, offset)
+    let eval_chat: str = match cfg.scope {
+        .Chosen => {
+            let transport_chosen = false
+            for chosen in cfg.chosen_chats.clone() {
+                if chosen == chat.transport_jid { transport_chosen = true }
+            }
+            if transport_chosen { chat.transport_jid.clone() } else { chat_id.clone() }
+        },
+        _ => chat_id.clone(),
+    }
+    let decision = wf.auto.evaluate_message(
+        cfg.clone(),
+        rules.clone(),
+        eval_chat,
+        is_group,
+        is_archived,
+        is_muted,
+        message.sender_name.clone(),
+        text,
+        minute_of_day,
+    )
+    let cooldown = autoreply_cooldown_of(decision.clone(), cfg.clone(), rules.clone())
+    match decision {
+        .Reply { rule_id, rule_name: _, text, delay_secs, quote_reply, is_away } => {
+            let rule_key = if is_away { "away".clone() } else { "rule:${rule_id}" }
+            if !guard.claim_cooldown(chat_id.clone(), rule_key.clone(), cooldown, now_ms) {
+                return .None
+            }
+            .Some(AutoReplyPlan {
+                text: text,
+                quote_reply: quote_reply,
+                delay_secs: autoreply_clamp_delay(delay_secs),
+                rule_key: rule_key,
+                is_away: is_away,
+                rule_id: rule_id,
+            })
+        },
+        .Skip { .. } => .None,
+    }
+}
+
+pub fn maybe_reply(guard: Guard, mut chats: ChatDb, message: wf.protocol.Message, now_ms: i64) -> Option<AutoReplyPlan> needs { std.sys.Fs, std.sys.Clock } {
+    autoreply_plan(guard, mut chats, message, now_ms)
+}
+
+pub fn handle_incoming(guard: Guard, mut chats: ChatDb, message: wf.protocol.Message, now_ms: i64) -> Option<AutoReplyPlan> needs { std.sys.Fs, std.sys.Clock } {
+    autoreply_plan(guard, mut chats, message, now_ms)
+}

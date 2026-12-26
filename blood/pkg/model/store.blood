@@ -1,0 +1,1017 @@
+/// The chat/message store of the client (port of the chat store of
+/// `crates/whatfast-model/src/model.rs` adapted to per-chat threads).
+///
+/// Lookups by id are O(1) through two maps: `chat_index` (chat id -> index in
+/// `chats`) and `message_index` (composite key of chat id + message id -> index
+/// in the thread of `messages_by_chat`). The chats vector stays sorted (pinned
+/// first, then last message newest first, then id) and every thread stays
+/// sorted by (timestamp, id), so the lists need no sort when painted.
+namespace wf.model
+
+/// How many messages of a thread the store keeps loaded.
+pub const STORE_MAX_ACTIVE_MESSAGES: u64 = 2_000u64
+
+/// The filters of the column of chats.
+@derive(Copy, Eq)
+pub enum ChatFilter {
+    All,
+    Unread,
+    Favorites,
+    Groups,
+    Archived,
+}
+
+/// Every filter that the column can show, in the order of the chips.
+pub fn ChatFilter.all() -> [ChatFilter; 5] {
+    [ChatFilter.All, ChatFilter.Unread, ChatFilter.Favorites, ChatFilter.Groups, ChatFilter.Archived]
+}
+
+/// The label of the filter in the language of the client.
+pub fn ChatFilter.label(filter: ChatFilter) -> str {
+    match filter {
+        .All => "All",
+        .Unread => "Unread",
+        .Favorites => "Favorites",
+        .Groups => "Groups",
+        .Archived => "Archived",
+    }
+}
+
+/// Whether the filter keeps a conversation without the favorites set.
+///
+/// `Favorites` needs the set of favorites and is handled by the store.
+pub fn ChatFilter.includes(filter: ChatFilter, chat: wf.protocol.Chat) -> bool {
+    if is_hidden_conversation(chat) {
+        return false
+    }
+    match filter {
+        .All => !chat.archived,
+        .Unread => !chat.archived && chat.unread_count > 0,
+        .Favorites => false,
+        .Groups => !chat.archived && store_is_group(chat.kind.clone()),
+        .Archived => chat.archived,
+    }
+}
+
+/// Whether the conversation is one of the special ones that the column of
+/// chats does not show: the broadcast of the statuses and the newsletters.
+pub fn is_hidden_conversation(chat: wf.protocol.Chat) -> bool {
+    let transport = chat.transport_jid
+    transport == "status@broadcast" || transport.ends_with("@newsletter")
+}
+
+/// The store of the client: chats, per-chat messages, auth, connection,
+/// statuses, newsletters, typing/presence and group info.
+pub struct Store {
+    pub chats: Vec<wf.protocol.Chat>
+    pub messages_by_chat: Map<str, Vec<wf.protocol.Message>>
+    pub selected_chat_id: Option<str>
+    pub auth_state: Option<wf.protocol.AuthStateResponse>
+    pub connection_state: wf.protocol.ConnectionState
+    pub statuses: Vec<wf.protocol.StatusGroup>
+    pub newsletters: Vec<wf.protocol.Newsletter>
+    pub typing_by_chat: Map<str, wf.protocol.TypingChanged>
+    pub presence_by_chat: Map<str, str>
+    pub group_info_by_chat: Map<str, wf.protocol.GetChatInfoResponse>
+    /// Chat id -> index in `chats` (O(1) lookup).
+    pub chat_index: Map<str, u64>
+    /// Composite key (chat id + message id) -> index in the chat thread.
+    pub message_index: Map<str, u64>
+}
+
+/// An empty store.
+pub fn Store.new() -> Store {
+    Store {
+        chats: [],
+        messages_by_chat: Map.new(),
+        selected_chat_id: Option<str>.None,
+        auth_state: Option<wf.protocol.AuthStateResponse>.None,
+        connection_state: wf.protocol.ConnectionState.Unspecified,
+        statuses: [],
+        newsletters: [],
+        typing_by_chat: Map.new(),
+        presence_by_chat: Map.new(),
+        group_info_by_chat: Map.new(),
+        chat_index: Map.new(),
+        message_index: Map.new(),
+    }
+}
+
+/// The default store, the same as [[Store.new]].
+pub fn Store.default() -> Store {
+    Store.new()
+}
+
+/// An empty store, dropping every chat, message and account field.
+pub fn Store.clear_account_state(mut store: Store) {
+    store = Store.new()
+}
+
+// ---------------------------------------------------------------------------
+// Chat operations
+// ---------------------------------------------------------------------------
+
+/// The ids of the conversations the filter keeps, in the order of the column.
+pub fn Store.chat_ids(store: Store, filter: ChatFilter) -> Vec<str> {
+    let favorites: Set<str> = Set.new()
+    let folder: Option<ChatFolder> = Option<ChatFolder>.None
+    let chats = store.filtered_chats("", filter, favorites, folder)
+    let ids: Vec<str> = []
+    for i in 0..chats.len() {
+        ids.push(chats[i].id.clone())
+    }
+    ids
+}
+
+/// The conversation with that id, when it is in the store.
+pub fn Store.chat_by_id(store: Store, id: str) -> Option<wf.protocol.Chat> {
+    match store.chat_index.lookup_str(id) {
+        .Some(slot) => {
+            let index = slot
+            if index < store.chats.len() && store.chats[index].id == id {
+                return .Some(store.chats[index].clone())
+            }
+            Option<wf.protocol.Chat>.None
+        },
+        .None => Option<wf.protocol.Chat>.None,
+    }
+}
+
+/// The selected conversation, when there is one and it is in the store.
+pub fn Store.selected_chat(store: Store) -> Option<wf.protocol.Chat> {
+    let selected = store.selected_chat_id.clone()
+    match selected {
+        .Some(id) => store.chat_by_id(id),
+        .None => Option<wf.protocol.Chat>.None,
+    }
+}
+
+/// Selects a conversation by id.
+pub fn Store.select_chat(mut store: Store, id: str) {
+    store.selected_chat_id = .Some(id.clone())
+}
+
+/// Inserts or replaces one conversation, keeping its local avatar when the
+/// incoming copy has no avatar path, and keeps the chat list sorted.
+pub fn Store.upsert_chat(mut store: Store, chat: wf.protocol.Chat) {
+    let id = chat.id.clone()
+    if store.chat_index.lookup_str(id) is .Some(slot) {
+        let index = slot
+        if index < store.chats.len() && store.chats[index].id == id {
+            let updated = chat.clone()
+            if updated.avatar_path.is_empty() {
+                updated.avatar_path = store.chats[index].avatar_path.clone()
+            }
+            store.chats[index] = updated
+            store.sort_chats()
+            return
+        }
+    }
+    store.chats.push(chat.clone())
+    store.sort_chats()
+}
+
+/// Replaces the whole chat list; threads of chats that are no longer in the
+/// list are dropped along with their index entries.
+pub fn Store.set_chats(mut store: Store, chats: Vec<wf.protocol.Chat>) {
+    store.chats = chats.clone()
+    store.sort_chats()
+    let keep: Map<str, bool> = Map.new()
+    for i in 0..store.chats.len() {
+        keep.insert(store.chats[i].id.clone(), true)
+    }
+    let loaded: Vec<str> = store.messages_by_chat.keys()
+    for i in 0..loaded.len() {
+        if !keep.contains_str(loaded[i]) {
+            store.clear_chat_messages(loaded[i])
+        }
+    }
+    let selected = store.selected_chat_id.clone()
+    if selected is .Some(id) {
+        if !keep.contains_str(id) {
+            store.selected_chat_id = Option<str>.None
+        }
+    }
+}
+
+/// Removes a conversation, its thread and its index entries. Returns whether
+/// the removed conversation was the selected one.
+pub fn Store.remove_chat(mut store: Store, chat_id: str) -> bool {
+    let kept: Vec<wf.protocol.Chat> = []
+    for i in 0..store.chats.len() {
+        if store.chats[i].id != chat_id {
+            kept.push(store.chats[i].clone())
+        }
+    }
+    store.chats = kept
+    store.reindex_chats()
+    store.clear_chat_messages(chat_id)
+    let selected = store.selected_chat_id.clone()
+    let was_selected = false
+    if selected is .Some(id) {
+        if id == chat_id {
+            was_selected = true
+        }
+    }
+    if was_selected {
+        store.selected_chat_id = Option<str>.None
+    }
+    was_selected
+}
+
+/// Merges the conversation `old_id` into `new_id`: the old chat leaves the
+/// list, its messages move to the new thread and a selection follows it.
+/// Returns whether the old conversation was the selected one.
+pub fn Store.merge_chat_id(mut store: Store, old_id: str, new_id: str) -> bool {
+    let kept: Vec<wf.protocol.Chat> = []
+    for i in 0..store.chats.len() {
+        if store.chats[i].id != old_id {
+            kept.push(store.chats[i].clone())
+        }
+    }
+    store.chats = kept
+    store.reindex_chats()
+    let old_messages = store.take_messages(old_id)
+    if old_messages.len() > 0 {
+        store.prepend_messages(new_id, old_messages)
+    }
+    let selected = store.selected_chat_id.clone()
+    let moved = false
+    if selected is .Some(id) {
+        if id == old_id {
+            store.selected_chat_id = .Some(new_id.clone())
+            moved = true
+        }
+    }
+    moved
+}
+
+/// Sorts the chat list (pinned first, newest last message first, then id) and
+/// rebuilds the index.
+pub fn Store.sort_chats(mut store: Store) {
+    store_sort_chats(mut store.chats)
+    store.reindex_chats()
+}
+
+/// Marks a conversation as read; returns its previous unread count.
+pub fn Store.mark_chat_read(mut store: Store, chat_id: str) -> u32 {
+    if store.chat_index.lookup_str(chat_id) is .Some(slot) {
+        let index = slot
+        if index < store.chats.len() && store.chats[index].id == chat_id {
+            let previous = store.chats[index].unread_count
+            store.chats[index].unread_count = 0u32
+            return previous
+        }
+    }
+    0u32
+}
+
+/// Clears the unread count of every conversation.
+pub fn Store.mark_all_read(mut store: Store) {
+    for i in 0..store.chats.len() {
+        store.chats[i].unread_count = 0u32
+    }
+}
+
+/// Marks a conversation as unread (the count never goes below one).
+pub fn Store.mark_chat_unread(mut store: Store, chat_id: str) {
+    if store.chat_index.lookup_str(chat_id) is .Some(slot) {
+        let index = slot
+        if index < store.chats.len() && store.chats[index].id == chat_id {
+            let count = store.chats[index].unread_count
+            store.chats[index].unread_count = if count >= 4294967295u32 { count } else { count + 1u32 }
+        }
+    }
+}
+
+/// Restores the unread count of a conversation after a failed mark-read.
+pub fn Store.restore_unread(mut store: Store, chat_id: str, unread: u32) {
+    if store.chat_index.lookup_str(chat_id) is .Some(slot) {
+        let index = slot
+        if index < store.chats.len() && store.chats[index].id == chat_id {
+            store.chats[index].unread_count = unread
+        }
+    }
+}
+
+/// Sets the avatar path of a conversation.
+pub fn Store.set_chat_avatar(mut store: Store, chat_id: str, avatar_path: str) {
+    if store.chat_index.lookup_str(chat_id) is .Some(slot) {
+        let index = slot
+        if index < store.chats.len() && store.chats[index].id == chat_id {
+            store.chats[index].avatar_path = avatar_path.clone()
+        }
+    }
+}
+
+/// Sets whether a conversation is pinned and reorders the list.
+pub fn Store.set_chat_pinned(mut store: Store, chat_id: str, pinned: bool) -> bool {
+    if store.chat_index.lookup_str(chat_id) is .Some(slot) {
+        let index = slot
+        if index < store.chats.len() && store.chats[index].id == chat_id {
+            store.chats[index].pinned = pinned
+            store.sort_chats()
+            return true
+        }
+    }
+    false
+}
+
+/// Sets whether a conversation is archived and reorders the list.
+pub fn Store.set_chat_archived(mut store: Store, chat_id: str, archived: bool) -> bool {
+    if store.chat_index.lookup_str(chat_id) is .Some(slot) {
+        let index = slot
+        if index < store.chats.len() && store.chats[index].id == chat_id {
+            store.chats[index].archived = archived
+            return true
+        }
+    }
+    false
+}
+
+/// Sets whether a conversation is muted.
+pub fn Store.set_chat_muted(mut store: Store, chat_id: str, muted: bool, mute_until_ms: i64) -> bool {
+    if store.chat_index.lookup_str(chat_id) is .Some(slot) {
+        let index = slot
+        if index < store.chats.len() && store.chats[index].id == chat_id {
+            store.chats[index].muted = muted
+            store.chats[index].mute_until_ms = mute_until_ms
+            return true
+        }
+    }
+    false
+}
+
+/// Sets whether a conversation is blocked.
+pub fn Store.set_chat_blocked(mut store: Store, chat_id: str, blocked: bool) -> bool {
+    if store.chat_index.lookup_str(chat_id) is .Some(slot) {
+        let index = slot
+        if index < store.chats.len() && store.chats[index].id == chat_id {
+            store.chats[index].blocked = blocked
+            return true
+        }
+    }
+    false
+}
+
+/// The conversations kept by a filter, a search query and an optional custom
+/// folder, in the order of the column.
+///
+/// `filter` covers All, Unread, Favorites, Groups and Archived; when `folder`
+/// is present its chat ids replace the built-in filter. The query matches
+/// title, preview, contact/push/business name and phone ignoring case.
+pub fn Store.filtered_chats(
+    store: Store,
+    query: str,
+    filter: ChatFilter,
+    favorites: Set<str>,
+    folder: Option<ChatFolder>,
+) -> Vec<wf.protocol.Chat> {
+    let query_lower = std.text.lower(query.trim())
+    let folder_opt = folder.clone()
+    let use_folder = folder_opt.is_some()
+    let out: Vec<wf.protocol.Chat> = []
+    for i in 0..store.chats.len() {
+        let chat = store.chats[i].clone()
+        if is_hidden_conversation(chat) {
+            continue
+        }
+        let keep = if use_folder {
+            match folder_opt.clone() {
+                .Some(custom) => !chat.archived && store_folder_has_chat(custom, chat.id),
+                .None => false,
+            }
+        } else {
+            match filter {
+                .All => !chat.archived,
+                .Unread => !chat.archived && chat.unread_count > 0,
+                .Favorites => !chat.archived && favorites.contains_str(chat.id),
+                .Groups => !chat.archived && store_is_group(chat.kind.clone()),
+                .Archived => chat.archived,
+            }
+        }
+        if keep && store_chat_matches_query(chat, query_lower) {
+            out.push(store.chats[i].clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Message operations
+// ---------------------------------------------------------------------------
+
+/// The messages of one conversation in thread order (empty when unknown).
+pub fn Store.messages_for(store: Store, chat_id: str) -> Vec<wf.protocol.Message> {
+    match store.messages_by_chat.lookup_str(chat_id) {
+        .Some(list) => list,
+        .None => [],
+    }
+}
+
+/// One message of a conversation, when it is loaded.
+pub fn Store.message_by_id(store: Store, chat_id: str, message_id: str) -> Option<wf.protocol.Message> {
+    if store.message_index.lookup_str(message_key(chat_id, message_id)) is .None {
+        return Option<wf.protocol.Message>.None
+    }
+    match store.messages_by_chat.lookup_str(chat_id) {
+        .Some(list) => {
+            let index = match store.message_index.lookup_str(message_key(chat_id, message_id)) {
+                .Some(slot) => slot,
+                .None => return Option<wf.protocol.Message>.None,
+            }
+            if index < list.len() && list[index].id == message_id {
+                return .Some(list[index].clone())
+            }
+            Option<wf.protocol.Message>.None
+        },
+        .None => Option<wf.protocol.Message>.None,
+    }
+}
+
+/// Inserts or replaces one message in its conversation, keeping the local
+/// details of the copy already loaded. A deleted/revoked message removes the
+/// stored row instead of entering the thread.
+pub fn Store.upsert_message(mut store: Store, message: wf.protocol.Message) {
+    let chat_id = message.chat_id.clone()
+    if chat_id.is_empty() {
+        return
+    }
+    if message_is_hidden(message) {
+        let _ = store.delete_message(chat_id, message.id.clone())
+        return
+    }
+    let key = message_key(chat_id, message.id)
+    let old_slot = store.message_index.lookup_str(key)
+    let list = store.take_messages(chat_id)
+    let replaced = false
+    if old_slot is .Some(slot) {
+        let index = slot
+        if index < list.len() && list[index].id == message.id {
+            let existing = list[index].clone()
+            let incoming = message.clone()
+            store_preserve_message_details(mut incoming, existing)
+            list[index] = incoming
+            replaced = true
+        }
+    }
+    if !replaced {
+        list.push(message.clone())
+    }
+    store_sort_messages(mut list)
+    store.put_messages(chat_id, list)
+}
+
+/// Replaces the thread of a conversation with one page of messages.
+pub fn Store.set_messages(mut store: Store, chat_id: str, messages: Vec<wf.protocol.Message>) {
+    let old = store.take_messages(chat_id)
+    let _ = old.len()
+    let kept: Vec<wf.protocol.Message> = []
+    for i in 0..messages.len() {
+        let raw = messages[i].clone()
+        if message_is_hidden(raw) {
+            continue
+        }
+        let msg = raw
+        if msg.chat_id.is_empty() {
+            msg.chat_id = chat_id.clone()
+        }
+        kept.push(msg)
+    }
+    store_sort_messages(mut kept)
+    store.put_messages(chat_id, kept)
+}
+
+/// Prepends older messages to a conversation (deduplicated by id and sorted).
+pub fn Store.prepend_messages(mut store: Store, chat_id: str, incoming: Vec<wf.protocol.Message>) {
+    let existing = store.take_messages(chat_id)
+    let combined: Vec<wf.protocol.Message> = []
+    for i in 0..existing.len() {
+        if !message_is_hidden(existing[i]) {
+            combined.push(existing[i].clone())
+        }
+    }
+    for i in 0..incoming.len() {
+        let raw = incoming[i].clone()
+        if message_is_hidden(raw) {
+            let kept: Vec<wf.protocol.Message> = []
+            for j in 0..combined.len() {
+                if combined[j].id != raw.id {
+                    kept.push(combined[j].clone())
+                }
+            }
+            combined = kept
+            continue
+        }
+        let clean = raw
+        if clean.chat_id.is_empty() {
+            clean.chat_id = chat_id.clone()
+        }
+        let replaced = false
+        for j in 0..combined.len() {
+            if combined[j].id == clean.id {
+                let existing_msg = combined[j].clone()
+                let incoming_msg = clean.clone()
+                store_preserve_message_details(mut incoming_msg, existing_msg)
+                combined[j] = incoming_msg
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            combined.push(clean)
+        }
+    }
+    store_sort_messages(mut combined)
+    store.put_messages(chat_id, combined)
+}
+
+/// Removes one message of a conversation and reindexes its thread.
+pub fn Store.delete_message(mut store: Store, chat_id: str, message_id: str) -> bool {
+    if store.message_index.lookup_str(message_key(chat_id, message_id)) is .None {
+        return false
+    }
+    let list = store.take_messages(chat_id)
+    let kept: Vec<wf.protocol.Message> = []
+    let removed = false
+    for i in 0..list.len() {
+        if list[i].id == message_id {
+            removed = true
+        } else {
+            kept.push(list[i].clone())
+        }
+    }
+    store.put_messages(chat_id, kept)
+    removed
+}
+
+/// Drops every loaded message of a conversation (and its index entries).
+pub fn Store.clear_chat_messages(mut store: Store, chat_id: str) {
+    match store.messages_by_chat.remove(chat_id) {
+        .Some(list) => {
+            for i in 0..list.len() {
+                let _ = store.message_index.remove(message_key(chat_id, list[i].id.clone()))
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Applies a receipt to one message. Receipts that would take the status back
+/// (a late `Delivered` after `Read`, for example) are ignored.
+pub fn Store.update_receipt(mut store: Store, receipt: wf.protocol.ReceiptUpdated) {
+    let key = message_key(receipt.chat_id, receipt.message_id)
+    let old_slot = store.message_index.lookup_str(key)
+    if old_slot is .None {
+        return
+    }
+    let slot = old_slot ?? 0u64
+    let list = store.take_messages(receipt.chat_id)
+    if slot < list.len() && list[slot].id == receipt.message_id {
+        let msg = list[slot].clone()
+        if msg.chat_id == receipt.chat_id && store_status_advances(msg.status.clone(), receipt.status.clone()) {
+            msg.status = receipt.status.clone()
+            list[slot] = msg
+        }
+    } else {
+        for i in 0..list.len() {
+            if list[i].id == receipt.message_id {
+                let msg = list[i].clone()
+                if msg.chat_id == receipt.chat_id && store_status_advances(msg.status.clone(), receipt.status.clone()) {
+                    msg.status = receipt.status.clone()
+                    list[i] = msg
+                }
+                break
+            }
+        }
+    }
+    store.put_messages(receipt.chat_id, list)
+}
+
+/// Replaces the reactions of one message.
+pub fn Store.set_reactions(mut store: Store, chat_id: str, message_id: str, reactions: Vec<wf.protocol.Reaction>) -> bool {
+    if store.message_index.lookup_str(message_key(chat_id, message_id)) is .None {
+        return false
+    }
+    let list = store.take_messages(chat_id)
+    let found = false
+    for i in 0..list.len() {
+        if list[i].id == message_id {
+            let msg = list[i].clone()
+            msg.reactions = reactions.clone()
+            list[i] = msg
+            found = true
+            break
+        }
+    }
+    store.put_messages(chat_id, list)
+    found
+}
+
+/// Applies one reaction event (add or remove) to a message.
+pub fn Store.apply_reaction(mut store: Store, reaction: wf.protocol.Reaction, removed: bool) -> bool {
+    if store.message_index.lookup_str(message_key(reaction.chat_id, reaction.message_id)) is .None {
+        return false
+    }
+    let list = store.take_messages(reaction.chat_id)
+    let applied = false
+    for i in 0..list.len() {
+        if list[i].id != reaction.message_id {
+            continue
+        }
+        let msg = list[i].clone()
+        let stale = false
+        for j in 0..msg.reactions.len() {
+            if msg.reactions[j].sender_id == reaction.sender_id && msg.reactions[j].timestamp_ms > reaction.timestamp_ms {
+                stale = true
+            }
+        }
+        if !stale {
+            let kept: Vec<wf.protocol.Reaction> = []
+            for j in 0..msg.reactions.len() {
+                if msg.reactions[j].sender_id != reaction.sender_id {
+                    kept.push(msg.reactions[j].clone())
+                }
+            }
+            if !removed && !reaction.emoji.is_empty() {
+                kept.push(reaction.clone())
+            }
+            store_sort_reactions(mut kept)
+            msg.reactions = kept
+            list[i] = msg
+            applied = true
+        }
+        break
+    }
+    store.put_messages(reaction.chat_id, list)
+    applied
+}
+
+/// The visible text of a message, for previews and search.
+pub fn message_text(message: wf.protocol.Message) -> str {
+    if message.revoked {
+        return "This message was deleted"
+    }
+    match message.content.clone() {
+        .Some(.Text(text)) => text.text.clone(),
+        .Some(.Image(image)) => image.caption.clone(),
+        .Some(.Attachment(attachment)) => {
+            if !attachment.caption.is_empty() {
+                attachment.caption
+            } else if !attachment.file_name.is_empty() {
+                attachment.file_name
+            } else {
+                attachment.kind
+            }
+        },
+        .Some(.Contacts(contacts)) => {
+            if contacts.contacts.len() > 0 {
+                let name = contacts.contacts[0].display_name.clone()
+                if !name.is_empty() {
+                    return name
+                }
+            }
+            "Contact"
+        },
+        .Some(.Location(location)) => {
+            if !location.name.is_empty() {
+                location.name
+            } else if !location.address.is_empty() {
+                location.address
+            } else {
+                "Location"
+            }
+        },
+        .Some(.Unsupported(unsupported)) => unsupported.fallback_text.clone(),
+        .Some(.Poll(poll)) => poll.question.clone(),
+        .Some(.Interactive(interactive)) => interactive.text.clone(),
+        .Some(.Bot(bot)) => bot.text.clone(),
+        .None => "Unsupported message",
+    }
+}
+
+/// Whether the thread skips the message: revoked rows and empty protocol
+/// envelopes (signals and unsupported rows with no text and no reactions).
+pub fn message_is_hidden(message: wf.protocol.Message) -> bool {
+    if message.revoked {
+        return true
+    }
+    match message.content.clone() {
+        .Some(.Unsupported(unsupported)) => {
+            unsupported.type_name == "signal" || (unsupported.fallback_text.trim().is_empty() && message.reactions.len() == 0)
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Events and aux state
+// ---------------------------------------------------------------------------
+
+/// Applies one backend event to the store.
+pub fn Store.apply_event(mut store: Store, event: wf.protocol.BackendEvent) {
+    match event.event.clone() {
+        .Some(.ConnectionChanged(changed)) => {
+            store.connection_state = changed.state.clone()
+        },
+        .Some(.ChatUpserted(upserted)) => {
+            match upserted.chat.clone() {
+                .Some(chat) => store.upsert_chat(chat),
+                .None => {},
+            }
+        },
+        .Some(.MessageUpserted(upserted)) => {
+            match upserted.message.clone() {
+                .Some(message) => store.upsert_message(message),
+                .None => {},
+            }
+        },
+        .Some(.ReceiptUpdated(receipt)) => {
+            store.update_receipt(receipt)
+        },
+        .Some(.ReactionUpdated(updated)) => {
+            match updated.reaction.clone() {
+                .Some(reaction) => {
+                    let _ = store.apply_reaction(reaction, updated.removed)
+                },
+                .None => {},
+            }
+        },
+        .Some(.ChatDeleted(deleted)) => {
+            let _ = store.remove_chat(deleted.chat_id)
+        },
+        .Some(.ChatMerged(merged)) => {
+            let _ = store.merge_chat_id(merged.old_chat_id, merged.new_chat_id)
+        },
+        .Some(.TypingChanged(typing)) => {
+            if typing.typing || typing.recording {
+                store.typing_by_chat.insert(typing.chat_id.clone(), typing)
+            } else {
+                let _ = store.typing_by_chat.remove(typing.chat_id)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Replaces the auth state of the account.
+pub fn Store.set_auth_state(mut store: Store, state: Option<wf.protocol.AuthStateResponse>) {
+    store.auth_state = state.clone()
+}
+
+/// Sets the connection state.
+pub fn Store.set_connection_state(mut store: Store, state: wf.protocol.ConnectionState) {
+    store.connection_state = state.clone()
+}
+
+/// Replaces the statuses of the account.
+pub fn Store.set_statuses(mut store: Store, statuses: Vec<wf.protocol.StatusGroup>) {
+    store.statuses = statuses.clone()
+}
+
+/// Replaces the subscribed newsletters.
+pub fn Store.set_newsletters(mut store: Store, newsletters: Vec<wf.protocol.Newsletter>) {
+    store.newsletters = newsletters.clone()
+}
+
+/// Stores the group info of one conversation.
+pub fn Store.set_group_info(mut store: Store, chat_id: str, info: wf.protocol.GetChatInfoResponse) {
+    store.group_info_by_chat.insert(chat_id.clone(), info.clone())
+}
+
+/// Stores the presence text of one conversation.
+pub fn Store.set_presence(mut store: Store, chat_id: str, presence: str) {
+    store.presence_by_chat.insert(chat_id.clone(), presence.clone())
+}
+
+/// The typing state of a conversation, when someone is typing or recording.
+pub fn Store.typing_for(store: Store, chat_id: str) -> Option<wf.protocol.TypingChanged> {
+    store.typing_by_chat.lookup_str(chat_id)
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+priv fn message_key(chat_id: str, message_id: str) -> str {
+    let key = std.text.with_capacity(chat_id.len() + message_id.len() + 24)
+    key.push_u64(chat_id.len())
+    key.push(":")
+    key.push(chat_id)
+    key.push(message_id)
+    key
+}
+
+priv fn store_str_less(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0..n {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+    }
+    ab.len < bb.len
+}
+
+priv fn store_is_group(kind: wf.protocol.ChatKind) -> bool {
+    match kind {
+        .Group => true,
+        _ => false,
+    }
+}
+
+priv fn store_chat_before(left: wf.protocol.Chat, right: wf.protocol.Chat) -> bool {
+    if left.pinned != right.pinned {
+        return left.pinned
+    }
+    if left.last_message_timestamp_ms != right.last_message_timestamp_ms {
+        return left.last_message_timestamp_ms > right.last_message_timestamp_ms
+    }
+    store_str_less(left.id, right.id)
+}
+
+priv fn store_sort_chats(mut chats: Vec<wf.protocol.Chat>) {
+    let i: u64 = 1
+    while i < chats.len() {
+        let j: u64 = i
+        while j > 0 {
+            let before = store_chat_before(chats[j], chats[j - 1])
+            if !before {
+                break
+            }
+            chats.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn store_message_before(left: wf.protocol.Message, right: wf.protocol.Message) -> bool {
+    if left.timestamp_ms != right.timestamp_ms {
+        return left.timestamp_ms < right.timestamp_ms
+    }
+    store_str_less(left.id, right.id)
+}
+
+priv fn store_sort_messages(mut messages: Vec<wf.protocol.Message>) {
+    let i: u64 = 1
+    while i < messages.len() {
+        let j: u64 = i
+        while j > 0 {
+            let before = store_message_before(messages[j], messages[j - 1])
+            if !before {
+                break
+            }
+            messages.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn store_reaction_before(left: wf.protocol.Reaction, right: wf.protocol.Reaction) -> bool {
+    if left.timestamp_ms != right.timestamp_ms {
+        return left.timestamp_ms < right.timestamp_ms
+    }
+    store_str_less(left.sender_id, right.sender_id)
+}
+
+priv fn store_sort_reactions(mut reactions: Vec<wf.protocol.Reaction>) {
+    let i: u64 = 1
+    while i < reactions.len() {
+        let j: u64 = i
+        while j > 0 {
+            let before = store_reaction_before(reactions[j], reactions[j - 1])
+            if !before {
+                break
+            }
+            reactions.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn store_status_advances(current: wf.protocol.MessageStatus, next: wf.protocol.MessageStatus) -> bool {
+    match current {
+        .Unspecified | .Pending => match next {
+            .Sent | .Delivered | .Read | .Failed => true,
+            _ => false,
+        },
+        .Failed => match next {
+            .Sent | .Delivered | .Read => true,
+            _ => false,
+        },
+        .Sent => match next {
+            .Delivered | .Read => true,
+            _ => false,
+        },
+        .Delivered => match next {
+            .Read => true,
+            _ => false,
+        },
+        .Read | .Unknown(_) => false,
+    }
+}
+
+priv fn store_preserve_message_details(mut incoming: wf.protocol.Message, existing: wf.protocol.Message) {
+    if incoming.sender_name.is_empty() {
+        incoming.sender_name = existing.sender_name.clone()
+    }
+    if incoming.sender_phone_number.is_empty() {
+        incoming.sender_phone_number = existing.sender_phone_number.clone()
+    }
+    if incoming.sender_avatar_path.is_empty() {
+        incoming.sender_avatar_path = existing.sender_avatar_path.clone()
+    }
+    let content = incoming.content.clone()
+    match content {
+        .Some(.Image(image)) => {
+            let img = image
+            match existing.content {
+                .Some(.Image(old)) => {
+                    if img.local_path.is_empty() {
+                        img.local_path = old.local_path.clone()
+                    }
+                    if img.thumbnail_path.is_empty() {
+                        img.thumbnail_path = old.thumbnail_path.clone()
+                    }
+                    if img.jpeg_thumbnail.len() == 0 {
+                        img.jpeg_thumbnail = old.jpeg_thumbnail.clone()
+                    }
+                    if img.audio_local_path.is_empty() {
+                        img.audio_local_path = old.audio_local_path.clone()
+                    }
+                },
+                _ => {},
+            }
+            incoming.content = .Some(.Image(img))
+        },
+        _ => {},
+    }
+}
+
+priv fn store_folder_has_chat(folder: ChatFolder, chat_id: str) -> bool {
+    for i in 0..folder.chat_ids.len() {
+        if folder.chat_ids[i] == chat_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn store_chat_matches_query(chat: wf.protocol.Chat, query_lower: str) -> bool {
+    if query_lower.is_empty() {
+        return true
+    }
+    if std.text.lower(chat.title).contains(query_lower) {
+        return true
+    }
+    if std.text.lower(chat.last_message_preview).contains(query_lower) {
+        return true
+    }
+    if std.text.lower(chat.contact_name).contains(query_lower) {
+        return true
+    }
+    if std.text.lower(chat.push_name).contains(query_lower) {
+        return true
+    }
+    if std.text.lower(chat.business_name).contains(query_lower) {
+        return true
+    }
+    if std.text.lower(chat.phone_number).contains(query_lower) {
+        return true
+    }
+    false
+}
+
+priv fn Store.reindex_chats(mut store: Store) {
+    let ids: Vec<str> = []
+    for i in 0..store.chats.len() {
+        ids.push(store.chats[i].id.clone())
+    }
+    store.chat_index.clear()
+    for i in 0..ids.len() {
+        store.chat_index.insert(ids[i].clone(), i)
+    }
+}
+
+priv fn Store.take_messages(mut store: Store, chat_id: str) -> Vec<wf.protocol.Message> {
+    match store.messages_by_chat.remove(chat_id) {
+        .Some(list) => {
+            for i in 0..list.len() {
+                let _ = store.message_index.remove(message_key(chat_id, list[i].id.clone()))
+            }
+            list
+        },
+        .None => [],
+    }
+}
+
+priv fn Store.put_messages(mut store: Store, chat_id: str, list: Vec<wf.protocol.Message>) {
+    for i in 0..list.len() {
+        store.message_index.insert(message_key(chat_id, list[i].id.clone()), i)
+    }
+    store.messages_by_chat.insert(chat_id.clone(), list.clone())
+}

@@ -1,0 +1,599 @@
+// The client of the local bridge (port of crates/whatfast-mcp/src/client.rs).
+//
+// The server speaks the same envelopes as the desktop, over the endpoint the
+// backend derives from the profile. When nothing is listening, it starts a
+// backend of its own over stdio and keeps the frames on that pipe.
+//
+// The tools are blocking on purpose: the JSON-RPC loop reads one request and
+// writes one answer, and the stream holds one operation at a time.
+
+namespace wf.mcp
+
+/// The deadline of the handshake with a backend that is already running.
+priv const HANDSHAKE_TIMEOUT_MS: u64 = 10_000
+
+/// How long the session gets to resume before the first tool call.
+priv const WELCOME_TIMEOUT_MS: u64 = 20_000
+
+/// How long the caller waits for the endpoint of an open window before it
+/// decides the backend is not there and starts one.
+priv const MISSING_GRACE_MS: u64 = 1_000
+
+/// How many backends one server process may start.
+priv const MAX_SPAWNS: u8 = 3
+
+/// How big one read from the backend stream is.
+priv const READ_CHUNK_BYTES: u64 = 65_536
+
+/// Every way a tool call can fail.
+pub enum ClientError {
+    /// No backend is listening, and the one this server started did not
+    /// appear.
+    Unavailable { message: str },
+    /// The endpoint is not there: nothing is listening on the profile.
+    Missing,
+    /// The backend did not answer in time.
+    Timeout,
+    /// The backend answered with an error envelope.
+    Remote { code: str, message: str },
+    /// The answer did not make sense for the request that was sent.
+    Protocol { message: str },
+    /// The connection broke while a request was in flight.
+    Io { message: str },
+}
+
+/// The code of a remote refusal, or the kind of a local failure.
+pub fn ClientError.code(error: ClientError) -> str {
+    match error {
+        .Remote { code, .. } => code.clone(),
+        .Unavailable { .. } => "unavailable",
+        .Missing => "missing",
+        .Timeout => "timeout",
+        .Protocol { .. } => "protocol",
+        .Io { .. } => "io",
+    }
+}
+
+/// The message a tool prints for a failure.
+pub fn ClientError.to_text(error: ClientError) -> str {
+    match error {
+        .Unavailable { message } => message.clone(),
+        .Missing => "no backend is listening on this profile",
+        .Timeout => "the backend did not answer in time",
+        .Remote { code, message } => "${code}: ${message}",
+        .Protocol { message } => "unexpected answer: ${message}",
+        .Io { message } => "the connection to the backend failed: ${message}",
+    }
+}
+
+/// The stream a connection uses.
+pub enum Transport {
+    None,
+    Pipe { id: i32 },
+    Process { id: i32 },
+}
+
+/// The client of one profile.
+pub struct Client {
+    pub data_dir: str,
+    pub backend: str,
+    /// The harness this server speaks for, and whose token it presents.
+    pub agent: str,
+    pub endpoint: str,
+    pub transport: Transport,
+    pub frames: FrameBuffer,
+    pub event_pending: bool,
+    pub next_request_id: u64,
+    /// How many backends this process started: the cap keeps a backend that
+    /// dies on start from being spawned in a loop.
+    pub spawns: u8,
+}
+
+/// A client for the profile in `data_dir`, ready to start `backend`.
+pub fn Client.new(data_dir: str, backend: str, agent: str) -> Client {
+    Client {
+        endpoint: wf.protocol.endpoint(data_dir.clone()),
+        data_dir: data_dir.clone(),
+        backend: backend.clone(),
+        agent: agent.clone(),
+        transport: .None,
+        frames: FrameBuffer.new(),
+        event_pending: false,
+        // 1 is the handshake and 2 the resume of the session; the tools
+        // start after both.
+        next_request_id: 3,
+        spawns: 0,
+    }
+}
+
+/// The token the desktop wrote for this harness, when the connection was
+/// made from the application.
+priv fn Client.token(client: Client) -> str needs { std.sys.Fs } {
+    let base: str = std.path.join(client.data_dir.clone(), "agents")
+    let path: str = std.path.join(base, "${client.agent}.token")
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        _ => .None,
+    }
+    match text {
+        .Some(value) => value.trim().clone(),
+        .None => "",
+    }
+}
+
+/// How this agent writes: at the pace of a person, or the instant the model
+/// finished. An agent without a row keeps the prudent pace.
+pub fn Client.pace(client: Client) -> wf.auto.Pace needs { std.sys.Fs } {
+    let path: str = std.path.join(client.data_dir.clone(), "agents.db")
+    if !wf.platform.path_exists(path.clone()) {
+        return wf.auto.Pace.prudent()
+    }
+    let found: Option<bool> = try {
+        let db = wf.auto.open(path)?
+        let looked_up: Result<Option<wf.auto.AgentRow>, ()> = try {
+            Result.Ok(wf.auto.agent(mut db, client.agent.clone())?)
+        } catch {
+            _ => Result.Err(()),
+        }
+        wf.auto.close(move db)
+        match looked_up {
+            .Ok(row) => match row {
+                .Some(agent) => if wf.auto.AgentRow.live(agent) { .Some(agent.grant.humanize) } else { .None },
+                .None => .None,
+            },
+            .Err(_) => .None,
+        }
+    } catch {
+        _ => .None,
+    }
+    match found {
+        .Some(humanize) => if humanize { wf.auto.Pace.prudent() } else { wf.auto.Pace.instant() },
+        .None => wf.auto.Pace.prudent(),
+    }
+}
+
+/// Sends one request and waits for its answer.
+///
+/// A connection that broke while the request was in flight is rebuilt once:
+/// a backend restarted between two tool calls is normal, and the request ids
+/// keep a late answer from being taken for the new one.
+pub fn Client.call(
+    mut client: Client,
+    request: wf.protocol.RpcRequest_Request,
+    timeout_ms: u64,
+) -> Result<wf.protocol.RpcResponse_Result, ClientError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let retried = false
+    loop {
+        client.ensure()?
+        let request_id: u64 = client.next_request_id
+        client.next_request_id += 1
+        let envelope = wf.protocol.Envelope {
+            protocol_version: wf.protocol.PROTOCOL_VERSION,
+            request_id: request_id,
+            body: .Some(.Request(wf.protocol.RpcRequest { request: .Some(request.clone()) })),
+        }
+        let outcome: Result<wf.protocol.RpcResponse_Result, ClientError> = match client.send_envelope(envelope) {
+            .Ok(()) => client.await_answer(request_id, timeout_ms),
+            .Err(error) => .Err(error),
+        }
+        match outcome {
+            .Ok(.Error(error)) => {
+                return .Err(.Remote { code: error.code, message: error.message })
+            },
+            .Ok(result) => return .Ok(result),
+            .Err(.Io { .. }) if !retried => {
+                retried = true
+                client.close()
+            },
+            .Err(error) => return .Err(error),
+        }
+    }
+}
+
+/// Clears any queued message-wake signal before waiting for the next event.
+pub fn Client.drain_events(mut client: Client) {
+    client.event_pending = false
+}
+
+/// Waits up to `timeout_ms` for a push event from the backend (e.g. a new
+/// message).
+pub fn Client.wait_event(mut client: Client, timeout_ms: u64) -> bool needs {
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    if !client.connected() {
+        client_sleep_ms(timeout_ms)
+        return false
+    }
+    let deadline: u64 = client_clock_ms() + timeout_ms
+    loop {
+        if client.event_pending {
+            client.event_pending = false
+            return true
+        }
+        match client.poll_transport() {
+            .Ok(_) => (),
+            .Err(_) => return false,
+        }
+        while true {
+            match client.frames.try_take() {
+                .Ok(.Some(envelope)) => match envelope.body {
+                    .Some(.Event(event)) => {
+                        if client_event_wakes(event) {
+                            client.event_pending = true
+                        }
+                    },
+                    _ => (),
+                },
+                .Ok(.None) => break,
+                .Err(_) => return false,
+            }
+        }
+        if client.event_pending {
+            client.event_pending = false
+            return true
+        }
+        if client_clock_ms() >= deadline {
+            return false
+        }
+        client_sleep_ms(5)
+    }
+}
+
+/// Stops the backend this process started, if it started one.
+///
+/// A backend that was already running belongs to the application: the
+/// desktop keeps it and no agent may close it.
+pub fn Client.shutdown(mut client: Client) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    if client.spawns == 0 || !client.connected() {
+        return
+    }
+    let _ = client.call(wf.protocol.RpcRequest_Request.Shutdown(wf.protocol.ShutdownRequest {}), 5_000)
+    client.close()
+}
+
+priv fn Client.connected(client: Client) -> bool {
+    client.transport is .Pipe { .. } || client.transport is .Process { .. }
+}
+
+priv fn Client.close(mut client: Client) needs { wf.platform.WinPlatform } {
+    match client.transport {
+        .Pipe { id } => {
+            let _ = wf.platform.WinPlatform.wf_win_pipe_close(id)
+        },
+        .Process { id } => {
+            let _ = wf.platform.proc.close(id)
+        },
+        .None => (),
+    }
+    client.transport = .None
+    client.frames.clear()
+    client.event_pending = false
+}
+
+/// Makes sure a connection is up, starting a backend if nothing listens.
+priv fn Client.ensure(mut client: Client) -> Result<(), ClientError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    if client.connected() {
+        return .Ok(())
+    }
+    // The normal case: the window is open and already serves the profile.
+    let grace_end: u64 = client_clock_ms() + MISSING_GRACE_MS
+    while true {
+        match client.try_open_pipe() {
+            .Ok(()) => return .Ok(()),
+            .Err(error) => match error {
+                .Missing => {
+                    if client_clock_ms() < grace_end {
+                        client_sleep_ms(125)
+                        continue
+                    }
+                    break
+                },
+                other => return .Err(other),
+            },
+        }
+    }
+    if client.spawns >= MAX_SPAWNS {
+        return .Err(.Unavailable {
+            message: "the backend is not listening on ${client.endpoint}, and this server already started ${MAX_SPAWNS}",
+        })
+    }
+    client.spawns += 1
+    client.start_process()
+}
+
+/// Opens the endpoint and completes the handshake and the session resume.
+priv fn Client.try_open_pipe(mut client: Client) -> Result<(), ClientError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let name = std.bytes.of_str(client.endpoint.clone())
+    let id = wf.platform.WinPlatform.wf_win_pipe_connect(name.view_of(), 0)
+    if id < 0 {
+        if id == -2 {
+            return .Err(.Unavailable { message: "opening the local endpoint: too many open pipes" })
+        }
+        return .Err(.Missing)
+    }
+    client.transport = .Pipe { id: id }
+    client.frames = FrameBuffer.new()
+    client.event_pending = false
+    std.sys.Stdio.eprintln("whatfast mcp: connected to ${client.endpoint}")
+    match client.handshake() {
+        .Ok(()) => (),
+        .Err(error) => {
+            client.close()
+            return .Err(error)
+        },
+    }
+    match client.welcome() {
+        .Ok(()) => .Ok(()),
+        .Err(error) => {
+            client.close()
+            .Err(error)
+        },
+    }
+}
+
+/// Starts the backend of this application, on its stdio only.
+priv fn Client.start_process(mut client: Client) -> Result<(), ClientError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let log_path: str = std.path.join(client.data_dir.clone(), "backend.log")
+    let args: Vec<str> = []
+    args.push("--stdio")
+    args.push("--data-dir")
+    args.push(client.data_dir.clone())
+    args.push("--log-file")
+    args.push(log_path)
+    let id = wf.platform.proc.spawn_args(client.backend.clone(), args, "")
+    if id < 0 {
+        return .Err(.Unavailable {
+            message: "the backend ${client.backend} could not be started",
+        })
+    }
+    client.transport = .Process { id: id }
+    client.frames = FrameBuffer.new()
+    client.event_pending = false
+    std.sys.Stdio.eprintln("whatfast mcp: started the backend ${client.backend}")
+    match client.handshake() {
+        .Ok(()) => (),
+        .Err(error) => {
+            client.close()
+            return .Err(error)
+        },
+    }
+    match client.welcome() {
+        .Ok(()) => .Ok(()),
+        .Err(error) => {
+            client.close()
+            .Err(error)
+        },
+    }
+}
+
+/// Resumes the WhatsApp session of the profile, the way the desktop does
+/// when it opens. A session that does not resume is an error.
+priv fn Client.welcome(mut client: Client) -> Result<(), ClientError> needs {
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let envelope = wf.protocol.Envelope {
+        protocol_version: wf.protocol.PROTOCOL_VERSION,
+        request_id: 2,
+        body: .Some(.Request(wf.protocol.RpcRequest {
+            request: .Some(.Reconnect(wf.protocol.ReconnectRequest {})),
+        })),
+    }
+    client.send_envelope(envelope)?
+    match client.await_answer(2, WELCOME_TIMEOUT_MS) {
+        .Ok(.Reconnect(started)) => {
+            if !started.started {
+                std.sys.Stdio.eprintln("whatfast mcp: the session did not start a reconnect")
+            }
+            .Ok(())
+        },
+        .Ok(.Error(error)) => .Err(.Remote { code: error.code, message: error.message }),
+        .Ok(_) => .Err(.Protocol { message: "the reconnect answered with another result" }),
+        .Err(error) => {
+            let text = error.clone().to_text()
+            std.sys.Stdio.eprintln("whatfast mcp: the session did not resume: ${text}")
+            .Err(error)
+        },
+    }
+}
+
+/// Says hello the way the desktop does: without it the backend answers
+/// `handshake_required` to everything.
+priv fn Client.handshake(mut client: Client) -> Result<(), ClientError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let hello = wf.protocol.HelloRequest {
+        desktop_version: "whatfast-mcp ${VERSION}",
+        minimum_protocol_version: wf.protocol.PROTOCOL_VERSION,
+        maximum_protocol_version: wf.protocol.PROTOCOL_VERSION,
+        agent_id: client.agent.clone(),
+        agent_token: client.token(),
+    }
+    let envelope = wf.protocol.Envelope {
+        protocol_version: wf.protocol.PROTOCOL_VERSION,
+        request_id: 1,
+        body: .Some(.Request(wf.protocol.RpcRequest {
+            request: .Some(.Hello(hello)),
+        })),
+    }
+    client.send_envelope(envelope)?
+    match client.await_answer(1, HANDSHAKE_TIMEOUT_MS)? {
+        .Hello(_) => .Ok(()),
+        .Error(error) => .Err(.Remote { code: error.code, message: error.message }),
+        _ => .Err(.Protocol { message: "the handshake answered something else" }),
+    }
+}
+
+priv fn Client.send_envelope(
+    mut client: Client,
+    envelope: wf.protocol.Envelope,
+) -> Result<(), ClientError> needs { wf.platform.WinPlatform } {
+    let frame: std.Vec<u8> = match encode_bridge_frame(envelope) {
+        .Ok(bytes) => bytes,
+        .Err(message) => return .Err(.Io { message: message }),
+    }
+    match client.transport {
+        .Pipe { id } => {
+            let written = wf.platform.WinPlatform.wf_win_pipe_write(id, frame.view_of())
+            if written < 0 || written.to_u64() != frame.len() {
+                return .Err(.Io { message: "writing to the local endpoint failed" })
+            }
+            .Ok(())
+        },
+        .Process { id } => {
+            let written = wf.platform.proc.write(id, frame.view_of())
+            if written < 0 || written.to_u64() != frame.len() {
+                return .Err(.Io { message: "writing to the backend failed" })
+            }
+            .Ok(())
+        },
+        .None => .Err(.Io { message: "the connection is gone" }),
+    }
+}
+
+/// Sends one envelope and waits for the answer with its id.
+priv fn Client.await_answer(
+    mut client: Client,
+    request_id: u64,
+    timeout_ms: u64,
+) -> Result<wf.protocol.RpcResponse_Result, ClientError> needs {
+    std.sys.Clock,
+    std.sys.Stdio,
+    wf.platform.WinPlatform,
+} {
+    let deadline: u64 = client_clock_ms() + timeout_ms
+    loop {
+        let now: u64 = client_clock_ms()
+        if now >= deadline {
+            std.sys.Stdio.eprintln("whatfast mcp: request ${request_id} was not answered in time")
+            return .Err(.Timeout)
+        }
+        let remaining: u64 = deadline - now
+        let envelope: wf.protocol.Envelope = match client.read_envelope(remaining) {
+            .Ok(value) => value,
+            .Err(.Timeout) => {
+                std.sys.Stdio.eprintln("whatfast mcp: request ${request_id} was not answered in time")
+                return .Err(.Timeout)
+            },
+            .Err(error) => return .Err(error),
+        }
+        let envelope_id: u64 = envelope.request_id
+        let body = envelope.body.clone()
+        match move body {
+            .Some(.Response(response)) => {
+                // An answer to another request is one that arrived late: the
+                // correlation is by id, never by order.
+                if envelope_id != request_id {
+                    continue
+                }
+                match move response.result {
+                    .Some(result) => return .Ok(result),
+                    .None => return .Err(.Protocol { message: "the answer carried no result" }),
+                }
+            },
+            .Some(.Event(event)) => {
+                if client_event_wakes(event) {
+                    client.event_pending = true
+                }
+                continue
+            },
+            _ => return .Err(.Protocol { message: "the answer is not a response" }),
+        }
+    }
+}
+
+/// Reads one complete envelope, polling the stream until the deadline.
+priv fn Client.read_envelope(
+    mut client: Client,
+    timeout_ms: u64,
+) -> Result<wf.protocol.Envelope, ClientError> needs {
+    std.sys.Clock,
+    wf.platform.WinPlatform,
+} {
+    let deadline: u64 = client_clock_ms() + timeout_ms
+    loop {
+        match client.frames.try_take() {
+            .Ok(.Some(envelope)) => return .Ok(envelope),
+            .Ok(.None) => (),
+            .Err(message) => return .Err(.Protocol { message: message }),
+        }
+        let progressed: bool = client.poll_transport()?
+        if progressed {
+            continue
+        }
+        if client_clock_ms() >= deadline {
+            return .Err(.Timeout)
+        }
+        client_sleep_ms(1)
+    }
+}
+
+/// Reads once from the transport without blocking; true when bytes arrived.
+priv fn Client.poll_transport(mut client: Client) -> Result<bool, ClientError> needs {
+    wf.platform.WinPlatform,
+} {
+    let tmp = std.bytes.Bytes.zeroed(READ_CHUNK_BYTES)
+    let buffer = tmp.slice_mut(0, READ_CHUNK_BYTES)
+    let read: i32 = match client.transport {
+        .Pipe { id } => wf.platform.WinPlatform.wf_win_pipe_read(id, mut buffer),
+        .Process { id } => wf.platform.WinPlatform.wf_win_proc_read(id, mut buffer),
+        .None => return .Err(.Io { message: "the connection is gone" }),
+    }
+    if read > 0 {
+        client.frames.push(tmp.view_range(0, read.to_u64()))
+        return .Ok(true)
+    }
+    if read == 0 {
+        return .Ok(false)
+    }
+    .Err(.Io { message: "the backend closed the connection" })
+}
+
+priv fn client_event_wakes(event: wf.protocol.BackendEvent) -> bool {
+    match event.event {
+        .Some(.MessageUpserted(_)) | .Some(.ChatUpserted(_)) => true,
+        _ => false,
+    }
+}
+
+priv fn client_clock_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn client_sleep_ms(milliseconds: u64) needs { std.sys.Clock } {
+    if milliseconds > 0 {
+        std.sys.Clock.sleep(std.time.millis(milliseconds.to_i64()))
+    }
+}

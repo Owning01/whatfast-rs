@@ -1,0 +1,1043 @@
+namespace wf.auto
+
+/// The schema. Every statement is IF NOT EXISTS: the file is created the
+/// first time the sidecar opens it and it is never migrated by hand.
+priv const DB_SCHEMA: str = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+PRAGMA synchronous=NORMAL;
+CREATE TABLE IF NOT EXISTS agents (
+    id TEXT PRIMARY KEY,
+    client TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    chats TEXT NOT NULL,
+    per_hour INTEGER NOT NULL,
+    window TEXT,
+    humanize INTEGER NOT NULL DEFAULT 1,
+    token_hash TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    revoked_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS grants (
+    agent_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    chats TEXT NOT NULL,
+    per_hour INTEGER NOT NULL,
+    window TEXT,
+    humanize INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS drafts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    reply_to TEXT,
+    text TEXT NOT NULL,
+    reason TEXT,
+    confidence REAL,
+    state TEXT NOT NULL,
+    at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS drafts_state ON drafts (state, at_ms DESC);
+CREATE TABLE IF NOT EXISTS schedules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('once','cron')),
+    at_ms INTEGER,
+    cron TEXT,
+    prompt TEXT NOT NULL,
+    output TEXT NOT NULL CHECK (output IN ('draft','send','read')),
+    window TEXT,
+    next_at_ms INTEGER,
+    paused INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS agent_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms INTEGER NOT NULL,
+    agent_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    chat_id TEXT,
+    ok INTEGER NOT NULL,
+    ms INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    detail TEXT
+);
+CREATE INDEX IF NOT EXISTS agent_calls_at ON agent_calls (agent_id, at_ms DESC);
+CREATE VIEW IF NOT EXISTS calls AS SELECT id, at_ms, agent_id, tool, chat_id, ok, ms, bytes, detail FROM agent_calls;
+CREATE TABLE IF NOT EXISTS autoreply_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    scope TEXT NOT NULL DEFAULT 'direct',
+    chosen_chats TEXT NOT NULL DEFAULT '[]',
+    skip_archived INTEGER NOT NULL DEFAULT 1,
+    skip_muted INTEGER NOT NULL DEFAULT 1,
+    away_enabled INTEGER NOT NULL DEFAULT 0,
+    away_message TEXT NOT NULL DEFAULT '',
+    away_schedule TEXT NOT NULL DEFAULT 'always',
+    away_window TEXT NOT NULL DEFAULT '09:00-18:00',
+    away_cooldown_secs INTEGER NOT NULL DEFAULT 21600,
+    delay_secs INTEGER NOT NULL DEFAULT 2,
+    quote_reply INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS autoreply_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 0,
+    name TEXT NOT NULL DEFAULT '',
+    triggers TEXT NOT NULL,
+    match_mode TEXT NOT NULL DEFAULT 'contains',
+    reply_text TEXT NOT NULL,
+    cooldown_secs INTEGER NOT NULL DEFAULT 300,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS autoreply_log (
+    chat_id TEXT NOT NULL,
+    rule_key TEXT NOT NULL,
+    last_sent_ms INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, rule_key)
+);
+"""
+
+/// The number of calls kept: the log is for the user to read, not an archive.
+priv const DB_CALLS_KEPT: i64 = 5_000
+
+/// One connected agent, as the table keeps it.
+pub struct AgentRow {
+    pub id: str,
+    pub client: str,
+    pub grant: Grant,
+    pub created_ms: i64,
+    pub revoked_ms: Option<i64>,
+}
+
+/// Whether the agent still answers.
+pub fn AgentRow.live(row: AgentRow) -> bool {
+    row.revoked_ms is .None
+}
+
+/// One agent and the grant it carries.
+pub struct GrantRow {
+    pub agent_id: str,
+    pub grant: Grant,
+}
+
+/// Where a draft is in its life.
+@derive(Copy, Eq)
+pub enum DraftState {
+    Proposed,
+    Approved,
+    Sending,
+    Sent,
+    Failed,
+    Discarded,
+}
+
+/// The name the table stores.
+pub fn DraftState.as_str(state: DraftState) -> str {
+    match state {
+        .Proposed => "proposed",
+        .Approved => "approved",
+        .Sending => "sending",
+        .Sent => "sent",
+        .Failed => "failed",
+        .Discarded => "discarded",
+    }
+}
+
+/// The state of a stored name.
+pub fn DraftState.parse(text: str) -> Option<DraftState> {
+    if text == "proposed" { return .Some(DraftState.Proposed) }
+    if text == "approved" { return .Some(DraftState.Approved) }
+    if text == "sending" { return .Some(DraftState.Sending) }
+    if text == "sent" { return .Some(DraftState.Sent) }
+    if text == "failed" { return .Some(DraftState.Failed) }
+    if text == "discarded" { return .Some(DraftState.Discarded) }
+    .None
+}
+
+/// Whether `next` is a step this row may take from here.
+pub fn DraftState.may_advance(current: DraftState, next: DraftState) -> bool {
+    match current {
+        .Proposed => next == .Approved || next == .Discarded,
+        .Approved => next == .Sending || next == .Sent || next == .Failed || next == .Discarded,
+        .Sending => next == .Sent || next == .Failed,
+        .Failed => next == .Approved || next == .Discarded,
+        .Sent => false,
+        .Discarded => false,
+    }
+}
+
+/// One message the agent proposed for a chat.
+pub struct Draft {
+    pub id: i64 = 0,
+    pub agent_id: str = "",
+    pub chat_id: str = "",
+    pub reply_to: Option<str> = .None,
+    pub text: str = "",
+    pub reason: Option<str> = .None,
+    pub confidence: Option<f64> = .None,
+    pub state: DraftState = .Proposed,
+    pub at_ms: i64 = 0,
+}
+
+/// What a scheduled task does when it fires.
+@derive(Copy, Eq)
+pub enum Output {
+    Draft,
+    Send,
+    Read,
+}
+
+/// The name the table stores.
+pub fn Output.as_str(output: Output) -> str {
+    match output {
+        .Draft => "draft",
+        .Send => "send",
+        .Read => "read",
+    }
+}
+
+/// The output of a stored name.
+pub fn Output.parse(text: str) -> Option<Output> {
+    if text == "draft" { return .Some(Output.Draft) }
+    if text == "send" { return .Some(Output.Send) }
+    if text == "read" { return .Some(Output.Read) }
+    .None
+}
+
+/// Whether a task runs every so often or once.
+@derive(Copy, Eq)
+pub enum Kind {
+    Once,
+    Cron,
+}
+
+/// The name the table stores.
+pub fn Kind.as_str(kind: Kind) -> str {
+    match kind {
+        .Once => "once",
+        .Cron => "cron",
+    }
+}
+
+/// The kind of a stored name.
+pub fn Kind.parse(text: str) -> Option<Kind> {
+    if text == "once" { return .Some(Kind.Once) }
+    if text == "cron" { return .Some(Kind.Cron) }
+    .None
+}
+
+/// One automation.
+pub struct Schedule {
+    pub id: i64 = 0,
+    pub agent_id: str = "",
+    pub chat_id: str = "",
+    pub kind: Kind = .Once,
+    pub at_ms: Option<i64> = .None,
+    pub cron: Option<str> = .None,
+    pub prompt: str = "",
+    pub output: Output = .Draft,
+    pub window: Option<Window> = .None,
+    pub next_at_ms: Option<i64> = .None,
+    pub paused: bool = false,
+}
+
+/// One tool call, for the log the user reads.
+pub struct Call {
+    pub agent_id: str = "",
+    pub tool: str = "",
+    pub chat_id: Option<str> = .None,
+    pub ok: bool = false,
+    pub ms: i64 = 0,
+    pub bytes: i64 = 0,
+    pub detail: Option<str> = .None,
+}
+
+/// One row of the autoreply cooldown log.
+pub struct AutoReplyLogEntry {
+    pub chat_id: str,
+    pub rule_key: str,
+    pub last_sent_ms: i64,
+}
+
+/// The database of the profile.
+pub linear struct Db {
+    raw: bsqlite.Database,
+}
+
+/// Opens the file, creating it when it does not exist.
+pub fn open(path: str) -> Db needs { std.sys.Fs } fails { bsqlite.Error } {
+    let raw = bsqlite.Database.open_rw(path)?
+    let _ = try {
+        db_init(mut raw)?
+    } catch {
+        e => {
+            bsqlite.Database.close(move raw)
+            fail e
+        },
+    }
+    Db { raw: raw }
+}
+
+/// Closes the database and releases its locks.
+pub fn close(move db: Db) needs { std.sys.Fs } {
+    let Db { raw } = move db
+    bsqlite.Database.close(move raw)
+}
+
+priv fn db_init(mut raw: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = raw.exec(DB_SCHEMA)?
+    let _ = try {
+        let _ = raw.exec("ALTER TABLE agents ADD COLUMN humanize INTEGER NOT NULL DEFAULT 1")?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn db_opt_text(value: Option<str>) -> bsqlite.OwnedVal {
+    match value {
+        .Some(text) => bsqlite.OwnedVal.text(text),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn db_opt_int(value: Option<i64>) -> bsqlite.OwnedVal {
+    match value {
+        .Some(number) => bsqlite.OwnedVal.Int(number),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn db_cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rs.cell(row, col) is .Some(value) {
+        if value.as_str() is .Some(text) { return text.clone() }
+    }
+    ""
+}
+
+priv fn db_cell_opt_text(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    if rs.cell(row, col) is .Some(value) {
+        if !value.is_null() {
+            if value.as_str() is .Some(text) { return .Some(text.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn db_cell_int(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rs.cell(row, col) is .Some(value) {
+        if value.as_i64() is .Some(number) { return number }
+    }
+    0
+}
+
+priv fn db_cell_opt_int(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    if rs.cell(row, col) is .Some(value) {
+        if value.as_i64() is .Some(number) { return .Some(number) }
+    }
+    .None
+}
+
+priv fn db_cell_bool(rs: bsqlite.RowSet, row: u64, col: u64) -> bool {
+    db_cell_int(rs, row, col) != 0
+}
+
+priv fn db_cell_json_str_list(rs: bsqlite.RowSet, row: u64, col: u64) -> Vec<str> {
+    let text = db_cell_text(rs, row, col)
+    let parsed: Vec<str> = try { std.json.decode<Vec<str>>(text)? } catch { _ => return [] }
+    parsed
+}
+
+priv fn db_token_hash(token: str) -> str {
+    let bytes = std.bytes.of_str(token)
+    let digest = std.crypto.sha256(bytes.view_of())
+    std.enc.hex_str(digest)
+}
+
+priv fn db_constant_time_eq(left: str, right: str) -> bool {
+    let a: [u8] = left
+    let b: [u8] = right
+    if a.len != b.len { return false }
+    let difference: u8 = 0u8
+    for i in 0..a.len {
+        difference |= a[i] ^ b[i]
+    }
+    difference == 0u8
+}
+
+/// Connects an agent: the grant, the client and the hash of its token.
+pub fn connect_agent(
+    mut db: Db,
+    id: str,
+    client: str,
+    grant: Grant,
+    token: str,
+    now_ms: i64,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let hash = db_token_hash(token)
+    upsert_agent(mut db, id, client, grant, hash, now_ms)?
+}
+
+/// Inserts or replaces an agent with its stored token hash.
+pub fn upsert_agent(
+    mut db: Db,
+    id: str,
+    client: str,
+    grant: Grant,
+    token_hash: str = "",
+    now_ms: i64 = 0,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let chats = grant.chats.to_json()
+    let window_text: Option<str> = match grant.window {
+        .Some(window) => .Some(window.to_str()),
+        .None => .None,
+    }
+    let _ = db.raw.exec_params(
+        "INSERT INTO agents(id,client,scope,chats,per_hour,window,humanize,token_hash,created_ms,revoked_ms) VALUES(?,?,?,?,?,?,?,?,?,NULL) ON CONFLICT(id) DO UPDATE SET client=excluded.client, scope=excluded.scope, chats=excluded.chats, per_hour=excluded.per_hour, window=excluded.window, humanize=excluded.humanize, token_hash=excluded.token_hash, revoked_ms=NULL",
+        [
+            bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.text(client),
+            bsqlite.OwnedVal.text(grant.scope.as_str()),
+            bsqlite.OwnedVal.text(chats),
+            bsqlite.OwnedVal.Int(grant.per_hour.to_u64().to_i64()),
+            db_opt_text(window_text),
+            bsqlite.OwnedVal.bool(grant.humanize),
+            bsqlite.OwnedVal.text(token_hash),
+            bsqlite.OwnedVal.Int(now_ms),
+        ],
+    )?
+    let _ = db.raw.exec_params(
+        "INSERT INTO grants(agent_id,scope,chats,per_hour,window,humanize) VALUES(?,?,?,?,?,?) ON CONFLICT(agent_id) DO UPDATE SET scope=excluded.scope, chats=excluded.chats, per_hour=excluded.per_hour, window=excluded.window, humanize=excluded.humanize",
+        [
+            bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.text(grant.scope.as_str()),
+            bsqlite.OwnedVal.text(chats),
+            bsqlite.OwnedVal.Int(grant.per_hour.to_u64().to_i64()),
+            db_opt_text(window_text),
+            bsqlite.OwnedVal.bool(grant.humanize),
+        ],
+    )?
+}
+
+/// Changes what an agent may do without touching its token.
+pub fn set_grant(mut db: Db, id: str, grant: Grant) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let chats = grant.chats.to_json()
+    let window_text: Option<str> = match grant.window {
+        .Some(window) => .Some(window.to_str()),
+        .None => .None,
+    }
+    let changed = db.raw.exec_params(
+        "UPDATE agents SET scope=?, chats=?, per_hour=?, window=?, humanize=? WHERE id=?",
+        [
+            bsqlite.OwnedVal.text(grant.scope.as_str()),
+            bsqlite.OwnedVal.text(chats),
+            bsqlite.OwnedVal.Int(grant.per_hour.to_u64().to_i64()),
+            db_opt_text(window_text),
+            bsqlite.OwnedVal.bool(grant.humanize),
+            bsqlite.OwnedVal.text(id),
+        ],
+    )?
+    if changed > 0 {
+        let _ = db.raw.exec_params(
+            "INSERT INTO grants(agent_id,scope,chats,per_hour,window,humanize) VALUES(?,?,?,?,?,?) ON CONFLICT(agent_id) DO UPDATE SET scope=excluded.scope, chats=excluded.chats, per_hour=excluded.per_hour, window=excluded.window, humanize=excluded.humanize",
+            [
+                bsqlite.OwnedVal.text(id),
+                bsqlite.OwnedVal.text(grant.scope.as_str()),
+                bsqlite.OwnedVal.text(chats),
+                bsqlite.OwnedVal.Int(grant.per_hour.to_u64().to_i64()),
+                db_opt_text(window_text),
+                bsqlite.OwnedVal.bool(grant.humanize),
+            ],
+        )?
+    }
+}
+
+priv fn db_agent_from_row(rs: bsqlite.RowSet, row: u64, offset: u64) -> AgentRow {
+    let chat_text = db_cell_text(rs, row, offset + 3u64)
+    let window_text = db_cell_opt_text(rs, row, offset + 5u64)
+    let window: Option<Window> = match window_text {
+        .Some(text) => Window.parse(text),
+        .None => .None,
+    }
+    AgentRow {
+        id: db_cell_text(rs, row, offset),
+        client: db_cell_text(rs, row, offset + 1u64),
+        grant: Grant {
+            scope: Scope.parse(db_cell_text(rs, row, offset + 2u64)) ?? .Read,
+            chats: ChatFilter.from_json(chat_text),
+            per_hour: db_cell_int(rs, row, offset + 4u64).to_u64().to_u16(),
+            window: window,
+            humanize: db_cell_bool(rs, row, offset + 6u64),
+        },
+        created_ms: db_cell_int(rs, row, offset + 7u64),
+        revoked_ms: db_cell_opt_int(rs, row, offset + 8u64),
+    }
+}
+
+/// One agent, when it exists.
+pub fn agent(mut db: Db, id: str) -> Option<AgentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT id,client,scope,chats,per_hour,window,humanize,created_ms,revoked_ms FROM agents WHERE id=?",
+        [bsqlite.OwnedVal.text(id)],
+    )?
+    if rs.len() == 0 { return .None }
+    .Some(db_agent_from_row(rs, 0, 0))
+}
+
+/// Every agent the profile knows, revoked ones included.
+pub fn list_agents(mut db: Db) -> Vec<AgentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT id,client,scope,chats,per_hour,window,humanize,created_ms,revoked_ms FROM agents ORDER BY created_ms",
+        [],
+    )?
+    let out: Vec<AgentRow> = []
+    for row in 0..rs.len() {
+        out.push(db_agent_from_row(rs, row, 0))
+    }
+    out
+}
+
+/// Every grant stored, one per agent.
+pub fn list_grants(mut db: Db) -> Vec<GrantRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT id,scope,chats,per_hour,window,humanize FROM agents ORDER BY created_ms, id",
+        [],
+    )?
+    let out: Vec<GrantRow> = []
+    for row in 0..rs.len() {
+        let window_text = db_cell_opt_text(rs, row, 4u64)
+        let window: Option<Window> = match window_text {
+            .Some(text) => Window.parse(text),
+            .None => .None,
+        }
+        out.push(GrantRow {
+            agent_id: db_cell_text(rs, row, 0u64),
+            grant: Grant {
+                scope: Scope.parse(db_cell_text(rs, row, 1u64)) ?? .Read,
+                chats: ChatFilter.from_json(db_cell_text(rs, row, 2u64)),
+                per_hour: db_cell_int(rs, row, 3u64).to_u64().to_u16(),
+                window: window,
+                humanize: db_cell_bool(rs, row, 5u64),
+            },
+        })
+    }
+    out
+}
+
+/// Disconnects an agent: its token stops working.
+pub fn revoke(mut db: Db, id: str, at_ms: i64) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.raw.exec_params(
+        "UPDATE agents SET revoked_ms=? WHERE id=? AND revoked_ms IS NULL",
+        [bsqlite.OwnedVal.Int(at_ms), bsqlite.OwnedVal.text(id)],
+    )?
+}
+
+/// Whether the token is the one this agent was given.
+pub fn authorize(mut db: Db, id: str, token: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT token_hash FROM agents WHERE id=? AND revoked_ms IS NULL",
+        [bsqlite.OwnedVal.text(id)],
+    )?
+    if rs.len() == 0 { return false }
+    let stored = db_cell_text(rs, 0, 0)
+    db_constant_time_eq(stored, db_token_hash(token))
+}
+
+/// Saves a draft and returns its row.
+pub fn create_draft(mut db: Db, draft: Draft) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.raw.exec_params(
+        "INSERT INTO drafts(agent_id,chat_id,reply_to,text,reason,confidence,state,at_ms) VALUES(?,?,?,?,?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(draft.agent_id),
+            bsqlite.OwnedVal.text(draft.chat_id),
+            db_opt_text(draft.reply_to),
+            bsqlite.OwnedVal.text(draft.text),
+            db_opt_text(draft.reason),
+            db_opt_real(draft.confidence),
+            bsqlite.OwnedVal.text(draft.state.as_str()),
+            bsqlite.OwnedVal.Int(draft.at_ms),
+        ],
+    )?
+    db.raw.last_insert_rowid()
+}
+
+/// Alias of create_draft.
+pub fn add_draft(mut db: Db, draft: Draft) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    create_draft(mut db, draft)?
+}
+
+priv fn db_opt_real(value: Option<f64>) -> bsqlite.OwnedVal {
+    match value {
+        .Some(number) => bsqlite.OwnedVal.Real(number),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn db_cell_opt_real(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<f64> {
+    if rs.cell(row, col) is .Some(value) {
+        if !value.is_null() {
+            if value.as_f64() is .Some(number) { return .Some(number) }
+        }
+    }
+    .None
+}
+
+priv fn db_draft_from_row(rs: bsqlite.RowSet, row: u64) -> Draft {
+    Draft {
+        id: db_cell_int(rs, row, 0u64),
+        agent_id: db_cell_text(rs, row, 1u64),
+        chat_id: db_cell_text(rs, row, 2u64),
+        reply_to: db_cell_opt_text(rs, row, 3u64),
+        text: db_cell_text(rs, row, 4u64),
+        reason: db_cell_opt_text(rs, row, 5u64),
+        confidence: db_cell_opt_real(rs, row, 6u64),
+        state: DraftState.parse(db_cell_text(rs, row, 7u64)) ?? .Proposed,
+        at_ms: db_cell_int(rs, row, 8u64),
+    }
+}
+
+/// One draft by its row.
+pub fn draft(mut db: Db, id: i64) -> Option<Draft> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT id,agent_id,chat_id,reply_to,text,reason,confidence,state,at_ms FROM drafts WHERE id=?",
+        [bsqlite.OwnedVal.Int(id)],
+    )?
+    if rs.len() == 0 { return .None }
+    .Some(db_draft_from_row(rs, 0))
+}
+
+/// The drafts in one state, the newest first.
+pub fn list_drafts(mut db: Db, state: DraftState = .Proposed, limit: u32 = 100) -> Vec<Draft> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT id,agent_id,chat_id,reply_to,text,reason,confidence,state,at_ms FROM drafts WHERE state=? ORDER BY id DESC LIMIT ?",
+        [
+            bsqlite.OwnedVal.text(state.as_str()),
+            bsqlite.OwnedVal.Int(limit.to_u64().to_i64()),
+        ],
+    )?
+    let out: Vec<Draft> = []
+    for row in 0..rs.len() {
+        out.push(db_draft_from_row(rs, row))
+    }
+    out
+}
+
+/// Moves a draft to its next state when the transition is legal.
+pub fn decide_draft(mut db: Db, id: i64, state: DraftState) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT state FROM drafts WHERE id=?",
+        [bsqlite.OwnedVal.Int(id)],
+    )?
+    if rs.len() == 0 { return false }
+    let current = DraftState.parse(db_cell_text(rs, 0, 0)) ?? { return false }
+    if !current.may_advance(state) { return false }
+    let changed = db.raw.exec_params(
+        "UPDATE drafts SET state=? WHERE id=?",
+        [bsqlite.OwnedVal.text(state.as_str()), bsqlite.OwnedVal.Int(id)],
+    )?
+    changed > 0
+}
+
+/// Alias of decide_draft.
+pub fn set_draft_state(mut db: Db, id: i64, state: DraftState) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    decide_draft(mut db, id, state)?
+}
+
+priv fn db_schedule_from_row(rs: bsqlite.RowSet, row: u64) -> Schedule {
+    let window_text = db_cell_opt_text(rs, row, 8u64)
+    let window: Option<Window> = match window_text {
+        .Some(text) => Window.parse(text),
+        .None => .None,
+    }
+    Schedule {
+        id: db_cell_int(rs, row, 0u64),
+        agent_id: db_cell_text(rs, row, 1u64),
+        chat_id: db_cell_text(rs, row, 2u64),
+        kind: Kind.parse(db_cell_text(rs, row, 3u64)) ?? .Once,
+        at_ms: db_cell_opt_int(rs, row, 4u64),
+        cron: db_cell_opt_text(rs, row, 5u64),
+        prompt: db_cell_text(rs, row, 6u64),
+        output: Output.parse(db_cell_text(rs, row, 7u64)) ?? .Draft,
+        window: window,
+        next_at_ms: db_cell_opt_int(rs, row, 9u64),
+        paused: db_cell_bool(rs, row, 10u64),
+    }
+}
+
+priv fn db_window_text(window: Option<Window>) -> Option<str> {
+    match window {
+        .Some(value) => .Some(value.to_str()),
+        .None => .None,
+    }
+}
+
+/// Inserts a new automation or rewrites the one with its row, and returns its id.
+pub fn upsert_schedule(mut db: Db, schedule: Schedule) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let window_text = db_window_text(schedule.window)
+    if schedule.id > 0 {
+        let _ = db.raw.exec_params(
+            "UPDATE schedules SET agent_id=?,chat_id=?,kind=?,at_ms=?,cron=?,prompt=?,output=?,window=?,next_at_ms=?,paused=? WHERE id=?",
+            [
+                bsqlite.OwnedVal.text(schedule.agent_id),
+                bsqlite.OwnedVal.text(schedule.chat_id),
+                bsqlite.OwnedVal.text(schedule.kind.as_str()),
+                db_opt_int(schedule.at_ms),
+                db_opt_text(schedule.cron),
+                bsqlite.OwnedVal.text(schedule.prompt),
+                bsqlite.OwnedVal.text(schedule.output.as_str()),
+                db_opt_text(window_text),
+                db_opt_int(schedule.next_at_ms),
+                bsqlite.OwnedVal.bool(schedule.paused),
+                bsqlite.OwnedVal.Int(schedule.id),
+            ],
+        )?
+        return schedule.id
+    }
+    let _ = db.raw.exec_params(
+        "INSERT INTO schedules(agent_id,chat_id,kind,at_ms,cron,prompt,output,window,next_at_ms,paused) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(schedule.agent_id),
+            bsqlite.OwnedVal.text(schedule.chat_id),
+            bsqlite.OwnedVal.text(schedule.kind.as_str()),
+            db_opt_int(schedule.at_ms),
+            db_opt_text(schedule.cron),
+            bsqlite.OwnedVal.text(schedule.prompt),
+            bsqlite.OwnedVal.text(schedule.output.as_str()),
+            db_opt_text(window_text),
+            db_opt_int(schedule.next_at_ms),
+            bsqlite.OwnedVal.bool(schedule.paused),
+        ],
+    )?
+    db.raw.last_insert_rowid()
+}
+
+/// Alias of upsert_schedule.
+pub fn add_schedule(mut db: Db, schedule: Schedule) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    upsert_schedule(mut db, schedule)?
+}
+
+/// Every automation, the next one to fire first.
+pub fn list_schedules(mut db: Db) -> Vec<Schedule> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT id,agent_id,chat_id,kind,at_ms,cron,prompt,output,window,next_at_ms,paused FROM schedules ORDER BY COALESCE(next_at_ms, at_ms), id",
+        [],
+    )?
+    let out: Vec<Schedule> = []
+    for row in 0..rs.len() {
+        out.push(db_schedule_from_row(rs, row))
+    }
+    out
+}
+
+/// One automation, when it exists.
+pub fn schedule(mut db: Db, id: i64) -> Option<Schedule> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT id,agent_id,chat_id,kind,at_ms,cron,prompt,output,window,next_at_ms,paused FROM schedules WHERE id=?",
+        [bsqlite.OwnedVal.Int(id)],
+    )?
+    if rs.len() == 0 { return .None }
+    .Some(db_schedule_from_row(rs, 0))
+}
+
+/// Deletes an automation.
+pub fn delete_schedule(mut db: Db, id: i64) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.raw.exec_params("DELETE FROM schedules WHERE id=?", [bsqlite.OwnedVal.Int(id)])?
+}
+
+/// Alias of delete_schedule.
+pub fn remove_schedule(mut db: Db, id: i64) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    delete_schedule(mut db, id)?
+}
+
+/// The automations that came due, paused ones excluded.
+pub fn due(mut db: Db, now_ms: i64) -> Vec<Schedule> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT id,agent_id,chat_id,kind,at_ms,cron,prompt,output,window,next_at_ms,paused FROM schedules WHERE paused=0 AND next_at_ms IS NOT NULL AND next_at_ms<=? ORDER BY next_at_ms, id",
+        [bsqlite.OwnedVal.Int(now_ms)],
+    )?
+    let out: Vec<Schedule> = []
+    for row in 0..rs.len() {
+        out.push(db_schedule_from_row(rs, row))
+    }
+    out
+}
+
+/// Writes the next turn of an automation.
+pub fn set_schedule_next(mut db: Db, id: i64, next_at_ms: Option<i64>) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.raw.exec_params(
+        "UPDATE schedules SET next_at_ms=? WHERE id=?",
+        [db_opt_int(next_at_ms), bsqlite.OwnedVal.Int(id)],
+    )?
+}
+
+/// Pauses or resumes an automation.
+pub fn pause_schedule(mut db: Db, id: i64, paused: bool) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.raw.exec_params(
+        "UPDATE schedules SET paused=? WHERE id=?",
+        [bsqlite.OwnedVal.bool(paused), bsqlite.OwnedVal.Int(id)],
+    )?
+}
+
+/// Appends one tool call to the log and keeps the log short.
+pub fn log_call(mut db: Db, call: Call, at_ms: i64 = 0) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.raw.exec_params(
+        "INSERT INTO agent_calls(at_ms,agent_id,tool,chat_id,ok,ms,bytes,detail) VALUES(?,?,?,?,?,?,?,?)",
+        [
+            bsqlite.OwnedVal.Int(at_ms),
+            bsqlite.OwnedVal.text(call.agent_id),
+            bsqlite.OwnedVal.text(call.tool),
+            db_opt_text(call.chat_id),
+            bsqlite.OwnedVal.bool(call.ok),
+            bsqlite.OwnedVal.Int(call.ms),
+            bsqlite.OwnedVal.Int(call.bytes),
+            db_opt_text(call.detail),
+        ],
+    )?
+    let _ = db.raw.exec_params(
+        "DELETE FROM agent_calls WHERE id <= (SELECT MAX(id) FROM agent_calls) - ?",
+        [bsqlite.OwnedVal.Int(DB_CALLS_KEPT)],
+    )?
+}
+
+/// The calls of one agent, the newest first.
+pub fn list_calls(mut db: Db, agent_id: str, limit: u32) -> Vec<Call> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT agent_id,tool,chat_id,ok,ms,bytes,detail FROM agent_calls WHERE agent_id=? ORDER BY id DESC LIMIT ?",
+        [
+            bsqlite.OwnedVal.text(agent_id),
+            bsqlite.OwnedVal.Int(limit.to_u64().to_i64()),
+        ],
+    )?
+    let out: Vec<Call> = []
+    for row in 0..rs.len() {
+        out.push(Call {
+            agent_id: db_cell_text(rs, row, 0u64),
+            tool: db_cell_text(rs, row, 1u64),
+            chat_id: db_cell_opt_text(rs, row, 2u64),
+            ok: db_cell_bool(rs, row, 3u64),
+            ms: db_cell_int(rs, row, 4u64),
+            bytes: db_cell_int(rs, row, 5u64),
+            detail: db_cell_opt_text(rs, row, 6u64),
+        })
+    }
+    out
+}
+
+/// La configuracion del servicio de respuestas automaticas.
+pub fn get_autoreply_config(mut db: Db) -> AutoReplyConfig needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT enabled,scope,chosen_chats,skip_archived,skip_muted,away_enabled,away_message,away_schedule,away_window,away_cooldown_secs,delay_secs,quote_reply FROM autoreply_config WHERE id=1",
+        [],
+    )?
+    if rs.len() == 0 { return AutoReplyConfig.default() }
+    let delay = db_cell_int(rs, 0, 10u64)
+    let clamped: i64 = if delay < 1 { 1 } else if delay > 10 { 10 } else { delay }
+    AutoReplyConfig {
+        enabled: db_cell_bool(rs, 0, 0u64),
+        scope: AutoReplyScope.parse(db_cell_text(rs, 0, 1u64)) ?? .Direct,
+        chosen_chats: db_cell_json_str_list(rs, 0, 2u64),
+        skip_archived: db_cell_bool(rs, 0, 3u64),
+        skip_muted: db_cell_bool(rs, 0, 4u64),
+        away_enabled: db_cell_bool(rs, 0, 5u64),
+        away_message: db_cell_text(rs, 0, 6u64),
+        away_schedule: AwaySchedule.parse(db_cell_text(rs, 0, 7u64)) ?? .Always,
+        away_window: db_cell_text(rs, 0, 8u64),
+        away_cooldown_secs: db_cell_int(rs, 0, 9u64),
+        delay_secs: clamped.to_u64().to_u8(),
+        quote_reply: db_cell_bool(rs, 0, 11u64),
+    }
+}
+
+/// Guarda la configuracion del servicio.
+pub fn save_autoreply_config(mut db: Db, cfg: AutoReplyConfig) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let chosen = std.json.encode(cfg.chosen_chats.clone())
+    let sql = """
+INSERT INTO autoreply_config(
+    id, enabled, scope, chosen_chats, skip_archived, skip_muted, away_enabled,
+    away_message, away_schedule, away_window, away_cooldown_secs, delay_secs, quote_reply)
+VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+ON CONFLICT(id) DO UPDATE SET
+    enabled=excluded.enabled,
+    scope=excluded.scope,
+    chosen_chats=excluded.chosen_chats,
+    skip_archived=excluded.skip_archived,
+    skip_muted=excluded.skip_muted,
+    away_enabled=excluded.away_enabled,
+    away_message=excluded.away_message,
+    away_schedule=excluded.away_schedule,
+    away_window=excluded.away_window,
+    away_cooldown_secs=excluded.away_cooldown_secs,
+    delay_secs=excluded.delay_secs,
+    quote_reply=excluded.quote_reply
+"""
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.bool(cfg.enabled),
+        bsqlite.OwnedVal.text(cfg.scope.as_str()),
+        bsqlite.OwnedVal.text(chosen),
+        bsqlite.OwnedVal.bool(cfg.skip_archived),
+        bsqlite.OwnedVal.bool(cfg.skip_muted),
+        bsqlite.OwnedVal.bool(cfg.away_enabled),
+        bsqlite.OwnedVal.text(cfg.away_message),
+        bsqlite.OwnedVal.text(cfg.away_schedule.as_str()),
+        bsqlite.OwnedVal.text(cfg.away_window),
+        bsqlite.OwnedVal.Int(cfg.away_cooldown_secs),
+        bsqlite.OwnedVal.Int(cfg.delay_secs.to_u64().to_i64()),
+        bsqlite.OwnedVal.bool(cfg.quote_reply),
+    ]
+    let _ = db.raw.exec_params(sql, params.view_of())?
+}
+
+priv fn db_rule_from_row(rs: bsqlite.RowSet, row: u64) -> AutoReplyRule {
+    AutoReplyRule {
+        id: db_cell_int(rs, row, 0u64),
+        enabled: db_cell_bool(rs, row, 1u64),
+        priority: db_cell_int(rs, row, 2u64),
+        name: db_cell_text(rs, row, 3u64),
+        triggers: db_cell_text(rs, row, 4u64),
+        match_mode: MatchMode.parse(db_cell_text(rs, row, 5u64)) ?? .Contains,
+        reply_text: db_cell_text(rs, row, 6u64),
+        cooldown_secs: db_cell_int(rs, row, 7u64),
+        created_ms: db_cell_int(rs, row, 8u64),
+    }
+}
+
+/// Las reglas de preguntas frecuentes, en el orden en que se evaluan.
+pub fn list_autoreply_rules(mut db: Db) -> Vec<AutoReplyRule> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT id,enabled,priority,name,triggers,match_mode,reply_text,cooldown_secs,created_ms FROM autoreply_rules ORDER BY priority ASC, id ASC",
+        [],
+    )?
+    let out: Vec<AutoReplyRule> = []
+    for row in 0..rs.len() {
+        out.push(db_rule_from_row(rs, row))
+    }
+    out
+}
+/// Inserta una regla nueva o reescribe la que ya tiene fila, y devuelve su id.
+pub fn upsert_autoreply_rule(mut db: Db, rule: AutoReplyRule, now_ms: i64 = 0) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if rule.id > 0 {
+        let _ = db.raw.exec_params(
+            "UPDATE autoreply_rules SET enabled=?1, priority=?2, name=?3, triggers=?4, match_mode=?5, reply_text=?6, cooldown_secs=?7 WHERE id=?8",
+            [
+                bsqlite.OwnedVal.bool(rule.enabled),
+                bsqlite.OwnedVal.Int(rule.priority),
+                bsqlite.OwnedVal.text(rule.name),
+                bsqlite.OwnedVal.text(rule.triggers),
+                bsqlite.OwnedVal.text(rule.match_mode.as_str()),
+                bsqlite.OwnedVal.text(rule.reply_text),
+                bsqlite.OwnedVal.Int(rule.cooldown_secs),
+                bsqlite.OwnedVal.Int(rule.id),
+            ],
+        )?
+        return rule.id
+    }
+    let _ = db.raw.exec_params(
+        "INSERT INTO autoreply_rules(enabled,priority,name,triggers,match_mode,reply_text,cooldown_secs,created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        [
+            bsqlite.OwnedVal.bool(rule.enabled),
+            bsqlite.OwnedVal.Int(rule.priority),
+            bsqlite.OwnedVal.text(rule.name),
+            bsqlite.OwnedVal.text(rule.triggers),
+            bsqlite.OwnedVal.text(rule.match_mode.as_str()),
+            bsqlite.OwnedVal.text(rule.reply_text),
+            bsqlite.OwnedVal.Int(rule.cooldown_secs),
+            bsqlite.OwnedVal.Int(now_ms),
+        ],
+    )?
+    db.raw.last_insert_rowid()
+}
+
+/// Enciende o apaga una regla sin tocar su texto.
+pub fn set_autoreply_rule_enabled(mut db: Db, id: i64, enabled: bool) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.raw.exec_params(
+        "UPDATE autoreply_rules SET enabled=?1 WHERE id=?2",
+        [bsqlite.OwnedVal.bool(enabled), bsqlite.OwnedVal.Int(id)],
+    )?
+}
+
+/// Borra una regla y su enfriamiento.
+pub fn delete_autoreply_rule(mut db: Db, id: i64) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.raw.exec_params("DELETE FROM autoreply_rules WHERE id=?1", [bsqlite.OwnedVal.Int(id)])?
+    let key = "rule:${id}"
+    let _ = db.raw.exec_params("DELETE FROM autoreply_log WHERE rule_key=?1", [bsqlite.OwnedVal.text(key)])?
+}
+/// Reclama el turno de una respuesta: `false` cuando la ultima todavia
+/// esta en su enfriamiento.
+pub fn claim_autoreply_cooldown(
+    mut db: Db,
+    chat_id: str,
+    rule_key: str,
+    cooldown_secs: i64,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let claimed = db.raw.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let rs = tx.query_params(
+            "SELECT last_sent_ms FROM autoreply_log WHERE chat_id=?1 AND rule_key=?2",
+            [
+                bsqlite.OwnedVal.text(chat_id),
+                bsqlite.OwnedVal.text(rule_key),
+            ],
+        )?
+        if rs.len() > 0 {
+            let last = db_cell_int(rs, 0, 0)
+            let cooldown_ms: i64 = if cooldown_secs < 0 { 0 } else { std.i64.saturating_mul(cooldown_secs, 1_000) }
+            if std.i64.saturating_add(last, cooldown_ms) > now_ms { return false }
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO autoreply_log(chat_id,rule_key,last_sent_ms) VALUES(?1,?2,?3) ON CONFLICT(chat_id,rule_key) DO UPDATE SET last_sent_ms=excluded.last_sent_ms",
+            [
+                bsqlite.OwnedVal.text(chat_id),
+                bsqlite.OwnedVal.text(rule_key),
+                bsqlite.OwnedVal.Int(now_ms),
+            ],
+        )?
+        true
+    })?
+    claimed
+}
+
+/// Alias of claim_autoreply_cooldown.
+pub fn try_claim_autoreply(
+    mut db: Db,
+    chat_id: str,
+    rule_key: str,
+    cooldown_secs: i64,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    claim_autoreply_cooldown(mut db, chat_id, rule_key, cooldown_secs, now_ms)?
+}
+
+/// Every entry of the autoreply cooldown log.
+pub fn list_autoreply_log(mut db: Db) -> Vec<AutoReplyLogEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT chat_id,rule_key,last_sent_ms FROM autoreply_log ORDER BY chat_id, rule_key",
+        [],
+    )?
+    let out: Vec<AutoReplyLogEntry> = []
+    for row in 0..rs.len() {
+        out.push(AutoReplyLogEntry {
+            chat_id: db_cell_text(rs, row, 0u64),
+            rule_key: db_cell_text(rs, row, 1u64),
+            last_sent_ms: db_cell_int(rs, row, 2u64),
+        })
+    }
+    out
+}
+
+/// The cooldown log of one chat.
+pub fn list_autoreply_log_for_chat(mut db: Db, chat_id: str) -> Vec<AutoReplyLogEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.raw.query_params(
+        "SELECT chat_id,rule_key,last_sent_ms FROM autoreply_log WHERE chat_id=?1 ORDER BY rule_key",
+        [bsqlite.OwnedVal.text(chat_id)],
+    )?
+    let out: Vec<AutoReplyLogEntry> = []
+    for row in 0..rs.len() {
+        out.push(AutoReplyLogEntry {
+            chat_id: db_cell_text(rs, row, 0u64),
+            rule_key: db_cell_text(rs, row, 1u64),
+            last_sent_ms: db_cell_int(rs, row, 2u64),
+        })
+    }
+    out
+}

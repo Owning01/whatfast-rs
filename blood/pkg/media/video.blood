@@ -1,0 +1,451 @@
+﻿namespace wf.media.video
+
+/// Longest webcam clip the composer records (12 seconds).
+pub const MAX_CAPTURE_MS: u64 = 12_000
+/// Shortest clip accepted by the limiter.
+pub const MIN_CAPTURE_MS: u64 = 100
+
+fn parse_digits(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return Option.None
+    }
+    for i in 0..text.len {
+        let b: u8 = std.text.byte(text, i)
+        if b < '0' || b > '9' {
+            return Option.None
+        }
+    }
+    let parsed: Option<u64> = try { Option.Some(std.text.parse_u64(text)?) } catch { _ => Option.None }
+    parsed
+}
+
+/// Parses a decimal number of seconds ("12.345678") into milliseconds.
+pub fn parse_seconds_ms(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.is_empty() {
+        return Option.None
+    }
+    let at: u64 = std.text.find(t, ".") ?? t.len
+    let whole = match parse_digits(t[0..at].clone()) {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    let millis = whole * 1000u64
+    if at < t.len {
+        let frac: str = t[at + 1u64..t.len].clone()
+        if frac.is_empty() {
+            return Option.Some(millis)
+        }
+        let digits: [u8; 3] = [48u8, 48u8, 48u8]
+        for i in 0..3u64 {
+            if i < frac.len {
+                let b: u8 = std.text.byte(frac.clone(), i)
+                if b < '0' || b > '9' {
+                    return Option.None
+                }
+                digits[i] = b
+            }
+        }
+        let a = digits[0] - '0'
+        let b = digits[1] - '0'
+        let c = digits[2] - '0'
+        millis += a.to_u64() * 100u64 + b.to_u64() * 10u64 + c.to_u64()
+    }
+    Option.Some(millis)
+}
+
+/// Parses "HH:MM:SS.xx" (or "MM:SS.xx") into milliseconds.
+pub fn parse_clock_ms(clock: str) -> Option<u64> {
+    let parts = std.text.split(clock.trim(), ":")
+    let count = parts.len()
+    let hours: u64 = 0u64
+    let minutes: u64 = 0u64
+    let seconds: str = "0"
+    if count == 3 {
+        hours = match parse_digits(parts[0].clone()) {
+            Option.Some(v) => v,
+            Option.None => return Option.None,
+        }
+        minutes = match parse_digits(parts[1].clone()) {
+            Option.Some(v) => v,
+            Option.None => return Option.None,
+        }
+        seconds = parts[2].clone()
+    } else if count == 2 {
+        minutes = match parse_digits(parts[0].clone()) {
+            Option.Some(v) => v,
+            Option.None => return Option.None,
+        }
+        seconds = parts[1].clone()
+    } else if count == 1 {
+        seconds = parts[0].clone()
+    } else {
+        return Option.None
+    }
+    let secs_ms = match parse_seconds_ms(seconds) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    Option.Some(hours * 3_600_000u64 + minutes * 60_000u64 + secs_ms)
+}
+
+/// The "Duration: HH:MM:SS.xx" line of ffmpeg's stderr.
+pub fn parse_duration_line(stderr: str) -> Option<u64> {
+    let at: u64 = try { std.text.find(stderr, "Duration:")? } catch { _ => return Option.None }
+    let rest = stderr[at + 9u64..stderr.len].trim_start()
+    let end = rest.len
+    for i in 0..rest.len {
+        let b: u8 = std.text.byte(rest.clone(), i)
+        if b == ',' || b == ' ' || b == '\n' || b == '\r' {
+            end = i
+            break
+        }
+    }
+    if end == 0 {
+        return Option.None
+    }
+    parse_clock_ms(rest[0..end].clone())
+}
+
+/// Extracts "`"Name" (video)`" entries from ffmpeg's dshow -list_devices output.
+pub fn parse_dshow_devices(stderr: str, suffix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.lines(stderr) {
+        let tail_pair = try { std.text.rsplit_once(line, "] ")? } catch { _ => continue }
+        let tail = tail_pair.after.trim()
+        let before = try { std.text.strip_suffix(tail, suffix)? } catch { _ => continue }
+        let name_part = before.trim()
+        if name_part.len < 2u64 || !std.text.starts_with(name_part.clone(), "\"") ||
+           !std.text.ends_with(name_part.clone(), "\"") {
+            continue
+        }
+        let name = name_part[1u64..name_part.len - 1u64].clone()
+        if !name.is_empty() {
+            out.push(name)
+        }
+    }
+    out
+}
+
+pub fn parse_video_devices(stderr: str) -> Vec<str> {
+    parse_dshow_devices(stderr, "(video)")
+}
+
+pub fn parse_audio_devices(stderr: str) -> Vec<str> {
+    parse_dshow_devices(stderr, "(audio)")
+}
+
+pub fn dshow_list_args() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("-hide_banner")
+    out.push("-list_devices")
+    out.push("true")
+    out.push("-f")
+    out.push("dshow")
+    out.push("-i")
+    out.push("dummy")
+    out
+}
+
+pub fn scale_filter(width: u32, height: u32) -> str {
+    "scale=${width}:${height}"
+}
+
+/// Args for extracting one scaled BGRA frame at `position_ms` to stdout.
+pub fn seek_args(path: str, position_ms: u64, width: u32, height: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("-hide_banner")
+    out.push("-loglevel")
+    out.push("error")
+    out.push("-nostdin")
+    out.push("-ss")
+    out.push(wf.media.ffmpeg.format_seconds(position_ms))
+    out.push("-i")
+    out.push(path.clone())
+    out.push("-frames:v")
+    out.push("1")
+    out.push("-vf")
+    out.push("scale=${width}:${height}")
+    out.push("-pix_fmt")
+    out.push("bgra")
+    out.push("-f")
+    out.push("rawvideo")
+    out.push("pipe:1")
+    out
+}
+
+/// Args for extracting the poster of a video (scale=480:-2, JPEG q=5).
+pub fn poster_args(input: str, output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("-hide_banner")
+    out.push("-loglevel")
+    out.push("error")
+    out.push("-y")
+    out.push("-ss")
+    out.push("0")
+    out.push("-i")
+    out.push(input.clone())
+    out.push("-frames:v")
+    out.push("1")
+    out.push("-vf")
+    out.push("scale=480:-2")
+    out.push("-q:v")
+    out.push("5")
+    out.push(output.clone())
+    out
+}
+
+pub fn webcam_photo_args(device: str, output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("-hide_banner")
+    out.push("-loglevel")
+    out.push("error")
+    out.push("-y")
+    out.push("-f")
+    out.push("dshow")
+    out.push("-i")
+    out.push("video=${device}")
+    out.push("-frames:v")
+    out.push("1")
+    out.push("-q:v")
+    out.push("2")
+    out.push(output.clone())
+    out
+}
+
+/// Clamps a requested capture length into [MIN_CAPTURE_MS, MAX_CAPTURE_MS].
+pub fn clamp_capture_ms(duration_ms: u64) -> u64 {
+    if duration_ms < MIN_CAPTURE_MS {
+        MIN_CAPTURE_MS
+    } else if duration_ms > MAX_CAPTURE_MS {
+        MAX_CAPTURE_MS
+    } else {
+        duration_ms
+    }
+}
+
+pub fn webcam_video_args(device: str, output: str, duration_ms: u64) -> Vec<str> {
+    let clamped = clamp_capture_ms(duration_ms)
+    let out: Vec<str> = []
+    out.push("-hide_banner")
+    out.push("-loglevel")
+    out.push("error")
+    out.push("-y")
+    out.push("-f")
+    out.push("dshow")
+    out.push("-i")
+    out.push("video=${device}")
+    out.push("-t")
+    out.push(wf.media.ffmpeg.format_seconds(clamped))
+    out.push("-c:v")
+    out.push("libx264")
+    out.push("-preset")
+    out.push("ultrafast")
+    out.push("-pix_fmt")
+    out.push("yuv420p")
+    out.push(output.clone())
+    out
+}
+
+/// Lists the DirectShow video devices of the machine.
+pub fn devices_of(
+    ffmpeg_path: str,
+) -> Vec<str> needs { wf.platform.WinPlatform, std.sys.Clock } {
+    let tail = wf.platform.proc.join_args(dshow_list_args())
+    match wf.media.ffmpeg.run_process(ffmpeg_path, tail, 15_000u64) {
+        Option.Some(out) => {
+            let text = std.text.from_utf8_lossy(out.stderr.view_of())
+            parse_video_devices(text)
+        }
+        Option.None => [],
+    }
+}
+
+/// Lists the DirectShow video devices using the machine's ffmpeg.
+pub fn devices() -> Vec<str> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+    std.sys.Clock,
+} {
+    match wf.media.ffmpeg.ffmpeg() {
+        Option.Some(tool) => devices_of(tool),
+        Option.None => [],
+    }
+}
+
+/// Asks the machine's ffprobe (or ffmpeg's stderr) for a media duration in ms.
+pub fn probe_duration_ms(path: str) -> Option<u64> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+    std.sys.Clock,
+} {
+    match wf.media.ffmpeg.ffprobe() {
+        Option.Some(probe) => {
+            let args: Vec<str> = []
+            args.push("-v")
+            args.push("error")
+            args.push("-show_entries")
+            args.push("format=duration")
+            args.push("-of")
+            args.push("default=noprint_wrappers=1:nokey=1")
+            args.push(path.clone())
+            match wf.media.ffmpeg.run_args(probe, args, 15_000u64) {
+                Option.Some(out) => {
+                    if out.code == 0 && !out.timed_out {
+                        let text = std.text.from_utf8_lossy(out.stdout.view_of())
+                        if parse_seconds_ms(text) is Option.Some(ms) {
+                            return Option.Some(ms)
+                        }
+                    }
+                }
+                Option.None => (),
+            }
+        }
+        Option.None => (),
+    }
+    match wf.media.ffmpeg.ffmpeg() {
+        Option.Some(tool) => {
+            let args: Vec<str> = []
+            args.push("-hide_banner")
+            args.push("-nostdin")
+            args.push("-i")
+            args.push(path.clone())
+            match wf.media.ffmpeg.run_args(tool, args, 15_000u64) {
+                Option.Some(out) => {
+                    let text = std.text.from_utf8_lossy(out.stderr.view_of())
+                    parse_duration_line(text)
+                }
+                Option.None => Option.None,
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+/// Extracts a BGRA frame at `position_ms` scaled to width x height.
+pub fn seek_ms(
+    path: str,
+    position_ms: u64,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+    std.sys.Clock,
+} {
+    let tool = match wf.media.ffmpeg.ffmpeg() {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    let out = match wf.media.ffmpeg.run_args(
+        tool,
+        seek_args(path, position_ms, width, height),
+        20_000u64,
+    ) {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    if out.code != 0 || out.timed_out {
+        return Option.None
+    }
+    let expected: u64 = width.to_u64() * height.to_u64() * 4u64
+    if out.stdout.len() != expected {
+        return Option.None
+    }
+    Option.Some(out.stdout)
+}
+
+/// Extracts the first frame of a video to a JPEG poster.
+pub fn extract_poster(input: str, output: str) -> bool needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+    std.sys.Clock,
+} {
+    let tool = match wf.media.ffmpeg.ffmpeg() {
+        Option.Some(value) => value,
+        Option.None => return false,
+    }
+    match wf.media.ffmpeg.run_args(tool, poster_args(input, output.clone()), 20_000u64) {
+        Option.Some(out) => out.code == 0 && !out.timed_out && wf.platform.is_file(output),
+        Option.None => false,
+    }
+}
+
+/// Takes one JPEG photo from a DirectShow device.
+pub fn capture_webcam_photo(device: str, output: str) -> bool needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+    std.sys.Clock,
+} {
+    let tool = match wf.media.ffmpeg.ffmpeg() {
+        Option.Some(value) => value,
+        Option.None => return false,
+    }
+    match wf.media.ffmpeg.run_args(tool, webcam_photo_args(device, output.clone()), 25_000u64) {
+        Option.Some(out) => out.code == 0 && !out.timed_out && wf.platform.is_file(output),
+        Option.None => false,
+    }
+}
+
+/// Records a webcam clip of at most 12 seconds to `output`.
+pub fn capture_webcam_video(device: str, output: str, duration_ms: u64) -> bool needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+    std.sys.Clock,
+} {
+    let tool = match wf.media.ffmpeg.ffmpeg() {
+        Option.Some(value) => value,
+        Option.None => return false,
+    }
+    let clamped = clamp_capture_ms(duration_ms)
+    match wf.media.ffmpeg.run_args(
+        tool,
+        webcam_video_args(device, output.clone(), clamped),
+        clamped + 10_000u64,
+    ) {
+        Option.Some(out) => out.code == 0 && !out.timed_out && wf.platform.is_file(output),
+        Option.None => false,
+    }
+}
+
+/// Convenience: captures a photo from the first camera into `output`.
+pub fn capture_camera_photo(output: str) -> bool needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+    std.sys.Clock,
+} {
+    let listed = devices()
+    if listed.len() == 0u64 {
+        return false
+    }
+    capture_webcam_photo(listed[0].clone(), output)
+}
+
+/// Convenience: records a clip from the first camera into `output`.
+pub fn capture_camera_video(output: str, duration_ms: u64) -> bool needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+    std.sys.Clock,
+} {
+    let listed = devices()
+    if listed.len() == 0u64 {
+        return false
+    }
+    capture_webcam_video(listed[0].clone(), output, duration_ms)
+}

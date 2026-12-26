@@ -1,0 +1,377 @@
+// Tests for the MCP server package (wf.mcp), Blood 0.0.23.
+
+namespace wf.mcp
+
+priv fn strings(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn parse_result(args: Vec<str>) -> Result<Option<Options>, str> needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    parse(args)
+}
+
+// ---------------------------------------------------------------------------
+// CLI parsing
+// ---------------------------------------------------------------------------
+
+test "parse reads agent, data dir and backend from flags" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Fs.Empty, std.sys.Process.Test } {
+        let parsed = parse_result(strings([
+            "--agent", "claude-code",
+            "--data-dir", "C:/profile",
+            "--backend", "C:/whatfast.exe",
+        ]))
+        match parsed {
+            .Ok(.Some(options)) => {
+                assert options.agent == "claude-code"
+                assert options.data_dir == "C:/profile"
+                assert options.backend == "C:/whatfast.exe"
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "parse accepts inline values, version and help" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Fs.Empty, std.sys.Process.Test } {
+        let inline = parse_result(strings([
+            "--agent=codex",
+            "--data-dir=C:/p",
+            "--backend=C:/b.exe",
+        ]))
+        match inline {
+            .Ok(.Some(options)) => {
+                assert options.agent == "codex"
+                assert options.data_dir == "C:/p"
+                assert options.backend == "C:/b.exe"
+            },
+            _ => assert false,
+        }
+
+        let version = parse_result(strings(["--version"]))
+        match version {
+            .Ok(.None) => (),
+            _ => assert false,
+        }
+        let version_out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert version_out == "whatfast mcp 0.2.32\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let help = parse_result(strings(["--help"]))
+        match help {
+            .Ok(.None) => (),
+            _ => assert false,
+        }
+        let help_out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert help_out.contains(USAGE)
+        assert help_out.ends_with("\n")
+    }
+}
+
+test "parse reports missing and invalid flags before defaults" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Fs.Empty, std.sys.Process.Test } {
+        match parse_result(strings([])) {
+            .Err(message) => assert message == "--agent is required",
+            _ => assert false,
+        }
+        match parse_result(strings(["--agent"])) {
+            .Err(message) => assert message == "--agent needs a value",
+            _ => assert false,
+        }
+        match parse_result(strings(["--agent=x", "--nope"])) {
+            .Err(message) => assert message == "unknown argument --nope",
+            _ => assert false,
+        }
+        match parse_result(strings(["--agent=x", "--backend"])) {
+            .Err(message) => assert message == "--backend needs a value",
+            _ => assert false,
+        }
+    }
+}
+
+test "default data dir and backend read the environment" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Fs.Empty, std.sys.Process.Test } {
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", "D:/custom-profile")
+        let fixed = default_data_dir()
+        match fixed {
+            .Some(path) => assert path == "D:/custom-profile",
+            .None => assert false,
+        }
+        std.sys.Env.Test.unset("WHATFAST_DATA_DIR")
+        if std.os.windows() {
+            std.sys.Env.Test.set("LOCALAPPDATA", "C:/Users/agent/AppData/Local")
+            match default_data_dir() {
+                .Some(path) => assert path.ends_with("AppData/Local/whatfast") || path.ends_with("AppData\\Local\\whatfast"),
+                .None => assert false,
+            }
+        }
+        std.sys.Env.Test.unset("WHATFAST_BACKEND")
+        match default_backend("claude-code") {
+            .None => (),
+            .Some(_) => assert false,
+        }
+        std.sys.Env.Test.set("WHATFAST_BACKEND", "C:/bin/whatfast-backend.exe")
+        match default_backend("claude-code") {
+            .Some(path) => assert path == "C:/bin/whatfast-backend.exe",
+            .None => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timestamps
+// ---------------------------------------------------------------------------
+
+test "iso formats epoch, negative instants and leap days" {
+    assert iso(0) == "1970-01-01T00:00:00Z"
+    assert iso(-1) == "1969-12-31T23:59:59Z"
+    assert iso(951_782_400_000) == "2000-02-29T00:00:00Z"
+    assert iso(1_709_164_800_000) == "2024-02-29T00:00:00Z"
+    assert iso(1_700_000_000_000) == "2023-11-14T22:13:20Z"
+}
+
+// ---------------------------------------------------------------------------
+// Tool catalog and image extension validation
+// ---------------------------------------------------------------------------
+
+test "definitions list the seventeen tools with object schemas" {
+    let defs = definitions()
+    assert defs.len() == 17
+    let names = strings([
+        "chats_list",
+        "bot_guide",
+        "messages_read",
+        "messages_search",
+        "chat_info",
+        "attachment_get",
+        "messages_wait",
+        "message_send",
+        "draft_propose",
+        "drafts_list",
+        "draft_decide",
+        "message_send_media",
+        "message_react",
+        "statuses_list",
+        "poll_create",
+        "edit_message",
+        "pin_message",
+    ])
+    let index: u64 = 0
+    while index < defs.len() {
+        let def = defs[index].clone()
+        match def.get_view("name") {
+            .Some(name) => assert name.as_str() == .Some(names[index].clone()),
+            .None => assert false,
+        }
+        match def.get_view("title") {
+            .Some(title) => assert title.as_str().is_some(),
+            .None => assert false,
+        }
+        match def.get_view("description") {
+            .Some(description) => assert description.as_str().is_some(),
+            .None => assert false,
+        }
+        match def.get_view("inputSchema") {
+            .Some(schema) => match schema.get_view("type") {
+                .Some(kind) => assert kind.as_str() == .Some("object"),
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        index += 1
+    }
+}
+
+test "image extension validation is case-insensitive" {
+    assert is_image_path("foto.PNG")
+    assert is_image_path("foto.jpg")
+    assert is_image_path("foto.JpG")
+    assert is_image_path("foto.JPEG")
+    assert is_image_path("foto.WebP")
+    assert is_image_path("C:/Media/Photo.Jpg")
+    assert !is_image_path("notes.txt")
+    assert !is_image_path("photo.gif")
+    assert !is_image_path("photo")
+    assert !is_image_path("photo.png.txt")
+    assert media_sends_as_image("", "foto.JPG")
+    assert media_sends_as_image("image", "foto.bin")
+    assert media_sends_as_image("IMAGE", "foto.bin")
+    assert !media_sends_as_image("document", "foto.PNG")
+    assert !media_sends_as_image("", "clip.mp4")
+    assert !media_sends_as_image("video", "clip.mp4")
+    assert !media_sends_as_image("voice", "nota.ogg")
+}
+
+// ---------------------------------------------------------------------------
+// In-memory server roundtrip
+// ---------------------------------------------------------------------------
+
+test "initialize and tools/list roundtrip in memory" {
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
+        std.sys.Random.Fixed,
+        wf.platform.WinPlatform,
+    } {
+        let input: str = ""
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bot_guide\",\"arguments\":{}}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"nope/method\"}\n")
+        std.sys.Stdio.Capture.feed_text(input)
+
+        let code = serve(Options {
+            agent: "test",
+            data_dir: "C:/in-memory-profile",
+            backend: "C:/in-memory-backend.exe",
+        })
+        assert code == 0
+        let output: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let lines = output.lines()
+        assert lines.len() == 6
+
+        // 1. initialize
+        let init_msg: std.json.Value = std.json.Value.parse(lines[0]) ?? .Null
+        match init_msg.get_view("id") {
+            .Some(id) => assert id.as_i64() == .Some(1),
+            .None => assert false,
+        }
+        match init_msg.get_view("result") {
+            .Some(result) => {
+                match result.get_view("protocolVersion") {
+                    .Some(version) => assert version.as_str() == .Some("2025-06-18"),
+                    .None => assert false,
+                }
+                match result.get_view("serverInfo") {
+                    .Some(info) => match info.get_view("name") {
+                        .Some(name) => assert name.as_str() == .Some("whatfast"),
+                        .None => assert false,
+                    },
+                    .None => assert false,
+                }
+                match result.get_view("capabilities") {
+                    .Some(capabilities) => match capabilities.get_view("tools") {
+                        .Some(tools) => match tools.get_view("listChanged") {
+                            .Some(value) => assert value.as_bool() == .Some(false),
+                            .None => assert false,
+                        },
+                        .None => assert false,
+                    },
+                    .None => assert false,
+                }
+                match result.get_view("instructions") {
+                    .Some(text) => match text.as_str() {
+                        .Some(body) => assert body.contains("chats_list"),
+                        .None => assert false,
+                    },
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // 2. tools/list (the notification produced no line)
+        let list_msg: std.json.Value = std.json.Value.parse(lines[1]) ?? .Null
+        match list_msg.get_view("id") {
+            .Some(id) => assert id.as_i64() == .Some(2),
+            .None => assert false,
+        }
+        match list_msg.get_view("result") {
+            .Some(result) => match result.get_view("tools") {
+                .Some(tools) => {
+                    assert tools.len() == 17
+                    match tools.at_view(0) {
+                        .Some(first) => match first.get_view("name") {
+                            .Some(name) => assert name.as_str() == .Some("chats_list"),
+                            .None => assert false,
+                        },
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+
+        // 3. ping
+        let ping_msg: std.json.Value = std.json.Value.parse(lines[2]) ?? .Null
+        match ping_msg.get_view("id") {
+            .Some(id) => assert id.as_i64() == .Some(3),
+            .None => assert false,
+        }
+        match ping_msg.get_view("result") {
+            .Some(result) => assert result.is_object(),
+            .None => assert false,
+        }
+
+        // 4. tools/call bot_guide (no backend needed)
+        let guide_msg: std.json.Value = std.json.Value.parse(lines[3]) ?? .Null
+        match guide_msg.get_view("result") {
+            .Some(result) => {
+                match result.get_view("isError") {
+                    .Some(value) => assert value.as_bool() == .Some(false),
+                    .None => assert false,
+                }
+                match result.get_view("content") {
+                    .Some(content) => match content.at_view(0) {
+                        .Some(first) => match first.get_view("text") {
+                            .Some(text) => {
+                                let body = text.as_str() ?? ""
+                                let parsed: std.json.Value = std.json.Value.parse(body) ?? .Null
+                                assert parsed.get_view("message").is_some()
+                                assert parsed.get_view("loop").is_some()
+                                assert parsed.get_view("rules").is_some()
+                            },
+                            .None => assert false,
+                        },
+                        .None => assert false,
+                    },
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // 5. tools/call without a name reports -32602 in the tool result
+        let missing_msg: std.json.Value = std.json.Value.parse(lines[4]) ?? .Null
+        match missing_msg.get_view("result") {
+            .Some(result) => {
+                match result.get_view("isError") {
+                    .Some(value) => assert value.as_bool() == .Some(true),
+                    .None => assert false,
+                }
+                match result.get_view("_meta") {
+                    .Some(meta) => match meta.get_view("code") {
+                        .Some(code) => assert code.as_i64() == .Some(-32602),
+                        .None => assert false,
+                    },
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // 6. unknown method reports -32601
+        let unknown_msg: std.json.Value = std.json.Value.parse(lines[5]) ?? .Null
+        match unknown_msg.get_view("error") {
+            .Some(error) => match error.get_view("code") {
+                .Some(code) => assert code.as_i64() == .Some(-32601),
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+    }
+}

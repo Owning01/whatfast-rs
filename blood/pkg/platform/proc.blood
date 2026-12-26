@@ -1,0 +1,206 @@
+namespace wf.platform.proc
+
+/// Largest number of simultaneous child processes in win_platform.c.
+pub const MAX_PROCS: i32 = 32
+
+/// Quotes one Windows command-line argument (pure helper).
+pub fn quote_arg(arg: str) -> str {
+    if arg.is_empty() {
+        return "\"\""
+    }
+    let need = false
+    for i in 0..arg.len() {
+        let b = std.text.byte(arg, i)
+        if b == ' ' || b == '\t' || b == '"' {
+            need = true
+        }
+    }
+    if !need {
+        return arg.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let backslashes: u64 = 0
+    for i in 0..arg.len() {
+        let b = std.text.byte(arg, i)
+        if b == '\\' {
+            backslashes += 1
+            continue
+        }
+        if b == '"' {
+            let count = backslashes * 2 + 1
+            for _ in 0..count {
+                out.push_byte('\\')
+            }
+            out.push_byte('"')
+            backslashes = 0
+            continue
+        }
+        for _ in 0..backslashes {
+            out.push_byte('\\')
+        }
+        backslashes = 0
+        out.push_byte(b)
+    }
+    for _ in 0..backslashes * 2 {
+        out.push_byte('\\')
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Joins arguments with Windows quoting (pure helper).
+pub fn join_args(args: Vec<str>) -> str {
+    let out = ""
+    for i in 0..args.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(quote_arg(args[i]))
+    }
+    out
+}
+
+/// Spawns `exe` with a raw command-line tail. Returns an id >= 0 or negative.
+pub fn spawn(exe: str, args: str, cwd: str) -> i32 needs { wf.platform.WinPlatform } {
+    let eb = std.bytes.of_str(exe)
+    let ab = std.bytes.of_str(args)
+    let cb = std.bytes.of_str(cwd)
+    wf.platform.WinPlatform.wf_win_proc_spawn(eb.view_of(), ab.view_of(), cb.view_of())
+}
+
+/// Spawns with a list of arguments (each quoted when needed).
+pub fn spawn_args(exe: str, args: Vec<str>, cwd: str) -> i32 needs { wf.platform.WinPlatform } {
+    spawn(exe, join_args(args), cwd)
+}
+
+/// Queues bytes for the child's stdin (non-blocking).
+pub fn write(id: i32, bytes: [u8]) -> i32 needs { wf.platform.WinPlatform } {
+    wf.platform.WinPlatform.wf_win_proc_write(id, bytes)
+}
+
+/// Queues UTF-8 text for the child's stdin.
+pub fn write_str(id: i32, text: str) -> i32 needs { wf.platform.WinPlatform } {
+    let b = std.bytes.of_str(text)
+    write(id, b.view_of())
+}
+
+/// Reads stdout without blocking: >0 bytes, 0 nothing yet, -1 EOF, -2 invalid id.
+pub fn read(id: i32, mut out: [u8]) -> i32 needs { wf.platform.WinPlatform } {
+    wf.platform.WinPlatform.wf_win_proc_read(id, mut out)
+}
+
+/// Reads stderr without blocking.
+pub fn read_err(id: i32, mut out: [u8]) -> i32 needs { wf.platform.WinPlatform } {
+    wf.platform.WinPlatform.wf_win_proc_read_err(id, mut out)
+}
+
+pub fn alive(id: i32) -> bool needs { wf.platform.WinPlatform } {
+    wf.platform.WinPlatform.wf_win_proc_alive(id) != 0
+}
+
+pub fn exit_code(id: i32) -> i32 needs { wf.platform.WinPlatform } {
+    wf.platform.WinPlatform.wf_win_proc_exit_code(id)
+}
+
+pub fn kill(id: i32) -> bool needs { wf.platform.WinPlatform } {
+    wf.platform.WinPlatform.wf_win_proc_kill(id) != 0
+}
+
+pub fn close(id: i32) -> bool needs { wf.platform.WinPlatform } {
+    wf.platform.WinPlatform.wf_win_proc_close(id) != 0
+}
+
+/// Accumulates bytes read from a child stream between UI ticks.
+pub struct ReadBuffer {
+    pub data: std.bytes.Bytes
+}
+
+/// A fresh empty read buffer.
+pub fn ReadBuffer.new() -> ReadBuffer {
+    ReadBuffer { data: std.bytes.Bytes.new() }
+}
+
+/// Appends `bytes` to the buffer.
+pub fn ReadBuffer.push(mut rb: ReadBuffer, bytes: [u8]) {
+    rb.data.push_bytes(bytes)
+}
+
+/// Appends `text` to the buffer.
+pub fn ReadBuffer.push_str(mut rb: ReadBuffer, text: str) {
+    rb.data.push_str(text)
+}
+
+/// Polls the child's stdout once, appending whatever is available.
+pub fn ReadBuffer.poll(mut rb: ReadBuffer, id: i32, max_chunk: u64) -> i32 needs { wf.platform.WinPlatform } {
+    let cap = if max_chunk == 0 { 16384 } else { max_chunk }
+    let tmp = std.bytes.Bytes.zeroed(cap)
+    let sl = tmp.slice_mut(0, cap)
+    let n = read(id, mut sl)
+    if n > 0 {
+        rb.data.push_bytes(tmp.view_range(0, n.to_u64()))
+    }
+    n
+}
+
+/// Polls the child's stderr once.
+pub fn ReadBuffer.poll_err(mut rb: ReadBuffer, id: i32, max_chunk: u64) -> i32 needs { wf.platform.WinPlatform } {
+    let cap = if max_chunk == 0 { 16384 } else { max_chunk }
+    let tmp = std.bytes.Bytes.zeroed(cap)
+    let sl = tmp.slice_mut(0, cap)
+    let n = read_err(id, mut sl)
+    if n > 0 {
+        rb.data.push_bytes(tmp.view_range(0, n.to_u64()))
+    }
+    n
+}
+
+pub fn ReadBuffer.len(rb: ReadBuffer) -> u64 {
+    rb.data.len()
+}
+
+pub fn ReadBuffer.is_empty(rb: ReadBuffer) -> bool {
+    rb.data.is_empty()
+}
+
+pub fn ReadBuffer.view(rb: ReadBuffer) -> [u8] {
+    rb.data.view_of()
+}
+
+pub fn ReadBuffer.text(rb: ReadBuffer) -> str {
+    std.text.from_utf8_lossy(rb.data.view_of())
+}
+
+/// Copies the bytes out and clears the buffer.
+pub fn ReadBuffer.take(mut rb: ReadBuffer) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in rb.data.view_of() {
+        out.push(b)
+    }
+    rb.data.clear()
+    out
+}
+
+/// Drains all currently available stdout into a Vec (never blocks).
+pub fn drain(id: i32) -> Vec<u8> needs { wf.platform.WinPlatform } {
+    let rb = ReadBuffer.new()
+    for _ in 0..64 {
+        let n = rb.poll(id, 65536)
+        if n <= 0 {
+            break
+        }
+    }
+    rb.take()
+}
+
+/// Drains all currently available stderr into a Vec.
+pub fn drain_err(id: i32) -> Vec<u8> needs { wf.platform.WinPlatform } {
+    let rb = ReadBuffer.new()
+    for _ in 0..64 {
+        let n = rb.poll_err(id, 65536)
+        if n <= 0 {
+            break
+        }
+    }
+    rb.take()
+}

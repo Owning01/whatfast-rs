@@ -1,0 +1,581 @@
+/// The settings of the profile (port of `crates/whatfast-model/src/settings.rs`).
+///
+/// One JSON file next to the profile data. Missing fields take the default,
+/// unknown fields are ignored and an unknown background/density value falls
+/// back to its default, so a file written by a newer version still loads.
+namespace wf.model
+
+/// The smallest interface scale.
+pub const MIN_UI_SCALE: f32 = 1.0
+
+/// The biggest interface scale.
+pub const MAX_UI_SCALE: f32 = 1.5
+
+/// The scale of a profile that never changed it.
+pub const DEFAULT_UI_SCALE: f32 = 1.0
+
+/// The smallest radius of a bubble, in pixels.
+pub const MIN_BUBBLE_RADIUS: f32 = 0.0
+
+/// The biggest radius of a bubble, in pixels.
+pub const MAX_BUBBLE_RADIUS: f32 = 20.0
+
+/// The narrowest bubble, as a part of the width of the thread.
+pub const MIN_BUBBLE_WIDTH: f32 = 0.45
+
+/// The widest bubble, as a part of the width of the thread.
+pub const MAX_BUBBLE_WIDTH: f32 = 0.85
+
+/// The smallest text of the messages, as a part of the one of the interface.
+pub const MIN_MESSAGE_FONT_SCALE: f32 = 0.85
+
+/// The biggest text of the messages, as a part of the one of the interface.
+pub const MAX_MESSAGE_FONT_SCALE: f32 = 1.3
+
+/// The lowest opacity of the wallpaper, from 0.15 to 1.
+pub const MIN_WALLPAPER_OPACITY: f32 = 0.15
+
+/// The opacity of the wallpaper of a profile that never changed it.
+pub const DEFAULT_WALLPAPER_OPACITY: f32 = 1.0
+
+/// The largest media size of the automatic downloads.
+pub const DEFAULT_AUTO_DOWNLOAD_MAX_MB: u32 = 25u32
+
+/// Where the background of a conversation comes from.
+@derive(Copy, Eq)
+pub enum ChatBackground {
+    Pattern,
+    Color,
+    None,
+    Image,
+}
+
+/// The JSON spelling of a chat background (lowercase, like the Rust enum).
+pub fn chat_background_key(value: ChatBackground) -> str {
+    match value {
+        .Pattern => "pattern",
+        .Color => "color",
+        .None => "none",
+        .Image => "image",
+    }
+}
+
+/// Maps a stored string to a chat background; unknown values keep the default.
+pub fn chat_background_from_key(text: str) -> ChatBackground {
+    match std.text.lower(text.trim()) {
+        "color" => .Color,
+        "none" => .None,
+        "image" => .Image,
+        _ => .Pattern,
+    }
+}
+
+/// How much air the interface leaves between rows and messages.
+@derive(Copy, Eq)
+pub enum Density {
+    Comfortable,
+    Compact,
+}
+
+/// The JSON spelling of a density (lowercase, like the Rust enum).
+pub fn density_key(value: Density) -> str {
+    match value {
+        .Comfortable => "comfortable",
+        .Compact => "compact",
+    }
+}
+
+/// Maps a stored string to a density; unknown values keep the default.
+pub fn density_from_key(text: str) -> Density {
+    match std.text.lower(text.trim()) {
+        "compact" => .Compact,
+        _ => .Comfortable,
+    }
+}
+
+/// The sound that the user picked for one conversation.
+@derive(std.Json, std.Eq)
+pub struct ChatSound {
+    pub chat_id: str = "",
+    pub sound: str = "",
+}
+
+/// A custom folder of conversations shown in the chat filter bar.
+@derive(std.Json, std.Eq)
+pub struct ChatFolder {
+    pub name: str = "",
+    pub chat_ids: Vec<str> = [],
+}
+
+/// A reusable quick-reply template triggered with `/templates` in the composer.
+@derive(std.Json, std.Eq)
+pub struct QuickTemplate {
+    pub name: str = "",
+    pub body: str = "",
+}
+
+/// The preferences of the profile.
+pub struct Settings {
+    pub ui_scale: f32
+    pub language: str
+    pub theme_id: str
+    pub density: Density
+    pub enter_to_send: bool
+    pub notifications_enabled: bool
+    pub notification_previews: bool
+    pub sounds_enabled: bool
+    pub sound_received: str
+    pub sound_sent: str
+    pub sound_notification: str
+    pub chat_sounds: Vec<ChatSound>
+    pub download_dir: str
+    pub split_view: bool
+    pub battery_saver: bool
+    /// The custom themes of the profile, as JSON values (Rust `custom_themes`).
+    pub custom_themes_json: Vec<std.json.Value>
+    pub bubble_radius: f32
+    pub bubble_width: f32
+    pub message_font_scale: f32
+    pub chat_background: ChatBackground
+    pub chat_background_color: str
+    pub chat_wallpaper: str
+    pub chat_wallpaper_opacity: f32
+    pub app_lock_salt: str
+    pub app_lock_hash: str
+    pub check_updates: bool
+    pub do_not_disturb: bool
+    pub chat_folders: Vec<ChatFolder>
+    pub quick_templates: Vec<QuickTemplate>
+    pub rich_documents: bool
+    pub autostart: bool
+    pub auto_lock_minutes: u32
+    pub privacy_blur_on_unfocus: bool
+    pub auto_download_max_mb: u32
+    pub skip_auto_download_metered: bool
+    pub proxy_url: str
+    pub muted_status_senders: Vec<str>
+    pub statuses_gallery: bool
+    pub high_contrast: bool
+    pub reduced_motion: bool
+}
+
+/// The settings of a profile that never changed anything.
+pub fn Settings.default() -> Settings {
+    Settings {
+        ui_scale: DEFAULT_UI_SCALE,
+        language: "en",
+        theme_id: "",
+        density: Density.Comfortable,
+        enter_to_send: true,
+        notifications_enabled: true,
+        notification_previews: true,
+        sounds_enabled: true,
+        sound_received: "builtin:pop",
+        sound_sent: "builtin:ping",
+        sound_notification: "builtin:bell",
+        chat_sounds: [],
+        download_dir: "",
+        split_view: false,
+        battery_saver: false,
+        custom_themes_json: [],
+        bubble_radius: -1.0,
+        bubble_width: -1.0,
+        message_font_scale: 1.0,
+        chat_background: ChatBackground.Pattern,
+        chat_background_color: "",
+        chat_wallpaper: "",
+        chat_wallpaper_opacity: DEFAULT_WALLPAPER_OPACITY,
+        app_lock_salt: "",
+        app_lock_hash: "",
+        check_updates: true,
+        do_not_disturb: false,
+        chat_folders: [],
+        quick_templates: [],
+        rich_documents: true,
+        autostart: false,
+        auto_lock_minutes: 0u32,
+        privacy_blur_on_unfocus: false,
+        auto_download_max_mb: DEFAULT_AUTO_DOWNLOAD_MAX_MB,
+        skip_auto_download_metered: true,
+        proxy_url: "",
+        muted_status_senders: [],
+        statuses_gallery: false,
+        high_contrast: false,
+        reduced_motion: false,
+    }
+}
+
+/// Clamps the UI scale to the range the interface can paint.
+pub fn clamp_ui_scale(value: f32) -> f32 {
+    if !value.is_finite() {
+        return DEFAULT_UI_SCALE
+    }
+    value.clamp(MIN_UI_SCALE, MAX_UI_SCALE)
+}
+
+/// Clamps the bubble radius; a negative value (`-1`) keeps the theme's own.
+pub fn clamp_bubble_radius(value: f32) -> f32 {
+    if !value.is_finite() {
+        return -1.0
+    }
+    if value >= 0.0 {
+        return value.clamp(MIN_BUBBLE_RADIUS, MAX_BUBBLE_RADIUS)
+    }
+    value
+}
+
+/// Clamps the bubble width; a negative value (`-1`) keeps the reference width.
+pub fn clamp_bubble_width(value: f32) -> f32 {
+    if !value.is_finite() {
+        return -1.0
+    }
+    if value >= 0.0 {
+        return value.clamp(MIN_BUBBLE_WIDTH, MAX_BUBBLE_WIDTH)
+    }
+    value
+}
+
+/// Clamps the message font scale to the range the composer can show.
+pub fn clamp_message_font_scale(value: f32) -> f32 {
+    if !value.is_finite() {
+        return 1.0
+    }
+    value.clamp(MIN_MESSAGE_FONT_SCALE, MAX_MESSAGE_FONT_SCALE)
+}
+
+/// Clamps the wallpaper opacity to [0.15, 1.0].
+pub fn clamp_wallpaper_opacity(value: f32) -> f32 {
+    if !value.is_finite() {
+        return DEFAULT_WALLPAPER_OPACITY
+    }
+    value.clamp(MIN_WALLPAPER_OPACITY, DEFAULT_WALLPAPER_OPACITY)
+}
+
+/// Clamps the values that the interface cannot paint, in place.
+pub fn Settings.normalize(mut settings: Settings) {
+    settings.ui_scale = clamp_ui_scale(settings.ui_scale)
+    let language = std.text.lower(settings.language.trim())
+    settings.language = if language.is_empty() { "en" } else { language }
+    settings.bubble_radius = clamp_bubble_radius(settings.bubble_radius)
+    settings.bubble_width = clamp_bubble_width(settings.bubble_width)
+    settings.message_font_scale = clamp_message_font_scale(settings.message_font_scale)
+    settings.chat_background_color = std.text.lower(settings.chat_background_color.trim())
+    settings.chat_wallpaper = settings.chat_wallpaper.trim().clone()
+    settings.chat_wallpaper_opacity = clamp_wallpaper_opacity(settings.chat_wallpaper_opacity)
+}
+
+/// The radius of the bubbles, or `None` for the one of the theme.
+pub fn Settings.effective_bubble_radius(settings: Settings) -> Option<f32> {
+    if settings.bubble_radius >= 0.0 { .Some(settings.bubble_radius) } else { .None }
+}
+
+/// The width of the bubbles, or `None` for the one of the reference.
+pub fn Settings.effective_bubble_width(settings: Settings) -> Option<f32> {
+    if settings.bubble_width >= 0.0 { .Some(settings.bubble_width) } else { .None }
+}
+
+/// The sound that one conversation has, when the user picked one.
+pub fn Settings.chat_sound(settings: Settings, chat_id: str) -> Option<str> {
+    for i in 0..settings.chat_sounds.len() {
+        if settings.chat_sounds[i].chat_id == chat_id {
+            return .Some(settings.chat_sounds[i].sound.clone())
+        }
+    }
+    Option<str>.None
+}
+
+/// Sets or clears the sound of one conversation; an empty value removes the entry.
+pub fn Settings.set_chat_sound(mut settings: Settings, chat_id: str, sound: Option<str>) {
+    let kept: Vec<ChatSound> = []
+    for i in 0..settings.chat_sounds.len() {
+        if settings.chat_sounds[i].chat_id != chat_id {
+            kept.push(settings.chat_sounds[i].clone())
+        }
+    }
+    settings.chat_sounds = kept
+    if sound is .Some(value) {
+        let trimmed = value.trim()
+        if !trimmed.is_empty() {
+            settings.chat_sounds.push(ChatSound { chat_id: chat_id.clone(), sound: trimmed.clone() })
+        }
+    }
+}
+
+/// The JSON shape of Settings: `custom_themes_json` is stored under the Rust
+/// key `custom_themes`; enums are lowercase strings with lenient decoding.
+@derive(std.Json)
+priv struct SettingsWire {
+    ui_scale: f32 = DEFAULT_UI_SCALE,
+    language: str = "en",
+    theme_id: str = "",
+    density: str = "comfortable",
+    enter_to_send: bool = true,
+    notifications_enabled: bool = true,
+    notification_previews: bool = true,
+    sounds_enabled: bool = true,
+    sound_received: str = "builtin:pop",
+    sound_sent: str = "builtin:ping",
+    sound_notification: str = "builtin:bell",
+    chat_sounds: Vec<ChatSound> = [],
+    download_dir: str = "",
+    split_view: bool = false,
+    battery_saver: bool = false,
+    @std.Json(rename: "custom_themes")
+    custom_themes_json: Vec<std.json.Value> = [],
+    bubble_radius: f32 = -1.0,
+    bubble_width: f32 = -1.0,
+    message_font_scale: f32 = 1.0,
+    chat_background: str = "pattern",
+    chat_background_color: str = "",
+    chat_wallpaper: str = "",
+    chat_wallpaper_opacity: f32 = DEFAULT_WALLPAPER_OPACITY,
+    app_lock_salt: str = "",
+    app_lock_hash: str = "",
+    check_updates: bool = true,
+    do_not_disturb: bool = false,
+    chat_folders: Vec<ChatFolder> = [],
+    quick_templates: Vec<QuickTemplate> = [],
+    rich_documents: bool = true,
+    autostart: bool = false,
+    auto_lock_minutes: u32 = 0u32,
+    privacy_blur_on_unfocus: bool = false,
+    auto_download_max_mb: u32 = DEFAULT_AUTO_DOWNLOAD_MAX_MB,
+    skip_auto_download_metered: bool = true,
+    proxy_url: str = "",
+    muted_status_senders: Vec<str> = [],
+    statuses_gallery: bool = false,
+    high_contrast: bool = false,
+    reduced_motion: bool = false,
+}
+
+priv fn settings_to_wire(settings: Settings) -> SettingsWire {
+    SettingsWire {
+        ui_scale: settings.ui_scale,
+        language: settings.language.clone(),
+        theme_id: settings.theme_id.clone(),
+        density: density_key(settings.density).clone(),
+        enter_to_send: settings.enter_to_send,
+        notifications_enabled: settings.notifications_enabled,
+        notification_previews: settings.notification_previews,
+        sounds_enabled: settings.sounds_enabled,
+        sound_received: settings.sound_received.clone(),
+        sound_sent: settings.sound_sent.clone(),
+        sound_notification: settings.sound_notification.clone(),
+        chat_sounds: settings.chat_sounds.clone(),
+        download_dir: settings.download_dir.clone(),
+        split_view: settings.split_view,
+        battery_saver: settings.battery_saver,
+        custom_themes_json: settings.custom_themes_json.clone(),
+        bubble_radius: settings.bubble_radius,
+        bubble_width: settings.bubble_width,
+        message_font_scale: settings.message_font_scale,
+        chat_background: chat_background_key(settings.chat_background).clone(),
+        chat_background_color: settings.chat_background_color.clone(),
+        chat_wallpaper: settings.chat_wallpaper.clone(),
+        chat_wallpaper_opacity: settings.chat_wallpaper_opacity,
+        app_lock_salt: settings.app_lock_salt.clone(),
+        app_lock_hash: settings.app_lock_hash.clone(),
+        check_updates: settings.check_updates,
+        do_not_disturb: settings.do_not_disturb,
+        chat_folders: settings.chat_folders.clone(),
+        quick_templates: settings.quick_templates.clone(),
+        rich_documents: settings.rich_documents,
+        autostart: settings.autostart,
+        auto_lock_minutes: settings.auto_lock_minutes,
+        privacy_blur_on_unfocus: settings.privacy_blur_on_unfocus,
+        auto_download_max_mb: settings.auto_download_max_mb,
+        skip_auto_download_metered: settings.skip_auto_download_metered,
+        proxy_url: settings.proxy_url.clone(),
+        muted_status_senders: settings.muted_status_senders.clone(),
+        statuses_gallery: settings.statuses_gallery,
+        high_contrast: settings.high_contrast,
+        reduced_motion: settings.reduced_motion,
+    }
+}
+
+priv fn settings_from_wire(wire: SettingsWire) -> Settings {
+    Settings {
+        ui_scale: wire.ui_scale,
+        language: wire.language.clone(),
+        theme_id: wire.theme_id.clone(),
+        density: density_from_key(wire.density),
+        enter_to_send: wire.enter_to_send,
+        notifications_enabled: wire.notifications_enabled,
+        notification_previews: wire.notification_previews,
+        sounds_enabled: wire.sounds_enabled,
+        sound_received: wire.sound_received.clone(),
+        sound_sent: wire.sound_sent.clone(),
+        sound_notification: wire.sound_notification.clone(),
+        chat_sounds: wire.chat_sounds.clone(),
+        download_dir: wire.download_dir.clone(),
+        split_view: wire.split_view,
+        battery_saver: wire.battery_saver,
+        custom_themes_json: wire.custom_themes_json.clone(),
+        bubble_radius: wire.bubble_radius,
+        bubble_width: wire.bubble_width,
+        message_font_scale: wire.message_font_scale,
+        chat_background: chat_background_from_key(wire.chat_background),
+        chat_background_color: wire.chat_background_color.clone(),
+        chat_wallpaper: wire.chat_wallpaper.clone(),
+        chat_wallpaper_opacity: wire.chat_wallpaper_opacity,
+        app_lock_salt: wire.app_lock_salt.clone(),
+        app_lock_hash: wire.app_lock_hash.clone(),
+        check_updates: wire.check_updates,
+        do_not_disturb: wire.do_not_disturb,
+        chat_folders: wire.chat_folders.clone(),
+        quick_templates: wire.quick_templates.clone(),
+        rich_documents: wire.rich_documents,
+        autostart: wire.autostart,
+        auto_lock_minutes: wire.auto_lock_minutes,
+        privacy_blur_on_unfocus: wire.privacy_blur_on_unfocus,
+        auto_download_max_mb: wire.auto_download_max_mb,
+        skip_auto_download_metered: wire.skip_auto_download_metered,
+        proxy_url: wire.proxy_url.clone(),
+        muted_status_senders: wire.muted_status_senders.clone(),
+        statuses_gallery: wire.statuses_gallery,
+        high_contrast: wire.high_contrast,
+        reduced_motion: wire.reduced_motion,
+    }
+}
+
+/// Encodes the settings as one JSON document (compatible with the Rust file).
+pub fn Settings.to_json(settings: Settings) -> str {
+    let wire = settings_to_wire(settings)
+    std.json.encode<SettingsWire>(wire)
+}
+
+/// Decodes settings from JSON; a missing/malformed file or field keeps defaults.
+pub fn Settings.from_json(text: str) -> Settings {
+    let cleaned = settings_trim_bom(text)
+    let decoded = try {
+        let wire = std.json.decode<SettingsWire>(cleaned)?
+        Option<SettingsWire>.Some(wire)
+    } catch {
+        std.json.Bad { .. } => Option<SettingsWire>.None,
+    }
+    if decoded is .Some(wire) {
+        let settings = settings_from_wire(wire)
+        settings.normalize()
+        return settings
+    }
+    Settings.default()
+}
+
+/// Reads the settings of a file; a missing or broken file gives the defaults.
+pub fn load(path: str) -> Settings needs { std.sys.Fs } {
+    if settings_read_opt(path) is .Some(text) {
+        return Settings.from_json(text)
+    }
+    Settings.default()
+}
+
+/// Reads the settings of a file, carrying the legacy single-float scale once.
+pub fn load_from(path: str, legacy_path: str) -> Settings needs { std.sys.Fs } {
+    if settings_read_opt(path) is .Some(text) {
+        let cleaned = settings_trim_bom(text)
+        let decoded = try {
+            let wire = std.json.decode<SettingsWire>(cleaned)?
+            Option<SettingsWire>.Some(wire)
+        } catch {
+            std.json.Bad { .. } => Option<SettingsWire>.None,
+        }
+        if decoded is .Some(wire) {
+            let settings = settings_from_wire(wire)
+            settings.normalize()
+            return settings
+        }
+    }
+    let settings = Settings.default()
+    if settings_read_opt(legacy_path) is .Some(legacy_text) {
+        let parsed = try {
+            std.num.parse_f64(legacy_text.trim())?
+        } catch {
+            std.Malformed { .. } => -1.0,
+        }
+        if parsed.is_finite() {
+            settings.ui_scale = parsed.to_f32()
+            settings.normalize()
+        }
+    }
+    settings
+}
+
+/// Reads the settings of the active profile (with the legacy scale file).
+pub fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    load_from(settings_path(), settings_legacy_path())
+}
+
+/// Stores the settings, replacing the file atomically and creating parents.
+pub fn save(path: str, settings: Settings) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    settings_ensure_parent(path)?
+    let text = Settings.to_json(settings)
+    let bytes = settings_utf8(text)
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+/// Stores the settings of the active profile atomically.
+pub fn save_settings(settings: Settings) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    save(settings_path(), settings)?
+}
+
+/// Stores the settings at `path` (alias of [[save]]).
+pub fn save_to(path: str, settings: Settings) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    save(path, settings)?
+}
+
+/// The UI scale of the active profile (the entry point that reads only it).
+pub fn load_ui_scale() -> Option<f32> needs { std.sys.Env, std.sys.Fs } {
+    let settings = load_settings()
+    Option<f32>.Some(settings.ui_scale)
+}
+
+/// Changes only the UI scale of the active profile, keeping the rest.
+pub fn save_ui_scale(scale: f32) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let settings = load_settings()
+    settings.ui_scale = scale
+    settings.normalize()
+    save_settings(settings)?
+}
+
+priv fn settings_trim_bom(text: str) -> str {
+    let bytes: [u8] = text
+    if bytes.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return text[3..].clone()
+    }
+    text.clone()
+}
+
+priv fn settings_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }
+}
+
+priv fn settings_utf8(text: str) -> Vec<u8> {
+    let buffer = std.bytes.Bytes.with_capacity(text.len)
+    buffer.push_str(text)
+    std.bytes.Bytes.into_vec(move buffer)
+}
+
+priv fn settings_ensure_parent(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: [u8] = path
+    let last: i64 = -1
+    for i in 0..bytes.len {
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            last = i.to_i64()
+        }
+    }
+    if last <= 0 {
+        return
+    }
+    let cut = last.to_u64()
+    if cut == 2u64 && bytes.len > 1 && bytes[1] == ':' {
+        return
+    }
+    let parent = path[..cut].clone()
+    std.sys.Fs.make_dir_all(parent)?
+}
