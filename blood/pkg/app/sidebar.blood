@@ -2117,14 +2117,18 @@ priv fn draw_filters(
             bottom: FILTER_PAD_BOTTOM * scale
         }
     }) { mut v =>
+        let show_mentions = state.sidebar_width >= 380.0
         for f in CHIPS {
+            if f == SidebarFilter.Mentions && !show_mentions {
+                continue
+            }
             let active = f == state.filter && state.active_folder.is_none()
             draw_filter_chip(
                 mut v,
                 "chat-filter-${f.label_key()}",
                 catalog.t(f.label_key()),
                 active,
-                FILTER_CHIP_PAD_X,
+                8.0,
                 pal,
                 scale,
                 SidebarMsg.SetFilter { filter: f },

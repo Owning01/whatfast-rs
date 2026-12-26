@@ -886,24 +886,129 @@ priv fn draw_badge(mut v: ui.View<AutoreplyMsg>, key: str, text: str, pal: wf.ap
     })
 }
 
+priv fn green_switch(
+    mut v: ui.View<AutoreplyMsg>,
+    key: str,
+    label: str,
+    checked: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    move msg: AutoreplyMsg,
+) {
+    let track_bg = if checked { pal.accent } else { pal.border_strong }
+    let track_st = v.style(ui.Style {
+        bg: .Some(track_bg)
+        radius: 999.0
+        pad: ui.Insets {
+            left: if checked { 19.0 * scale } else { 3.0 * scale }
+            right: 3.0 * scale
+            top: 3.0 * scale
+            bottom: 3.0 * scale
+        }
+    })
+    let knob_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 1.0))
+        radius: 999.0
+    })
+    let lbl_st = v.style(wf.app.theme.semi_style(13.0 * scale, pal.fg))
+    v.row(key, ui.Box {
+        w: if label.is_empty() { .Hug } else { .Fill }
+        h: .Hug
+        align: .Center
+        justify: .SpaceBetween
+        gap: 10.0 * scale
+    }, { mut v =>
+        v.on_click(move msg)
+        if !label.is_empty() {
+            v.text("lbl", label, lbl_st)
+        }
+        v.row("sw-track", ui.Box {
+            w: .Fixed { pt: 38.0 * scale }
+            h: .Fixed { pt: 22.0 * scale }
+            align: .Center
+            style: track_st
+        }, { mut v =>
+            v.rect("sw-knob", ui.Box {
+                w: .Fixed { pt: 16.0 * scale }
+                h: .Fixed { pt: 16.0 * scale }
+                style: knob_st
+            })
+        })
+    })
+}
+
+priv fn green_btn(
+    mut v: ui.View<AutoreplyMsg>,
+    key: str,
+    label: str,
+    primary: bool,
+    disabled: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    move msg: AutoreplyMsg,
+) {
+    let bg = if primary { pal.accent } else { pal.bg_input }
+    let fg = if primary {
+        pal.accent_fg
+    } else if disabled {
+        pal.fg_subtle
+    } else {
+        pal.fg
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(if primary { pal.accent_hover } else { pal.bg_hover })
+        pressed_bg: .Some(if primary { pal.accent_hover } else { pal.bg_hover })
+        border: if primary { .None } else { .Some(pal.border) }
+        border_w: if primary { 0.0 } else { 1.0 }
+        radius: 6.0 * scale
+        pad: ui.Insets.xy(11.0 * scale, 5.5 * scale)
+    })
+    let txt_st = v.style(wf.app.theme.semi_style(12.0 * scale, fg))
+    v.row(key, ui.Box {
+        w: .Hug
+        h: .Hug
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        if !disabled {
+            v.on_click(move msg)
+        }
+        v.text("lbl", label, txt_st)
+    })
+}
+
+priv fn template_label(raw: str, catalog: wf.i18n.Catalog) -> str {
+    let is_es = catalog.t("Hours") == "Horario"
+    if is_es && raw == "Prices" {
+        return "Precios"
+    }
+    if is_es && raw == "Away" {
+        return "Ausencia"
+    }
+    catalog.t(raw)
+}
+
 priv fn draw_header(
     mut v: ui.View<AutoreplyMsg>,
     state: AutoreplyState,
     pal: wf.app.theme.Palette,
     scale: f32,
     catalog: wf.i18n.Catalog,
-    theme: ui.tokens.Theme,
+    _theme: ui.tokens.Theme,
 ) {
     let enabled = state.config.enabled
     let desc_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_muted))
     v.col("autoreply-header", ui.Box { w: .Fill, h: .Hug, gap: 4.0 * scale }, { mut v =>
-        ui.kit.switch(
+        green_switch(
             mut v,
             "autoreply-enabled",
             catalog.t("Enable automatic replies"),
             enabled,
+            pal,
+            scale,
             AutoreplyMsg.SetEnabled { enabled: !enabled },
-            theme,
         )
         v.text(
             "desc",
@@ -919,7 +1024,7 @@ priv fn draw_audience(
     pal: wf.app.theme.Palette,
     scale: f32,
     catalog: wf.i18n.Catalog,
-    theme: ui.tokens.Theme,
+    _theme: ui.tokens.Theme,
 ) {
     let cfg = state.config.clone()
     let direct_primary = cfg.scope != wf.auto.AutoReplyScope.All
@@ -930,46 +1035,53 @@ priv fn draw_audience(
     v.col("autoreply-audience", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * scale }, { mut v =>
         v.text("who-title", catalog.t("Who it replies to"), heading_st)
         v.row("scope-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
-            ui.kit.button(
+            green_btn(
                 mut v,
                 "autoreply-scope-direct",
                 catalog.t("Private chats only"),
-                ui.kit.ButtonStyle { kind: if direct_primary { .Primary } else { .Secondary }, size: .Sm, radius: 6.0 },
-                theme,
+                direct_primary,
+                false,
+                pal,
+                scale,
                 AutoreplyMsg.SetScope { scope: wf.auto.AutoReplyScope.Direct },
             )
-            ui.kit.button(
+            green_btn(
                 mut v,
                 "autoreply-scope-all",
                 catalog.t("All chats"),
-                ui.kit.ButtonStyle { kind: if all_primary { .Primary } else { .Secondary }, size: .Sm, radius: 6.0 },
-                theme,
+                all_primary,
+                false,
+                pal,
+                scale,
                 AutoreplyMsg.SetScope { scope: wf.auto.AutoReplyScope.All },
             )
         })
-        ui.kit.switch(
+        green_switch(
             mut v,
             "autoreply-skip-archived",
             catalog.t("Skip archived chats"),
             cfg.skip_archived,
+            pal,
+            scale,
             AutoreplyMsg.SetSkipArchived { enabled: !cfg.skip_archived },
-            theme,
         )
-        ui.kit.switch(
+        green_switch(
             mut v,
             "autoreply-skip-muted",
             catalog.t("Skip muted chats"),
             cfg.skip_muted,
+            pal,
+            scale,
             AutoreplyMsg.SetSkipMuted { enabled: !cfg.skip_muted },
-            theme,
         )
-        ui.kit.switch(
+        green_switch(
             mut v,
             "autoreply-quote-reply",
             catalog.t("Reply quoting the message"),
             cfg.quote_reply,
+            pal,
+            scale,
             AutoreplyMsg.SetQuoteReply { enabled: !cfg.quote_reply },
-            theme,
         )
         v.row("delay-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
             v.text("delay-label", catalog.t("Wait before replying"), wait_st)
@@ -977,12 +1089,14 @@ priv fn draw_audience(
                 let seconds = delays[i]
                 let active = cfg.delay_secs == seconds
                 let label = catalog.t_args("{count}s", [("count", "${seconds}")])
-                ui.kit.button(
+                green_btn(
                     mut v,
                     "autoreply-delay-${seconds}",
                     label,
-                    ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, radius: 6.0 },
-                    theme,
+                    active,
+                    false,
+                    pal,
+                    scale,
                     AutoreplyMsg.SetDelay { seconds: seconds },
                 )
             }
@@ -996,7 +1110,7 @@ priv fn draw_away(
     pal: wf.app.theme.Palette,
     scale: f32,
     catalog: wf.i18n.Catalog,
-    theme: ui.tokens.Theme,
+    _theme: ui.tokens.Theme,
 ) {
     let cfg = state.config.clone()
     let card_st = v.style(ui.Style {
@@ -1016,13 +1130,14 @@ priv fn draw_away(
                 v.text("away-title", catalog.t("General automatic message"), title_st)
                 v.text("away-sub", catalog.t("One message for when no rule matches."), muted_st)
             })
-            ui.kit.switch(
+            green_switch(
                 mut v,
                 "autoreply-away-enabled",
                 "",
                 cfg.away_enabled,
+                pal,
+                scale,
                 AutoreplyMsg.SetAwayEnabled { enabled: !cfg.away_enabled },
-                theme,
             )
         })
         if cfg.away_enabled {
@@ -1036,12 +1151,14 @@ priv fn draw_away(
                     let schedule = schedules[i]
                     let active = cfg.away_schedule == schedule
                     let label = away_schedule_label(schedule, catalog)
-                    ui.kit.button(
+                    green_btn(
                         mut v,
                         "autoreply-away-schedule-${i}",
                         label,
-                        ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, radius: 6.0 },
-                        theme,
+                        active,
+                        false,
+                        pal,
+                        scale,
                         AutoreplyMsg.SetAwaySchedule { schedule: schedule },
                     )
                 }
@@ -1066,12 +1183,14 @@ priv fn draw_away(
                     let seconds = cooldowns[i]
                     let active = cfg.away_cooldown_secs == seconds
                     let label = duration_label(seconds, catalog)
-                    ui.kit.button(
+                    green_btn(
                         mut v,
                         "autoreply-away-cooldown-${i}",
                         label,
-                        ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, radius: 6.0 },
-                        theme,
+                        active,
+                        false,
+                        pal,
+                        scale,
                         AutoreplyMsg.SetAwayCooldown { seconds: seconds },
                     )
                 }
@@ -1090,12 +1209,14 @@ priv fn draw_away(
                 muted_st,
             )
             v.row("away-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * scale, align: .Center }, { mut v =>
-                ui.kit.button(
+                green_btn(
                     mut v,
                     "autoreply-away-save",
                     catalog.t("Save message"),
-                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 },
-                    theme,
+                    true,
+                    false,
+                    pal,
+                    scale,
                     AutoreplyMsg.SaveAwayMessage,
                 )
                 if state.saved_message {
@@ -1144,13 +1265,14 @@ priv fn draw_rule(
                 v.text("rule-name", name.clone(), name_st)
                 draw_badge(mut v, "rule-badge", mode_label.clone(), pal, scale)
             })
-            ui.kit.switch(
+            green_switch(
                 mut v,
                 "autoreply-rule-switch-${index}",
                 "",
                 enabled,
+                pal,
+                scale,
                 AutoreplyMsg.SetRuleEnabled { id: id, enabled: !enabled },
-                theme,
             )
         })
         if !triggers.is_empty() {
@@ -1162,36 +1284,44 @@ priv fn draw_rule(
         }
         v.text("rule-preview", preview.clone(), preview_st)
         v.row("rule-actions-${index}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
-            ui.kit.button(
+            green_btn(
                 mut v,
                 "autoreply-rule-up-${index}",
                 "↑",
-                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0, disabled: index == 0u64 },
-                theme,
+                false,
+                index == 0u64,
+                pal,
+                scale,
                 AutoreplyMsg.MoveRule { id: id, up: true },
             )
-            ui.kit.button(
+            green_btn(
                 mut v,
                 "autoreply-rule-down-${index}",
                 "↓",
-                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0, disabled: index + 1u64 >= total },
-                theme,
+                false,
+                index + 1u64 >= total,
+                pal,
+                scale,
                 AutoreplyMsg.MoveRule { id: id, up: false },
             )
-            ui.kit.button(
+            green_btn(
                 mut v,
                 "autoreply-rule-edit-${index}",
                 catalog.t("Edit"),
-                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
-                theme,
+                false,
+                false,
+                pal,
+                scale,
                 AutoreplyMsg.EditRule { id: id },
             )
-            ui.kit.button(
+            green_btn(
                 mut v,
                 "autoreply-rule-delete-${index}",
                 catalog.t("Delete"),
-                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 },
-                theme,
+                false,
+                false,
+                pal,
+                scale,
                 AutoreplyMsg.DeleteRule { id: id },
             )
         })
@@ -1243,12 +1373,14 @@ priv fn draw_form(
                 let mode = modes[i]
                 let active = state.draft_mode == mode
                 let label = match_mode_label(mode, catalog)
-                ui.kit.button(
+                green_btn(
                     mut v,
                     "autoreply-mode-${i}",
                     label,
-                    ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, radius: 6.0 },
-                    theme,
+                    active,
+                    false,
+                    pal,
+                    scale,
                     AutoreplyMsg.SetDraftMode { mode: mode },
                 )
             }
@@ -1268,31 +1400,37 @@ priv fn draw_form(
                 let seconds = cooldowns[i]
                 let active = state.draft_cooldown == seconds
                 let label = duration_label(seconds, catalog)
-                ui.kit.button(
+                green_btn(
                     mut v,
                     "autoreply-rule-cooldown-${i}",
                     label,
-                    ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, radius: 6.0 },
-                    theme,
+                    active,
+                    false,
+                    pal,
+                    scale,
                     AutoreplyMsg.SetDraftCooldown { seconds: seconds },
                 )
             }
         })
         v.row("rule-form-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * scale, align: .Center }, { mut v =>
-            ui.kit.button(
+            green_btn(
                 mut v,
                 "autoreply-rule-save",
                 save_label.clone(),
-                ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 },
-                theme,
+                true,
+                false,
+                pal,
+                scale,
                 AutoreplyMsg.SubmitForm,
             )
-            ui.kit.button(
+            green_btn(
                 mut v,
                 "autoreply-rule-cancel",
                 catalog.t("Cancel"),
-                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
-                theme,
+                false,
+                false,
+                pal,
+                scale,
                 AutoreplyMsg.CancelForm,
             )
         })
@@ -1341,13 +1479,15 @@ priv fn draw_rules(
                 v.text("templates-label", catalog.t("Start from a template"), muted_st)
                 v.row("templates-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 * scale, align: .Center }, { mut v =>
                     for i in 0..templates.len() {
-                        let label = catalog.t(templates[i].0)
-                        ui.kit.button(
+                        let label = template_label(templates[i].0, catalog.clone())
+                        green_btn(
                             mut v,
                             "autoreply-template-${i}",
                             label,
-                            ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
-                            theme,
+                            false,
+                            false,
+                            pal,
+                            scale,
                             AutoreplyMsg.ApplyTemplate { index: i },
                         )
                     }
@@ -1379,12 +1519,14 @@ priv fn draw_rules(
         if form_open {
             draw_form(mut v, state.clone(), editing, pal, scale, catalog, theme)
         } else {
-            ui.kit.button(
+            green_btn(
                 mut v,
                 "autoreply-rule-new",
                 catalog.t("Add rule"),
-                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
-                theme,
+                false,
+                false,
+                pal,
+                scale,
                 AutoreplyMsg.StartForm,
             )
         }
@@ -1490,7 +1632,7 @@ pub fn draw(
 ) {
     let theme = kit_theme(pal)
     let state_clone = state.clone()
-    v.col("autoreply-panel", ui.Box { w: .Fill, h: .Hug, gap: 14.0 * scale }, { mut v =>
+    v.col("autoreply-panel", ui.Box { w: .Fill, h: .Hug, gap: 14.0 * scale, pad: ui.Insets.all(20.0 * scale) }, { mut v =>
         draw_header(mut v, state_clone.clone(), pal, scale, catalog, theme)
         draw_audience(mut v, state_clone.clone(), pal, scale, catalog, theme)
         draw_away(mut v, state_clone.clone(), pal, scale, catalog, theme)

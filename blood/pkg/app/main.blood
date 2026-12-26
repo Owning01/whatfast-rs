@@ -1,9 +1,117 @@
 namespace wf.app
 
+struct CliArgs {
+    pub is_mcp: bool = false
+    pub mcp_args: Vec<str> = []
+    pub fake_backend: bool = false
+    pub screen: str = ""
+    pub headless_render: str = ""
+    pub width: f32 = 1280.0
+    pub height: f32 = 800.0
+}
+
+priv fn parse_cli(args: Vec<str>) -> CliArgs {
+    let out = CliArgs {}
+    if args.len() > 0u64 && args[0u64] == "mcp" {
+        out.is_mcp = true
+        for i in 1u64..args.len() {
+            out.mcp_args.push(args[i].clone())
+        }
+        return out
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--fake-backend" {
+            out.fake_backend = true
+        } else if a == "--settings" {
+            out.screen = "settings"
+        } else if a == "--screen" && i + 1u64 < args.len() {
+            i += 1u64
+            out.screen = args[i].clone()
+        } else if (a == "--headless-render" || a == "--screenshot") && i + 1u64 < args.len() {
+            i += 1u64
+            out.headless_render = args[i].clone()
+        } else if a == "--width" && i + 1u64 < args.len() {
+            i += 1u64
+            let parsed = try { std.num.parse_f64(args[i].clone())? } catch { _ => 1280.0 }
+            if parsed >= 320.0 { out.width = parsed.to_f32() }
+        } else if a == "--height" && i + 1u64 < args.len() {
+            i += 1u64
+            let parsed = try { std.num.parse_f64(args[i].clone())? } catch { _ => 800.0 }
+            if parsed >= 240.0 { out.height = parsed.to_f32() }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn render_headless_png(app: wf.app.shell.App, out_path: str, w: f32, h: f32) -> u8 needs {
+    ui.WindowHost,
+    std.sys.Fs,
+    wf.platform.WinPlatform,
+} {
+    let theme = if app.light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let sh = ui.Window.open(w, h, "Whatfast", theme, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        return 2u8
+    }
+    let _ = sh.font(ui.FACE_USER, "Segoe UI", 2u8)
+    let scene = ui.Scene.open<wf.app.shell.Msg>(4096u64, w, h)
+    let text = ui.OutlineText { advance: 8.5 }
+    // Run two frames so layout and initial measurements settle cleanly.
+    let kind = scene.step_with(app, mut sh, text, wf.app.shell.draw)
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    let kind2 = scene.step_with(app, mut sh, text, wf.app.shell.draw)
+    if !(kind2 is ui.engine.FrameKind.Idle) {
+        let _ = sh.present_offscreen(mut scene, kind2, false)
+    } else {
+        let _ = sh.present_offscreen(mut scene, kind, false)
+    }
+    let sz = sh.pixel_size()
+    if sz.is_empty() {
+        sh.close()
+        return 3u8
+    }
+    let total = sz.byte_len()
+    let bgra: buf<u8> = std.buf.filled<u8>(total, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut bgra, 0u64, total)
+        sh.read_pixels(mut dst)
+    }
+    sh.close()
+    if got != total {
+        return 4u8
+    }
+    let rgba: Vec<u8> = Vec.with_capacity_u8(total)
+    let p: u64 = 0u64
+    while p + 3u64 < total {
+        rgba.push(bgra.get(p + 2u64))
+        rgba.push(bgra.get(p + 1u64))
+        rgba.push(bgra.get(p))
+        rgba.push(255u8)
+        p += 4u64
+    }
+    let img = image.Image { w: sz.w, h: sz.h, pixels: move rgba }
+    let encoded = try { image.png_encode(img)? } catch { _ => return 5u8 }
+    let _ = try { std.sys.Fs.write(out_path, encoded)? } catch { _ => return 6u8 }
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { ui.WindowHost, std.sys.Host, wf.platform.WinPlatform } {
+        let cli = parse_cli(std.os.args())
+        if cli.is_mcp {
+            return wf.mcp.run(cli.mcp_args)
+        }
         let app = wf.app.shell.App.start()
-        ui.app.run("Whatfast", wf.app.shell.WINDOW_W, wf.app.shell.WINDOW_H, move app, wf.app.shell.draw, |mut s, move msg, mut cmds| {
+        if !cli.screen.is_empty() {
+            app.apply_cli_screen(cli.screen.clone())
+        }
+        if !cli.headless_render.is_empty() {
+            return render_headless_png(app, cli.headless_render.clone(), cli.width, cli.height)
+        }
+        ui.app.run("Whatfast", cli.width, cli.height, move app, wf.app.shell.draw, |mut s, move msg, mut cmds| {
             wf.app.shell.update(mut s, move msg, mut cmds)
         })
     }

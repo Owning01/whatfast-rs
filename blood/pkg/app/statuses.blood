@@ -36,6 +36,11 @@ pub const FAST_TRIES: u32 = 10u32
 pub const STATUS_REFRESH_MS: u64 = 45_000u64
 pub const TICK_MS: u64 = 80u64
 pub const STATUS_TTL_MS: i64 = 86_400_000i64
+/// The extensions that the picker of a status publishes as a video (the rest
+/// open the media editor of the status).
+pub const STATUS_VIDEO_EXTENSIONS: [str; 4] = ["mp4", "mov", "mkv", "webm"]
+/// The longest video status: the oracle trims it with ffmpeg to 30 seconds.
+pub const STATUS_VIDEO_MAX_SECONDS: u32 = 30u32
 
 pub const RING_SIZE: f32 = 46.0
 pub const VIEWER_AVATAR_SIZE: f32 = 44.0
@@ -216,14 +221,24 @@ pub enum StatusMsg {
     ConfirmDelete
     MuteSender { sender_id: str }
     SetGallery { enabled: bool }
+    SaveSettings
     RetryUpload { message_id: str }
     SetMessageStatus { message_id: str, status: wf.protocol.MessageStatus }
     ClearToast
+    /// The path returned by the file picker of ChoosePhoto (the host runs the
+    /// GPUI dialog). Videos publish at once; images open the media editor.
+    PhotoChosen { path: str }
+    TrimVideo { path: str }
+    RefreshStatuses
     VideoPlay { message_id: str, path: str }
     VideoSave { message_id: str, path: str }
     VideoExpand { message_id: str }
+    VideoCollapse
     VideoSeek { message_id: str }
+    VideoSeekTo { message_id: str, fraction: f32 }
     VideoMute
+    VideoSetVolume { volume: f32 }
+    StopVideo
 }
 
 /// What the screen asks the host of the application to do.
@@ -231,6 +246,9 @@ pub enum StatusAction {
     None
     LoadStatuses
     ChoosePhoto
+    /// Opens the media editor of the app with the status target (GPUI dialog
+    /// and editor are host concerns).
+    OpenMediaEditor { path: str }
     SaveSeen
     SaveSettings
     Published { message_id: str }
@@ -238,12 +256,16 @@ pub enum StatusAction {
     SendPlainText { text: str }
     DeleteRemote { message_id: str }
     RetryUpload { message_id: str }
+    /// The host runs ffmpeg (video.trim_video_args) and publishes the result.
+    TrimVideo { path: str, max_seconds: u32 }
     StopVideo
     VideoPlay { message_id: str, path: str }
     VideoSave { message_id: str, path: str }
     VideoExpand { message_id: str }
+    VideoCollapse
     VideoSeek { message_id: str }
     VideoMute
+    VideoVolume { volume: f32 }
 }
 
 /// The result of one tick of the advance timer.
@@ -254,12 +276,36 @@ pub struct StatusTick {
     pub stop_video: bool = false
     pub seen_dirty: bool = false
     pub advanced: bool = false
+    /// The periodic refresh (STATUS_REFRESH_MS) is due.
+    pub refresh_due: bool = false
+    /// Expired statuses were pruned on this tick.
+    pub expired: bool = false
+    /// The video of the open status reached its end on this tick.
+    pub video_finished: bool = false
+}
+
+/// The video player of the open status, built on top of wf.app.video: the
+/// visible session (VideoPlayback), the volume/mute preference and the
+/// fullscreen viewer flag, all pure and driven by injected state.
+pub struct StatusVideoState {
+    pub playback: wf.app.video.VideoPlayback = wf.app.video.VideoPlayback.default()
+    pub prefs: wf.app.video.VideoPreferences = wf.app.video.VideoPreferences.default()
+    /// The fullscreen viewer of the video (video_fullscreen in the oracle).
+    pub expanded: bool = false
+    /// The last now_ms at which the playback clock advanced.
+    pub last_tick_ms: Option<i64> = Option<i64>.None
+    /// Whether the video reached its end on the last tick.
+    pub finished: bool = false
 }
 
 /// The whole state of the statuses screen.
 pub struct StatusState {
     pub groups: Vec<wf.protocol.StatusGroup> = []
     pub strip: StatusStripState
+    /// The video player state of the status viewer.
+    pub video: StatusVideoState = StatusVideoState.new()
+    /// How many times a failed local status was retried, by message id.
+    pub upload_retries: Map<str, u32> = Map.new()
     /// The contacts whose status updates are muted (settings of the profile).
     pub muted_senders: Vec<str> = []
     /// Whether the gallery view is on instead of the strip list.
@@ -302,10 +348,22 @@ pub fn StatusStripState.with_marks(seen: Map<str, i64>) -> StatusStripState {
     state
 }
 
+pub fn StatusVideoState.new() -> StatusVideoState {
+    StatusVideoState {
+        playback: wf.app.video.VideoPlayback.default()
+        prefs: wf.app.video.VideoPreferences.default()
+        expanded: false
+        last_tick_ms: Option<i64>.None
+        finished: false
+    }
+}
+
 pub fn StatusState.new() -> StatusState {
     StatusState {
         groups: []
         strip: StatusStripState.new()
+        video: StatusVideoState.new()
+        upload_retries: Map.new()
         muted_senders: []
         gallery: false
         text_draft: ""
@@ -347,6 +405,275 @@ pub fn apply_settings(state: StatusState, settings: wf.model.Settings) -> wf.mod
 pub fn load_settings_from(mut state: StatusState, settings: wf.model.Settings) {
     state.muted_senders = settings.muted_status_senders.clone()
     state.gallery = settings.statuses_gallery
+}
+
+// ---------------------------------------------------------------------------
+// Files of a status: extension, video detection and ffmpeg cache name
+// ---------------------------------------------------------------------------
+
+/// The lowercase extension of a path without the dot ("" when it has none).
+pub fn status_file_extension(path: str) -> str {
+    let trimmed = path.trim()
+    let last_sep: i64 = -1i64
+    let bytes: [u8] = trimmed
+    for i in 0..bytes.len {
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            last_sep = i.to_i64()
+        }
+    }
+    let start = if last_sep >= 0i64 { (last_sep + 1i64).to_u64() } else { 0u64 }
+    if start >= trimmed.len() {
+        return ""
+    }
+    let base = trimmed[start..trimmed.len()]
+    let dot: i64 = -1i64
+    let bbytes: [u8] = base
+    for i in 0..bbytes.len {
+        if bbytes[i] == '.' {
+            dot = i.to_i64()
+        }
+    }
+    if dot <= 0i64 {
+        return ""
+    }
+    let ext_start = (dot + 1i64).to_u64()
+    if ext_start >= base.len() {
+        return ""
+    }
+    std.text.ascii_lower_str(base[ext_start..base.len()]).clone()
+}
+
+/// Whether the picked file is a video status: the oracle publishes the
+/// mp4/mov/mkv/webm files directly and sends the images to the media editor.
+pub fn is_status_video_path(path: str) -> bool {
+    let ext = status_file_extension(path)
+    for i in 0..STATUS_VIDEO_EXTENSIONS.len() {
+        if ext == STATUS_VIDEO_EXTENSIONS[i] {
+            return true
+        }
+    }
+    false
+}
+
+/// The cache file name of the trimmed status video (status-<epoch secs>.mp4).
+pub fn status_video_trim_file(timestamp_ms: i64) -> str {
+    let secs = if timestamp_ms > 0i64 { timestamp_ms / 1000i64 } else { 0i64 }
+    "status-${secs}.mp4"
+}
+
+// ---------------------------------------------------------------------------
+// Upload and retry state of a local status
+// ---------------------------------------------------------------------------
+
+/// How many times a failed local status was retried.
+pub fn upload_attempts(state: StatusState, message_id: str) -> u32 {
+    match state.upload_retries.lookup_str(message_id) {
+        .Some(count) => count,
+        .None => 0u32,
+    }
+}
+
+/// Retries the upload of a failed status: only a Failed upload can be
+/// retried (upload_is_retryable). Marks it Pending, bumps the retry counter
+/// and returns the RetryUpload action for the host.
+pub fn retry_upload(mut state: StatusState, message_id: str) -> StatusAction {
+    let location = match message_location(state.groups.clone(), message_id.clone()) {
+        .Some(found) => found,
+        .None => return StatusAction.None,
+    }
+    let message = state.groups[location.0].messages[location.1].clone()
+    if !upload_is_retryable(message) {
+        return StatusAction.None
+    }
+    let _ = set_message_status(mut state, message_id.clone(), wf.protocol.MessageStatus.Pending)
+    let previous = upload_attempts(state.clone(), message_id.clone())
+    state.upload_retries.insert(message_id.clone(), previous + 1u32)
+    StatusAction.RetryUpload { message_id: message_id.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Status video player (pure state over wf.app.video)
+// ---------------------------------------------------------------------------
+
+/// The key (chat, message) of a video status (VideoPlayback.key).
+pub fn status_video_key(state: StatusState, message_id: str) -> (str, str) {
+    (statuses_chat_id(state), message_id.clone())
+}
+
+/// The attachment of one status message, when it exists.
+pub fn status_attachment_of(groups: Vec<wf.protocol.StatusGroup>, message_id: str) -> Option<wf.protocol.AttachmentContent> {
+    match find_status_message(groups.clone(), message_id) {
+        .Some(found) => {
+            let group = groups[found.0].clone()
+            let message = group.messages[found.2].clone()
+            match message.content.clone() {
+                .Some(.Attachment(attachment)) => Option<wf.protocol.AttachmentContent>.Some(attachment),
+                _ => Option<wf.protocol.AttachmentContent>.None,
+            }
+        },
+        .None => Option<wf.protocol.AttachmentContent>.None,
+    }
+}
+
+/// The local path of the video of a status message ("" when missing).
+pub fn status_video_path(groups: Vec<wf.protocol.StatusGroup>, message_id: str) -> str {
+    match status_attachment_of(groups, message_id) {
+        .Some(attachment) => attachment.local_path.clone(),
+        .None => "",
+    }
+}
+
+/// The duration in seconds of the video of a status message (0 when unknown).
+pub fn status_video_duration(groups: Vec<wf.protocol.StatusGroup>, message_id: str) -> f32 {
+    match status_attachment_of(groups, message_id) {
+        .Some(attachment) => attachment.duration_seconds.to_f32(),
+        .None => 0.0,
+    }
+}
+
+/// Starts a fresh session of the status video. A status video always starts
+/// muted (is_status = true), like start_video_session in the oracle.
+pub fn StatusVideoState.start(mut state: StatusVideoState, key: (str, str), duration: f32, path: str) {
+    let available = !path.trim().is_empty()
+    state.playback = wf.app.video.start_session(
+        key
+        duration
+        path
+        available
+        true
+        state.prefs.volume
+        state.prefs.muted
+    )
+    state.last_tick_ms = Option<i64>.None
+    state.finished = false
+}
+
+/// The first button of the status video (toggle_video_playback): pause,
+/// resume, restart a waiting session or open a fresh one.
+pub fn StatusVideoState.toggle_play(mut state: StatusVideoState, key: (str, str), duration: f32, path: str) {
+    if state.playback.is_for(key.clone()) {
+        if state.playback.waiting {
+            state.playback.stop()
+            state.start(key, duration, path)
+            return
+        }
+        if state.playback.is_running() {
+            state.playback.playing = false
+            state.last_tick_ms = Option<i64>.None
+            return
+        }
+        if state.playback.active {
+            state.playback.playing = true
+            state.last_tick_ms = Option<i64>.None
+            return
+        }
+    }
+    state.playback.stop()
+    state.start(key, duration, path)
+}
+
+/// Toggles the sound of the status video looking at the session (not only
+/// the preference): a status video starts muted even when the preference has
+/// sound, and the first click gives the session its sound back.
+pub fn StatusVideoState.toggle_mute(mut state: StatusVideoState) {
+    let silent = state.playback.muted || state.playback.volume <= 0.0
+    state.prefs.muted = !silent
+    if !state.prefs.muted && state.prefs.volume <= 0.0 {
+        state.prefs.volume = wf.app.video.MUTE_RESTORE_VOLUME
+    }
+    state.playback.volume = state.prefs.volume
+    state.playback.muted = state.prefs.muted
+}
+
+/// Sets the volume of the video; moving the slider asks for sound.
+pub fn StatusVideoState.set_volume(mut state: StatusVideoState, volume: f32) {
+    state.prefs.volume = std.f32.clamp(volume, 0.0, 1.0)
+    if state.prefs.volume > 0.0 {
+        state.prefs.muted = false
+    }
+    state.playback.volume = state.prefs.volume
+    state.playback.muted = state.prefs.muted
+}
+
+/// Opens the session of the status video when it is not active yet.
+pub fn StatusVideoState.ensure(mut state: StatusVideoState, key: (str, str), duration: f32, path: str) {
+    if !state.playback.is_for(key.clone()) || !state.playback.active {
+        state.playback.stop()
+        state.start(key, duration, path)
+    }
+}
+
+/// Moves the playback to a fraction [0,1] of the duration (seek_video with
+/// dispatch_engine). Opens the session when needed, like the oracle.
+pub fn StatusVideoState.seek_fraction(mut state: StatusVideoState, key: (str, str), duration: f32, path: str, fraction: f32) -> f32 {
+    state.ensure(key, duration, path)
+    let current = state.playback.duration
+    let base = if current > 0.0 { current } else { duration }
+    let clamped = std.f32.clamp(fraction, 0.0, 1.0)
+    let target = wf.app.video.clamp_seek(clamped * base, base)
+    state.playback.position = target
+    if !state.playback.waiting {
+        state.playback.seek_generation = state.playback.seek_generation + 1u64
+    }
+    state.last_tick_ms = Option<i64>.None
+    state.finished = false
+    target
+}
+
+/// Opens the fullscreen viewer of the status video (open_video_fullscreen).
+pub fn StatusVideoState.expand(mut state: StatusVideoState, key: (str, str), duration: f32, path: str) {
+    if !state.playback.is_for(key.clone()) {
+        state.playback.stop()
+        state.start(key, duration, path)
+    }
+    state.expanded = true
+}
+
+/// Closes the fullscreen viewer (close_video_fullscreen).
+pub fn StatusVideoState.collapse(mut state: StatusVideoState) {
+    state.expanded = false
+}
+
+/// Stops the status video and clears the fullscreen viewer (stop_video).
+pub fn StatusVideoState.stop(mut state: StatusVideoState) {
+    state.playback.stop()
+    state.expanded = false
+    state.last_tick_ms = Option<i64>.None
+    state.finished = false
+}
+
+/// Advances the playback clock with an explicit now_ms (pure: no global
+/// clock). Returns whether the visible state changed; sets finished on the
+/// tick that reaches the end (the viewer stays open, like the oracle).
+pub fn StatusVideoState.tick(mut state: StatusVideoState, now_ms: i64) -> bool {
+    state.finished = false
+    if !state.playback.active || !state.playback.playing {
+        state.last_tick_ms = Option<i64>.None
+        return false
+    }
+    let previous = match state.last_tick_ms {
+        .Some(at) => at,
+        .None => now_ms,
+    }
+    if now_ms <= previous {
+        state.last_tick_ms = Option<i64>.Some(now_ms)
+        return false
+    }
+    state.last_tick_ms = Option<i64>.Some(now_ms)
+    let delta_ms = now_ms - previous
+    let delta_s = delta_ms.to_f32() / 1000.0
+    let next_position = state.playback.position + delta_s
+    let duration = state.playback.duration
+    if duration > 0.0 && next_position >= duration {
+        state.playback.position = duration
+        state.playback.playing = false
+        state.playback.active = false
+        state.last_tick_ms = Option<i64>.None
+        state.finished = true
+        return true
+    }
+    state.playback.position = next_position
+    true
 }
 
 /// Resets the progress timer for a newly opened or navigated status.
@@ -399,9 +726,15 @@ pub fn StatusStripState.progress_fraction(state: StatusStripState, now_ms: i64) 
     std.f32.clamp(fraction, 0.0, 1.0)
 }
 
+/// How long the strip waits before asking again: the first FAST_TRIES go
+/// fast (FIRST_RETRY_AFTER_MS) and then it waits RETRY_AFTER_MS.
+pub fn retry_delay_ms(attempts: u32) -> u64 {
+    if attempts < FAST_TRIES { FIRST_RETRY_AFTER_MS } else { RETRY_AFTER_MS }
+}
+
 /// Whether the strip has to ask the sidecar for the statuses again.
 pub fn should_request(state: StatusStripState, now_ms: i64) -> bool {
-    let wait = if state.attempts < FAST_TRIES { FIRST_RETRY_AFTER_MS } else { RETRY_AFTER_MS }
+    let wait = retry_delay_ms(state.attempts)
     match state.requested_at_ms {
         .None => true,
         .Some(at) => {
@@ -409,6 +742,49 @@ pub fn should_request(state: StatusStripState, now_ms: i64) -> bool {
             delta >= wait
         },
     }
+}
+
+/// The instant when the next periodic refresh is due (requested_at_ms +
+/// STATUS_REFRESH_MS), or None when no request was made yet.
+pub fn refresh_due_at_ms(state: StatusState) -> Option<i64> {
+    match state.strip.requested_at_ms {
+        .Some(at) => Option<i64>.Some(at + STATUS_REFRESH_MS.to_i64()),
+        .None => Option<i64>.None,
+    }
+}
+
+/// Whether the non-empty strip needs its periodic refresh (45 s) at now_ms.
+pub fn should_refresh(state: StatusState, now_ms: i64) -> bool {
+    if state.groups.is_empty() {
+        return false
+    }
+    match state.strip.requested_at_ms {
+        .Some(at) => now_ms >= at + STATUS_REFRESH_MS.to_i64(),
+        .None => false,
+    }
+}
+
+/// Stamps the request and returns LoadStatuses when the refresh is due.
+pub fn refresh_if_due(mut state: StatusState, now_ms: i64) -> StatusAction {
+    if !should_refresh(state.clone(), now_ms) {
+        return StatusAction.None
+    }
+    state.strip.requested_at_ms = Option<i64>.Some(now_ms)
+    state.strip.attempts = 1u32
+    StatusAction.LoadStatuses
+}
+
+/// Whether any message of the groups is expired at now_ms.
+pub fn has_expired_statuses(groups: Vec<wf.protocol.StatusGroup>, now_ms: i64) -> bool {
+    for i in 0..groups.len() {
+        let group = groups[i].clone()
+        for j in 0..group.messages.len() {
+            if status_expired(group.messages[j].clone(), now_ms) {
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// Whether the advance timer is effectively paused (manual pause, reply focus,
@@ -1109,6 +1485,8 @@ pub fn open_viewer(
     state.strip.transition_forward = true
     state.strip.viewer = Option<StatusViewer>.Some(StatusViewer { group_index: group_index, message_index: index })
     state.strip.reset_progress(now_ms, false)
+    // A video of another viewer must not keep playing under this one.
+    state.video.stop()
     mark_seen(mut state.strip, sender_id, newest)
     state.seen_dirty = true
     true
@@ -1137,6 +1515,7 @@ pub fn close_viewer(mut state: StatusState) {
     state.strip.elapsed_ms = 0u64
     state.strip.started_at_ms = Option<i64>.None
     state.reply_draft = ""
+    state.video.stop()
 }
 
 /// Moves the viewer to the next or to the previous status.
@@ -1181,6 +1560,9 @@ pub fn move_viewer(mut state: StatusState, forward: bool, now_ms: i64) -> bool {
             .None => (),
         }
     }
+    if moved || !still_open {
+        state.video.stop()
+    }
     if moved && still_open {
         state.strip.generation = std.u64.wrapping_add(state.strip.generation, 1u64)
         state.strip.reset_progress(now_ms, false)
@@ -1206,13 +1588,26 @@ pub fn toggle_pause(mut state: StatusState, now_ms: i64) {
     }
 }
 
-/// One tick of the advance timer (port of the oracle spawn_advance tick).
-pub fn tick(mut state: StatusState, generation: u64, now_ms: i64) -> StatusTick {
+/// One pure tick of the statuses clock at an explicit now_ms (no global
+/// clock). It prunes the expired statuses, flags the periodic refresh
+/// (STATUS_REFRESH_MS), advances the non-video viewer every STATUS_STEP_MS
+/// and ticks the playback clock of a status video (a video never
+/// auto-advances the viewer, like the oracle). The shell can call this every
+/// TICK_MS (80 ms) without a generation token.
+pub fn tick(mut state: StatusState, now_ms: i64) -> StatusTick {
     let out = StatusTick {}
-    if state.strip.generation != generation {
-        out.keep_running = false
-        return out
+    if has_expired_statuses(state.groups.clone(), now_ms) {
+        state.groups = prune_expired(state.groups.clone(), now_ms)
+        let had_viewer = state.strip.viewer.is_some()
+        sanitize_viewer(mut state)
+        out.expired = true
+        out.changed = true
+        if had_viewer && state.strip.viewer.is_none() {
+            state.video.stop()
+            out.stop_video = true
+        }
     }
+    out.refresh_due = should_refresh(state.clone(), now_ms)
     let viewer = match state.strip.viewer {
         .Some(v) => v,
         .None => {
@@ -1220,8 +1615,26 @@ pub fn tick(mut state: StatusState, generation: u64, now_ms: i64) -> StatusTick 
             return out
         },
     }
+    if viewer.group_index >= state.groups.len()
+        || viewer.message_index >= state.groups[viewer.group_index].messages.len()
+    {
+        state.strip.viewer = Option<StatusViewer>.None
+        state.video.stop()
+        out.stop_video = true
+        out.changed = true
+        out.keep_running = false
+        return out
+    }
     if viewer_is_video(state.groups.clone(), viewer) {
         state.strip.started_at_ms = Option<i64>.None
+        let changed = state.video.tick(now_ms)
+        if changed {
+            out.changed = true
+        }
+        if state.video.finished {
+            out.video_finished = true
+        }
+        out.keep_running = true
         return out
     }
     let composer_non_empty = !state.reply_draft.trim().is_empty()
@@ -1262,6 +1675,7 @@ pub fn tick(mut state: StatusState, generation: u64, now_ms: i64) -> StatusTick 
         state.strip.paused = false
         state.strip.elapsed_ms = 0u64
         state.strip.started_at_ms = Option<i64>.None
+        state.video.stop()
         out.keep_running = false
         out.stop_video = true
         out.changed = true
@@ -1276,9 +1690,21 @@ pub fn tick(mut state: StatusState, generation: u64, now_ms: i64) -> StatusTick 
     }
     state.strip.viewer = Option<StatusViewer>.Some(next_viewer)
     state.strip.reset_progress(now_ms, false)
+    state.video.stop()
     out.stop_video = true
     out.changed = true
     out
+}
+
+/// One tick of the advance timer of a viewer opened with generation (the
+/// oracle spawn_advance loop checks the generation before advancing).
+pub fn tick_generation(mut state: StatusState, generation: u64, now_ms: i64) -> StatusTick {
+    let out = StatusTick {}
+    if state.strip.generation != generation {
+        out.keep_running = false
+        return out
+    }
+    tick(mut state, now_ms)
 }
 
 /// Finds one message across the groups, with its group and message index.
@@ -1367,13 +1793,21 @@ pub fn update(mut state: StatusState, move msg: StatusMsg, now_ms: i64) -> Statu
             }
         },
         .CloseViewer => {
+            let had_video = state.video.playback.active || state.video.expanded
             close_viewer(mut state)
-            StatusAction.None
+            if had_video {
+                StatusAction.StopVideo
+            } else {
+                StatusAction.None
+            }
         },
         .MoveViewer { forward } => {
-            let _ = move_viewer(mut state, forward, now_ms)
+            let had_video = state.video.playback.active || state.video.expanded
+            let moved = move_viewer(mut state, forward, now_ms)
             if state.seen_dirty {
                 StatusAction.SaveSeen
+            } else if had_video && (moved || state.strip.viewer.is_none()) {
+                StatusAction.StopVideo
             } else {
                 StatusAction.None
             }
@@ -1383,12 +1817,13 @@ pub fn update(mut state: StatusState, move msg: StatusMsg, now_ms: i64) -> Statu
             StatusAction.None
         },
         .Tick => {
-            let generation = state.strip.generation
-            let outcome = tick(mut state, generation, now_ms)
+            let outcome = tick(mut state, now_ms)
             if outcome.seen_dirty {
                 StatusAction.SaveSeen
             } else if outcome.stop_video {
                 StatusAction.StopVideo
+            } else if outcome.refresh_due {
+                refresh_if_due(mut state, now_ms)
             } else {
                 StatusAction.None
             }
@@ -1410,6 +1845,7 @@ pub fn update(mut state: StatusState, move msg: StatusMsg, now_ms: i64) -> Statu
             state.groups = groups
             state.loading = false
             state.error = Option<str>.None
+            state.strip.requested_at_ms = Option<i64>.Some(now_ms)
             sanitize_viewer(mut state)
             StatusAction.None
         },
@@ -1419,10 +1855,17 @@ pub fn update(mut state: StatusState, move msg: StatusMsg, now_ms: i64) -> Statu
             StatusAction.None
         },
         .PruneExpired => {
+            let had_viewer = state.strip.viewer.is_some()
             state.groups = prune_expired(state.groups.clone(), now_ms)
             sanitize_viewer(mut state)
-            StatusAction.None
+            if had_viewer && state.strip.viewer.is_none() {
+                state.video.stop()
+                StatusAction.StopVideo
+            } else {
+                StatusAction.None
+            }
         },
+        .RefreshStatuses => refresh_if_due(mut state, now_ms),
         .ChoosePhoto => StatusAction.ChoosePhoto,
         .ToggleTextComposer => {
             state.strip.text_composer_open = !state.strip.text_composer_open
@@ -1522,13 +1965,8 @@ pub fn update(mut state: StatusState, move msg: StatusMsg, now_ms: i64) -> Statu
             state.gallery = enabled
             StatusAction.SaveSettings
         },
-        .RetryUpload { message_id } => {
-            if set_message_status(mut state, message_id.clone(), wf.protocol.MessageStatus.Pending) {
-                StatusAction.RetryUpload { message_id: message_id }
-            } else {
-                StatusAction.None
-            }
-        },
+        .SaveSettings => StatusAction.SaveSettings,
+        .RetryUpload { message_id } => retry_upload(mut state, message_id),
         .SetMessageStatus { message_id, status } => {
             let _ = set_message_status(mut state, message_id, status)
             StatusAction.None
@@ -1537,11 +1975,79 @@ pub fn update(mut state: StatusState, move msg: StatusMsg, now_ms: i64) -> Statu
             state.toast = Option<str>.None
             StatusAction.None
         },
-        .VideoPlay { message_id, path } => StatusAction.VideoPlay { message_id: message_id, path: path },
+        .PhotoChosen { path } => {
+            let trimmed = path.trim()
+            if trimmed.is_empty() {
+                return StatusAction.None
+            }
+            if is_status_video_path(trimmed.clone()) {
+                let name = file_name_of_path(trimmed.clone())
+                let chat_id = statuses_chat_id(state.clone())
+                let message = video_status_message(chat_id, trimmed.clone(), name, now_ms)
+                let id = message.id.clone()
+                let color = state.strip.text_color.clone()
+                state.strip.colors.insert(id.clone(), color)
+                add_status_message(mut state.groups, move message)
+                StatusAction.Published { message_id: id }
+            } else {
+                StatusAction.OpenMediaEditor { path: trimmed.clone() }
+            }
+        },
+        .TrimVideo { path } => {
+            if path.trim().is_empty() {
+                return StatusAction.None
+            }
+            StatusAction.TrimVideo { path: path, max_seconds: STATUS_VIDEO_MAX_SECONDS }
+        },
+        .VideoPlay { message_id, path } => {
+            let key = status_video_key(state.clone(), message_id.clone())
+            let duration = status_video_duration(state.groups.clone(), message_id.clone())
+            let resolved = if path.trim().is_empty() {
+                status_video_path(state.groups.clone(), message_id.clone())
+            } else {
+                path.clone()
+            }
+            state.video.toggle_play(key, duration, resolved)
+            StatusAction.VideoPlay { message_id: message_id, path: path }
+        },
         .VideoSave { message_id, path } => StatusAction.VideoSave { message_id: message_id, path: path },
-        .VideoExpand { message_id } => StatusAction.VideoExpand { message_id: message_id },
-        .VideoSeek { message_id } => StatusAction.VideoSeek { message_id: message_id },
-        .VideoMute => StatusAction.VideoMute,
+        .VideoExpand { message_id } => {
+            let key = status_video_key(state.clone(), message_id.clone())
+            let duration = status_video_duration(state.groups.clone(), message_id.clone())
+            let path = status_video_path(state.groups.clone(), message_id.clone())
+            state.video.expand(key, duration, path)
+            StatusAction.VideoExpand { message_id: message_id }
+        },
+        .VideoCollapse => {
+            state.video.collapse()
+            StatusAction.VideoCollapse
+        },
+        .VideoSeek { message_id } => {
+            let key = status_video_key(state.clone(), message_id.clone())
+            let duration = status_video_duration(state.groups.clone(), message_id.clone())
+            let path = status_video_path(state.groups.clone(), message_id.clone())
+            state.video.ensure(key, duration, path)
+            StatusAction.VideoSeek { message_id: message_id }
+        },
+        .VideoSeekTo { message_id, fraction } => {
+            let key = status_video_key(state.clone(), message_id.clone())
+            let duration = status_video_duration(state.groups.clone(), message_id.clone())
+            let path = status_video_path(state.groups.clone(), message_id.clone())
+            let _ = state.video.seek_fraction(key, duration, path, fraction)
+            StatusAction.VideoSeek { message_id: message_id }
+        },
+        .VideoMute => {
+            state.video.toggle_mute()
+            StatusAction.VideoMute
+        },
+        .VideoSetVolume { volume } => {
+            state.video.set_volume(volume)
+            StatusAction.VideoVolume { volume: state.video.prefs.volume }
+        },
+        .StopVideo => {
+            state.video.stop()
+            StatusAction.StopVideo
+        },
     }
 }
 

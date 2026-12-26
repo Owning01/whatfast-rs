@@ -1,0 +1,50 @@
+namespace wf.app.backend_host_tests
+
+pub enum ProbeBackend {
+    Fake(wf.protocol.FakeBackend)
+    Real(wf.app.rpc.RpcClient)
+}
+
+priv struct Probe {
+    b: ProbeBackend
+    n: u64 = 0u64
+}
+
+priv fn probe_poll(mut p: Probe) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let count = 0u64
+    match move p.b {
+        .Real(client) => {
+            while client.pump_incoming(0u64) is .Some(_) {
+                count += 1u64
+            }
+            p.n += 5u64
+            p.b = .Real(client)
+        },
+        .Fake(fake) => {
+            p.b = .Fake(fake)
+            count = 7u64
+        },
+    }
+    p.n += count
+    count
+}
+
+priv fn probe_close(move p: Probe) needs { std.sys.Process } {
+    match move p.b {
+        .Real(client) => wf.app.rpc.RpcClient.close(move client),
+        .Fake(fake) => {
+            let _ = fake
+            ()
+        },
+    }
+}
+
+test "probe linear backend enum" {
+    provide { std.sys.Host } {
+        let fake = wf.protocol.FakeBackend.new(wf.protocol.FakeConfig { profile_dir: "", pairing: false, performance_fixture: false, live_events: false, now_ms: 1i64 })
+        let p = Probe { b: ProbeBackend.Fake(fake) }
+        assert probe_poll(mut p) == 7u64
+        assert p.n == 7u64
+        probe_close(move p)
+    }
+}

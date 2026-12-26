@@ -97,6 +97,35 @@ priv fn video_state() -> wf.app.statuses.StatusState {
     state
 }
 
+priv fn video_msg_dur(id: str, sender_id: str, sender_name: str, path: str, duration_seconds: u32, ts: i64) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "status@broadcast"
+        sender_id: sender_id.clone()
+        sender_name: sender_name.clone()
+        timestamp_ms: ts
+        status: wf.protocol.MessageStatus.Sent
+        content: .Some(wf.protocol.Message_Content.Attachment(wf.protocol.AttachmentContent {
+            kind: "video"
+            mime_type: "video/mp4"
+            file_name: "clip.mp4"
+            local_path: path.clone()
+            width: 720u32
+            height: 1280u32
+            duration_seconds: duration_seconds
+        }))
+    }
+}
+
+priv fn video_state_with_duration(duration_seconds: u32) -> wf.app.statuses.StatusState {
+    let b = base_ms()
+    let state = wf.app.statuses.StatusState.new()
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(video_msg_dur("vid-1", "carol@s.whatsapp.net", "Carol", "C:\\cache\\clip.mp4", duration_seconds, b + 1000i64))
+    state.groups.push(group("carol@s.whatsapp.net", "Carol", "549333", msgs))
+    state
+}
+
 priv fn open_remote(mut state: wf.app.statuses.StatusState, gi: u64, sender: str, now: i64) -> wf.app.statuses.StatusAction {
     wf.app.statuses.update(
         mut state,
@@ -700,7 +729,7 @@ test "statuses: tick advance, pause while replying and video statuses" {
     let st_end = sample_state()
     let _ = open_remote(mut st_end, 2u64, "me@s.whatsapp.net", now);
     let gen = st_end.strip.generation
-    let out = wf.app.statuses.tick(mut st_end, gen, now + 7000i64)
+    let out = wf.app.statuses.tick_generation(mut st_end, gen, now + 7000i64)
     assert !out.keep_running
     assert out.stop_video
     assert out.changed
@@ -710,7 +739,7 @@ test "statuses: tick advance, pause while replying and video statuses" {
     // A stale generation stops the task immediately.
     let st_stale = sample_state()
     let _ = open_remote(mut st_stale, 0u64, "alice@s.whatsapp.net", now);
-    let stale = wf.app.statuses.tick(mut st_stale, 99u64, now + 100i64)
+    let stale = wf.app.statuses.tick_generation(mut st_stale, 99u64, now + 100i64)
     assert !stale.keep_running
     match st_stale.strip.viewer {
         .Some(_) => (),
@@ -718,14 +747,14 @@ test "statuses: tick advance, pause while replying and video statuses" {
     }
     // With no viewer the tick ends.
     let st_none = wf.app.statuses.StatusState.new()
-    let none_out = wf.app.statuses.tick(mut st_none, 0u64, now)
+    let none_out = wf.app.statuses.tick(mut st_none, now)
     assert !none_out.keep_running
 
     // A video status never auto-advances on the tick clock.
     let vst = video_state()
     let _ = open_remote(mut vst, 0u64, "carol@s.whatsapp.net", now);
     let vgen = vst.strip.generation
-    let vout = wf.app.statuses.tick(mut vst, vgen, now + 60_000i64)
+    let vout = wf.app.statuses.tick_generation(mut vst, vgen, now + 60_000i64)
     assert vout.keep_running
     assert !vout.changed
     match vst.strip.viewer {
@@ -1757,4 +1786,551 @@ test "statuses: canvas painters emit strokes and triangles" {
     let c6 = ui.canvas.Ctx.new(rect, 0u64)
     wf.app.statuses.paint_ring(mut c6, 46.0, [], dark)
     assert c6.len() == 0u64
+}
+
+test "statuses: photo chosen, file kinds, trim action and save settings" {
+    let b = base_ms()
+    let state = wf.app.statuses.StatusState.new()
+    // ChoosePhoto asks the host for the file picker.
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.ChoosePhoto, b) {
+        .ChoosePhoto => (),
+        _ => assert false,
+    }
+    assert wf.app.statuses.STATUS_VIDEO_MAX_SECONDS == 30u32
+    assert wf.app.statuses.STATUS_VIDEO_EXTENSIONS.len() == 4u64
+    assert wf.app.statuses.STATUS_VIDEO_EXTENSIONS[0u64] == "mp4"
+    assert wf.app.statuses.STATUS_VIDEO_EXTENSIONS[3u64] == "webm"
+    assert wf.app.statuses.status_file_extension("C:\\a.b\\c.MP4") == "mp4"
+    assert wf.app.statuses.status_file_extension("/tmp/foto.JPEG") == "jpeg"
+    assert wf.app.statuses.status_file_extension("sin_ext") == ""
+    assert wf.app.statuses.status_file_extension(".oculto") == ""
+    assert wf.app.statuses.status_file_extension("foto.") == ""
+    assert wf.app.statuses.status_file_extension("C:\\carpeta\\") == ""
+    assert wf.app.statuses.is_status_video_path("clip.mp4")
+    assert wf.app.statuses.is_status_video_path("C:\\v\\CLIP.MOV")
+    assert wf.app.statuses.is_status_video_path("x.mkv")
+    assert wf.app.statuses.is_status_video_path("x.WEBM")
+    assert !wf.app.statuses.is_status_video_path("foto.jpg")
+    assert !wf.app.statuses.is_status_video_path("foto.png")
+    assert !wf.app.statuses.is_status_video_path("video")
+    assert wf.app.statuses.status_video_trim_file(b) == "status-1700000000.mp4"
+
+    // Cancelled picker: no action, no status.
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.PhotoChosen { path: "   " }, b + 1i64) {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.groups.len() == 0u64
+
+    // An image chosen goes to the media editor (not published yet).
+    match wf.app.statuses.update(
+        mut state,
+        wf.app.statuses.StatusMsg.PhotoChosen { path: "C:\\fotos\\a.jpg" },
+        b + 2i64,
+    ) {
+        .OpenMediaEditor { path } => assert path == "C:\\fotos\\a.jpg",
+        _ => assert false,
+    }
+    assert state.groups.len() == 0u64
+
+    // A video chosen publishes at once as a video status.
+    match wf.app.statuses.update(
+        mut state,
+        wf.app.statuses.StatusMsg.PhotoChosen { path: "C:\\videos\\VIAJE.MP4" },
+        b + 3000i64,
+    ) {
+        .Published { message_id } => assert message_id == "local-status-1700000003000",
+        _ => assert false,
+    }
+    assert state.groups.len() == 1u64
+    let own = state.groups[0u64].clone()
+    assert own.sender_id == wf.app.statuses.ME_SENDER_ID
+    let msg = own.messages[0u64].clone()
+    assert wf.app.statuses.upload_state_of(msg.clone()) == wf.app.statuses.StatusUpload.Sent
+    match msg.content.clone() {
+        .Some(.Attachment(att)) => {
+            assert att.kind == "video"
+            assert att.mime_type == "video/mp4"
+            assert att.file_name == "VIAJE.MP4"
+            assert att.local_path == "C:\\videos\\VIAJE.MP4"
+        },
+        _ => assert false,
+    }
+    assert state.strip.colors.lookup_str("local-status-1700000003000").is_some()
+    // Every video extension publishes; the media editor falls back otherwise.
+    for i in 0..4u64 {
+        let ext = wf.app.statuses.STATUS_VIDEO_EXTENSIONS[i].clone()
+        let s = wf.app.statuses.StatusState.new()
+        let path = "C:\\tmp\\file.${ext}"
+        match wf.app.statuses.update(
+            mut s,
+            wf.app.statuses.StatusMsg.PhotoChosen { path: path.clone() },
+            b + 4000i64,
+        ) {
+            .Published { .. } => (),
+            _ => assert false,
+        }
+        assert s.groups.len() == 1u64
+    }
+    match wf.app.statuses.update(
+        mut state,
+        wf.app.statuses.StatusMsg.PhotoChosen { path: "C:\\fotos\\b.jpeg" },
+        b + 5000i64,
+    ) {
+        .OpenMediaEditor { path } => assert path == "C:\\fotos\\b.jpeg",
+        _ => assert false,
+    }
+
+    // Trim video action carries the 30 s cap and ignores empty paths.
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.TrimVideo { path: "" }, b + 6000i64) {
+        .None => (),
+        _ => assert false,
+    }
+    match wf.app.statuses.update(
+        mut state,
+        wf.app.statuses.StatusMsg.TrimVideo { path: "C:\\videos\\largo.mp4" },
+        b + 6001i64,
+    ) {
+        .TrimVideo { path, max_seconds } => {
+            assert path == "C:\\videos\\largo.mp4"
+            assert max_seconds == 30u32
+        },
+        _ => assert false,
+    }
+
+    // SaveSettings action is explicit and keeps the settings sync.
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.SaveSettings, b + 7000i64) {
+        .SaveSettings => (),
+        _ => assert false,
+    }
+    let settings = wf.model.Settings.default()
+    let out = wf.app.statuses.apply_settings(state.clone(), settings)
+    assert !out.statuses_gallery
+    assert out.muted_status_senders.len() == 0u64
+}
+
+test "statuses: status video player state play pause seek expand mute and tick" {
+    let b = base_ms()
+    let now = b + 5000i64
+    let state = video_state_with_duration(12u32)
+    assert !state.video.expanded
+    assert !state.video.playback.active
+    assert state.video.prefs.volume == 1.0
+    assert !state.video.prefs.muted
+    let _ = open_remote(mut state, 0u64, "carol@s.whatsapp.net", now);
+    assert state.video.playback.key.is_none()
+    let key = wf.app.statuses.status_video_key(state.clone(), "vid-1")
+    assert key.0 == "status@broadcast"
+    assert key.1 == "vid-1"
+    let attachment = wf.app.statuses.status_attachment_of(state.groups.clone(), "vid-1")
+    match attachment {
+        .Some(att) => assert att.duration_seconds == 12u32,
+        .None => assert false,
+    }
+    assert wf.app.statuses.status_video_path(state.groups.clone(), "vid-1") == "C:\\cache\\clip.mp4"
+    assert wf.app.statuses.status_video_duration(state.groups.clone(), "vid-1") == 12.0
+    assert wf.app.statuses.status_attachment_of(state.groups.clone(), "nope").is_none()
+
+    // First click opens the session: a status video always starts muted.
+    match wf.app.statuses.update(
+        mut state,
+        wf.app.statuses.StatusMsg.VideoPlay { message_id: "vid-1", path: "C:\\cache\\clip.mp4" },
+        now + 100i64,
+    ) {
+        .VideoPlay { message_id, path } => {
+            assert message_id == "vid-1"
+            assert path == "C:\\cache\\clip.mp4"
+        },
+        _ => assert false,
+    }
+    match state.video.playback.key.clone() {
+        .Some(pair) => {
+            assert pair.0 == "status@broadcast"
+            assert pair.1 == "vid-1"
+        },
+        .None => assert false,
+    }
+    assert state.video.playback.active
+    assert state.video.playback.playing
+    assert state.video.playback.muted
+    assert wf.app.video.VideoPlayback.effective_volume(state.video.playback.clone()) == 0.0
+    assert state.video.playback.duration == 12.0
+
+    // The clock anchors on the first tick and advances with explicit now_ms.
+    let t0 = now + 200i64
+    let anchor = wf.app.statuses.tick(mut state, t0)
+    assert anchor.keep_running
+    assert !anchor.changed
+    assert state.video.playback.position == 0.0
+    let t1 = t0 + 1000i64
+    let step = wf.app.statuses.tick(mut state, t1)
+    assert step.keep_running
+    assert step.changed
+    assert !step.video_finished
+    assert state.video.playback.position > 0.99 && state.video.playback.position < 1.01
+    // The viewer never auto-advances for a video.
+    match state.strip.viewer {
+        .Some(v) => assert v.group_index == 0u64 && v.message_index == 0u64,
+        .None => assert false,
+    }
+    let step2 = wf.app.statuses.tick(mut state, t1 + 500i64)
+    assert step2.changed
+    assert state.video.playback.position > 1.49 && state.video.playback.position < 1.51
+
+    // Second click pauses; no tick advances while paused.
+    wf.app.statuses.update(
+        mut state,
+        wf.app.statuses.StatusMsg.VideoPlay { message_id: "vid-1", path: "C:\\cache\\clip.mp4" },
+        t1 + 600i64,
+    )
+    assert !state.video.playback.playing
+    assert state.video.playback.active
+    let paused_pos = state.video.playback.position
+    let paused_tick = wf.app.statuses.tick(mut state, t1 + 5000i64)
+    assert paused_tick.keep_running
+    assert !paused_tick.changed
+    assert state.video.playback.position == paused_pos
+
+    // Third click resumes from where it was.
+    wf.app.statuses.update(
+        mut state,
+        wf.app.statuses.StatusMsg.VideoPlay { message_id: "vid-1", path: "C:\\cache\\clip.mp4" },
+        t1 + 6000i64,
+    )
+    assert state.video.playback.playing
+    wf.app.statuses.tick(mut state, t1 + 6100i64)
+    wf.app.statuses.tick(mut state, t1 + 6600i64)
+    assert state.video.playback.position > paused_pos + 0.49 && state.video.playback.position < paused_pos + 0.51
+
+    // Mute toggles the session: the first click gives sound back.
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.VideoMute, t1 + 7000i64) {
+        .VideoMute => (),
+        _ => assert false,
+    }
+    assert !state.video.playback.muted
+    assert !state.video.prefs.muted
+    assert wf.app.video.VideoPlayback.effective_volume(state.video.playback.clone()) == 1.0
+    wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.VideoMute, t1 + 7100i64)
+    assert state.video.playback.muted
+    assert state.video.prefs.muted
+
+    // Volume: moving the slider asks for sound; zero volume unmute restores 0.5.
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.VideoSetVolume { volume: 0.25 }, t1 + 7200i64) {
+        .VideoVolume { volume } => assert volume == 0.25,
+        _ => assert false,
+    }
+    assert !state.video.playback.muted
+    assert state.video.playback.volume == 0.25
+    wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.VideoMute, t1 + 7300i64)
+    assert state.video.playback.muted
+    wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.VideoSetVolume { volume: 0.0 }, t1 + 7400i64)
+    assert state.video.playback.volume == 0.0
+    // Silence by volume: the mute button restores half volume.
+    let fresh = video_state_with_duration(12u32)
+    let _ = open_remote(mut fresh, 0u64, "carol@s.whatsapp.net", now);
+    wf.app.statuses.update(mut fresh, wf.app.statuses.StatusMsg.VideoPlay { message_id: "vid-1", path: "C:\\cache\\clip.mp4" }, now);
+    assert fresh.video.playback.muted
+    wf.app.statuses.update(mut fresh, wf.app.statuses.StatusMsg.VideoMute, now + 1i64)
+    assert !fresh.video.playback.muted
+    wf.app.statuses.update(mut fresh, wf.app.statuses.StatusMsg.VideoSetVolume { volume: 0.0 }, now + 2i64)
+    assert fresh.video.playback.volume == 0.0
+    wf.app.statuses.update(mut fresh, wf.app.statuses.StatusMsg.VideoMute, now + 3i64)
+    assert !fresh.video.playback.muted
+    assert fresh.video.playback.volume == 0.5
+    assert fresh.video.prefs.volume == 0.5
+
+    // Seek to a fraction moves the position and bumps the seek generation.
+    let before_gen = state.video.playback.seek_generation
+    match wf.app.statuses.update(
+        mut state,
+        wf.app.statuses.StatusMsg.VideoSeekTo { message_id: "vid-1", fraction: 0.25 },
+        t1 + 8000i64,
+    ) {
+        .VideoSeek { message_id } => assert message_id == "vid-1",
+        _ => assert false,
+    }
+    assert state.video.playback.seek_generation == before_gen + 1u64
+    assert state.video.playback.position > 2.99 && state.video.playback.position < 3.01
+
+    // Expand opens the fullscreen viewer; collapse closes it.
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.VideoExpand { message_id: "vid-1" }, t1 + 8100i64) {
+        .VideoExpand { message_id } => assert message_id == "vid-1",
+        _ => assert false,
+    }
+    assert state.video.expanded
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.VideoCollapse, t1 + 8200i64) {
+        .VideoCollapse => (),
+        _ => assert false,
+    }
+    assert !state.video.expanded
+
+    // Finishing: seek near the end, tick past the duration → finished once.
+    wf.app.statuses.update(
+        mut state,
+        wf.app.statuses.StatusMsg.VideoSeekTo { message_id: "vid-1", fraction: 0.9 },
+        t1 + 8300i64,
+    )
+    // The seek re-anchors the clock; the next tick only anchors.
+    let reanchor = wf.app.statuses.tick(mut state, t1 + 9000i64)
+    assert !reanchor.changed
+    let end_tick = wf.app.statuses.tick(mut state, t1 + 10_500i64)
+    assert end_tick.keep_running
+    assert end_tick.changed
+    assert end_tick.video_finished
+    assert end_tick.stop_video == false
+    assert state.video.playback.position == 12.0
+    assert !state.video.playback.playing
+    assert !state.video.playback.active
+    // The viewer stays open on the finished video; the next tick clears it.
+    match state.strip.viewer {
+        .Some(v) => assert v.group_index == 0u64 && v.message_index == 0u64,
+        .None => assert false,
+    }
+    let after = wf.app.statuses.tick(mut state, t1 + 10_600i64)
+    assert after.keep_running
+    assert !after.video_finished
+    assert !after.changed
+
+    // StopVideo resets the player and the fullscreen flag.
+    wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.VideoPlay { message_id: "vid-1", path: "C:\\cache\\clip.mp4" }, t1 + 11_000i64)
+    assert state.video.playback.active
+    wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.VideoExpand { message_id: "vid-1" }, t1 + 11_100i64)
+    assert state.video.expanded
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.StopVideo, t1 + 11_200i64) {
+        .StopVideo => (),
+        _ => assert false,
+    }
+    assert !state.video.playback.active
+    assert state.video.playback.key.is_none()
+    assert !state.video.expanded
+
+    // VideoSeek/VideoExpand open the session when it was stopped.
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.VideoSeek { message_id: "vid-1" }, t1 + 11_300i64) {
+        .VideoSeek { message_id } => assert message_id == "vid-1",
+        _ => assert false,
+    }
+    assert state.video.playback.active
+    assert state.video.playback.muted
+    wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.StopVideo, t1 + 11_400i64)
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.VideoExpand { message_id: "vid-1" }, t1 + 11_500i64) {
+        .VideoExpand { message_id } => assert message_id == "vid-1",
+        _ => assert false,
+    }
+    assert state.video.expanded
+    assert state.video.playback.active
+
+    // Closing the viewer with an active video returns StopVideo.
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.CloseViewer, t1 + 11_600i64) {
+        .StopVideo => (),
+        _ => assert false,
+    }
+    assert state.strip.viewer.is_none()
+    assert !state.video.playback.active
+    assert !state.video.expanded
+
+    // Moving past the last status with an active video also returns StopVideo.
+    let mv = video_state_with_duration(12u32)
+    let _ = open_remote(mut mv, 0u64, "carol@s.whatsapp.net", now);
+    wf.app.statuses.update(mut mv, wf.app.statuses.StatusMsg.VideoPlay { message_id: "vid-1", path: "C:\\cache\\clip.mp4" }, now + 1i64)
+    assert mv.video.playback.active
+    match wf.app.statuses.update(mut mv, wf.app.statuses.StatusMsg.MoveViewer { forward: true }, now + 2i64) {
+        .StopVideo => (),
+        _ => assert false,
+    }
+    assert mv.strip.viewer.is_none()
+    assert !mv.video.playback.active
+
+    // A missing file opens a waiting session that does not advance on tick.
+    let wait_state = wf.app.statuses.StatusState.new()
+    let b2 = base_ms()
+    let empty_msgs: Vec<wf.protocol.Message> = []
+    empty_msgs.push(video_msg_dur("vid-2", "carol@s.whatsapp.net", "Carol", "", 8u32, b2 + 1000i64))
+    wait_state.groups.push(group("carol@s.whatsapp.net", "Carol", "549333", empty_msgs))
+    let _ = open_remote(mut wait_state, 0u64, "carol@s.whatsapp.net", b2 + 5000i64);
+    match wf.app.statuses.update(mut wait_state, wf.app.statuses.StatusMsg.VideoPlay { message_id: "vid-2", path: "" }, b2 + 5001i64) {
+        .VideoPlay { path, .. } => assert path == "",
+        _ => assert false,
+    }
+    assert wait_state.video.playback.waiting
+    assert !wait_state.video.playback.active
+    let wait_tick = wf.app.statuses.tick(mut wait_state, b2 + 50_000i64)
+    assert wait_tick.keep_running
+    assert !wait_tick.changed
+    assert wait_state.video.playback.waiting
+    // A second click restarts the waiting session (stays waiting).
+    wf.app.statuses.update(mut wait_state, wf.app.statuses.StatusMsg.VideoPlay { message_id: "vid-2", path: "" }, b2 + 50_100i64)
+    assert wait_state.video.playback.waiting
+}
+
+test "statuses: pure tick prunes expired statuses and flags the refresh" {
+    let b = base_ms()
+    let now = b + 5000i64
+    assert wf.app.statuses.retry_delay_ms(0u32) == wf.app.statuses.FIRST_RETRY_AFTER_MS
+    assert wf.app.statuses.retry_delay_ms(wf.app.statuses.FAST_TRIES - 1u32) == wf.app.statuses.FIRST_RETRY_AFTER_MS
+    assert wf.app.statuses.retry_delay_ms(wf.app.statuses.FAST_TRIES) == wf.app.statuses.RETRY_AFTER_MS
+
+    let state = wf.app.statuses.StatusState.new()
+    assert wf.app.statuses.refresh_due_at_ms(state.clone()).is_none()
+    assert !wf.app.statuses.should_refresh(state.clone(), b)
+    let sampled = sample_state()
+    match wf.app.statuses.update(
+        mut state,
+        wf.app.statuses.StatusMsg.StatusesLoaded { groups: sampled.groups.clone() },
+        b,
+    ) {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.strip.requested_at_ms == Option<i64>.Some(b)
+    match wf.app.statuses.refresh_due_at_ms(state.clone()) {
+        .Some(at) => assert at == b + 45_000i64,
+        .None => assert false,
+    }
+    assert !wf.app.statuses.should_refresh(state.clone(), b + 44_999i64)
+    assert wf.app.statuses.should_refresh(state.clone(), b + 45_000i64)
+    // A tick before 45 s does not flag the refresh.
+    let early = wf.app.statuses.tick(mut state, b + 44_999i64)
+    assert !early.refresh_due
+    assert !early.keep_running
+    // At 45 s the pure tick flags the refresh and keeps the viewer closed.
+    let due = wf.app.statuses.tick(mut state, b + 45_000i64)
+    assert due.refresh_due
+    assert !due.expired
+    assert !due.changed
+    assert !due.keep_running
+    assert state.groups.len() == 3u64
+    // RefreshStatuses stamps the request and returns LoadStatuses.
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.RefreshStatuses, b + 45_001i64) {
+        .LoadStatuses => (),
+        _ => assert false,
+    }
+    assert state.strip.requested_at_ms == Option<i64>.Some(b + 45_001i64)
+    assert state.strip.attempts == 1u32
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.RefreshStatuses, b + 45_002i64) {
+        .None => (),
+        _ => assert false,
+    }
+    // Tick routes the due refresh to LoadStatuses through update.
+    let refreshed = wf.app.statuses.StatusState.new()
+    wf.app.statuses.update(
+        mut refreshed,
+        wf.app.statuses.StatusMsg.StatusesLoaded { groups: sampled.groups.clone() },
+        b,
+    )
+    match wf.app.statuses.update(mut refreshed, wf.app.statuses.StatusMsg.Tick, b + 45_000i64) {
+        .LoadStatuses => (),
+        _ => assert false,
+    }
+    assert refreshed.strip.requested_at_ms == Option<i64>.Some(b + 45_000i64)
+    // Refresh never fires on an empty strip (that is the RETRY_AFTER loop).
+    let empty = wf.app.statuses.StatusState.new()
+    empty.strip.requested_at_ms = Option<i64>.Some(b)
+    assert !wf.app.statuses.should_refresh(empty.clone(), b + 100_000i64)
+    match wf.app.statuses.update(mut empty, wf.app.statuses.StatusMsg.RefreshStatuses, b + 100_000i64) {
+        .None => (),
+        _ => assert false,
+    }
+
+    // Expiry: the tick prunes expired messages and clamps the viewer.
+    let exp_state = sample_state()
+    wf.app.statuses.update(
+        mut exp_state,
+        wf.app.statuses.StatusMsg.StatusesLoaded { groups: sampled.groups.clone() },
+        b,
+    )
+    let _ = open_remote(mut exp_state, 0u64, "alice@s.whatsapp.net", now);
+    let before_exp = wf.app.statuses.tick(mut exp_state, now + 1000i64)
+    assert !before_exp.expired
+    assert exp_state.groups.len() == 3u64
+    let after_exp = wf.app.statuses.tick(mut exp_state, b + 86_402_500i64)
+    assert after_exp.expired
+    assert after_exp.changed
+    assert exp_state.groups.len() == 2u64
+    assert exp_state.groups[0u64].sender_id == "bob@s.whatsapp.net"
+    match exp_state.strip.viewer {
+        .Some(v) => assert v.group_index == 0u64 && v.message_index == 0u64,
+        .None => assert false,
+    }
+
+    // When the open status expires and nothing is left, the viewer closes and
+    // the host is asked to stop the video.
+    let gone = video_state_with_duration(12u32)
+    let _ = open_remote(mut gone, 0u64, "carol@s.whatsapp.net", now);
+    wf.app.statuses.update(
+        mut gone,
+        wf.app.statuses.StatusMsg.VideoPlay { message_id: "vid-1", path: "C:\\cache\\clip.mp4" },
+        now + 10i64,
+    )
+    assert gone.video.playback.active
+    let all_expired = wf.app.statuses.tick(mut gone, b + 86_500_000i64)
+    assert all_expired.expired
+    assert all_expired.stop_video
+    assert !all_expired.keep_running
+    assert gone.groups.len() == 0u64
+    assert gone.strip.viewer.is_none()
+    assert !gone.video.playback.active
+    // PruneExpired through update also asks to stop the video when it closes.
+    let prune_state = video_state_with_duration(12u32)
+    let _ = open_remote(mut prune_state, 0u64, "carol@s.whatsapp.net", now);
+    wf.app.statuses.update(
+        mut prune_state,
+        wf.app.statuses.StatusMsg.VideoPlay { message_id: "vid-1", path: "C:\\cache\\clip.mp4" },
+        now + 10i64,
+    )
+    match wf.app.statuses.update(mut prune_state, wf.app.statuses.StatusMsg.PruneExpired, b + 86_500_000i64) {
+        .StopVideo => (),
+        _ => assert false,
+    }
+    assert !prune_state.video.playback.active
+}
+
+test "statuses: retry upload only failed statuses and counts attempts" {
+    let b = base_ms()
+    let state = sample_state()
+    // A sent status is not retryable.
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.RetryUpload { message_id: "bob-photo" }, b) {
+        .None => (),
+        _ => assert false,
+    }
+    match state.groups[1u64].messages[0u64].status {
+        .Sent => (),
+        _ => assert false,
+    }
+    assert wf.app.statuses.upload_attempts(state.clone(), "bob-photo") == 0u32
+    // A failed one is: Pending + RetryUpload action + attempt counter.
+    wf.app.statuses.update(
+        mut state,
+        wf.app.statuses.StatusMsg.SetMessageStatus { message_id: "bob-photo", status: wf.protocol.MessageStatus.Failed },
+        b + 1i64,
+    )
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.RetryUpload { message_id: "bob-photo" }, b + 2i64) {
+        .RetryUpload { message_id } => assert message_id == "bob-photo",
+        _ => assert false,
+    }
+    match state.groups[1u64].messages[0u64].status {
+        .Pending => (),
+        _ => assert false,
+    }
+    assert wf.app.statuses.upload_attempts(state.clone(), "bob-photo") == 1u32
+    // A pending upload cannot be retried again until it fails.
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.RetryUpload { message_id: "bob-photo" }, b + 3i64) {
+        .None => (),
+        _ => assert false,
+    }
+    assert wf.app.statuses.upload_attempts(state.clone(), "bob-photo") == 1u32
+    wf.app.statuses.update(
+        mut state,
+        wf.app.statuses.StatusMsg.SetMessageStatus { message_id: "bob-photo", status: wf.protocol.MessageStatus.Failed },
+        b + 4i64,
+    )
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.RetryUpload { message_id: "bob-photo" }, b + 5i64) {
+        .RetryUpload { message_id } => assert message_id == "bob-photo",
+        _ => assert false,
+    }
+    assert wf.app.statuses.upload_attempts(state.clone(), "bob-photo") == 2u32
+    assert wf.app.statuses.upload_attempts(state.clone(), "missing") == 0u32
+    match wf.app.statuses.update(mut state, wf.app.statuses.StatusMsg.RetryUpload { message_id: "missing" }, b + 6i64) {
+        .None => (),
+        _ => assert false,
+    }
 }

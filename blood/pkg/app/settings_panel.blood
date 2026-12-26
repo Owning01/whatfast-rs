@@ -73,20 +73,78 @@ pub const TEXT_IMAGE: str = "Image"
 pub const TEXT_ACCESSIBILITY: str = "Accessibility"
 pub const TEXT_DESKTOP: str = "Desktop"
 
-/// The four sections of the panel.
+// Texts of the oracle sections that the embedded fallback catalog keeps as
+// the key itself. They live here so a missing dictionary entry still shows
+// the exact oracle wording, and every section can be searched.
+pub const TEXT_ACCOUNTS: str = "Accounts"
+pub const TEXT_AUTOMATIC_REPLIES: str = "Automatic replies"
+pub const TEXT_DESKTOP_EXPORT: str = "Desktop & Export"
+pub const TEXT_KEYBOARD_SHORTCUTS: str = "Keyboard shortcuts"
+pub const TEXT_MEDIA_CACHE: str = "Media cache"
+pub const TEXT_STORAGE_HEALTH: str = "Storage health"
+pub const TEXT_LOG_OUT: str = "Log out"
+pub const TEXT_UPDATES: str = "Updates"
+pub const TEXT_SEARCH_SETTINGS: str = "Search settings..."
+pub const TEXT_BACKUP: str = "Backup"
+pub const TEXT_DESCRIPTION_APPEARANCE: str = "The palette of the app and the themes you made."
+pub const TEXT_DESCRIPTION_BACKGROUND: str = "Choose the wallpaper behind your messages."
+pub const TEXT_DESCRIPTION_INTERFACE: str = "Scale, spacing and the layout of the window."
+pub const TEXT_DESCRIPTION_CHATS: str = "How the composer sends a message."
+pub const TEXT_DESCRIPTION_STATUSES: str = "How the statuses of the contacts are shown."
+pub const TEXT_DESCRIPTION_NOTIFICATIONS: str = "Toasts when a message arrives in the background."
+pub const TEXT_DESCRIPTION_SOUNDS: str = "The sounds of the messages that arrive and leave."
+pub const TEXT_DESCRIPTION_DOWNLOADS: str = "The folder of \"Save to folder\"."
+pub const TEXT_DESCRIPTION_ACCOUNTS: str = "Each account keeps its own chats and its own linked phone."
+pub const TEXT_DESCRIPTION_AUTOREPLY: str = "Answers your chats while you are away, with the rules you write."
+pub const TEXT_DESCRIPTION_MEDIA_CACHE: str = "The photos, videos, audio and documents this device downloaded."
+pub const TEXT_DESCRIPTION_STORAGE_HEALTH: str = "Check the local database and repair unread counters if needed."
+pub const TEXT_DESCRIPTION_LOG_OUT: str = "Sign out of this device and clear the local data."
+pub const TEXT_DESCRIPTION_UPDATES: str = "The version of Whatfast and its updates."
+pub const TEXT_DESCRIPTION_ABOUT: str = "Whatfast keeps the messages on this device."
+pub const TEXT_DESCRIPTION_LANGUAGE: str = "The language of the interface."
+pub const TEXT_SHORTCUTS_GUIDE: str = "Show or hide this shortcuts guide"
+
+/// Minimum width of the settings column when it is embedded in the sidebar
+/// (the oracle uses sidebar_width.max(360.) * scale).
+pub const MIN_PANEL_WIDTH: f32 = 360.0
+
+/// Export formats encoded in `SettingsChange.export_format`.
+pub const EXPORT_FORMAT_TXT: u8 = 0u8
+pub const EXPORT_FORMAT_JSON: u8 = 1u8
+pub const EXPORT_FORMAT_HTML: u8 = 2u8
+
+/// The sections of the panel. The first four keep the original grouping of
+/// the port (Appearance / Language / Behavior / About); the rest are the
+/// fold sections of the oracle settings screen (render/settings.rs).
 @derive(Copy, Eq, std.Show)
 pub enum Section {
     Appearance,
     Language,
     Behavior,
     About,
+    Accounts,
+    AutomaticReplies,
+    DesktopExport,
+    Shortcuts,
+    MediaCache,
+    StorageHealth,
+    Logout,
+    Updates,
 }
 
 /// Every section, in the order of the screen.
-pub const SECTIONS: [Section; 4] = [
+pub const SECTIONS: [Section; 12] = [
+    Section.Accounts,
+    Section.AutomaticReplies,
+    Section.DesktopExport,
     Section.Appearance,
     Section.Language,
     Section.Behavior,
+    Section.Shortcuts,
+    Section.MediaCache,
+    Section.StorageHealth,
+    Section.Updates,
+    Section.Logout,
     Section.About,
 ]
 
@@ -164,7 +222,73 @@ pub enum SettingsMsg {
     SetReducedMotion { enabled: bool }
     SetStatusesGallery { enabled: bool }
     SetRichDocuments { enabled: bool }
+    // Oracle settings screen: search, accounts, automatic replies, desktop /
+    // export, shortcuts, media cache, storage health, log out and updates.
+    SearchQuery { query: str }
+    ClearSearch
+    RefreshProfiles
+    AddProfile
+    OpenProfile { target: Option<str> }
+    SwitchProfile { target: Option<str> }
+    OpenProfileIndex { index: u64 }
+    SwitchProfileIndex { index: u64 }
+    SetProfiles { profiles: Vec<wf.app.profiles.Profile> }
+    ProfileError { error: str }
+    ClearProfileError
+    OpenAutoreply
+    Autoreply { msg: wf.app.autoreply_panel.AutoreplyMsg }
+    OpenShortcuts
+    ExportChat { format: str }
+    ExportTxt
+    ExportJson
+    ExportHtml
+    RequestBackup
+    RefreshMediaCache
+    ClearMediaCache
+    SetStorageUsage { usage: wf.protocol.StorageUsageResponse }
+    SetStorageClearing { clearing: bool }
+    CheckStorageHealth
+    RepairStorage
+    SetIntegrityStatus { status: wf.protocol.IntegrityStatus }
+    SetIntegrityChecking { checking: bool }
+    Logout
+    ConfirmLogout
+    CancelLogout
+    RequestLogout
+    SetLogoutPending { pending: bool }
+    StartUpdateCheck
+    StartUpdateDownload
+    InstallUpdate
+    SetUpdatePhase { phase: wf.app.state.UpdatePhase }
+    SetUpdateVersion { version: str }
+    SetUpdateError { error: str }
+    SetUpdateProgress { received: u64, total: u64 }
     Noop
+}
+
+/// One host-facing action derived from a settings event. `SettingsChange`
+/// stays Copy and JSON-friendly; the concrete payloads (profile target,
+/// export format, autoreply persistence action) travel in this enum, stored
+/// in `SettingsState.last_actions` by `update`.
+pub enum SettingsAction {
+    SearchQuery { query: str }
+    OpenAutoreply
+    Autoreply { action: wf.app.autoreply_panel.AutoreplyAction }
+    OpenShortcuts
+    RefreshProfiles
+    AddProfile
+    OpenProfile { target: Option<str> }
+    SwitchProfile { target: Option<str> }
+    ExportChat { format: str }
+    BackupSettings
+    RefreshMediaCache
+    ClearMediaCache
+    CheckStorageHealth
+    RepairStorage
+    RequestLogout
+    StartUpdateCheck
+    StartUpdateDownload
+    InstallUpdate
 }
 
 /// The side effects that the shell must run after `update`.
@@ -188,16 +312,56 @@ pub struct SettingsChange {
     pub choose_wallpaper_requested: bool = false
     pub choose_download_dir_requested: bool = false
     pub close_requested: bool = false
+    pub search_changed: bool = false
+    pub export_requested: bool = false
+    pub export_format: u8 = 0u8
+    pub backup_requested: bool = false
+    pub open_autoreply_requested: bool = false
+    pub autoreply_changed: bool = false
+    pub shortcuts_requested: bool = false
+    pub refresh_profiles_requested: bool = false
+    pub add_profile_requested: bool = false
+    pub open_profile_requested: bool = false
+    pub switch_profile_requested: bool = false
+    pub refresh_media_cache_requested: bool = false
+    pub clear_media_cache_requested: bool = false
+    pub check_storage_health_requested: bool = false
+    pub repair_storage_requested: bool = false
+    pub logout_requested: bool = false
+    pub update_check_requested: bool = false
+    pub update_download_requested: bool = false
+    pub update_install_requested: bool = false
 }
 
 /// The state of the settings screen: the profile settings plus the transient
-/// UI state (open section and open dropdown).
+/// UI state (open section, dropdowns, search), the oracle data (profiles,
+/// embedded autoreply panel, storage usage/health, update phase) and the
+/// last actions reported to the host.
 pub struct SettingsState {
     pub settings: wf.model.Settings
     pub open_section: Option<Section> = Option.Some(Section.Appearance)
     pub open_menu: Option<MenuKind> = Option.None
     pub sound_menu: Option<wf.app.sounds.SoundEvent> = Option.None
     pub last_change: SettingsChange = SettingsChange {}
+    pub search: str = ""
+    pub profiles: Vec<wf.app.profiles.Profile> = []
+    pub profile_error: Option<str> = Option<str>.None
+    pub pending_profile_target: Option<str> = Option<str>.None
+    pub autoreply: wf.app.autoreply_panel.AutoreplyPanel = wf.app.autoreply_panel.AutoreplyPanel {}
+    pub now_ms: i64 = 0i64
+    pub tz_offset_min: i32 = 0i32
+    pub confirming_logout: bool = false
+    pub logout_pending: bool = false
+    pub storage_usage: Option<wf.protocol.StorageUsageResponse> = Option<wf.protocol.StorageUsageResponse>.None
+    pub storage_clearing: bool = false
+    pub integrity_checking: bool = false
+    pub integrity_status: Option<wf.protocol.IntegrityStatus> = Option<wf.protocol.IntegrityStatus>.None
+    pub update_phase: wf.app.state.UpdatePhase = wf.app.state.UpdatePhase.Idle
+    pub update_version: str = ""
+    pub update_error: str = ""
+    pub update_received: u64 = 0u64
+    pub update_total: u64 = 0u64
+    pub last_actions: Vec<SettingsAction> = []
 }
 
 // ---------------------------------------------------------------------------
@@ -215,6 +379,7 @@ pub fn state_with(settings: wf.model.Settings) -> SettingsState {
     copy.normalize()
     SettingsState {
         settings: copy
+        autoreply: wf.app.autoreply_panel.AutoreplyPanel.new()
     }
 }
 
@@ -246,6 +411,34 @@ pub fn section_title(section: Section, catalog: wf.i18n.Catalog) -> str {
         .Language => catalog.t("Language"),
         .Behavior => catalog.t(TEXT_BEHAVIOR),
         .About => catalog.t("About"),
+        .Accounts => catalog.t(TEXT_ACCOUNTS),
+        .AutomaticReplies => catalog.t(TEXT_AUTOMATIC_REPLIES),
+        .DesktopExport => catalog.t(TEXT_DESKTOP_EXPORT),
+        .Shortcuts => catalog.t(TEXT_KEYBOARD_SHORTCUTS),
+        .MediaCache => catalog.t(TEXT_MEDIA_CACHE),
+        .StorageHealth => catalog.t(TEXT_STORAGE_HEALTH),
+        .Logout => catalog.t(TEXT_LOG_OUT),
+        .Updates => catalog.t(TEXT_UPDATES),
+    }
+}
+
+/// The subtitle of one section (the description of the oracle fold_row).
+/// The legacy combined sections concat the descriptions of the oracle
+/// sections they carry so searching finds them by any of their topics.
+pub fn section_description(section: Section, catalog: wf.i18n.Catalog) -> str {
+    match section {
+        .Appearance => "${catalog.t(TEXT_DESCRIPTION_APPEARANCE)} ${catalog.t(TEXT_DESCRIPTION_BACKGROUND)} ${catalog.t(TEXT_DESCRIPTION_INTERFACE)}",
+        .Language => catalog.t(TEXT_DESCRIPTION_LANGUAGE),
+        .Behavior => "${catalog.t(TEXT_DESCRIPTION_CHATS)} ${catalog.t(TEXT_DESCRIPTION_STATUSES)} ${catalog.t(TEXT_DESCRIPTION_NOTIFICATIONS)} ${catalog.t(TEXT_DESCRIPTION_SOUNDS)} ${catalog.t(TEXT_DESCRIPTION_DOWNLOADS)}",
+        .About => catalog.t(TEXT_DESCRIPTION_ABOUT),
+        .Accounts => catalog.t(TEXT_DESCRIPTION_ACCOUNTS),
+        .AutomaticReplies => catalog.t(TEXT_DESCRIPTION_AUTOREPLY),
+        .DesktopExport => "",
+        .Shortcuts => catalog.t(TEXT_SHORTCUTS_GUIDE),
+        .MediaCache => catalog.t(TEXT_DESCRIPTION_MEDIA_CACHE),
+        .StorageHealth => catalog.t(TEXT_DESCRIPTION_STORAGE_HEALTH),
+        .Logout => catalog.t(TEXT_DESCRIPTION_LOG_OUT),
+        .Updates => catalog.t(TEXT_DESCRIPTION_UPDATES),
     }
 }
 
@@ -256,6 +449,82 @@ pub fn section_key(section: Section) -> str {
         .Language => "sec-language",
         .Behavior => "sec-behavior",
         .About => "sec-about",
+        .Accounts => "sec-accounts",
+        .AutomaticReplies => "sec-automatic-replies",
+        .DesktopExport => "sec-desktop-export",
+        .Shortcuts => "sec-shortcuts",
+        .MediaCache => "sec-media-cache",
+        .StorageHealth => "sec-storage-health",
+        .Logout => "sec-logout",
+        .Updates => "sec-updates",
+    }
+}
+
+/// The width of the settings column for an embedded/sidebar layout: the
+/// oracle uses sidebar_width.max(360.) * scale, clamped to the minimum.
+pub fn effective_panel_width(width: f32) -> f32 {
+    if !std.f32.is_finite(width) || width <= 0.0 {
+        return PANEL_WIDTH
+    }
+    std.f32.max(width, MIN_PANEL_WIDTH)
+}
+
+/// The normalized lowercase search text ("" when there is no search).
+pub fn normalized_search(query: str) -> str {
+    std.text.lower(query.trim())
+}
+
+pub fn is_searching(state: SettingsState) -> bool {
+    !normalized_search(state.search.clone()).is_empty()
+}
+
+/// Whether one section matches the search by its title or description,
+/// case-insensitively (the oracle searches heading and description).
+pub fn section_matches(section: Section, catalog: wf.i18n.Catalog, query: str) -> bool {
+    let q = normalized_search(query)
+    if q.is_empty() {
+        return true
+    }
+    let heading = std.text.lower(section_title(section, catalog.clone()))
+    let description = std.text.lower(section_description(section, catalog))
+    heading.contains(q.clone()) || description.contains(q)
+}
+
+/// The sections currently visible in the list (all, or only the matches of
+/// the search).
+pub fn visible_sections(state: SettingsState, catalog: wf.i18n.Catalog) -> Vec<Section> {
+    let out: Vec<Section> = []
+    for i in 0..SECTIONS.len() {
+        let section = SECTIONS[i]
+        if section_matches(section, catalog.clone(), state.search.clone()) {
+            out.push(section)
+        }
+    }
+    out
+}
+
+/// Whether one section is expanded in the current state: the open one, or
+/// every match while searching (searching is wanting to see what is inside).
+pub fn section_expanded(state: SettingsState, section: Section) -> bool {
+    open_section_is(state, section) || is_searching(state)
+}
+
+/// The status shown at the right of a folded row (language, theme, autoreply).
+pub fn section_status(section: Section, state: SettingsState, catalog: wf.i18n.Catalog) -> str {
+    match section {
+        .Appearance => theme_display_name(state.settings.theme_id.clone()),
+        .Language => language_status(state.settings.language.clone(), catalog),
+        .AutomaticReplies => wf.app.autoreply_panel.AutoreplyPanel.status(state.autoreply.clone(), catalog),
+        _ => "",
+    }
+}
+
+/// The language name in use for the folded row of Language.
+pub fn language_status(code: str, catalog: wf.i18n.Catalog) -> str {
+    let wanted = wf.i18n.Locale.try_from_code(code)
+    match wanted {
+        .Some(locale) => locale.display_name(),
+        .None => catalog.t("English"),
     }
 }
 
@@ -1098,6 +1367,46 @@ pub fn update(mut state: SettingsState, move msg: SettingsMsg) -> SettingsChange
 // Drawing
 // ---------------------------------------------------------------------------
 
+priv fn green_slider(
+    mut v: ui.View<SettingsMsg>,
+    key: str,
+    value: f32,
+    min_v: f32,
+    max_v: f32,
+    width: f32,
+    pal: wf.app.theme.Palette,
+    move dec_msg: SettingsMsg,
+    move inc_msg: SettingsMsg,
+) {
+    let span = std.f32.max(max_v - min_v, 0.0001)
+    let ratio = std.f32.clamp((value - min_v) / span, 0.0, 1.0)
+    let track_w = std.f32.max(width - 60.0, 80.0)
+    let fill_w = std.f32.max(track_w * ratio, 6.0)
+    let track_st = v.style(ui.Style { bg: .Some(pal.border_strong), radius: 999.0 })
+    let fill_st = v.style(ui.Style { bg: .Some(pal.accent), radius: 999.0 })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        hover_bg: .Some(pal.bg_hover)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 6.0
+    })
+    let btn_txt = v.style(wf.app.theme.semi_style(12.0, pal.fg))
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        v.row("dec", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: btn_st }) { mut v =>
+            v.on_click(move dec_msg)
+            v.text("m", "−", btn_txt)
+        }
+        v.row("track", ui.Box { w: .Fixed { pt: track_w }, h: .Fixed { pt: 6.0 }, align: .Center, style: track_st }) { mut v =>
+            v.rect("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fixed { pt: 6.0 }, style: fill_st })
+        }
+        v.row("inc", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: btn_st }) { mut v =>
+            v.on_click(move inc_msg)
+            v.text("p", "+", btn_txt)
+        }
+    }
+}
+
 /// Draws the whole settings panel inside the view.
 pub fn draw(state: SettingsState, catalog: wf.i18n.Catalog, mut v: ui.View<SettingsMsg>) {
     let active_id = resolved_theme_id(state.settings.theme_id.clone())
@@ -1306,20 +1615,17 @@ priv fn draw_appearance(
             v.text("radius-label", catalog.t(TEXT_BUBBLE_RADIUS), label_st)
             v.text("radius-value", bubble_radius_text(state.settings.bubble_radius, catalog), muted_st)
         }
-        let radius_spec = ui.kit.SliderSpec {
-            min: -1.0
-            max: wf.model.MAX_BUBBLE_RADIUS
-            step: 1.0
-            width: SLIDER_WIDTH
-        }
-        ui.kit.slider(
+        let radius_val = if state.settings.bubble_radius < 0.0 { 0.0 } else { state.settings.bubble_radius }
+        green_slider(
             mut v,
             "bubble-radius-slider",
-            catalog.t(TEXT_BUBBLE_RADIUS),
-            state.settings.bubble_radius,
-            radius_spec,
-            theme,
-            |value| SettingsMsg.SetBubbleRadius { radius: value },
+            radius_val,
+            0.0,
+            wf.model.MAX_BUBBLE_RADIUS,
+            SLIDER_WIDTH,
+            pal,
+            SettingsMsg.SetBubbleRadius { radius: std.f32.max(0.0, radius_val - 2.0) },
+            SettingsMsg.SetBubbleRadius { radius: std.f32.min(wf.model.MAX_BUBBLE_RADIUS, radius_val + 2.0) },
         )
         let reset_radius_spec = ui.kit.ButtonStyle {
             kind: .Ghost
@@ -1333,20 +1639,17 @@ priv fn draw_appearance(
             v.text("width-label", catalog.t(TEXT_BUBBLE_WIDTH), label_st)
             v.text("width-value", bubble_width_text(state.settings.bubble_width, catalog), muted_st)
         }
-        let width_spec = ui.kit.SliderSpec {
-            min: wf.model.MIN_BUBBLE_WIDTH
-            max: wf.model.MAX_BUBBLE_WIDTH
-            step: 0.01
-            width: SLIDER_WIDTH
-        }
-        ui.kit.slider(
+        let width_val = bubble_width_slider_value(state.settings.bubble_width)
+        green_slider(
             mut v,
             "bubble-width-slider",
-            catalog.t(TEXT_BUBBLE_WIDTH),
-            bubble_width_slider_value(state.settings.bubble_width),
-            width_spec,
-            theme,
-            |value| SettingsMsg.SetBubbleWidth { width: value },
+            width_val,
+            wf.model.MIN_BUBBLE_WIDTH,
+            wf.model.MAX_BUBBLE_WIDTH,
+            SLIDER_WIDTH,
+            pal,
+            SettingsMsg.SetBubbleWidth { width: std.f32.max(wf.model.MIN_BUBBLE_WIDTH, width_val - 0.05) },
+            SettingsMsg.SetBubbleWidth { width: std.f32.min(wf.model.MAX_BUBBLE_WIDTH, width_val + 0.05) },
         )
         let reset_width_spec = ui.kit.ButtonStyle {
             kind: .Ghost
@@ -1360,20 +1663,17 @@ priv fn draw_appearance(
             v.text("font-label", catalog.t(TEXT_MESSAGE_FONT_SCALE), label_st)
             v.text("font-value", message_font_scale_text(state.settings.message_font_scale), muted_st)
         }
-        let font_spec = ui.kit.SliderSpec {
-            min: wf.model.MIN_MESSAGE_FONT_SCALE
-            max: wf.model.MAX_MESSAGE_FONT_SCALE
-            step: 0.01
-            width: SLIDER_WIDTH
-        }
-        ui.kit.slider(
+        let font_val = state.settings.message_font_scale
+        green_slider(
             mut v,
             "message-font-slider",
-            catalog.t(TEXT_MESSAGE_FONT_SCALE),
-            state.settings.message_font_scale,
-            font_spec,
-            theme,
-            |value| SettingsMsg.SetMessageFontScale { scale: value },
+            font_val,
+            wf.model.MIN_MESSAGE_FONT_SCALE,
+            wf.model.MAX_MESSAGE_FONT_SCALE,
+            SLIDER_WIDTH,
+            pal,
+            SettingsMsg.SetMessageFontScale { scale: std.f32.max(wf.model.MIN_MESSAGE_FONT_SCALE, font_val - 0.05) },
+            SettingsMsg.SetMessageFontScale { scale: std.f32.min(wf.model.MAX_MESSAGE_FONT_SCALE, font_val + 0.05) },
         )
     })
 
@@ -1433,21 +1733,17 @@ priv fn draw_appearance(
             v.text("opacity-label", catalog.t(TEXT_WALLPAPER_OPACITY), label_st)
             v.text("opacity-value", wallpaper_opacity_text(state.settings.chat_wallpaper_opacity), muted_st)
         }
-        let opacity_spec = ui.kit.SliderSpec {
-            min: wf.model.MIN_WALLPAPER_OPACITY
-            max: wf.model.DEFAULT_WALLPAPER_OPACITY
-            step: 0.05
-            width: SLIDER_WIDTH
-            disabled: state.settings.chat_wallpaper.trim().is_empty()
-        }
-        ui.kit.slider(
+        let op_val = state.settings.chat_wallpaper_opacity
+        green_slider(
             mut v,
             "wallpaper-opacity-slider",
-            catalog.t(TEXT_WALLPAPER_OPACITY),
-            state.settings.chat_wallpaper_opacity,
-            opacity_spec,
-            theme,
-            |value| SettingsMsg.SetWallpaperOpacity { opacity: value },
+            op_val,
+            wf.model.MIN_WALLPAPER_OPACITY,
+            wf.model.DEFAULT_WALLPAPER_OPACITY,
+            SLIDER_WIDTH,
+            pal,
+            SettingsMsg.SetWallpaperOpacity { opacity: std.f32.max(wf.model.MIN_WALLPAPER_OPACITY, op_val - 0.05) },
+            SettingsMsg.SetWallpaperOpacity { opacity: std.f32.min(wf.model.DEFAULT_WALLPAPER_OPACITY, op_val + 0.05) },
         )
         v.text("opacity-note", catalog.t("A softer picture leaves the bubbles easier to read."), small_st)
     })

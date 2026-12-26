@@ -174,7 +174,98 @@ pub fn App.start() -> App needs {
     let app = App.new(backend, catalog, profile, tz)
     app.apply_loaded_settings(wf.model.load_settings())
     let _ = app.bootstrap()
+    app.screens.agents.state.clients = wf.app.agents_panel.scan_clients()
+    if !app.screens.agents.state.clients.is_empty() {
+        app.screens.agents.state.selected = .Some(app.screens.agents.state.clients[0u64].spec.id.clone())
+    }
     app
+}
+
+/// Applies the initial view requested by `--screen <name>` / `--settings`
+/// without altering interactive defaults when `screen` is empty or `"chats"`.
+pub fn App.apply_cli_screen(mut app: App, screen: str) needs { std.sys.Fs, std.sys.Env } {
+    let key = std.text.lower(screen.trim())
+    if key.is_empty() || key == "chats" {
+        app.show_nav(.Chats)
+        return
+    }
+    if key == "statuses" || key == "states" {
+        app.show_nav(.Statuses)
+        return
+    }
+    if key == "channels" || key == "newsletters" {
+        app.show_nav(.Channels)
+        return
+    }
+    if key == "archive" || key == "archived" {
+        app.show_nav(.Archive)
+        return
+    }
+    if key == "privacy" {
+        app.show_nav(.Privacy)
+        return
+    }
+    if key == "agents" {
+        app.show_nav(.Agents)
+        return
+    }
+    if key == "settings" {
+        app.show_nav(.Settings)
+        return
+    }
+    if key == "settings-light" {
+        let st = app.screens.settings.clone()
+        st.settings.theme_id = "whatsapp-light"
+        app.screens.settings = st
+        app.light = true
+        app.show_nav(.Settings)
+        return
+    }
+    if key == "autoreply" {
+        app.show_nav(.Chats)
+        app.open_screen_root(wf.app.screens.ScreenKind.Autoreply)
+        app.sync_derived()
+        return
+    }
+    if key == "automations" {
+        app.show_nav(.Chats)
+        app.open_screen_root(wf.app.screens.ScreenKind.Automations)
+        app.sync_derived()
+        return
+    }
+    if key == "zaps" {
+        app.show_nav(.Chats)
+        app.open_screen_root(wf.app.screens.ScreenKind.Zaps)
+        app.sync_derived()
+        return
+    }
+    if key == "pairing" {
+        app.show_nav(.Chats)
+        let screens = app.screens.clone()
+        screens.overlays.pairing.status = wf.app.overlays.PairingStatus.Qr
+        screens.overlays.pairing.qr_code = "2@whatfast-blood-demo-pairing-qr,demo,1"
+        screens.open(wf.app.screens.ScreenKind.Overlays)
+        app.screens = screens
+        app.sync_derived()
+        return
+    }
+    if key == "chat-info" {
+        app.show_nav(.Chats)
+        match app.store.selected_chat_id.clone() {
+            .Some(chat_id) => {
+                let panel = app.chat_info.clone()
+                let info_action = wf.app.chat_info.update(
+                    mut panel,
+                    wf.app.chat_info.ChatInfoMsg.Open { chat_id: chat_id },
+                )
+                app.chat_info = panel
+                app.handle_chat_info_action(info_action)
+                app.sync_derived()
+            },
+            .None => (),
+        }
+        return
+    }
 }
 
 /// Applies the profile settings loaded at startup (theme, scale, language,
@@ -1318,6 +1409,7 @@ priv fn App.load_newsletters_rpc(mut app: App) needs { std.sys.Fs } {
     app.next_request_id = req_id + 1u64
     let req = wf.protocol.RpcRequest_Request.ListNewsletters(wf.protocol.ListNewslettersRequest {})
     let envs = app.backend.handle_envelope(request_envelope(req_id, req))
+    let first_jid: str = ""
     for i in 0..envs.len() {
         let env = envs[i].clone()
         match env.body {
@@ -1330,11 +1422,18 @@ priv fn App.load_newsletters_rpc(mut app: App) needs { std.sys.Fs } {
                     app.screens.newsletters.error = Option<str>.None
                     app.store.set_newsletters(resp.newsletters.clone())
                     app.channels_loaded = true
+                    if app.screens.newsletters.selected.is_none() && !resp.newsletters.is_empty() {
+                        first_jid = resp.newsletters[0u64].jid.clone()
+                        app.screens.newsletters.selected = .Some(first_jid.clone())
+                    }
                 },
                 _ => (),
             },
             _ => (),
         }
+    }
+    if !first_jid.is_empty() {
+        app.load_newsletter_posts_rpc(first_jid)
     }
     app.sync_derived()
 }
@@ -1853,7 +1952,18 @@ pub fn draw(app: App, mut v: ui.View<Msg>) needs { std.sys.Fs, wf.platform.WinPl
                 },
             )
             match app.nav {
-                .Chats => draw_chats(mut v, app, pal, scale),
+                .Chats => {
+                    match app.screens.active.clone() {
+                        .Some(kind) => {
+                            if wf.app.screens.ScreenKind.is_overlay(kind) {
+                                draw_chats(mut v, app, pal, scale)
+                            } else {
+                                draw_screen_kind(mut v, kind, app)
+                            }
+                        },
+                        .None => draw_chats(mut v, app, pal, scale),
+                    }
+                },
                 _ => draw_screen_view(mut v, app),
             }
         })
@@ -2006,7 +2116,14 @@ priv fn draw_chats(
 }
 
 priv fn draw_screen_view(mut v: ui.View<Msg>, app: App) needs { wf.platform.WinPlatform } {
-    let kind = screen_kind_for_nav(app.nav)
+    let kind = match app.screens.active.clone() {
+        .Some(active) => if wf.app.screens.ScreenKind.is_overlay(active) {
+            screen_kind_for_nav(app.nav)
+        } else {
+            active
+        },
+        .None => screen_kind_for_nav(app.nav),
+    }
     draw_screen_kind(mut v, kind, app)
 }
 
