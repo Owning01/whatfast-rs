@@ -1,0 +1,467 @@
+namespace wf.app.members
+
+// El panel de los miembros de un grupo y la lista de sus participantes
+// (port 1:1 de crates/whatfast-ui/src/members.rs).
+//
+// Las filas de la lista no se escriben aca: el core ya tiene el port de
+// participant-roster.ts (wf.core.performance.participant_roster_rows) y este
+// modulo solo las dibuja.
+//
+// Adaptaciones documentadas:
+// - MemberPanelState guarda el estado puro del panel en vez de gpui::ListState
+//   y Rc<RefCell<...>>; la lista de filas se dibuja con v.scroll.
+// - ensure_roster y warm_avatars del oraculo spawnean tareas en la app para
+//   pedir el directorio de menciones y los avatares. Aca mark_roster_requested
+//   y warm_avatars modelan esa decision sobre el estado y devuelven los ids
+//   que el llamador debe pedir; draw recibe el mapa de avatares ya resueltos
+//   (Map<str, ui.ImageId>).
+// - El icono WhatfastIcon::User no existe en wf.app.icons; se usa .Users
+//   como icono mas cercano de la cabecera.
+// - El oraculo abre y cierra el panel con MemberPanel::set_open; aca
+//   MemberPanelState.set_open y el mensaje Toggle hacen lo mismo.
+// - El clic de un participante devuelve MemberAction.OpenParticipant para
+//   que la app busque el chat por transport_jid o muestre el aviso de
+//   "This member is not in your conversations yet".
+
+/// El ancho del panel, en pixeles, antes de la escala.
+pub const PANEL_WIDTH: f32 = 240.0
+
+/// El ancho minimo del panel, en pixeles, antes de la escala.
+pub const PANEL_MIN_WIDTH: f32 = 200.0
+
+/// El lado del avatar de un miembro, en pixeles, antes de la escala.
+pub const AVATAR_SIZE: f32 = 39.0
+
+/// Cuantos avatares de la lista se piden a la vez.
+pub const AVATAR_WARMUP: u64 = 24u64
+
+/// La altura de la cabecera del panel, antes de la escala.
+pub const PANEL_HEADER_HEIGHT: f32 = wf.app.theme.HEADER_HEIGHT
+
+pub const TEXT_LOADING_MEMBERS: str = "Loading members…"
+pub const TEXT_YOU: str = "You"
+pub const TEXT_NOT_IN_CHATS: str = "This member is not in your conversations yet"
+pub const ROLE_OWNER: str = "Owner"
+pub const ROLE_ADMIN: str = "Admin"
+
+/// El estado del panel de los miembros.
+pub struct MemberPanelState {
+    /// Si el panel esta acoplado junto a la conversacion.
+    pub open: bool = false
+    /// El chat cuyo directorio de menciones ya se pidio.
+    pub requested: Option<str> = Option<str>.None
+    /// Cuantas filas tenia la lista la ultima vez que se dibujo.
+    pub rows: u64 = 0u64
+    /// La lista de filas en cache: el grupo al que pertenece, cuantos
+    /// participantes tenia y las filas que se armaron.
+    pub cached_chat: str = ""
+    pub cached_count: u64 = 0u64
+    pub cached_rows: Vec<wf.core.performance.ParticipantRosterRow> = []
+    /// Si los avatares de la lista ya se pidieron.
+    pub avatars_warmed: bool = false
+}
+
+pub fn MemberPanelState.new() -> MemberPanelState {
+    MemberPanelState {}
+}
+
+pub fn MemberPanelState.is_open(state: MemberPanelState) -> bool {
+    state.open
+}
+
+/// Acopla el panel junto a la conversacion, o lo desacopla.
+pub fn MemberPanelState.set_open(mut state: MemberPanelState, open: bool) {
+    state.open = open
+}
+
+/// El numero de miembros que muestra la cabecera del panel.
+///
+/// port: memberCountLabel del origen: el conteo del chat cuando esta, y la
+/// cantidad de participantes que llegaron si no.
+pub fn member_count(participant_count: u32, participants_len: u64) -> u32 {
+    if participant_count > 0u32 {
+        participant_count
+    } else if participants_len > 4294967295u64 {
+        4294967295u32
+    } else {
+        participants_len.to_u32()
+    }
+}
+
+/// La etiqueta de la cabecera del panel: "12 members", o "Members" cuando
+/// todavia no se sabe el conteo.
+pub fn member_count_label(count: u32) -> str {
+    if count > 0u32 {
+        "${count} members"
+    } else {
+        "Members"
+    }
+}
+
+/// El nombre que representa a un miembro de la lista.
+///
+/// port: el origen escribe participant.displayName || participant.phoneNumber.
+pub fn participant_name(participant: wf.core.performance.ChatParticipant) -> str {
+    if !participant.display_name.trim().is_empty() {
+        participant.display_name.clone()
+    } else {
+        participant.phone_number.clone()
+    }
+}
+
+/// El rol de un miembro de la lista.
+///
+/// port: el origen escribe "Owner" para el super admin y "Admin" para los
+/// demas administradores.
+pub fn participant_role(participant: wf.core.performance.ChatParticipant) -> Option<str> {
+    if participant.is_super_admin {
+        Option.Some(ROLE_OWNER.clone())
+    } else if participant.is_admin {
+        Option.Some(ROLE_ADMIN.clone())
+    } else {
+        Option.None
+    }
+}
+
+/// Convierte los participantes del puente a los del core.
+///
+/// El core no depende del protocolo, asi que la lista del core se arma con
+/// su propio tipo.
+pub fn core_participants(
+    participants: Vec<wf.protocol.ChatParticipant>,
+) -> Vec<wf.core.performance.ChatParticipant> {
+    let out: Vec<wf.core.performance.ChatParticipant> = []
+    for participant in participants {
+        out.push(wf.core.performance.ChatParticipant {
+            participant_id: participant.participant_id.clone()
+            display_name: participant.display_name.clone()
+            phone_number: participant.phone_number.clone()
+            is_admin: participant.is_admin
+            is_super_admin: participant.is_super_admin
+            is_me: participant.is_me
+        })
+    }
+    out
+}
+
+/// Las filas de la lista de un grupo, con secciones cuando corresponde.
+pub fn roster_rows(
+    participants: Vec<wf.protocol.ChatParticipant>,
+) -> Vec<wf.core.performance.ParticipantRosterRow> {
+    let core = core_participants(participants)
+    wf.core.performance.participant_roster_rows(core, true)
+}
+
+/// Las filas de la lista, armadas de nuevo solo cuando cambia el grupo.
+///
+/// port: el origen guarda las filas en un memo porque un grupo puede tener
+/// miles de miembros y el panel se dibuja en cada cuadro. La cache se keyea
+/// por el grupo y por la cantidad de miembros, la misma senal que usa el
+/// origen para saber que la lista cambio.
+pub fn sync_roster_cache(
+    mut state: MemberPanelState,
+    chat_id: str,
+    participants: Vec<wf.protocol.ChatParticipant>,
+) -> Vec<wf.core.performance.ParticipantRosterRow> {
+    let count = participants.len()
+    if state.cached_chat == chat_id && state.cached_count == count {
+        return state.cached_rows.clone()
+    }
+    let rows = roster_rows(participants)
+    state.cached_chat = chat_id.clone()
+    state.cached_count = count
+    state.cached_rows = rows.clone()
+    rows
+}
+
+/// Pide el directorio de menciones del grupo cuando todavia no esta.
+///
+/// Devuelve true la primera vez por chat, que es cuando el llamador debe
+/// lanzar ensure_mention_directory; false si ya se habia pedido.
+pub fn mark_roster_requested(mut state: MemberPanelState, chat_id: str) -> bool {
+    match state.requested.clone() {
+        Option.Some(previous) => {
+            if previous == chat_id {
+                return false
+            }
+        },
+        Option.None => (),
+    }
+    state.requested = Option.Some(chat_id.clone())
+    true
+}
+
+/// Los ids de los primeros miembros cuyos avatares se piden.
+pub fn warm_avatar_ids(participants: Vec<wf.protocol.ChatParticipant>) -> Vec<str> {
+    let pending: Vec<str> = []
+    let limit = if participants.len() < AVATAR_WARMUP { participants.len() } else { AVATAR_WARMUP }
+    for i in 0..limit {
+        pending.push(participants[i].participant_id.clone())
+    }
+    pending
+}
+
+/// Pide los avatares de los primeros miembros de la lista una sola vez.
+///
+/// Devuelve los ids a pedir, o una lista vacia cuando ya se habian pedido.
+pub fn warm_avatars(
+    mut state: MemberPanelState,
+    participants: Vec<wf.protocol.ChatParticipant>,
+) -> Vec<str> {
+    if state.avatars_warmed {
+        return []
+    }
+    state.avatars_warmed = true
+    warm_avatar_ids(participants)
+}
+
+/// El nombre que muestra una fila: "You" para el propio usuario.
+pub fn row_name(
+    participant: wf.core.performance.ChatParticipant,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    if participant.is_me {
+        catalog.t(TEXT_YOU)
+    } else {
+        participant_name(participant)
+    }
+}
+
+/// El telefono formateado de una fila.
+pub fn phone_label(participant: wf.core.performance.ChatParticipant) -> str {
+    wf.core.phone.format(participant.phone_number.clone())
+}
+
+/// Si la fila se puede pulsar: la del propio usuario no.
+pub fn row_clickable(participant: wf.core.performance.ChatParticipant) -> bool {
+    !participant.is_me
+}
+
+/// Eventos del panel de miembros.
+pub enum MemberMsg {
+    Toggle
+    OpenParticipant { participant_id: str }
+}
+
+/// Lo que el panel le pide a la aplicacion.
+pub enum MemberAction {
+    None
+    OpenParticipant { participant_id: str }
+}
+
+/// Abre o cierra el panel, o pide abrir el chat de un miembro.
+pub fn update(mut state: MemberPanelState, move msg: MemberMsg) -> MemberAction {
+    match move msg {
+        .Toggle => {
+            state.open = !state.open
+            MemberAction.None
+        },
+        .OpenParticipant { participant_id } => {
+            MemberAction.OpenParticipant { participant_id: participant_id }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo (ui.View)
+// ---------------------------------------------------------------------------
+
+/// Dibuja el panel de miembros.
+///
+/// El panel no dibuja nada cuando esta cerrado o cuando la conversacion
+/// abierta no es un grupo: el origen lo oculta en ambos casos.
+pub fn draw(
+    mut v: ui.View<MemberMsg>,
+    state: MemberPanelState,
+    chat_id: str,
+    chat_is_group: bool,
+    participants: Option<Vec<wf.protocol.ChatParticipant>>,
+    participant_count: u32,
+    avatars: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    if !state.open || !chat_is_group {
+        return
+    }
+    let _ = chat_id
+    let ready = participants.is_some()
+    let list: Vec<wf.protocol.ChatParticipant> = match participants.clone() {
+        Option.Some(value) => value,
+        Option.None => []
+    }
+    let count = member_count(participant_count, list.len())
+    let panel_st = v.style(ui.Style {
+        bg: .Some(pal.bg_panel)
+        border: .Some(pal.border)
+        border_w: 1.0
+        clip_children: true
+    })
+    let head_st = v.style(ui.Style {
+        bg: .Some(pal.bg_panel)
+    })
+    let head_text = v.style(wf.app.theme.semi_style(12.5 * scale, pal.fg))
+    let loading_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    v.col("member-panel", ui.Box {
+        w: .Fixed { pt: PANEL_WIDTH * scale }
+        min_w: PANEL_MIN_WIDTH * scale
+        h: .Fill
+        style: panel_st
+    }, { mut v =>
+        v.row("member-panel-head", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: PANEL_HEADER_HEIGHT * scale }
+            align: .Center
+            gap: 10.0 * scale
+            pad: ui.Insets.xy(14.0 * scale, 0.0)
+            style: head_st
+        }, { mut v =>
+            wf.app.uix.icon_view(mut v, "head-icon", 17.0 * scale, .Users, pal.fg_muted, 1.7)
+            v.text("head-count", member_count_label(count), head_text)
+        })
+        wf.app.uix.divider_h(mut v, "member-head-div", pal.border)
+        if ready {
+            let rows = roster_rows(list.clone())
+            draw_roster(mut v, rows, avatars, pal, scale, catalog.clone())
+        } else {
+            v.col("members-loading", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+            }, { mut v =>
+                v.text("loading-label", catalog.t(TEXT_LOADING_MEMBERS), loading_st)
+            })
+        }
+    })
+}
+
+priv fn draw_roster(
+    mut v: ui.View<MemberMsg>,
+    rows: Vec<wf.core.performance.ParticipantRosterRow>,
+    avatars: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let head_st = v.style(wf.app.theme.semi_style(10.5 * scale, pal.fg_muted))
+    v.scroll("members-roster", ui.Box {
+        w: .Fill
+        h: .Fill
+    }, { mut v =>
+        for index in 0..rows.len() {
+            match rows[index].clone() {
+                .Header { key, label } => {
+                    v.row("member-section-${index}", ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: wf.core.performance.PARTICIPANT_HEADER_HEIGHT.to_f32() * scale }
+                        pad: ui.Insets {
+                            left: 14.0 * scale
+                            top: 14.0 * scale
+                            right: 14.0 * scale
+                            bottom: 4.0 * scale
+                        }
+                        align: .Start
+                    }, { mut v =>
+                        v.text("section-label", label.clone(), head_st)
+                    })
+                    let _ = key
+                },
+                .Participant { key, participant, position } => {
+                    let image_id = match avatars.clone().lookup(participant.participant_id.clone()) {
+                        Option.Some(value) => value
+                        Option.None => ui.ImageId.none()
+                    }
+                    draw_participant(
+                        mut v,
+                        index,
+                        key,
+                        participant,
+                        position,
+                        image_id,
+                        pal,
+                        scale,
+                        catalog.clone(),
+                    )
+                },
+            }
+        }
+    })
+}
+
+priv fn draw_participant(
+    mut v: ui.View<MemberMsg>,
+    index: u64,
+    key: str,
+    participant: wf.core.performance.ChatParticipant,
+    position: u32,
+    image_id: ui.ImageId,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let row_st = v.style(ui.Style {
+        hover_bg: .Some(pal.bg_hover)
+    })
+    let name_st = v.style(wf.app.theme.semi_style(12.5 * scale, pal.fg))
+    let phone_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let badge_st = v.style(ui.Style {
+        bg: .Some(pal.accent_soft)
+        radius: 4.0 * scale
+        pad: ui.Insets.xy(6.0 * scale, 3.0 * scale)
+    })
+    let role_st = v.style(wf.app.theme.text_style(10.5 * scale, pal.accent))
+    let display_name = row_name(participant.clone(), catalog.clone())
+    let shown_name = wf.app.uix.ellipsize_chars(display_name.clone(), 26u64)
+    let shown_phone = wf.app.uix.ellipsize_chars(phone_label(participant.clone()), 24u64)
+    let clickable = row_clickable(participant.clone())
+    let participant_id = participant.participant_id.clone()
+    let avatar_name = participant_name(participant.clone())
+    let role = participant_role(participant.clone())
+    let row_key = "participant-row-${index}-${key}"
+    let _ = position
+    v.row(row_key, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: wf.core.performance.PARTICIPANT_ROW_HEIGHT.to_f32() * scale }
+        align: .Center
+        gap: 10.0 * scale
+        pad: ui.Insets.xy(14.0 * scale, 7.0 * scale)
+        style: row_st
+    }, { mut v =>
+        if clickable {
+            v.on_click(MemberMsg.OpenParticipant { participant_id: participant_id.clone() })
+        }
+        wf.app.uix.avatar_circle(
+            mut v,
+            "av",
+            participant.participant_id.clone(),
+            avatar_name.clone(),
+            AVATAR_SIZE * scale,
+            pal.is_dark,
+            image_id,
+        )
+        v.col("member-row-info", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 2.0 * scale
+        }, { mut v =>
+            v.text("member-name", shown_name.clone(), name_st)
+            v.text("member-phone", shown_phone.clone(), phone_st)
+        })
+        match role {
+            Option.Some(value) => {
+                v.row("member-role", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    align: .Center
+                    justify: .Center
+                    style: badge_st
+                }, { mut v =>
+                    v.text("role-label", value.clone(), role_st)
+                })
+            },
+            Option.None => (),
+        }
+    })
+}

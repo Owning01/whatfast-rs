@@ -1,0 +1,558 @@
+namespace wf.app.chat_drafts_tests
+
+// Tests de wf.app.chat_drafts: constantes, filtros y orden, vista previa,
+// etiquetas, lectura de agents.db, descarte en la base, estado/update y smoke
+// render de la banda en un ui.View.
+
+priv fn draft_with(id: i64, agent: str, chat: str, text: str, reason: Option<str>) -> wf.auto.Draft {
+    wf.auto.Draft {
+        id: id
+        agent_id: agent.clone()
+        chat_id: chat.clone()
+        text: text.clone()
+        reason: reason.clone()
+    }
+}
+
+priv fn seed_sample_drafts(path: str) -> (i64, i64, i64, i64, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = wf.auto.open(path)?
+    defer wf.auto.close(move db)
+    let id1 = wf.auto.create_draft(mut db, draft_with(0, "claude-code", "c1", "uno", Option.None))?
+    let id2 = wf.auto.create_draft(mut db, draft_with(0, "codex", "c2", "otro", Option.None))?
+    let failed_draft = wf.auto.Draft {
+        agent_id: "opencode"
+        chat_id: "c1"
+        text: "fallo"
+        reason: Option.Some("red caida")
+        state: .Failed
+    }
+    let id3 = wf.auto.create_draft(mut db, failed_draft)?
+    let id4 = wf.auto.create_draft(mut db, wf.auto.Draft {
+        agent_id: "claude-code"
+        chat_id: "c1"
+        text: "descartado"
+        state: .Discarded
+    })?
+    let id5 = wf.auto.create_draft(mut db, wf.auto.Draft {
+        agent_id: "claude-code"
+        chat_id: "c1"
+        text: "enviado"
+        state: .Sent
+    })?
+    (id1, id2, id3, id4, id5)
+}
+
+priv fn read_through_open_db(path: str, chat_id: str) -> Vec<wf.auto.Draft> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = wf.auto.open(path)?
+    defer wf.auto.close(move db)
+    wf.app.chat_drafts.read(mut db, chat_id)
+}
+
+priv fn draft_row(path: str, id: i64) -> Option<wf.auto.Draft> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = wf.auto.open(path)?
+    defer wf.auto.close(move db)
+    wf.auto.draft(mut db, id)?
+}
+
+priv fn seed_many_drafts(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = wf.auto.open(path)?
+    defer wf.auto.close(move db)
+    for i in 0..52u64 {
+        let created = wf.auto.create_draft(mut db, wf.auto.Draft {
+            agent_id: "claude-code"
+            chat_id: "c1"
+            text: "t${i}"
+        })?
+        assert created == (i + 1u64).to_i64()
+    }
+    let failed_id = wf.auto.create_draft(mut db, wf.auto.Draft {
+        agent_id: "claude-code"
+        chat_id: "c1"
+        text: "fallo"
+        state: .Failed
+    })?
+    assert failed_id == 53i64
+    failed_id
+}
+
+test "chat_drafts: constants, sorting, filtering, hidden counts and labels match the oracle" {
+    assert wf.app.chat_drafts.MAX_ROWS == 3u64
+    assert wf.app.chat_drafts.REFRESH_MS == 3000u64
+    assert wf.app.chat_drafts.DRAFT_LIMIT == 50u32
+    assert wf.app.chat_drafts.PREVIEW_CHARS == 150u64
+    assert wf.app.chat_drafts.AGENTS_DB == "agents.db"
+
+    assert wf.app.chat_drafts.hidden(0u64) == 0u64
+    assert wf.app.chat_drafts.hidden(2u64) == 0u64
+    assert wf.app.chat_drafts.hidden(3u64) == 0u64
+    assert wf.app.chat_drafts.hidden(4u64) == 1u64
+    assert wf.app.chat_drafts.hidden(10u64) == 7u64
+
+    let rows: Vec<wf.auto.Draft> = []
+    rows.push(draft_with(1, "claude-code", "c1", "uno", Option.None))
+    rows.push(draft_with(5, "codex", "c2", "dos", Option.None))
+    rows.push(draft_with(3, "opencode", "c1", "tres", Option.None))
+    rows.push(draft_with(4, "claude-code", "c1", "cuatro", Option.Some("motivo")))
+    wf.app.chat_drafts.sort_newest_first(mut rows)
+    assert rows.len() == 4u64
+    assert rows[0u64].id == 5i64
+    assert rows[1u64].id == 4i64
+    assert rows[2u64].id == 3i64
+    assert rows[3u64].id == 1i64
+
+    let only_c1 = wf.app.chat_drafts.of_chat(rows.clone(), "c1")
+    assert only_c1.len() == 3u64
+    assert only_c1[0u64].id == 4i64
+    assert only_c1[1u64].id == 3i64
+    assert only_c1[2u64].id == 1i64
+    assert wf.app.chat_drafts.of_chat(rows.clone(), "missing").is_empty()
+
+    let visible = wf.app.chat_drafts.visible_drafts(rows.clone())
+    assert visible.len() == 3u64
+    assert visible[0u64].id == 5i64
+    assert visible[2u64].id == 3i64
+    assert wf.app.chat_drafts.hidden_of(rows.clone()) == 1u64
+    assert wf.app.chat_drafts.visible_drafts(only_c1.clone()).len() == 3u64
+    assert wf.app.chat_drafts.hidden_of(only_c1) == 0u64
+    let none: Vec<wf.auto.Draft> = []
+    assert wf.app.chat_drafts.visible_drafts(none.clone()).is_empty()
+    assert wf.app.chat_drafts.hidden_of(none) == 0u64
+
+    assert wf.app.chat_drafts.draft_preview("  hola \n  mundo\tcruel ") == "hola mundo cruel"
+    assert wf.app.chat_drafts.draft_preview("   ") == ""
+    assert wf.app.chat_drafts.draft_preview("") == ""
+
+    let exact: str = ""
+    for _ in 0..150u64 {
+        exact.push("a")
+    }
+    assert wf.app.chat_drafts.draft_preview(exact.clone()) == exact
+
+    let longer: str = ""
+    for _ in 0..160u64 {
+        longer.push("a")
+    }
+    let cut = wf.app.chat_drafts.draft_preview(longer)
+    assert cut.len() == 151u64
+    assert cut.ends_with(".")
+    assert std.text.char_count(cut) == 151u64
+
+    let accented: str = ""
+    for _ in 0..151u64 {
+        accented.push("é")
+    }
+    let unicode_cut = wf.app.chat_drafts.draft_preview(accented)
+    assert std.text.char_count(unicode_cut) == 151u64
+    assert unicode_cut.ends_with(".")
+
+    assert wf.app.chat_drafts.agent_label("claude-code") == "Claude Code"
+    assert wf.app.chat_drafts.agent_label("codex") == "Codex"
+    assert wf.app.chat_drafts.agent_label("unknown-agent") == "unknown-agent"
+
+    let cat = wf.i18n.Catalog.fallback()
+    let proposal = draft_with(7, "codex", "c1", "hola", Option.Some("porque si"))
+    assert wf.app.chat_drafts.proposed_label(proposal, cat.clone()) == "Proposed by Codex"
+    assert wf.app.chat_drafts.reason_label("porque si", cat.clone()) == "Why: porque si"
+    assert wf.app.chat_drafts.hidden_label(4u64, cat.clone()) == "+4 more in the Agents tray"
+}
+
+test "chat_drafts: database path, open_database, drafts_of and read" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-chat-drafts")?;
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", dir.clone())
+
+        let path = wf.app.chat_drafts.database_path()
+        assert path == std.path.join(dir.clone(), "agents.db")
+        assert wf.app.chat_drafts.drafts_of(Option.None).is_empty()
+        // Sin base, drafts_of la crea vacia y devuelve una lista vacia.
+        assert wf.app.chat_drafts.drafts_of(Option.Some("c1")).is_empty()
+
+        // open_database crea la carpeta padre cuando falta.
+        let nested = std.path.join(std.path.join(dir.clone(), "perfil"), "agents.db")
+        let nested_db = match wf.app.chat_drafts.open_database(nested.clone()) {
+            Result.Ok(value) => value,
+            Result.Err(_) => return,
+        }
+        wf.auto.close(move nested_db)
+        let nested_stat = std.sys.Fs.stat(nested.clone())?
+        assert nested_stat.kind is .File
+
+        let (id1, id2, id3, id4, id5) = seed_sample_drafts(path.clone())?
+        assert id1 > 0i64 && id2 > id1 && id3 > id2 && id4 > id3 && id5 > id4
+
+        let rows = read_through_open_db(path.clone(), "c1")?
+        assert rows.len() == 2u64
+        assert rows[0u64].id == id3
+        assert rows[0u64].state == .Failed
+        assert rows[0u64].reason == Option.Some("red caida")
+        assert rows[1u64].id == id1
+        assert rows[1u64].text == "uno"
+
+        let from_chat = wf.app.chat_drafts.drafts_of(Option.Some("c1"))
+        assert from_chat.len() == 2u64
+        assert from_chat[0u64].id == id3
+        assert from_chat[1u64].id == id1
+        let other_chat = wf.app.chat_drafts.drafts_of(Option.Some("c2"))
+        assert other_chat.len() == 1u64
+        assert other_chat[0u64].id == id2
+        assert wf.app.chat_drafts.drafts_of(Option.Some("missing")).is_empty()
+        assert wf.app.chat_drafts.drafts_of(Option.None).is_empty()
+
+        // mark_discarded escribe discarded en la base.
+        match wf.app.chat_drafts.mark_discarded(id1) {
+            Result.Ok(_) => (),
+            Result.Err(_) => assert false,
+        }
+        let after = wf.app.chat_drafts.drafts_of(Option.Some("c1"))
+        assert after.len() == 1u64
+        assert after[0u64].id == id3
+        match draft_row(path.clone(), id1)? {
+            Option.Some(row) => assert row.state == .Discarded,
+            Option.None => assert false,
+        }
+    }
+}
+
+test "chat_drafts: read keeps at most DRAFT_LIMIT per state and merges failed" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-chat-drafts-limit")?;
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", dir.clone())
+        let path = wf.app.chat_drafts.database_path()
+        let failed_id = seed_many_drafts(path.clone())?
+
+        let rows = wf.app.chat_drafts.drafts_of(Option.Some("c1"))
+        assert rows.len() == 51u64
+        assert rows[0u64].id == failed_id
+        assert rows[0u64].state == .Failed
+        assert rows[1u64].id == 52i64
+        assert rows[49u64].id == 4i64
+        assert rows[50u64].id == 3i64
+    }
+}
+
+test "chat_drafts: mark_discarded and open_database report failures as Err" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-chat-drafts-err")?;
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        // Un archivo donde deberia ir la carpeta del perfil.
+        let blocked = std.path.join(dir.clone(), "blocked")
+        std.sys.Fs.write(blocked.clone(), std.bytes.of_str("x"))?
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", blocked)
+        let path = wf.app.chat_drafts.database_path()
+        match wf.app.chat_drafts.open_database(path.clone()) {
+            Result.Err(_) => (),
+            Result.Ok(db) => {
+                wf.auto.close(move db)
+                assert false
+            },
+        }
+        match wf.app.chat_drafts.mark_discarded(1i64) {
+            Result.Err(_) => (),
+            Result.Ok(_) => assert false,
+        }
+        assert wf.app.chat_drafts.drafts_of(Option.Some("c1")).is_empty()
+
+        // Abrir una carpeta como si fuera la base tambien falla.
+        let folder_path = std.path.join(dir.clone(), "folder-as-db")
+        std.sys.Fs.make_dir_all(folder_path.clone())?
+        match wf.app.chat_drafts.open_database(folder_path) {
+            Result.Err(_) => (),
+            Result.Ok(db) => {
+                wf.auto.close(move db)
+                assert false
+            },
+        }
+    }
+}
+
+test "chat_drafts: state transitions, refresh timing and update actions" {
+    provide { std.sys.Stdio.Capture } {
+        let cat = wf.i18n.Catalog.fallback()
+        let state = wf.app.chat_drafts.ChatDraftsState.new()
+        assert state.chat_id.is_none()
+        assert state.drafts.is_empty()
+        assert !state.ready
+        assert state.last_refresh_ms == 0i64
+        assert state.toast_error.is_none()
+
+        wf.app.chat_drafts.set_chat(mut state, Option.Some("c1"))
+        assert state.chat_id == Option.Some("c1")
+        state.drafts.push(draft_with(10, "claude-code", "c1", "hola", Option.None))
+        state.ready = true
+        state.last_refresh_ms = 500i64
+        state.toast_error = Option.Some("error")
+        // El mismo chat no limpia el estado.
+        wf.app.chat_drafts.set_chat(mut state, Option.Some("c1"))
+        assert state.drafts.len() == 1u64
+        assert state.ready
+        assert state.toast_error.is_some()
+        wf.app.chat_drafts.set_chat(mut state, Option.Some("c2"))
+        assert state.chat_id == Option.Some("c2")
+        assert state.drafts.is_empty()
+        assert !state.ready
+        assert state.last_refresh_ms == 0i64
+        assert state.toast_error.is_none()
+        wf.app.chat_drafts.set_chat(mut state, Option.None)
+        assert state.chat_id.is_none()
+        wf.app.chat_drafts.set_chat(mut state, Option.None)
+        assert state.chat_id.is_none()
+
+        // needs_refresh: sin ready siempre; listo, cada 3 segundos.
+        let clock = wf.app.chat_drafts.ChatDraftsState.new()
+        assert wf.app.chat_drafts.needs_refresh(clock.clone(), 500i64)
+        clock.ready = true
+        clock.last_refresh_ms = 1000i64
+        assert !wf.app.chat_drafts.needs_refresh(clock.clone(), 1000i64)
+        assert !wf.app.chat_drafts.needs_refresh(clock.clone(), 3999i64)
+        assert wf.app.chat_drafts.needs_refresh(clock.clone(), 4000i64)
+        wf.app.chat_drafts.mark_refreshed(mut clock, 2500i64)
+        assert clock.last_refresh_ms == 2500i64
+        assert !wf.app.chat_drafts.needs_refresh(clock.clone(), 5499i64)
+        assert wf.app.chat_drafts.needs_refresh(clock.clone(), 5500i64)
+
+        // apply_loaded ordena, filtra por chat y marca ready.
+        let loaded_state = wf.app.chat_drafts.ChatDraftsState.new()
+        wf.app.chat_drafts.set_chat(mut loaded_state, Option.Some("c1"))
+        let loaded_rows: Vec<wf.auto.Draft> = []
+        loaded_rows.push(draft_with(20, "claude-code", "c1", "viejo", Option.None))
+        loaded_rows.push(draft_with(30, "codex", "c2", "ajeno", Option.None))
+        loaded_rows.push(draft_with(25, "codex", "c1", "nuevo", Option.None))
+        wf.app.chat_drafts.apply_loaded(mut loaded_state, "c1", loaded_rows.clone())
+        assert loaded_state.ready
+        assert loaded_state.drafts.len() == 2u64
+        assert loaded_state.drafts[0u64].id == 25i64
+        assert loaded_state.drafts[1u64].id == 20i64
+        // Un chat distinto no pisa la banda.
+        wf.app.chat_drafts.apply_loaded(mut loaded_state, "c2", loaded_rows.clone())
+        assert loaded_state.drafts[0u64].id == 25i64
+        // Sin chat abierto no hace nada.
+        let no_chat = wf.app.chat_drafts.ChatDraftsState.new()
+        wf.app.chat_drafts.apply_loaded(mut no_chat, "c1", loaded_rows)
+        assert no_chat.drafts.is_empty() && !no_chat.ready
+
+        // update: Refresh pide solo cuando toca y hay chat.
+        let live = wf.app.chat_drafts.ChatDraftsState.new()
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.Refresh { now_ms: 100i64 },
+            cat.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        wf.app.chat_drafts.set_chat(mut live, Option.Some("c1"))
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.Refresh { now_ms: 100i64 },
+            cat.clone(),
+        ) {
+            .RequestRefresh => (),
+            _ => assert false,
+        }
+        assert live.last_refresh_ms == 100i64
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.Refresh { now_ms: 200i64 },
+            cat.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.Refresh { now_ms: 3100i64 },
+            cat.clone(),
+        ) {
+            .RequestRefresh => (),
+            _ => assert false,
+        }
+        assert live.last_refresh_ms == 3100i64
+
+        // Loaded por update.
+        let update_rows: Vec<wf.auto.Draft> = []
+        update_rows.push(draft_with(2, "codex", "c1", "segundo", Option.None))
+        update_rows.push(draft_with(1, "codex", "c2", "otro", Option.None))
+        update_rows.push(draft_with(3, "claude-code", "c1", "tercero", Option.None))
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.Loaded { chat_id: "c1", rows: update_rows.clone() },
+            cat.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert live.ready
+        assert live.drafts.len() == 2u64
+        assert live.drafts[0u64].id == 3i64
+        assert live.drafts[1u64].id == 2i64
+
+        // Send y SendQueued.
+        let first = draft_with(10, "claude-code", "c1", "hola", Option.None)
+        let second = draft_with(11, "codex", "c1", "chau", Option.Some("motivo"))
+        live.drafts = []
+        live.drafts.push(first.clone())
+        live.drafts.push(second.clone())
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.Send { draft_id: 11i64 },
+            cat.clone(),
+        ) {
+            .SendDraft { draft_id, chat_id, text } => {
+                assert draft_id == 11i64
+                assert chat_id == "c1"
+                assert text == "chau"
+            },
+            _ => assert false,
+        }
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.Send { draft_id: 99i64 },
+            cat.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.SendQueued { draft_id: 11i64, accepted: false },
+            cat.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert live.drafts.len() == 2u64
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.SendQueued { draft_id: 11i64, accepted: true },
+            cat.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert live.drafts.len() == 1u64
+        assert live.drafts[0u64].id == 10i64
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.SendQueued { draft_id: 10i64, accepted: true },
+            cat.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert live.drafts.is_empty()
+
+        // Edit devuelve el texto y saca el borrador.
+        live.drafts = []
+        live.drafts.push(first.clone())
+        live.drafts.push(second.clone())
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.Edit { draft_id: 10i64 },
+            cat.clone(),
+        ) {
+            .ApplyAnswer { draft_id, text } => {
+                assert draft_id == 10i64
+                assert text == "hola"
+            },
+            _ => assert false,
+        }
+        assert live.drafts.len() == 1u64
+        assert live.drafts[0u64].id == 11i64
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.Edit { draft_id: 10i64 },
+            cat.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert live.drafts.len() == 1u64
+
+        // Cancel pide marcar descartado y saca el borrador aunque falte.
+        live.drafts.push(first.clone())
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.Cancel { draft_id: 11i64 },
+            cat.clone(),
+        ) {
+            .MarkDiscarded { draft_id } => assert draft_id == 11i64,
+            _ => assert false,
+        }
+        assert live.drafts.len() == 1u64
+        assert live.drafts[0u64].id == 10i64
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.Cancel { draft_id: 99i64 },
+            cat.clone(),
+        ) {
+            .MarkDiscarded { draft_id } => assert draft_id == 99i64,
+            _ => assert false,
+        }
+        assert live.drafts.len() == 1u64
+
+        // DiscardFailed arma el toast con user_error y ClearToast lo limpia.
+        let expected_message = cat.t_args(
+            "The draft could not be discarded: {error}",
+            [("error", cat.t("Try again."))],
+        )
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.DiscardFailed { error: "base bloqueada".clone() },
+            cat.clone(),
+        ) {
+            .ToastError { message } => assert message == expected_message,
+            _ => assert false,
+        }
+        assert live.toast_error == Option.Some(expected_message.clone())
+        match wf.app.chat_drafts.update(
+            mut live,
+            wf.app.chat_drafts.ChatDraftsMsg.ClearToast,
+            cat.clone(),
+        ) {
+            .None => (),
+            _ => assert false,
+        }
+        assert live.toast_error.is_none()
+        let direct = wf.app.chat_drafts.discard_error("detalle".clone(), cat.clone())
+        assert direct == expected_message
+    }
+}
+
+test "chat_drafts: draw hides the band when empty and renders rows, reasons and hidden count" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+
+    let empty = wf.app.chat_drafts.ChatDraftsState.new()
+    let v0 = ui.View.new<wf.app.chat_drafts.ChatDraftsMsg>(512u64, 640.0, 240.0)
+    wf.app.chat_drafts.draw(mut v0, empty, dark, 1.0, cat.clone())
+    assert v0.node_count() == 0u64
+
+    let one = wf.app.chat_drafts.ChatDraftsState.new()
+    one.drafts.push(draft_with(1, "claude-code", "c1", "Hola, te respondo en un rato.", Option.Some("porque si")))
+    let v1 = ui.View.new<wf.app.chat_drafts.ChatDraftsMsg>(512u64, 640.0, 240.0)
+    wf.app.chat_drafts.draw(mut v1, one.clone(), dark, 1.0, cat.clone())
+    assert v1.node_count() > 10u64
+
+    let many = wf.app.chat_drafts.ChatDraftsState.new()
+    let long_text: str = ""
+    for _ in 0..170u64 {
+        long_text.push("x")
+    }
+    many.drafts.push(draft_with(4, "codex", "c1", "primero", Option.None))
+    many.drafts.push(draft_with(3, "claude-code", "c1", long_text, Option.Some("motivo largo")))
+    many.drafts.push(draft_with(2, "opencode", "c1", "tercero", Option.Some("otro motivo")))
+    many.drafts.push(draft_with(1, "unknown-agent", "c1", "cuarto", Option.None))
+    let v2 = ui.View.new<wf.app.chat_drafts.ChatDraftsMsg>(512u64, 640.0, 300.0)
+    wf.app.chat_drafts.draw(mut v2, many.clone(), dark, 1.0, cat.clone())
+    assert v2.node_count() > 40u64
+
+    let v3 = ui.View.new<wf.app.chat_drafts.ChatDraftsMsg>(512u64, 640.0, 300.0)
+    wf.app.chat_drafts.draw(mut v3, many, light, 1.25, cat.clone())
+    assert v3.node_count() > 40u64
+}

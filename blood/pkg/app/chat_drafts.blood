@@ -1,0 +1,586 @@
+namespace wf.app.chat_drafts
+
+// Los borradores que un agente propuso para la conversacion en pantalla
+// (port 1:1 de crates/whatfast-ui/src/chat_drafts.rs).
+//
+// La pantalla de agentes lista todos los borradores del perfil. Este modulo
+// dibuja los del chat abierto sobre el compositor: una banda con el texto, el
+// agente que lo escribio y el motivo, y tres botones para enviarlo, editarlo o
+// descartarlo.
+//
+// La banda lee agents.db y no guarda nada propio: una base que no abre deja
+// la conversacion como estaba, sin banda.
+//
+// Adaptaciones documentadas:
+// - El oraculo vive dentro de Whatfast y lee app.store / app.agent_drafts.
+//   Aca ChatDraftsState guarda el chat abierto, los borradores, el reloj de
+//   refresco y el toast de error; update devuelve la accion externa (pedir
+//   refresco, enviar, aplicar texto, marcar descartado, avisar error).
+// - database_path, open_database, draft_preview y el refresco de 3 s se
+//   portan desde agents_panel.rs, de donde el oraculo los importa.
+// - mark_discarded si escribe agents.db (set_draft_state a Discarded) y
+//   devuelve Result<(), str>; update no toca la base: devuelve
+//   MarkDiscarded para que el llamador lo ejecute y responda DiscardFailed
+//   si falla.
+// - El dibujo usa v.col/v.row de ui 0.0.23: no hay border_t por lado, asi
+//   que la linea entre filas se dibuja con divider_h.
+
+/// Cuantos borradores de un chat lista la banda antes de contar el resto.
+pub const MAX_ROWS: u64 = 3u64
+
+/// Cada cuanto la banda vuelve a leer agents.db, en milisegundos.
+pub const REFRESH_MS: u64 = 3000u64
+
+/// Cuantos borradores de cada estado le pide la banda a la base.
+///
+/// La banda solo muestra los del chat abierto, pero la consulta es la misma
+/// que corre la bandeja de agentes: cincuenta filas de cada perfil es una
+/// lectura barata y cubre los chats entre los que el usuario se mueve.
+pub const DRAFT_LIMIT: u32 = 50u32
+
+/// Cuantos caracteres tiene la vista previa del texto de un borrador.
+pub const PREVIEW_CHARS: u64 = 150u64
+
+/// El archivo de la base de los agentes.
+pub const AGENTS_DB: str = "agents.db"
+
+// ---------------------------------------------------------------------------
+// Base de datos
+// ---------------------------------------------------------------------------
+
+/// La direccion de la base de los agentes en el perfil.
+pub fn database_path() -> str needs { std.sys.Env } {
+    std.path.join(wf.model.data_dir(), AGENTS_DB)
+}
+
+/// Abre la base de los agentes, creando la carpeta del perfil si hace falta.
+pub fn open_database(path: str) -> Result<wf.auto.Db, str> needs { std.sys.Fs } {
+    match wf.platform.path_parent(path.clone()) {
+        Option.Some(parent) => {
+            let made: Result<(), str> = try {
+                std.sys.Fs.make_dir_all(parent.clone())?
+                .Ok(())
+            } catch {
+                _ => .Err("${parent}: could not create the folder")
+            }
+            made?
+        },
+        Option.None => (),
+    }
+    let opened: Result<wf.auto.Db, str> = try {
+        .Ok(wf.auto.open(path.clone())?)
+    } catch {
+        _ => .Err("${path}: could not open the database")
+    }
+    opened
+}
+
+/// Los borradores propuestos de un chat, los mas nuevos primero.
+///
+/// None cuando no hay ningun chat abierto: la banda pertenece a una
+/// conversacion, asi que sin una no hay nada que leer.
+pub fn drafts_of(chat_id: Option<str>) -> Vec<wf.auto.Draft> needs { std.sys.Env, std.sys.Fs } {
+    let wanted = match chat_id {
+        Option.Some(value) => value,
+        Option.None => return [],
+    }
+    let db = match open_database(database_path()) {
+        Result.Ok(value) => value,
+        Result.Err(_) => return [],
+    }
+    let rows = read(mut db, wanted.clone())
+    wf.auto.close(move db)
+    rows
+}
+
+/// Los borradores propuestos de un chat, leidos de una base ya abierta.
+///
+/// Una lectura fallida deja la banda vacia y no es un error de la
+/// conversacion: los borradores vienen de otro proceso, y los mensajes del
+/// chat son los que importan.
+pub fn read(mut db: wf.auto.Db, chat_id: str) -> Vec<wf.auto.Draft> needs { std.sys.Fs } {
+    let drafts: Vec<wf.auto.Draft> = []
+    // Un borrador cuyo envio fallo conserva su texto para reintentar:
+    // pertenece a la banda igual que uno propuesto, con la falla como motivo.
+    let proposed: Vec<wf.auto.Draft> = try {
+        wf.auto.list_drafts(mut db, .Proposed, DRAFT_LIMIT)?
+    } catch {
+        _ => []
+    }
+    for draft in proposed {
+        drafts.push(draft.clone())
+    }
+    let failed: Vec<wf.auto.Draft> = try {
+        wf.auto.list_drafts(mut db, .Failed, DRAFT_LIMIT)?
+    } catch {
+        _ => []
+    }
+    for draft in failed {
+        drafts.push(draft.clone())
+    }
+    sort_newest_first(mut drafts)
+    of_chat(drafts, chat_id)
+}
+
+/// Ordena los borradores por id descendente: los mas nuevos primero.
+pub fn sort_newest_first(mut rows: Vec<wf.auto.Draft>) {
+    let i: u64 = 1u64
+    while i < rows.len() {
+        let current = rows[i].clone()
+        let j: u64 = i
+        while j > 0u64 && rows[j - 1u64].id < current.id {
+            rows[j] = rows[j - 1u64].clone()
+            j -= 1u64
+        }
+        rows[j] = current
+        i += 1u64
+    }
+}
+
+/// Los borradores de un chat, en el orden en que vienen.
+pub fn of_chat(rows: Vec<wf.auto.Draft>, chat_id: str) -> Vec<wf.auto.Draft> {
+    let out: Vec<wf.auto.Draft> = []
+    for draft in rows {
+        if draft.chat_id == chat_id {
+            out.push(draft.clone())
+        }
+    }
+    out
+}
+
+/// Cuantos borradores del chat la banda no lista.
+pub fn hidden(count: u64) -> u64 {
+    count.saturating_sub(MAX_ROWS)
+}
+
+/// Los primeros MAX_ROWS borradores que la banda dibuja.
+pub fn visible_drafts(drafts: Vec<wf.auto.Draft>) -> Vec<wf.auto.Draft> {
+    let out: Vec<wf.auto.Draft> = []
+    let limit = if drafts.len() < MAX_ROWS { drafts.len() } else { MAX_ROWS }
+    for i in 0..limit {
+        out.push(drafts[i].clone())
+    }
+    out
+}
+
+/// Cuantos borradores de la lista quedan fuera de la banda.
+pub fn hidden_of(drafts: Vec<wf.auto.Draft>) -> u64 {
+    hidden(drafts.len())
+}
+
+/// Marca el borrador como descartado en agents.db.
+///
+/// Una falla vuelve al usuario como toast: la fila sigue proposed y la
+/// proxima lectura la trae de nuevo, que es mejor que tapar el error.
+pub fn mark_discarded(draft_id: i64) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    let db = open_database(database_path())?
+    let written: Result<bool, str> = try {
+        .Ok(wf.auto.set_draft_state(mut db, draft_id, .Discarded)?)
+    } catch {
+        e => .Err("${e}")
+    }
+    wf.auto.close(move db)
+    match written {
+        Result.Ok(_) => Result.Ok(()),
+        Result.Err(detail) => Result.Err(detail),
+    }
+}
+
+/// El texto del toast cuando no se pudo descartar un borrador.
+pub fn discard_error(detail: str, catalog: wf.i18n.Catalog) -> str needs { std.sys.Stdio } {
+    let shown = wf.app.helpers.user_error(detail, catalog.clone())
+    catalog.t_args("The draft could not be discarded: {error}", [("error", shown)])
+}
+
+// ---------------------------------------------------------------------------
+// Texto y etiquetas
+// ---------------------------------------------------------------------------
+
+/// Las dos lineas del texto de un borrador, cortadas al espacio de la fila.
+pub fn draft_preview(text: str) -> str {
+    let flat = std.text.join(text.split_whitespace(), " ")
+    if std.text.char_count(flat) <= PREVIEW_CHARS {
+        return flat
+    }
+    let cut: str = ""
+    let count: u64 = 0u64
+    for ch in flat.chars() {
+        if count >= PREVIEW_CHARS {
+            break
+        }
+        cut.push_char(ch)
+        count += 1u64
+    }
+    cut.push(".")
+    cut
+}
+
+/// El nombre legible del agente que escribio un borrador.
+pub fn agent_label(agent_id: str) -> str {
+    match wf.agents.by_id(agent_id.clone()) {
+        Option.Some(spec) => spec.name,
+        Option.None => agent_id,
+    }
+}
+
+/// La etiqueta de quien propuso el borrador.
+pub fn proposed_label(draft: wf.auto.Draft, catalog: wf.i18n.Catalog) -> str {
+    let agent = agent_label(draft.agent_id.clone())
+    catalog.t_args("Proposed by {agent}", [("agent", agent)])
+}
+
+/// La etiqueta del motivo del borrador.
+pub fn reason_label(reason: str, catalog: wf.i18n.Catalog) -> str {
+    catalog.t_args("Why: {reason}", [("reason", reason.clone())])
+}
+
+/// La etiqueta de cuantos borradores mas hay en la bandeja de agentes.
+pub fn hidden_label(count: u64, catalog: wf.i18n.Catalog) -> str {
+    catalog.t_args("+{count} more in the Agents tray", [("count", "${count}")])
+}
+
+// ---------------------------------------------------------------------------
+// Estado y transiciones
+// ---------------------------------------------------------------------------
+
+/// El estado de la banda de borradores de un chat.
+pub struct ChatDraftsState {
+    pub chat_id: Option<str> = Option<str>.None
+    pub drafts: Vec<wf.auto.Draft> = []
+    pub ready: bool = false
+    pub last_refresh_ms: i64 = 0i64
+    pub toast_error: Option<str> = Option<str>.None
+}
+
+pub fn ChatDraftsState.new() -> ChatDraftsState {
+    ChatDraftsState {}
+}
+
+/// Un evento de la banda de borradores.
+pub enum ChatDraftsMsg {
+    Refresh { now_ms: i64 }
+    Loaded { chat_id: str, rows: Vec<wf.auto.Draft> }
+    Send { draft_id: i64 }
+    SendQueued { draft_id: i64, accepted: bool }
+    Edit { draft_id: i64 }
+    Cancel { draft_id: i64 }
+    DiscardFailed { error: str }
+    ClearToast
+}
+
+/// Lo que la banda le pide a la aplicacion.
+pub enum ChatDraftsAction {
+    None
+    RequestRefresh
+    SendDraft { draft_id: i64, chat_id: str, text: str }
+    ApplyAnswer { draft_id: i64, text: str }
+    MarkDiscarded { draft_id: i64 }
+    ToastError { message: str }
+}
+
+/// Cambia el chat abierto; limpia los borradores y el error de la banda.
+pub fn set_chat(mut state: ChatDraftsState, chat_id: Option<str>) {
+    let same = match state.chat_id.clone() {
+        Option.Some(current) => match chat_id.clone() {
+            Option.Some(next) => current == next,
+            Option.None => false,
+        },
+        Option.None => chat_id.is_none(),
+    }
+    if same {
+        return
+    }
+    state.chat_id = chat_id.clone()
+    state.drafts = []
+    state.ready = false
+    state.last_refresh_ms = 0i64
+    state.toast_error = Option<str>.None
+}
+
+/// Si toca volver a leer agents.db: la primera vez, o pasados 3 segundos.
+///
+/// El reloj cuenta desde el pedido anterior, no desde la ultima lectura: un
+/// pedido en curso no se repite en cada cuadro mientras la base responde.
+pub fn needs_refresh(state: ChatDraftsState, now_ms: i64) -> bool {
+    if state.last_refresh_ms == 0i64 {
+        return true
+    }
+    now_ms - state.last_refresh_ms >= REFRESH_MS.to_i64()
+}
+
+/// Anota el instante en que se pidio el refresco.
+pub fn mark_refreshed(mut state: ChatDraftsState, now_ms: i64) {
+    state.last_refresh_ms = now_ms
+}
+
+/// Aplica un resultado de lectura al estado.
+pub fn apply_loaded(mut state: ChatDraftsState, chat_id: str, rows: Vec<wf.auto.Draft>) {
+    let current = match state.chat_id.clone() {
+        Option.Some(value) => value,
+        Option.None => return,
+    }
+    if current != chat_id {
+        return
+    }
+    let ordered = rows.clone()
+    sort_newest_first(mut ordered)
+    state.drafts = of_chat(ordered, chat_id)
+    state.ready = true
+}
+
+/// Saca un borrador de la banda por su id.
+pub fn forget(mut state: ChatDraftsState, draft_id: i64) -> bool {
+    let kept: Vec<wf.auto.Draft> = []
+    let found = false
+    for i in 0..state.drafts.len() {
+        if state.drafts[i].id == draft_id {
+            found = true
+        } else {
+            kept.push(state.drafts[i].clone())
+        }
+    }
+    state.drafts = kept
+    found
+}
+
+/// Busca un borrador de la banda por su id.
+pub fn find_draft(state: ChatDraftsState, draft_id: i64) -> Option<wf.auto.Draft> {
+    for i in 0..state.drafts.len() {
+        if state.drafts[i].id == draft_id {
+            return Option.Some(state.drafts[i].clone())
+        }
+    }
+    Option.None
+}
+
+/// Procesa un evento de la banda y devuelve lo que debe hacer la app.
+pub fn update(
+    mut state: ChatDraftsState,
+    move msg: ChatDraftsMsg,
+    catalog: wf.i18n.Catalog,
+) -> ChatDraftsAction needs { std.sys.Stdio } {
+    match move msg {
+        .Refresh { now_ms } => {
+            if state.chat_id.is_none() {
+                return ChatDraftsAction.None
+            }
+            if !needs_refresh(state.clone(), now_ms) {
+                return ChatDraftsAction.None
+            }
+            mark_refreshed(mut state, now_ms)
+            ChatDraftsAction.RequestRefresh
+        },
+        .Loaded { chat_id, rows } => {
+            apply_loaded(mut state, chat_id, rows)
+            ChatDraftsAction.None
+        },
+        .Send { draft_id } => {
+            match find_draft(state.clone(), draft_id) {
+                Option.Some(draft) => ChatDraftsAction.SendDraft {
+                    draft_id: draft.id
+                    chat_id: draft.chat_id.clone()
+                    text: draft.text.clone()
+                },
+                Option.None => ChatDraftsAction.None,
+            }
+        },
+        .SendQueued { draft_id, accepted } => {
+            if accepted {
+                let _ = forget(mut state, draft_id)
+            }
+            ChatDraftsAction.None
+        },
+        .Edit { draft_id } => {
+            match find_draft(state.clone(), draft_id) {
+                Option.Some(draft) => {
+                    let _ = forget(mut state, draft_id)
+                    ChatDraftsAction.ApplyAnswer { draft_id: draft_id, text: draft.text.clone() }
+                },
+                Option.None => ChatDraftsAction.None,
+            }
+        },
+        .Cancel { draft_id } => {
+            let _ = forget(mut state, draft_id)
+            ChatDraftsAction.MarkDiscarded { draft_id: draft_id }
+        },
+        .DiscardFailed { error } => {
+            let message = discard_error(error, catalog.clone())
+            state.toast_error = Option.Some(message.clone())
+            ChatDraftsAction.ToastError { message: message }
+        },
+        .ClearToast => {
+            state.toast_error = Option<str>.None
+            ChatDraftsAction.None
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo (ui.View)
+// ---------------------------------------------------------------------------
+
+/// Dibuja la banda de borradores del chat abierto sobre el compositor.
+///
+/// El llamador no dibuja nada cuando ChatDraftsState.drafts esta vacio, asi
+/// que el pie de la conversacion conserva su altura en un chat sin
+/// borradores.
+pub fn draw(
+    mut v: ui.View<ChatDraftsMsg>,
+    state: ChatDraftsState,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let drafts = state.drafts.clone()
+    if drafts.is_empty() {
+        return
+    }
+    let band_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        clip_children: true
+    })
+    let visible = visible_drafts(drafts.clone())
+    let hidden_count = hidden_of(drafts.clone())
+    v.col("chat-drafts", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 0.0
+        style: band_st
+    }, { mut v =>
+        for index in 0..visible.len() {
+            if index > 0u64 {
+                wf.app.uix.divider_h(mut v, "chat-drafts-div-${index}", pal.border)
+            }
+            draw_row(mut v, visible[index].clone(), index, pal, scale, catalog.clone())
+        }
+        if hidden_count > 0u64 {
+            let hidden_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+            let label = hidden_label(hidden_count, catalog.clone())
+            v.row("chat-drafts-hidden", ui.Box {
+                w: .Fill
+                h: .Hug
+                pad: ui.Insets.xy(12.0 * scale, 4.0 * scale)
+            }, { mut v =>
+                v.text("label", label.clone(), hidden_st)
+            })
+        }
+    })
+}
+
+priv fn draw_row(
+    mut v: ui.View<ChatDraftsMsg>,
+    draft: wf.auto.Draft,
+    index: u64,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let prompt_st = v.style(wf.app.theme.semi_style(12.5 * scale, pal.fg))
+    let agent_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.accent))
+    let reason_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let preview = draft_preview(draft.text.clone())
+    let proposed = proposed_label(draft.clone(), catalog.clone())
+    let reason_opt = draft.reason.clone()
+    let draft_id = draft.id
+    v.row("chat-draft-row-${index}", ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Start
+        gap: 8.0 * scale
+        pad: ui.Insets.xy(12.0 * scale, 8.0 * scale)
+    }, { mut v =>
+        v.col("chat-draft-text", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 2.0 * scale
+        }, { mut v =>
+            v.text("chat-draft-preview", preview.clone(), prompt_st)
+            v.row("chat-draft-meta", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                gap: 8.0 * scale
+            }, { mut v =>
+                v.text("chat-draft-agent", proposed.clone(), agent_st)
+                match reason_opt.clone() {
+                    Option.Some(reason) => {
+                        let text = reason_label(reason, catalog.clone())
+                        let shown = wf.app.uix.ellipsize_chars(text, 48u64)
+                        v.text("chat-draft-reason", shown.clone(), reason_st)
+                    },
+                    Option.None => (),
+                }
+            })
+        })
+        v.row("chat-draft-actions", ui.Box {
+            w: .Hug
+            h: .Hug
+            align: .Center
+            gap: 4.0 * scale
+        }, { mut v =>
+            draw_button(
+                mut v,
+                "chat-draft-send-${index}",
+                catalog.t("Send"),
+                true,
+                pal,
+                scale,
+                ChatDraftsMsg.Send { draft_id: draft_id },
+            )
+            draw_button(
+                mut v,
+                "chat-draft-edit-${index}",
+                catalog.t("Edit"),
+                false,
+                pal,
+                scale,
+                ChatDraftsMsg.Edit { draft_id: draft_id },
+            )
+            draw_button(
+                mut v,
+                "chat-draft-cancel-${index}",
+                catalog.t("Cancel"),
+                false,
+                pal,
+                scale,
+                ChatDraftsMsg.Cancel { draft_id: draft_id },
+            )
+        })
+    })
+}
+
+priv fn draw_button(
+    mut v: ui.View<ChatDraftsMsg>,
+    key: str,
+    label: str,
+    primary: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    move msg: ChatDraftsMsg,
+) {
+    let bg = if primary { pal.accent } else { pal.bg_input }
+    let hover = if primary { pal.accent_hover } else { pal.bg_hover }
+    let fg = if primary { pal.accent_fg } else { pal.fg }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(hover)
+        border: if primary { .None } else { .Some(pal.border) }
+        border_w: if primary { 0.0 } else { 1.0 }
+        radius: 6.0 * scale
+    })
+    let txt = v.style(wf.app.theme.semi_style(11.5 * scale, fg))
+    v.row(key, ui.Box {
+        w: .Hug
+        h: .Hug
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.xy(8.0 * scale, 4.0 * scale)
+        style: st
+    }, { mut v =>
+        v.on_click(move msg)
+        v.text("label", label.clone(), txt)
+    })
+}

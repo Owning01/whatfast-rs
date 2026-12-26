@@ -1,0 +1,1884 @@
+namespace wf.app.message_actions
+
+// The actions of a message and the picker of the forward, ported 1:1 from
+// crates/whatfast-ui/src/message_actions.rs (with the same pure rules,
+// constants, measurements and texts). The rest of the oracle file (the poll
+// composer and the clip menu) lives here too so no rule of the file is lost.
+//
+// Adaptation notes:
+// - GPUI entities, subscriptions and input state do not exist in ui 0.0.23:
+//   the state of the components is plain data and the widgets report their
+//   changes through Msg enums; update returns the action the app has to run.
+// - GPUI absolute positioning does not exist in ui 0.0.23: floating_origin is
+//   kept as a pure function and draw_menu places the card by padding the
+//   overlay layer at that origin (the caller mounts it in a stack).
+//   AttachmentBar draws its menu inline under the button (no absolute popover
+//   or click-outside backdrop); Escape still closes it through update.
+// - ui 0.0.23 has no prompt_for_paths / prompt_for_new_path / open_with_system:
+//   the system picker of AttachmentBar is omitted (the pure prompt selection
+//   and the menu state are kept).
+// - wf.app.icons has no Edit/Globe glyphs: Edit maps to Document and
+//   Translate to Sparkle; the rest of the oracle mapping is exact.
+// - Popover/background tokens: popover -> bg_elevated, muted hover ->
+//   bg_hover, ring -> accent, primary_foreground -> accent_fg, theme.radius
+//   -> 6 px and theme.radius_lg -> 12 px (the Modern metrics).
+
+// ---------------------------------------------------------------------------
+// The menu of a message
+// ---------------------------------------------------------------------------
+
+/// The window of time in which a message can still be edited, in
+/// milliseconds.
+///
+/// port: EDIT_WINDOW_MS of MessageBubble.tsx: 20 * 60_000.
+pub const EDIT_WINDOW_MS: i64 = 20i64 * 60_000i64
+
+/// The smallest width of the menu, before the scale.
+///
+/// port: .chat-context-menu { min-width: 210px }.
+pub const MENU_MIN_WIDTH: f32 = 210.0
+
+/// The width of the menu, before the scale.
+pub const MENU_WIDTH: f32 = 230.0
+
+/// The padding of the menu, before the scale.
+///
+/// port: .chat-context-menu { padding: 4px }.
+pub const MENU_PADDING: f32 = 4.0
+
+/// The padding of a row of the menu, before the scale.
+///
+/// port: .chat-context-item { padding: 6px 12px }.
+pub const MENU_ITEM_PADDING_Y: f32 = 6.0
+
+/// The padding of a row of the menu, before the scale.
+///
+/// port: .chat-context-item { padding: 8px 12px }.
+pub const MENU_ITEM_PADDING_X: f32 = 12.0
+
+/// The size of the text of a row of the menu, before the scale.
+///
+/// port: .chat-context-item { font-size: 13px }.
+pub const MENU_ITEM_FONT_SIZE: f32 = 13.0
+
+/// The margin of the divider of the menu, before the scale.
+///
+/// port: .chat-context-divider { margin: 3px 0 }.
+pub const MENU_DIVIDER_MARGIN: f32 = 3.0
+
+/// The height of a row used by estimated_height, before the scale.
+/// port: font size 13px + py(6px * 2) = ~28px per item.
+pub const MENU_ITEM_HEIGHT: f32 = 28.0
+
+/// The height of the divider line, before the scale.
+pub const MENU_DIVIDER_HEIGHT: f32 = 1.0
+
+/// The air around the floating card (margin = px(8.)).
+pub const MENU_MARGIN: f32 = 8.0
+
+/// The smallest available height of the menu (px(120.)).
+pub const MENU_MIN_AVAILABLE_HEIGHT: f32 = 120.0
+
+/// The gap between the icon and the text of a row (gap_2).
+pub const MENU_GAP: f32 = 8.0
+
+/// The size of the icon of a row, before the scale (px(16. * scale)).
+pub const MENU_ICON_SIZE: f32 = 16.0
+
+/// The corner radius of the menu and of its rows (theme.radius).
+pub const MENU_RADIUS: f32 = 6.0
+
+/// The opacity of a disabled row (opacity(0.45)).
+pub const MENU_DISABLED_OPACITY: f32 = 0.45
+
+/// The labels of the menu rows (the i18n keys of the oracle).
+pub const LABEL_REPLY: str = "Reply"
+pub const LABEL_FORWARD: str = "Forward"
+pub const LABEL_EDIT: str = "Edit"
+pub const LABEL_COPY: str = "Copy"
+pub const LABEL_DOWNLOAD: str = "Download"
+pub const LABEL_SAVE_AS: str = "Save as…"
+pub const LABEL_DOWNLOAD_ALL: str = "Download all"
+pub const LABEL_TRANSLATE: str = "Translate"
+pub const LABEL_PIN: str = "Pin message"
+pub const LABEL_UNPIN: str = "Unpin message"
+pub const LABEL_STAR: str = "Star message"
+pub const LABEL_UNSTAR: str = "Unstar message"
+pub const LABEL_SELECT_MESSAGES: str = "Select messages"
+pub const LABEL_DELETE_FOR_ME: str = "Delete for me"
+pub const LABEL_DELETE_FOR_EVERYONE: str = "Delete for everyone"
+
+/// What the menu of a message asks the app to do.
+@derive(Copy, Eq)
+pub enum MessageAction {
+    /// Answer the message.
+    Reply
+    /// Send the message to another conversation.
+    Forward
+    /// Change the text of the message.
+    Edit
+    /// Delete the message of this device.
+    Delete
+    /// Delete the message for everybody.
+    DeleteForEveryone
+    /// Copy the text of the message to the clipboard.
+    Copy
+    /// Translate the text of the message.
+    Translate
+    /// Pin the message in the conversation.
+    Pin
+    /// Take the message out of the pinned ones.
+    Unpin
+    /// Star the message, so it stays findable in the profile.
+    Star
+    /// Take the star off the message.
+    Unstar
+    /// Start the multiple selection with this message marked.
+    SelectMessages
+    /// Save the picture of the message in the downloads folder.
+    Download
+    /// Ask for a name and a folder before saving the picture.
+    SaveAs
+    /// Save every picture of the album this message belongs to.
+    DownloadGroup
+}
+
+/// The vector icon at the left of a row of the menu of a message.
+///
+/// port: message_menu_icon. wf.app.icons has no Edit/Globe glyphs, so Edit
+/// uses Document and Translate uses Sparkle (listed in the report).
+pub fn message_menu_icon(action: MessageAction) -> wf.app.icons.Icon {
+    match action {
+        .Reply => .Reply
+        .Forward => .Forward
+        .Edit => .Document
+        .Delete | .DeleteForEveryone => .Trash
+        .Copy => .Copy
+        .Translate => .Sparkle
+        .Pin | .Unpin => .Pin
+        .Star | .Unstar => .Star
+        .SelectMessages => .Check
+        .Download | .SaveAs | .DownloadGroup => .Download
+    }
+}
+
+/// The i18n label (key) of an action.
+pub fn message_action_label(action: MessageAction) -> str {
+    match action {
+        .Reply => LABEL_REPLY
+        .Forward => LABEL_FORWARD
+        .Edit => LABEL_EDIT
+        .Delete => LABEL_DELETE_FOR_ME
+        .DeleteForEveryone => LABEL_DELETE_FOR_EVERYONE
+        .Copy => LABEL_COPY
+        .Translate => LABEL_TRANSLATE
+        .Pin => LABEL_PIN
+        .Unpin => LABEL_UNPIN
+        .Star => LABEL_STAR
+        .Unstar => LABEL_UNSTAR
+        .SelectMessages => LABEL_SELECT_MESSAGES
+        .Download => LABEL_DOWNLOAD
+        .SaveAs => LABEL_SAVE_AS
+        .DownloadGroup => LABEL_DOWNLOAD_ALL
+    }
+}
+
+/// One row of the menu of a message.
+@derive(Eq)
+pub struct MessageMenuItem {
+    /// What the row does.
+    pub action: MessageAction
+    /// The label of the row (an i18n key of the oracle).
+    pub label: str
+    /// Whether the row can be pressed.
+    pub enabled: bool
+    /// Whether the row is one of the deletions.
+    pub danger: bool
+}
+
+/// The corner of a floating panel in points.
+@derive(Copy, Eq)
+pub struct Origin {
+    pub x: f32
+    pub y: f32
+}
+
+/// The corner of a floating panel: where the pointer is, moved inside the
+/// window when the panel would not fit.
+pub fn floating_origin(
+    position_x: f32,
+    position_y: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+    width: f32,
+    height: f32,
+    margin: f32,
+) -> Origin {
+    let max_x = std.f32.max(viewport_width - width - margin, margin)
+    let x = std.f32.max(std.f32.min(position_x, max_x), margin)
+
+    let max_y = std.f32.max(viewport_height - height - margin, margin)
+    // Si el menu entra hacia abajo desde la posicion del puntero, se abre
+    // hacia abajo. Si no entra hacia abajo pero si cabe hacia arriba (por
+    // encima del clic), se abre hacia arriba para que la base del menu
+    // coincida con el puntero. Si no entra completo ni arriba ni abajo, se
+    // ajusta al alto visible.
+    let y = if position_y + height <= viewport_height - margin {
+        std.f32.max(position_y, margin)
+    } else if position_y - height >= margin {
+        position_y - height
+    } else {
+        std.f32.max(std.f32.min(position_y, max_y), margin)
+    }
+    Origin { x, y }
+}
+
+/// The scaling used by the tokens: clamp to [1, 1.5], round to tenths, NaN
+/// falls back to 1.0 (port of normalized_ui_scale).
+pub fn normalized_ui_scale(scale: f32) -> f32 {
+    if std.f32.is_nan(scale) {
+        return 1.0
+    }
+    let clamped = std.f32.clamp(scale, 1.0, 1.5)
+    let tenths = ((clamped * 10.0) + 0.5).to_u64()
+    tenths.to_f32() / 10.0
+}
+
+/// The menu of a message.
+///
+/// The menu is the same for a message of the user and for a message of
+/// somebody else: the rows that do not apply are drawn but they cannot be
+/// pressed (or filtered when they are optional pairs, like the oracle).
+pub struct MessageMenu {
+    /// The conversation the message is in.
+    pub chat_id: str = ""
+    /// The message the menu is of.
+    pub message_id: str = ""
+    /// The message is one of the user.
+    pub from_me: bool = false
+    /// The message was deleted.
+    pub revoked: bool = false
+    /// The message carries a content.
+    pub has_content: bool = false
+    /// The message is a view-once notice: the content never reaches this
+    /// device, so most of the actions do not apply.
+    pub view_once: bool = false
+    /// The text that the copy of the message puts in the clipboard.
+    pub text: str = ""
+    /// The message has a text to copy.
+    pub has_text: bool = false
+    /// The message carries a picture that can be copied.
+    pub copy_image: bool = false
+    /// La foto se puede guardar.
+    pub can_download: bool = false
+    /// Cuantas fotos consecutivas hay en el album de este mensaje: tres o
+    /// mas habilitan "Download all".
+    pub album_size: u64 = 0u64
+    /// The message can still be edited.
+    pub editable: bool = false
+    /// The message is pinned in the conversation.
+    pub pinned: bool = false
+    /// The message is starred in the profile.
+    pub starred: bool = false
+    /// The instant in which the window of the edit closes.
+    pub edit_deadline_ms: i64 = 0i64
+    /// The scale of the interface (normalized).
+    pub scale: f32 = 1.0
+    /// Where the pointer was when the menu opened, in points of the window.
+    pub position_x: f32 = 0.0
+    pub position_y: f32 = 0.0
+    /// Index of the keyboard-highlighted item in items().
+    pub highlighted: Option<u64> = .None
+}
+
+/// The menu of one message.
+///
+/// now_ms is the instant the menu is built at: the window of the edit is a
+/// deadline, not a snapshot, so the menu has to know the time.
+pub fn MessageMenu.new(
+    chat_id: str,
+    message: wf.protocol.Message,
+    pinned: bool,
+    starred: bool,
+    now_ms: i64,
+    scale: f32,
+    album_size: u64,
+) -> MessageMenu {
+    let is_text = match message.content.clone() {
+        .Some(.Text(_)) => true,
+        _ => false,
+    }
+    let editable = message.from_me
+        && !message.revoked
+        && is_text
+        && message.timestamp_ms + EDIT_WINDOW_MS > now_ms
+    let text = wf.model.message_text(message.clone())
+    let copy_image = match message.content.clone() {
+        .Some(.Image(image)) => !message.revoked
+            && (!image.local_path.is_empty()
+                || !image.thumbnail_path.is_empty()
+                || !image.jpeg_thumbnail.is_empty()),
+        _ => false,
+    }
+    // Guardar no necesita la miniatura: si el archivo no esta, la accion lo
+    // pide al backend y escribe el archivo cuando llega.
+    let can_download = match message.content.clone() {
+        .Some(.Image(image)) => !message.revoked
+            && (image.downloadable
+                || !image.local_path.is_empty()
+                || !image.thumbnail_path.is_empty()
+                || !image.jpeg_thumbnail.is_empty()),
+        _ => false,
+    }
+    MessageMenu {
+        chat_id: chat_id.clone()
+        message_id: message.id.clone()
+        from_me: message.from_me
+        revoked: message.revoked
+        has_content: message.content.is_some()
+        view_once: wf.app.message_view.is_view_once(message.clone())
+        has_text: !text.is_empty()
+        copy_image: copy_image
+        can_download: can_download
+        album_size: album_size
+        text: text
+        editable: editable
+        pinned: pinned
+        starred: starred
+        edit_deadline_ms: message.timestamp_ms + EDIT_WINDOW_MS
+        scale: normalized_ui_scale(scale)
+        position_x: 0.0
+        position_y: 0.0
+        highlighted: Option<u64>.None
+    }
+}
+
+/// The place of the window the menu opens at: the pointer of the right click,
+/// or the button that opens it.
+pub fn MessageMenu.at(mut menu: MessageMenu, x: f32, y: f32) {
+    menu.position_x = x
+    menu.position_y = y
+}
+
+/// The estimated height of the menu, taking into account its items,
+/// potential divider, padding and UI scale.
+pub fn MessageMenu.estimated_height(menu: MessageMenu) -> f32 {
+    let items = menu.items()
+    let count = items.len().to_f32()
+    let has_divider = false
+    for i in 0..items.len() {
+        if items[i].danger {
+            has_divider = true
+        }
+    }
+    // Each item: font size 13px + py(6px * 2) = ~28px per item
+    let item_height = MENU_ITEM_HEIGHT * menu.scale
+    let divider_height = if has_divider {
+        (MENU_DIVIDER_HEIGHT + MENU_DIVIDER_MARGIN * 2.0) * menu.scale
+    } else {
+        0.0
+    }
+    let padding_height = (MENU_PADDING * 2.0 + 2.0) * menu.scale
+    count * item_height + divider_height + padding_height
+}
+
+/// The rows of the menu, in the order the oracle draws them.
+pub fn MessageMenu.items(menu: MessageMenu) -> Vec<MessageMenuItem> {
+    // El aviso de visualizacion unica no tiene contenido en este
+    // dispositivo: WhatsApp deja solo la info y la eliminacion, y aca el
+    // menu hace lo mismo.
+    if menu.view_once {
+        let list: Vec<MessageMenuItem> = []
+        list.push(MessageMenuItem {
+            action: MessageAction.SelectMessages
+            label: LABEL_SELECT_MESSAGES.clone()
+            enabled: !menu.revoked
+            danger: false
+        })
+        list.push(MessageMenuItem {
+            action: MessageAction.Delete
+            label: LABEL_DELETE_FOR_ME.clone()
+            enabled: !menu.revoked
+            danger: true
+        })
+        list.push(MessageMenuItem {
+            action: MessageAction.DeleteForEveryone
+            label: LABEL_DELETE_FOR_EVERYONE.clone()
+            enabled: !menu.revoked && menu.from_me
+            danger: true
+        })
+        return list
+    }
+    let forwardable = menu.has_content && !menu.revoked
+    let all: Vec<MessageMenuItem> = []
+    all.push(MessageMenuItem { action: MessageAction.Reply, label: LABEL_REPLY.clone(), enabled: true, danger: false })
+    all.push(MessageMenuItem { action: MessageAction.Forward, label: LABEL_FORWARD.clone(), enabled: forwardable, danger: false })
+    all.push(MessageMenuItem { action: MessageAction.Edit, label: LABEL_EDIT.clone(), enabled: menu.editable, danger: false })
+    all.push(MessageMenuItem { action: MessageAction.Copy, label: LABEL_COPY.clone(), enabled: menu.has_text || menu.copy_image, danger: false })
+    all.push(MessageMenuItem { action: MessageAction.Download, label: LABEL_DOWNLOAD.clone(), enabled: menu.can_download, danger: false })
+    all.push(MessageMenuItem { action: MessageAction.SaveAs, label: LABEL_SAVE_AS.clone(), enabled: menu.can_download, danger: false })
+    all.push(MessageMenuItem { action: MessageAction.DownloadGroup, label: LABEL_DOWNLOAD_ALL.clone(), enabled: menu.can_download && menu.album_size >= 3u64, danger: false })
+    all.push(MessageMenuItem { action: MessageAction.Translate, label: LABEL_TRANSLATE.clone(), enabled: menu.has_text, danger: false })
+    all.push(MessageMenuItem { action: MessageAction.Pin, label: LABEL_PIN.clone(), enabled: forwardable && !menu.pinned, danger: false })
+    all.push(MessageMenuItem { action: MessageAction.Unpin, label: LABEL_UNPIN.clone(), enabled: menu.pinned, danger: false })
+    all.push(MessageMenuItem { action: MessageAction.Star, label: LABEL_STAR.clone(), enabled: forwardable && !menu.starred, danger: false })
+    all.push(MessageMenuItem { action: MessageAction.Unstar, label: LABEL_UNSTAR.clone(), enabled: menu.starred, danger: false })
+    all.push(MessageMenuItem { action: MessageAction.SelectMessages, label: LABEL_SELECT_MESSAGES.clone(), enabled: !menu.revoked, danger: false })
+    all.push(MessageMenuItem { action: MessageAction.Delete, label: LABEL_DELETE_FOR_ME.clone(), enabled: !menu.revoked, danger: true })
+    all.push(MessageMenuItem { action: MessageAction.DeleteForEveryone, label: LABEL_DELETE_FOR_EVERYONE.clone(), enabled: !menu.revoked && menu.from_me, danger: true })
+
+    // No se muestran pares opuestos deshabilitados ("Fijar"/"Desfijar",
+    // "Destacar"/"Quitar destacado") ni acciones que no aplican.
+    let out: Vec<MessageMenuItem> = []
+    for i in 0..all.len() {
+        let item = all[i].clone()
+        let keep = match item.action {
+            .Edit | .Pin | .Unpin | .Star | .Unstar | .Download | .SaveAs | .DownloadGroup | .DeleteForEveryone => item.enabled,
+            _ => true,
+        }
+        if keep {
+            out.push(item)
+        }
+    }
+    out
+}
+
+/// Moves keyboard highlight to the next/previous enabled menu item.
+pub fn MessageMenu.move_highlight(mut menu: MessageMenu, forward: bool) {
+    let items = menu.items()
+    if items.is_empty() {
+        menu.highlighted = Option<u64>.None
+        return
+    }
+    let len = items.len()
+    let start = match menu.highlighted {
+        .Some(index) => index
+        .None => if forward { len - 1u64 } else { 0u64 },
+    }
+    let offset: u64 = 1u64
+    while offset <= len {
+        let idx = if forward {
+            (start + offset) % len
+        } else {
+            (start + len - (offset % len)) % len
+        }
+        if items[idx].enabled {
+            menu.highlighted = Option<u64>.Some(idx)
+            return
+        }
+        offset += 1u64
+    }
+}
+
+/// The action currently keyboard-highlighted, if enabled.
+pub fn MessageMenu.activate_highlighted(menu: MessageMenu) -> Option<MessageAction> {
+    let items = menu.items()
+    match menu.highlighted {
+        .Some(idx) => {
+            if idx >= items.len() {
+                return Option<MessageAction>.None
+            }
+            let item = items[idx].clone()
+            if !item.enabled {
+                return Option<MessageAction>.None
+            }
+            Option<MessageAction>.Some(item.action)
+        }
+        .None => Option<MessageAction>.None,
+    }
+}
+
+/// The events the menu handles (keyboard and row click).
+pub enum MessageMenuMsg {
+    MoveNext
+    MovePrev
+    Activate
+    Choose { action: MessageAction }
+    Close
+}
+
+/// What the app has to do after update of the menu.
+pub enum MessageMenuAction {
+    None
+    Chosen { action: MessageAction }
+    Closed
+}
+
+/// Applies one event to the menu and returns the chosen action.
+pub fn update_menu(mut menu: MessageMenu, move msg: MessageMenuMsg) -> MessageMenuAction {
+    match move msg {
+        .MoveNext => {
+            menu.move_highlight(true)
+            MessageMenuAction.None
+        }
+        .MovePrev => {
+            menu.move_highlight(false)
+            MessageMenuAction.None
+        }
+        .Activate => {
+            match menu.activate_highlighted() {
+                .Some(action) => MessageMenuAction.Chosen { action: action }
+                .None => MessageMenuAction.None
+            }
+        }
+        .Choose { action } => {
+            let items = menu.items()
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                if item.action == action && item.enabled {
+                    return MessageMenuAction.Chosen { action: action }
+                }
+            }
+            MessageMenuAction.None
+        }
+        .Close => MessageMenuAction.Closed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The picker of the forward
+// ---------------------------------------------------------------------------
+
+/// The width of the dialog of the forward, before the scale.
+///
+/// port: .forward-dialog { width: min(440px, ...) }.
+pub const FORWARD_DIALOG_WIDTH: f32 = 440.0
+
+/// The tallest height of the dialog of the forward, before the scale.
+///
+/// port: .forward-dialog { max-height: min(680px, ...) }.
+pub const FORWARD_DIALOG_MAX_HEIGHT: f32 = 680.0
+
+/// The padding of the dialog of the forward, before the scale.
+///
+/// port: .dialog-card { padding: 22px }.
+pub const FORWARD_DIALOG_PADDING: f32 = 22.0
+
+/// The margin above the search of the dialog, before the scale.
+///
+/// port: .forward-search { margin-top: 16px }.
+pub const FORWARD_SEARCH_MARGIN_TOP: f32 = 16.0
+
+/// The padding of the search of the dialog, before the scale.
+///
+/// port: .forward-search { padding: 8px 10px }.
+pub const FORWARD_SEARCH_PADDING_Y: f32 = 8.0
+
+/// The padding of the search of the dialog, before the scale.
+///
+/// port: .forward-search { padding: 8px 10px }.
+pub const FORWARD_SEARCH_PADDING_X: f32 = 10.0
+
+/// The margin above the list of the chats, before the scale.
+///
+/// port: .forward-chat-list { margin-top: 10px }.
+pub const FORWARD_LIST_MARGIN_TOP: f32 = 10.0
+
+/// The smallest height of the list of the chats, before the scale.
+///
+/// port: .forward-chat-list { min-height: 100px }.
+pub const FORWARD_LIST_MIN_HEIGHT: f32 = 100.0
+
+/// The padding of a row of the list of the chats, before the scale.
+///
+/// port: .forward-chat-row { padding: 10px 4px }.
+pub const FORWARD_ROW_PADDING_Y: f32 = 10.0
+
+/// The padding of a row of the list of the chats, before the scale.
+///
+/// port: .forward-chat-row { padding: 10px 4px }.
+pub const FORWARD_ROW_PADDING_X: f32 = 4.0
+
+/// The gap of a row of the list of the chats, before the scale.
+///
+/// port: .forward-chat-row { gap: 11px }.
+pub const FORWARD_ROW_GAP: f32 = 11.0
+
+/// The size of the box of the selection of a row, before the scale.
+pub const FORWARD_CHECK_SIZE: f32 = 16.0
+
+/// The padding of the modal over the window (p_4).
+pub const FORWARD_BACKDROP_PADDING: f32 = 16.0
+
+/// The gap inside the dialog (gap_2).
+pub const FORWARD_DIALOG_GAP: f32 = 8.0
+
+/// The corner radius of the dialog (theme.radius_lg).
+pub const FORWARD_DIALOG_RADIUS: f32 = 12.0
+
+/// The corner radius of the search box and buttons (theme.radius).
+pub const FORWARD_RADIUS: f32 = 6.0
+
+/// The label of the search placeholder (i18n key).
+pub const FORWARD_SEARCH_PLACEHOLDER: str = "Search chats"
+
+/// What the picker of the forward asks the app to do.
+pub enum ForwardAction {
+    /// The user confirmed: the message goes to these conversations.
+    Forward(Vec<str>)
+    /// The user closed the dialog without forwarding.
+    Cancel
+}
+
+/// Whether a chat matches the needle of the search.
+pub fn chat_matches(chat: wf.protocol.Chat, needle: str) -> bool {
+    let lowered = std.text.lower(needle)
+    if lowered.is_empty() {
+        return true
+    }
+    let parts: Vec<str> = []
+    parts.push(chat.title.clone())
+    parts.push(chat.phone_number.clone())
+    parts.push(wf.core.phone.format(chat.phone_number.clone()))
+    let haystack = std.text.lower(std.text.join(parts, " "))
+    if haystack.contains(lowered.clone()) {
+        return true
+    }
+    // The number written with the plus and the dashes also answers to its
+    // digits: "5493" finds "+54 9 381 604-1868".
+    let digits = wf.core.phone.digits(lowered)
+    !digits.is_empty() && wf.core.phone.digits(haystack).contains(digits)
+}
+
+/// The chats that match a query of the search.
+///
+/// port: the oracle filters the chats of the state with the needle of the
+/// search, in lower case and without the spaces around it.
+pub fn filter_chats(chats: [wf.protocol.Chat], query: str) -> Vec<wf.protocol.Chat> {
+    let needle = query.trim()
+    let out: Vec<wf.protocol.Chat> = []
+    for i in 0..chats.len() {
+        let chat = chats[i].clone()
+        if chat_matches(chat.clone(), needle.clone()) {
+            out.push(chat)
+        }
+    }
+    out
+}
+
+/// Adds a conversation to the selection of the forward, or takes it out when
+/// it was already there.
+pub fn toggle_selection(mut selected: Vec<str>, chat_id: str) {
+    let found: Option<u64> = Option<u64>.None
+    let i: u64 = 0u64
+    while i < selected.len() {
+        if selected[i] == chat_id {
+            found = Option<u64>.Some(i)
+            break
+        }
+        i += 1u64
+    }
+    match found {
+        .Some(index) => {
+            let next: Vec<str> = []
+            for j in 0..selected.len() {
+                if j != index {
+                    next.push(selected[j].clone())
+                }
+            }
+            selected.clear()
+            for j in 0..next.len() {
+                selected.push(next[j].clone())
+            }
+        }
+        .None => selected.push(chat_id.clone()),
+    }
+}
+
+/// The dialog that chooses the conversations a message is sent to.
+pub struct ForwardPicker {
+    /// The conversation the messages come from.
+    pub source_chat_id: str = ""
+    /// The messages that are forwarded: one from the menu of a bubble, many
+    /// from the multiple selection.
+    pub message_ids: Vec<str> = []
+    /// El texto que se comparte desde afuera, cuando en vez de reenviar
+    /// mensajes el dialogo reparte un texto que no vive en ningun chat.
+    pub share_text: Option<str> = .None
+    /// Compartir un contacto: se elige una sola conversacion.
+    pub share_contact: bool = false
+    /// The conversations the user can choose.
+    pub chats: Vec<wf.protocol.Chat> = []
+    /// The needle of the search.
+    pub query: str = ""
+    /// The conversations the user chose.
+    pub selected: Vec<str> = []
+    /// The scale of the interface (normalized by set_scale).
+    pub scale: f32 = 1.0
+}
+
+/// The dialog of the forward of one message.
+pub fn ForwardPicker.new(source_chat_id: str, message_id: str) -> ForwardPicker {
+    let ids: Vec<str> = []
+    ids.push(message_id.clone())
+    ForwardPicker.new_many(source_chat_id, ids)
+}
+
+/// The dialog of the forward of several messages at once.
+pub fn ForwardPicker.new_many(source_chat_id: str, message_ids: Vec<str>) -> ForwardPicker {
+    ForwardPicker {
+        source_chat_id: source_chat_id.clone()
+        message_ids: message_ids.clone()
+        share_text: Option<str>.None
+        share_contact: false
+        chats: Vec.new<wf.protocol.Chat>()
+        query: ""
+        selected: Vec.new<str>()
+        scale: 1.0
+    }
+}
+
+/// El dialogo de compartir: reparte un texto que llego de afuera en los
+/// chats que el usuario elija, sin reenviar mensaje alguno.
+pub fn ForwardPicker.new_share(text: str) -> ForwardPicker {
+    let empty_ids: Vec<str> = []
+    let picker = ForwardPicker.new_many("", empty_ids)
+    picker.share_text = Option<str>.Some(text.clone())
+    picker
+}
+
+/// El dialogo de compartir un contacto: se elige el contacto que se manda a
+/// la conversacion abierta.
+pub fn ForwardPicker.new_share_contact() -> ForwardPicker {
+    let empty_ids: Vec<str> = []
+    let picker = ForwardPicker.new_many("", empty_ids)
+    picker.share_contact = true
+    picker
+}
+
+/// The scale of the interface.
+pub fn ForwardPicker.set_scale(mut picker: ForwardPicker, scale: f32) {
+    picker.scale = normalized_ui_scale(scale)
+}
+
+/// The conversations the user can choose.
+pub fn ForwardPicker.set_chats(mut picker: ForwardPicker, chats: Vec<wf.protocol.Chat>) {
+    picker.chats = chats.clone()
+}
+
+/// The needle of the search.
+pub fn ForwardPicker.set_query(mut picker: ForwardPicker, query: str) {
+    picker.query = query.clone()
+}
+
+/// Whether a conversation is chosen.
+pub fn ForwardPicker.is_selected(picker: ForwardPicker, chat_id: str) -> bool {
+    for i in 0..picker.selected.len() {
+        if picker.selected[i] == chat_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Chooses a conversation, or takes it out when it was already chosen.
+pub fn ForwardPicker.toggle(mut picker: ForwardPicker, chat_id: str) {
+    let current = picker.selected.clone()
+    toggle_selection(mut current, chat_id)
+    picker.selected = current
+}
+
+/// The conversations that match the needle of the search.
+pub fn ForwardPicker.visible_chats(picker: ForwardPicker) -> Vec<wf.protocol.Chat> {
+    filter_chats(picker.chats, picker.query.clone())
+}
+
+/// The message can be forwarded: at least one conversation is chosen.
+pub fn ForwardPicker.can_forward(picker: ForwardPicker) -> bool {
+    !picker.selected.is_empty()
+}
+
+/// The user confirmed: the message goes to the chosen conversations.
+pub fn ForwardPicker.confirm(picker: ForwardPicker) -> Option<ForwardAction> {
+    if !picker.can_forward() {
+        return Option<ForwardAction>.None
+    }
+    Option<ForwardAction>.Some(ForwardAction.Forward(picker.selected.clone()))
+}
+
+/// The user closed the dialog without forwarding.
+pub fn ForwardPicker.cancel(picker: ForwardPicker) -> ForwardAction {
+    ForwardAction.Cancel
+}
+
+/// The events of the picker of the forward.
+pub enum ForwardMsg {
+    QueryChanged { text: str }
+    ToggleChat { chat_id: str }
+    Confirm
+    Cancel
+}
+
+/// Applies one message to the picker and returns the action to report.
+pub fn update_forward(mut picker: ForwardPicker, move msg: ForwardMsg) -> Option<ForwardAction> {
+    match move msg {
+        .QueryChanged { text } => {
+            picker.set_query(text)
+            Option<ForwardAction>.None
+        }
+        .ToggleChat { chat_id } => {
+            if picker.share_contact {
+                // Un contacto por vez: el nuevo reemplaza al anterior en vez
+                // de sumarse.
+                picker.selected.clear()
+                picker.selected.push(chat_id.clone())
+            } else {
+                picker.toggle(chat_id.clone())
+            }
+            Option<ForwardAction>.None
+        }
+        .Confirm => picker.confirm(),
+        .Cancel => Option<ForwardAction>.Some(picker.cancel()),
+    }
+}
+
+/// The title of a chat row: the title or the formatted phone when empty.
+pub fn forward_chat_title(chat: wf.protocol.Chat) -> str {
+    if chat.title.trim().is_empty() {
+        wf.core.phone.format(chat.phone_number.clone())
+    } else {
+        chat.title.clone()
+    }
+}
+
+/// The label of the confirm button of the forward dialog.
+pub fn confirm_label(picker: ForwardPicker, catalog: wf.i18n.Catalog) -> str {
+    if picker.share_contact {
+        catalog.t("Send")
+    } else if picker.selected.len() > 0u64 {
+        let chosen = picker.selected.len()
+        "Forward to ${chosen}"
+    } else {
+        "Forward".clone()
+    }
+}
+
+/// The title of the forward dialog.
+pub fn dialog_title(picker: ForwardPicker, catalog: wf.i18n.Catalog) -> str {
+    if picker.share_contact {
+        catalog.t("Share contact")
+    } else if picker.share_text.is_some() {
+        catalog.t("Share")
+    } else if picker.message_ids.len() > 1u64 {
+        let count = "${picker.message_ids.len()}"
+        catalog.t_args("Forward {count} messages", [("count", count)])
+    } else {
+        catalog.t("Forward message")
+    }
+}
+
+/// The tallest height of the list of chats inside the dialog.
+pub fn forward_list_max_height(scale: f32) -> f32 {
+    (FORWARD_DIALOG_MAX_HEIGHT - 220.0) * scale
+}
+
+/// A button of the dialogs (primary or secondary, with disabled state).
+priv fn draw_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    primary: bool,
+    disabled: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    move msg: Msg,
+) {
+    let bg = if primary {
+        if disabled { pal.bg_input } else { pal.accent }
+    } else {
+        pal.bg_input
+    }
+    let fg = if primary {
+        if disabled { pal.fg_subtle } else { pal.accent_fg }
+    } else if disabled {
+        pal.fg_subtle
+    } else {
+        pal.fg
+    }
+    let hover = if primary { pal.accent_hover } else { pal.bg_hover }
+    let hover_bg: Option<ui.Color> = if disabled { .None } else { .Some(hover) }
+    let border: Option<ui.Color> = if primary { .None } else { .Some(pal.border) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: hover_bg
+        border: border
+        border_w: if primary { 0.0 } else { 1.0 }
+        radius: FORWARD_RADIUS * scale
+    })
+    let txt = v.style(wf.app.theme.semi_style(12.5 * scale, fg))
+    v.row(key, ui.Box {
+        w: .Hug
+        h: .Hug
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.xy(10.0 * scale, 5.0 * scale)
+        style: st
+    }) { mut v =>
+        if !disabled {
+            v.on_click(move msg)
+        }
+        v.text("lbl", label.clone(), txt)
+    }
+}
+
+/// Draws the menu of a message as a floating card on the pointer (clamped to
+/// the window). The caller mounts this in a full-size stack.
+pub fn draw_menu(
+    mut v: ui.View<MessageMenuMsg>,
+    menu: MessageMenu,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+) {
+    let scale = menu.scale
+    let width = MENU_WIDTH * scale
+    let margin = MENU_MARGIN
+    let view_w = v.width()
+    let view_h = v.height()
+    let available_height = std.f32.max(view_h - margin * 2.0, MENU_MIN_AVAILABLE_HEIGHT)
+    let menu_height = std.f32.min(menu.estimated_height(), available_height)
+    let origin = floating_origin(menu.position_x, menu.position_y, view_w, view_h, width, menu_height, margin)
+    let items = menu.items()
+
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        bg: .None
+    })
+    let hit_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .None
+    })
+    let menu_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: MENU_RADIUS * scale
+        pad: ui.Insets.all(MENU_PADDING * scale)
+        clip_children: true
+        shadow_blur: 18.0 * scale
+        shadow_dy: 6.0 * scale
+        shadow_alpha: 0.28
+    })
+    let div_st = v.style(ui.Style { bg: .Some(pal.border) })
+
+    v.stack("message-menu-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: layer_st
+    }) { mut v =>
+        v.col("message-menu-backdrop", ui.Box {
+            w: .Fill
+            h: .Fill
+            style: hit_st
+        }) { mut v =>
+            v.on_click(MessageMenuMsg.Close)
+        }
+        v.col("message-menu-origin", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Start
+            justify: .Start
+            pad: ui.Insets { left: origin.x, top: origin.y, right: 0.0, bottom: 0.0 }
+        }) { mut v =>
+            v.scroll("message-context-menu", ui.Box {
+                w: .Fixed { pt: width }
+                min_w: MENU_MIN_WIDTH * scale
+                max_h: available_height
+                style: menu_st
+            }) { mut v =>
+                let divider = false
+                for idx in 0..items.len() {
+                    let item = items[idx].clone()
+                    // El oraculo dibuja un divisor antes de la eliminacion.
+                    if item.danger && !divider {
+                        v.col("message-menu-divider-wrap", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            pad: ui.Insets { left: 0.0, top: MENU_DIVIDER_MARGIN * scale, right: 0.0, bottom: MENU_DIVIDER_MARGIN * scale }
+                        }) { mut v =>
+                            v.rect("message-menu-divider", ui.Box {
+                                w: .Fill
+                                h: .Fixed { pt: MENU_DIVIDER_HEIGHT * scale }
+                                style: div_st
+                            })
+                        }
+                        divider = true
+                    }
+                    let action = item.action
+                    let enabled = item.enabled
+                    let is_highlighted = enabled && menu.highlighted == Option<u64>.Some(idx)
+                    let color = if item.danger { pal.danger } else { pal.fg }
+                    let fg = if enabled { color } else { pal.fg_muted }
+                    let icon_color = if enabled { color } else { pal.fg_muted }
+                    let row_bg: Option<ui.Color> = if is_highlighted { .Some(pal.bg_hover) } else { .None }
+                    let hover_bg: Option<ui.Color> = if enabled { .Some(pal.bg_hover) } else { .None }
+                    let border_c: Option<ui.Color> = if is_highlighted { .Some(pal.accent) } else { .Some(ui.Color.clear()) }
+                    let row_st = v.style(ui.Style {
+                        bg: row_bg
+                        hover_bg: hover_bg
+                        border: border_c
+                        border_w: 1.0
+                        radius: MENU_RADIUS * scale
+                        pad: ui.Insets.xy(MENU_ITEM_PADDING_X * scale, MENU_ITEM_PADDING_Y * scale)
+                        opacity: if enabled { 1.0 } else { MENU_DISABLED_OPACITY }
+                    })
+                    let label_st = v.style(wf.app.theme.text_style(MENU_ITEM_FONT_SIZE * scale, fg))
+                    let row_key = "message-menu-item-${item.label}"
+                    v.row(row_key, ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: MENU_GAP * scale
+                        align: .Center
+                        style: row_st
+                    }) { mut v =>
+                        if enabled {
+                            v.on_click(MessageMenuMsg.Choose { action: action })
+                        }
+                        wf.app.uix.icon_view(mut v, "ic", MENU_ICON_SIZE * scale, message_menu_icon(action), icon_color, 1.7)
+                        v.text("label", catalog.t(item.label.clone()), label_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws the dialog of the forward over the conversation.
+pub fn draw_forward(
+    mut v: ui.View<ForwardMsg>,
+    picker: ForwardPicker,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+) {
+    let scale = normalized_ui_scale(picker.scale)
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_overlay)
+    })
+    let modal_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_app)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: FORWARD_DIALOG_RADIUS * scale
+        clip_children: true
+        shadow_blur: 24.0 * scale
+        shadow_dy: 8.0 * scale
+        shadow_alpha: 0.25
+    })
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: FORWARD_RADIUS * scale
+        color: .Some(pal.fg)
+        font: ui.Font.sized(13.5 * scale, ui.FACE_REGULAR)
+    })
+    let search_spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 32.0 * scale }
+        font: .Some(ui.Font.sized(13.5 * scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+    let list_st = v.style(ui.Style {
+        bg: .None
+        border: .Some(pal.border)
+        border_w: 1.0
+    })
+    let title_st = v.style(wf.app.theme.bold_style(15.0 * scale, pal.fg))
+    let share_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    let row_title_st = v.style(wf.app.theme.semi_style(13.5 * scale, pal.fg))
+    let row_preview_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    let confirm_disabled = !picker.can_forward()
+    let confirm_text = confirm_label(picker.clone(), catalog.clone())
+    let title = dialog_title(picker.clone(), catalog.clone())
+    let visible = picker.visible_chats()
+
+    v.stack("forward-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: scrim_st
+    }) { mut v =>
+        v.col("forward-center", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+            pad: ui.Insets.all(FORWARD_BACKDROP_PADDING * scale)
+        }) { mut v =>
+            v.col("forward-dialog", ui.Box {
+                w: .Fixed { pt: FORWARD_DIALOG_WIDTH * scale }
+                h: .Hug
+                max_h: FORWARD_DIALOG_MAX_HEIGHT * scale
+                gap: FORWARD_DIALOG_GAP * scale
+                pad: ui.Insets.all(FORWARD_DIALOG_PADDING * scale)
+                style: modal_st
+            }) { mut v =>
+                v.text("forward-title", title, title_st)
+                match picker.share_text.clone() {
+                    .Some(text) => v.text("forward-share-text", text, share_st),
+                    .None => (),
+                }
+                // Search: margin-top 16 plus its padding 8/10.
+                v.col("forward-search-wrap", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    pad: ui.Insets {
+                        left: FORWARD_SEARCH_PADDING_X * scale
+                        top: (FORWARD_SEARCH_MARGIN_TOP + FORWARD_SEARCH_PADDING_Y) * scale
+                        right: FORWARD_SEARCH_PADDING_X * scale
+                        bottom: FORWARD_SEARCH_PADDING_Y * scale
+                    }
+                    style: input_st
+                }) { mut v =>
+                    v.field("forward-search", catalog.t(FORWARD_SEARCH_PLACEHOLDER), picker.query.clone(), search_spec) { move value =>
+                        ForwardMsg.QueryChanged { text: move value }
+                    }
+                }
+                // List of chats.
+                v.col("forward-list-wrap", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    pad: ui.Insets { left: 0.0, top: FORWARD_LIST_MARGIN_TOP * scale, right: 0.0, bottom: 0.0 }
+                }) { mut v =>
+                    v.scroll("forward-chat-list", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        min_h: FORWARD_LIST_MIN_HEIGHT * scale
+                        max_h: forward_list_max_height(scale)
+                        style: list_st
+                    }) { mut v =>
+                        for i in 0..visible.len() {
+                            let chat = visible[i].clone()
+                            let chat_id = chat.id.clone()
+                            let row_title = forward_chat_title(chat.clone())
+                            let preview = chat.last_message_preview.clone()
+                            let checked = picker.is_selected(chat_id.clone())
+                            let row_st = v.style(ui.Style {
+                                hover_bg: .Some(pal.bg_hover)
+                            })
+                            let check_border = if checked { pal.accent } else { pal.border_strong }
+                            let check_bg: Option<ui.Color> = if checked { .Some(pal.accent) } else { .None }
+                            let check_st = v.style(ui.Style {
+                                bg: check_bg
+                                border: .Some(check_border)
+                                border_w: 1.0
+                                radius: (FORWARD_RADIUS * 0.5) * scale
+                            })
+                            let row_key = "forward-chat-row-${chat_id}"
+                            v.row(row_key, ui.Box {
+                                w: .Fill
+                                h: .Hug
+                                gap: FORWARD_ROW_GAP * scale
+                                align: .Center
+                                pad: ui.Insets.xy(FORWARD_ROW_PADDING_X * scale, FORWARD_ROW_PADDING_Y * scale)
+                                style: row_st
+                            }) { mut v =>
+                                v.on_click(ForwardMsg.ToggleChat { chat_id: chat_id.clone() })
+                                v.row("forward-chat-check", ui.Box {
+                                    w: .Fixed { pt: FORWARD_CHECK_SIZE * scale }
+                                    h: .Fixed { pt: FORWARD_CHECK_SIZE * scale }
+                                    align: .Center
+                                    justify: .Center
+                                    style: check_st
+                                }) { mut v =>
+                                    if checked {
+                                        wf.app.uix.icon_view(mut v, "tick", FORWARD_CHECK_SIZE * 0.75 * scale, .Check, pal.accent_fg, 1.9)
+                                    }
+                                }
+                                v.col("forward-chat-text", ui.Box {
+                                    w: .Fill
+                                    h: .Hug
+                                    gap: 2.0 * scale
+                                }) { mut v =>
+                                    v.text("forward-chat-title", row_title, row_title_st)
+                                    v.text("forward-chat-preview", preview, row_preview_st)
+                                }
+                            }
+                        }
+                    }
+                }
+                // Footer: Cancel / Forward.
+                v.row("forward-actions", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: FORWARD_DIALOG_GAP * scale
+                    align: .Center
+                    justify: .End
+                }) { mut v =>
+                    draw_button(mut v, "forward-cancel", catalog.t("Cancel"), false, false, pal, scale, ForwardMsg.Cancel)
+                    draw_button(mut v, "forward-confirm", confirm_text.clone(), true, confirm_disabled, pal, scale, ForwardMsg.Confirm)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The form of the poll
+// ---------------------------------------------------------------------------
+
+/// The width of the form of the poll, before the scale.
+///
+/// port: .poll-composer { width: min(360px, ...) } (the oracle constant is 420).
+pub const POLL_WIDTH: f32 = 420.0
+
+/// The padding of the form of the poll, before the scale.
+///
+/// port: .poll-composer { padding: 14px }.
+pub const POLL_PADDING: f32 = 14.0
+
+/// The gap between the rows of the form of the poll, before the scale.
+///
+/// port: .poll-composer { gap: 10px }.
+pub const POLL_GAP: f32 = 10.0
+
+/// The size of the text of the label of the multiple answer, before the scale.
+///
+/// port: .poll-composer label { font-size: 13px }.
+pub const POLL_LABEL_FONT_SIZE: f32 = 13.0
+
+/// The size of the box of the multiple answer, before the scale.
+pub const POLL_CHECKBOX_SIZE: f32 = 16.0
+
+/// What the form of the poll asks the app to do.
+pub enum PollAction {
+    /// The user created the poll.
+    Create {
+        question: str
+        options: Vec<str>
+        selectable_options_count: u32
+    }
+    /// The user closed the form without creating the poll.
+    Cancel
+}
+
+/// The state of the form of a poll, without the widgets.
+pub struct PollForm {
+    /// The question of the poll.
+    pub question: str = ""
+    /// The options of the poll.
+    pub options: Vec<str> = []
+    /// Whether the user can pick more than one option.
+    pub multiple: bool = false
+}
+
+/// The form of a poll with the options of the oracle ("Yes" / "No").
+pub fn PollForm.new() -> PollForm {
+    let options: Vec<str> = []
+    options.push("Yes".clone())
+    options.push("No".clone())
+    PollForm {
+        question: ""
+        options: options
+        multiple: false
+    }
+}
+
+/// The question of the poll.
+pub fn PollForm.set_question(mut form: PollForm, question: str) {
+    form.question = question.clone()
+}
+
+/// The text of one option of the poll.
+pub fn PollForm.set_option(mut form: PollForm, index: u64, value: str) {
+    if index < form.options.len() {
+        form.options[index] = value.clone()
+    }
+}
+
+/// Adds an empty option to the poll.
+pub fn PollForm.add_option(mut form: PollForm) {
+    form.options.push("".clone())
+}
+
+/// Takes one option out of the poll. Returns whether it was there.
+pub fn PollForm.remove_option(mut form: PollForm, index: u64) -> bool {
+    if index >= form.options.len() {
+        return false
+    }
+    let next: Vec<str> = []
+    for i in 0..form.options.len() {
+        if i != index {
+            next.push(form.options[i].clone())
+        }
+    }
+    form.options.clear()
+    for i in 0..next.len() {
+        form.options.push(next[i].clone())
+    }
+    true
+}
+
+/// Whether the user can pick more than one option.
+pub fn PollForm.set_multiple(mut form: PollForm, multiple: bool) {
+    form.multiple = multiple
+}
+
+/// The options of the poll that are not empty, without the duplicates.
+///
+/// port: the oracle sends [...new Set(options.map(trim).filter(Boolean))].
+pub fn PollForm.unique_options(form: PollForm) -> Vec<str> {
+    let unique: Vec<str> = []
+    for i in 0..form.options.len() {
+        let option = form.options[i].trim().clone()
+        if option.is_empty() {
+            continue
+        }
+        let seen = false
+        for j in 0..unique.len() {
+            if unique[j] == option {
+                seen = true
+            }
+        }
+        if !seen {
+            unique.push(option)
+        }
+    }
+    unique
+}
+
+/// The poll can be created: the question is there and there are two options
+/// at least.
+pub fn PollForm.can_create(form: PollForm) -> bool {
+    !form.question.trim().is_empty() && form.unique_options().len() >= 2u64
+}
+
+/// How many options the user can pick.
+pub fn PollForm.selectable_options_count(form: PollForm) -> u32 {
+    if form.multiple {
+        form.unique_options().len().to_u32()
+    } else {
+        1u32
+    }
+}
+
+/// Empties the form and puts the options of the oracle back.
+pub fn PollForm.reset(mut form: PollForm) {
+    form.question = "".clone()
+    form.options.clear()
+    form.options.push("Yes".clone())
+    form.options.push("No".clone())
+    form.multiple = false
+}
+
+/// The state of the composer of a poll (the input fields are plain data).
+pub struct PollComposerState {
+    pub form: PollForm = PollForm.new()
+    pub scale: f32 = 1.0
+}
+
+/// The form of a poll, with the localized default options.
+pub fn PollComposerState.new(catalog: wf.i18n.Catalog) -> PollComposerState {
+    let form = PollForm.new()
+    form.set_option(0u64, catalog.t("Yes"))
+    form.set_option(1u64, catalog.t("No"))
+    PollComposerState { form: form, scale: 1.0 }
+}
+
+/// The scale of the interface.
+pub fn PollComposerState.set_scale(mut state: PollComposerState, scale: f32) {
+    state.scale = normalized_ui_scale(scale)
+}
+
+/// The events of the form of the poll.
+pub enum PollMsg {
+    QuestionChanged { text: str }
+    OptionChanged { index: u64, text: str }
+    MultipleToggled
+    AddOption
+    RemoveOption { index: u64 }
+    Create
+    Cancel
+}
+
+/// Applies one message to the poll composer and returns the action to report.
+pub fn update_poll(mut state: PollComposerState, move msg: PollMsg) -> Option<PollAction> {
+    match move msg {
+        .QuestionChanged { text } => {
+            state.form.set_question(text)
+            Option<PollAction>.None
+        }
+        .OptionChanged { index, text } => {
+            state.form.set_option(index, text)
+            Option<PollAction>.None
+        }
+        .MultipleToggled => {
+            state.form.set_multiple(!state.form.multiple)
+            Option<PollAction>.None
+        }
+        .AddOption => {
+            state.form.add_option()
+            Option<PollAction>.None
+        }
+        .RemoveOption { index } => {
+            let _ = state.form.remove_option(index)
+            Option<PollAction>.None
+        }
+        .Create => {
+            if !state.form.can_create() {
+                return Option<PollAction>.None
+            }
+            let question = state.form.question.trim().clone()
+            let options = state.form.unique_options()
+            let count = state.form.selectable_options_count()
+            // port: the oracle empties the form when the poll is created.
+            state.form.reset()
+            Option<PollAction>.Some(PollAction.Create {
+                question: question
+                options: options
+                selectable_options_count: count
+            })
+        }
+        .Cancel => Option<PollAction>.Some(PollAction.Cancel),
+    }
+}
+
+/// Draws the form of the poll.
+pub fn draw_poll(
+    mut v: ui.View<PollMsg>,
+    state: PollComposerState,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+) {
+    let scale = normalized_ui_scale(state.scale)
+    let form_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: FORWARD_DIALOG_RADIUS * scale
+        pad: ui.Insets.all(POLL_PADDING * scale)
+        shadow_blur: 22.0 * scale
+        shadow_dy: 8.0 * scale
+        shadow_alpha: 0.25
+    })
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.bg_app)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: FORWARD_RADIUS * scale
+        color: .Some(pal.fg)
+        font: ui.Font.sized(13.0 * scale, ui.FACE_REGULAR)
+    })
+    let spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 32.0 * scale }
+        font: .Some(ui.Font.sized(13.0 * scale, ui.FACE_REGULAR))
+        style: input_st
+    }
+    let title_st = v.style(wf.app.theme.bold_style(15.0 * scale, pal.fg))
+    let label_st = v.style(wf.app.theme.text_style(POLL_LABEL_FONT_SIZE * scale, pal.fg))
+    let multiple = state.form.multiple
+
+    v.col("poll-composer", ui.Box {
+        w: .Fixed { pt: POLL_WIDTH * scale }
+        h: .Hug
+        gap: POLL_GAP * scale
+        style: form_st
+    }) { mut v =>
+        v.text("poll-title", catalog.t("Create a poll"), title_st)
+        v.field("poll-question", catalog.t("Question"), state.form.question.clone(), spec) { move value =>
+            PollMsg.QuestionChanged { text: move value }
+        }
+        v.col("poll-options", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: POLL_GAP * scale
+        }) { mut v =>
+            for i in 0..state.form.options.len() {
+                let option = state.form.options[i].clone()
+                let remove_key = "poll-option-remove-${i}"
+                let row_key = "poll-option-row-${i}"
+                let field_key = "poll-option-${i}"
+                v.row(row_key, ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 8.0 * scale
+                    align: .Center
+                }) { mut v =>
+                    v.field(field_key, catalog.t("Option"), option.clone(), spec) { move value =>
+                        PollMsg.OptionChanged { index: i, text: move value }
+                    }
+                    draw_button(mut v, remove_key, "×".clone(), false, false, pal, scale, PollMsg.RemoveOption { index: i })
+                }
+            }
+        }
+        // Allow multiple answers checkbox.
+        let check_border = if multiple { pal.accent } else { pal.fg_muted }
+        let check_bg: Option<ui.Color> = if multiple { .Some(pal.accent) } else { .None }
+        let check_st = v.style(ui.Style {
+            bg: check_bg
+            border: .Some(check_border)
+            border_w: 1.0
+            radius: (FORWARD_RADIUS * 0.5) * scale
+        })
+        v.row("poll-multiple", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0 * scale
+            align: .Center
+        }) { mut v =>
+            v.on_click(PollMsg.MultipleToggled)
+            v.row("poll-multiple-box", ui.Box {
+                w: .Fixed { pt: POLL_CHECKBOX_SIZE * scale }
+                h: .Fixed { pt: POLL_CHECKBOX_SIZE * scale }
+                align: .Center
+                justify: .Center
+                style: check_st
+            }) { mut v =>
+                if multiple {
+                    wf.app.uix.icon_view(mut v, "tick", POLL_CHECKBOX_SIZE * 0.75 * scale, .Check, pal.accent_fg, 1.9)
+                }
+            }
+            v.text("lbl", catalog.t("Allow multiple answers"), label_st)
+        }
+        v.row("poll-actions", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0 * scale
+            align: .Center
+            justify: .SpaceBetween
+        }) { mut v =>
+            draw_button(mut v, "poll-add-option", catalog.t("Add option"), false, false, pal, scale, PollMsg.AddOption)
+            v.row("poll-right-actions", ui.Box {
+                w: .Hug
+                h: .Hug
+                gap: 8.0 * scale
+                align: .Center
+            }) { mut v =>
+                draw_button(mut v, "poll-cancel", catalog.t("Cancel"), false, false, pal, scale, PollMsg.Cancel)
+                draw_button(mut v, "poll-create", catalog.t("Create poll"), true, !state.form.can_create(), pal, scale, PollMsg.Create)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The button of the clip
+// ---------------------------------------------------------------------------
+
+/// The width of the menu of the clip, before the scale.
+///
+/// port: .attachment-menu { width: calc(220px * var(--scale)) }.
+pub const ATTACHMENT_MENU_WIDTH: f32 = 220.0
+
+/// The padding of the menu of the clip, before the scale.
+///
+/// port: .attachment-menu { padding: calc(6px * var(--scale)) }.
+pub const ATTACHMENT_MENU_PADDING: f32 = 6.0
+
+/// The smallest height of a row of the menu of the clip, before the scale.
+///
+/// port: .popover-menu-item { min-height: calc(40px * var(--scale)) }.
+pub const ATTACHMENT_ITEM_MIN_HEIGHT: f32 = 40.0
+
+/// The gap of a row of the menu of the clip, before the scale.
+///
+/// port: .popover-menu-item { gap: calc(10px * var(--scale)) }.
+pub const ATTACHMENT_ITEM_GAP: f32 = 10.0
+
+/// The padding of a row of the menu of the clip, before the scale.
+///
+/// port: .popover-menu-item { padding: 0 calc(10px * var(--scale)) }.
+pub const ATTACHMENT_ITEM_PADDING_X: f32 = 10.0
+
+/// The size of the glyph of the button of the clip, before the scale.
+///
+/// port: <ThemeIcon icon={Paperclip} name="attach" size={22} />.
+pub const ATTACHMENT_ICON_SIZE: f32 = 22.0
+
+/// The size of the glyph of a row of the menu of the clip, before the scale.
+pub const ATTACHMENT_ROW_ICON_SIZE: f32 = 18.0
+
+/// The labels of the extra actions of the clip menu.
+pub const ATTACHMENT_LABEL_PHOTO_VIDEO: str = "Photo or video"
+pub const ATTACHMENT_LABEL_ZAP: str = "Zap"
+pub const ATTACHMENT_LABEL_POLL: str = "Poll"
+pub const ATTACHMENT_LABEL_STICKER: str = "Sticker"
+pub const ATTACHMENT_LABEL_MAKE_STICKER: str = "Make a sticker"
+pub const ATTACHMENT_LABEL_SHARE_CONTACT: str = "Share contact"
+
+/// What the button of the clip asks the app to do.
+pub enum AttachmentAction {
+    /// The user chose a file: it goes to the open conversation.
+    Send { path: str, kind: wf.protocol.AttachmentKind }
+    /// The user asked to open a file that was already downloaded.
+    Open { path: str }
+    /// The user saved a file that was already downloaded.
+    Saved { path: str }
+    /// The file could not be saved.
+    SaveFailed { message: str }
+    /// The selector of files of the system did not open.
+    Failed { message: str }
+    /// The user asked for a picture of the device.
+    Photo
+    /// The user asked for a poll.
+    Poll
+    /// The user asked for the tray of the stickers.
+    Sticker
+    /// The user asked to make a sticker of a picture.
+    MakeSticker
+    /// El usuario pidio compartir un contacto.
+    Contact
+    /// El usuario pidio enviar un Zap (foto o video efimero de 24 h).
+    Zap
+}
+
+/// One kind of file the user can send.
+pub struct AttachmentKindItem {
+    /// The kind of the file.
+    pub kind: wf.protocol.AttachmentKind
+    /// The label of the row.
+    pub label: str
+    /// The title of the selector of files.
+    pub prompt: str
+}
+
+/// The kinds of file the button of the clip can send.
+///
+/// port: the menu of the oracle has a document, a video and an audio.
+pub fn attachment_kinds() -> Vec<AttachmentKindItem> {
+    let list: Vec<AttachmentKindItem> = []
+    list.push(AttachmentKindItem {
+        kind: .Document
+        label: "Document".clone()
+        prompt: "Choose documents".clone()
+    })
+    list.push(AttachmentKindItem {
+        kind: .Video
+        label: "Video".clone()
+        prompt: "Choose videos".clone()
+    })
+    list.push(AttachmentKindItem {
+        kind: .Audio
+        label: "Audio".clone()
+        prompt: "Choose audio files".clone()
+    })
+    list
+}
+
+/// The prompt of the system selector for a kind of file.
+pub fn attachment_prompt(kind: wf.protocol.AttachmentKind, catalog: wf.i18n.Catalog) -> str {
+    match kind {
+        .Document => catalog.t("Choose documents")
+        .Video => catalog.t("Choose videos")
+        .Audio => catalog.t("Choose audio files")
+        _ => catalog.t("Choose a file to send")
+    }
+}
+
+/// The button of the clip of the composer.
+pub struct AttachmentBar {
+    /// The menu of the kinds is open.
+    pub open: bool = false
+    /// The scale of the interface.
+    pub scale: f32 = 1.0
+}
+
+/// The button of the clip.
+pub fn AttachmentBar.new(scale: f32) -> AttachmentBar {
+    AttachmentBar { open: false, scale: normalized_ui_scale(scale) }
+}
+
+/// The menu of the kinds is open, or it is closed.
+pub fn AttachmentBar.set_open(mut bar: AttachmentBar, open: bool) {
+    bar.open = open
+}
+
+/// The events of the button of the clip and its menu.
+pub enum AttachmentMsg {
+    ToggleOpen
+    Close
+    ChooseKind { kind: wf.protocol.AttachmentKind }
+    Photo
+    Poll
+    Sticker
+    MakeSticker
+    Contact
+    Zap
+}
+
+/// What update of the clip menu asks the app to do.
+pub enum AttachmentUpdate {
+    None
+    /// The app has to open the selector of the system for this kind.
+    ChooseFile { kind: wf.protocol.AttachmentKind }
+    Do { action: AttachmentAction }
+}
+
+/// Applies one message to the clip menu and returns the action to report.
+pub fn update_attachment(mut bar: AttachmentBar, move msg: AttachmentMsg) -> AttachmentUpdate {
+    match move msg {
+        .ToggleOpen => {
+            bar.open = !bar.open
+            AttachmentUpdate.None
+        }
+        .Close => {
+            bar.open = false
+            AttachmentUpdate.None
+        }
+        .ChooseKind { kind } => {
+            bar.open = false
+            AttachmentUpdate.ChooseFile { kind: kind }
+        }
+        .Photo => {
+            bar.open = false
+            AttachmentUpdate.Do { action: AttachmentAction.Photo }
+        }
+        .Poll => {
+            bar.open = false
+            AttachmentUpdate.Do { action: AttachmentAction.Poll }
+        }
+        .Sticker => {
+            bar.open = false
+            AttachmentUpdate.Do { action: AttachmentAction.Sticker }
+        }
+        .MakeSticker => {
+            bar.open = false
+            AttachmentUpdate.Do { action: AttachmentAction.MakeSticker }
+        }
+        .Contact => {
+            bar.open = false
+            AttachmentUpdate.Do { action: AttachmentAction.Contact }
+        }
+        .Zap => {
+            bar.open = false
+            AttachmentUpdate.Do { action: AttachmentAction.Zap }
+        }
+    }
+}
+
+/// The icon of a kind of file in the clip menu.
+fn attachment_kind_icon(kind: wf.protocol.AttachmentKind) -> wf.app.icons.Icon {
+    match kind {
+        .Document => .Document
+        .Video => .Video
+        .Audio => .Mic
+        _ => .Paperclip
+    }
+}
+
+/// Draws the button of the clip and, when open, its menu of kinds/actions.
+/// ui 0.0.23 has no absolute positioning: the menu is drawn under the button
+/// by the caller's column (documented in the report).
+pub fn draw_attachment_bar(
+    mut v: ui.View<AttachmentMsg>,
+    bar: AttachmentBar,
+    pal: wf.app.theme.Palette,
+    catalog: wf.i18n.Catalog,
+) {
+    let scale = normalized_ui_scale(bar.scale)
+    let button_st = v.style(ui.Style {
+        hover_bg: .Some(pal.bg_hover)
+        radius: FORWARD_RADIUS * scale
+    })
+    v.col("attachment-bar", ui.Box {
+        w: .Hug
+        h: .Hug
+        gap: 4.0 * scale
+    }) { mut v =>
+        if bar.open {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, AttachmentMsg.Close)
+        }
+        v.row("attachment-button", ui.Box {
+            w: .Fixed { pt: 36.0 * scale }
+            h: .Fixed { pt: 36.0 * scale }
+            align: .Center
+            justify: .Center
+            style: button_st
+        }) { mut v =>
+            v.on_click(AttachmentMsg.ToggleOpen)
+            wf.app.uix.icon_view(mut v, "ic", ATTACHMENT_ICON_SIZE * scale, .Paperclip, pal.fg_muted, 1.7)
+        }
+        if bar.open {
+            let menu_st = v.style(ui.Style {
+                bg: .Some(pal.bg_elevated)
+                border: .Some(pal.border)
+                border_w: 1.0
+                radius: FORWARD_RADIUS * scale
+                pad: ui.Insets.all(ATTACHMENT_MENU_PADDING * scale)
+                shadow_blur: 16.0 * scale
+                shadow_dy: 4.0 * scale
+                shadow_alpha: 0.22
+            })
+            let row_st = v.style(ui.Style {
+                hover_bg: .Some(pal.bg_hover)
+                radius: FORWARD_RADIUS * scale
+            })
+            let label_st = v.style(wf.app.theme.text_style(13.0 * scale, pal.fg))
+            v.col("attachment-menu", ui.Box {
+                w: .Fixed { pt: ATTACHMENT_MENU_WIDTH * scale }
+                h: .Hug
+                style: menu_st
+            }) { mut v =>
+                let kinds = attachment_kinds()
+                for i in 0..kinds.len() {
+                    let item = kinds[i].clone()
+                    let icon = attachment_kind_icon(item.kind.clone())
+                    let row_key = "attachment-kind-${item.label}"
+                    let label = catalog.t(item.label.clone())
+                    let msg = AttachmentMsg.ChooseKind { kind: item.kind.clone() }
+                    v.row(row_key, ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        min_h: ATTACHMENT_ITEM_MIN_HEIGHT * scale
+                        gap: ATTACHMENT_ITEM_GAP * scale
+                        align: .Center
+                        pad: ui.Insets.xy(ATTACHMENT_ITEM_PADDING_X * scale, 0.0)
+                        style: row_st
+                    }) { mut v =>
+                        v.on_click(move msg)
+                        wf.app.uix.icon_view(mut v, "ic", ATTACHMENT_ROW_ICON_SIZE * scale, icon.clone(), pal.fg_muted, 1.7)
+                        v.text("lbl", label.clone(), label_st)
+                    }
+                }
+                let extras: Vec<AttachmentMsg> = []
+                extras.push(AttachmentMsg.Photo)
+                extras.push(AttachmentMsg.Zap)
+                extras.push(AttachmentMsg.Poll)
+                extras.push(AttachmentMsg.Sticker)
+                extras.push(AttachmentMsg.MakeSticker)
+                extras.push(AttachmentMsg.Contact)
+                let labels: Vec<str> = []
+                labels.push(ATTACHMENT_LABEL_PHOTO_VIDEO.clone())
+                labels.push(ATTACHMENT_LABEL_ZAP.clone())
+                labels.push(ATTACHMENT_LABEL_POLL.clone())
+                labels.push(ATTACHMENT_LABEL_STICKER.clone())
+                labels.push(ATTACHMENT_LABEL_MAKE_STICKER.clone())
+                labels.push(ATTACHMENT_LABEL_SHARE_CONTACT.clone())
+                let icons: Vec<wf.app.icons.Icon> = []
+                icons.push(.Image)
+                icons.push(.Zap)
+                icons.push(.Poll)
+                icons.push(.Sticker)
+                icons.push(.Document)
+                icons.push(.Chats)
+                for i in 0..extras.len() {
+                    let msg = extras[i].clone()
+                    let raw_label = labels[i].clone()
+                    let icon = icons[i].clone()
+                    let row_key = "attachment-action-${raw_label}"
+                    let label = catalog.t(raw_label.clone())
+                    v.row(row_key, ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        min_h: ATTACHMENT_ITEM_MIN_HEIGHT * scale
+                        gap: ATTACHMENT_ITEM_GAP * scale
+                        align: .Center
+                        pad: ui.Insets.xy(ATTACHMENT_ITEM_PADDING_X * scale, 0.0)
+                        style: row_st
+                    }) { mut v =>
+                        v.on_click(move msg)
+                        wf.app.uix.icon_view(mut v, "ic", ATTACHMENT_ROW_ICON_SIZE * scale, icon.clone(), pal.fg_muted, 1.7)
+                        v.text("lbl", label.clone(), label_st)
+                    }
+                }
+            }
+        }
+    }
+}

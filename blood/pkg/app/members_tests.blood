@@ -1,0 +1,357 @@
+namespace wf.app.members_tests
+
+// Tests de wf.app.members: conteo y etiquetas, nombres y roles, conversion
+// al core, cache de la lista, pedido de menciones/avatares, update y smoke
+// render en un ui.View.
+
+priv fn person(
+    id: str,
+    name: str,
+    phone: str,
+    admin: bool,
+    super_admin: bool,
+    me: bool,
+) -> wf.protocol.ChatParticipant {
+    wf.protocol.ChatParticipant {
+        participant_id: id.clone()
+        display_name: name.clone()
+        phone_number: phone.clone()
+        is_admin: admin
+        is_super_admin: super_admin
+        is_me: me
+    }
+}
+
+priv fn core_person(
+    id: str,
+    name: str,
+    phone: str,
+    admin: bool,
+    super_admin: bool,
+    me: bool,
+) -> wf.core.performance.ChatParticipant {
+    wf.core.performance.ChatParticipant {
+        participant_id: id.clone()
+        display_name: name.clone()
+        phone_number: phone.clone()
+        is_admin: admin
+        is_super_admin: super_admin
+        is_me: me
+    }
+}
+
+priv fn sample_group() -> Vec<wf.protocol.ChatParticipant> {
+    let list: Vec<wf.protocol.ChatParticipant> = []
+    list.push(person("m1@s.whatsapp.net", "Marta", "5491123456789", false, false, false))
+    list.push(person("a1@s.whatsapp.net", "Ana", "5491100000001", true, false, false))
+    list.push(person("o1@s.whatsapp.net", "Owner", "5491100000002", true, true, false))
+    list.push(person("me@s.whatsapp.net", "Yo", "5491100000003", false, false, true))
+    list
+}
+
+test "members: constants, counts, names, roles and coarse conversion match the oracle" {
+    assert wf.app.members.PANEL_WIDTH == 240.0
+    assert wf.app.members.PANEL_MIN_WIDTH == 200.0
+    assert wf.app.members.AVATAR_SIZE == 39.0
+    assert wf.app.members.AVATAR_WARMUP == 24u64
+    assert wf.app.members.TEXT_LOADING_MEMBERS == "Loading members…"
+    assert wf.app.members.TEXT_YOU == "You"
+    assert wf.app.members.TEXT_NOT_IN_CHATS == "This member is not in your conversations yet"
+    assert wf.app.members.ROLE_OWNER == "Owner"
+    assert wf.app.members.ROLE_ADMIN == "Admin"
+
+    assert wf.app.members.member_count(10u32, 3u64) == 10u32
+    assert wf.app.members.member_count(0u32, 3u64) == 3u32
+    assert wf.app.members.member_count(0u32, 0u64) == 0u32
+    assert wf.app.members.member_count(7u32, 0u64) == 7u32
+    assert wf.app.members.member_count(0u32, 5_000_000_000u64) == 4294967295u32
+
+    assert wf.app.members.member_count_label(0u32) == "Members"
+    assert wf.app.members.member_count_label(1u32) == "1 members"
+    assert wf.app.members.member_count_label(12u32) == "12 members"
+
+    let named = core_person("id1", "  Ana  ", "+54 9 381 604-1868", false, false, false)
+    assert wf.app.members.participant_name(named.clone()) == "  Ana  "
+    let blank = core_person("id2", "   ", "5493816041868", false, false, false)
+    assert wf.app.members.participant_name(blank.clone()) == "5493816041868"
+
+    let owner = core_person("id3", "O", "1", true, true, false)
+    assert wf.app.members.participant_role(owner.clone()) == Option.Some("Owner")
+    let admin = core_person("id4", "A", "1", true, false, false)
+    assert wf.app.members.participant_role(admin.clone()) == Option.Some("Admin")
+    let regular = core_person("id5", "R", "1", false, false, false)
+    assert wf.app.members.participant_role(regular) == Option.None
+
+    let proto: Vec<wf.protocol.ChatParticipant> = []
+    proto.push(person("p1", "Ana", "111", true, false, false))
+    proto.push(person("p2", "Beto", "222", false, true, true))
+    let converted = wf.app.members.core_participants(proto.clone())
+    assert converted.len() == 2u64
+    assert converted[0u64].participant_id == "p1"
+    assert converted[0u64].display_name == "Ana"
+    assert converted[0u64].phone_number == "111"
+    assert converted[0u64].is_admin && !converted[0u64].is_super_admin && !converted[0u64].is_me
+    assert converted[1u64].participant_id == "p2"
+    assert !converted[1u64].is_admin && converted[1u64].is_super_admin && converted[1u64].is_me
+
+    assert wf.app.members.roster_rows([]).is_empty()
+    let rows = wf.app.members.roster_rows(sample_group())
+    assert rows.len() == 6u64
+    match rows[0u64].clone() {
+        .Header { key, label } => {
+            assert key == "admins"
+            assert label == "ADMINS — 2"
+        },
+        _ => assert false,
+    }
+    match rows[1u64].clone() {
+        .Participant { key, participant, position } => {
+            assert key == "a1@s.whatsapp.net"
+            assert participant.display_name == "Ana"
+            assert position == 1u32
+        },
+        _ => assert false,
+    }
+    match rows[2u64].clone() {
+        .Participant { key, position, .. } => {
+            assert key == "o1@s.whatsapp.net"
+            assert position == 2u32
+        },
+        _ => assert false,
+    }
+    match rows[3u64].clone() {
+        .Header { key, label } => {
+            assert key == "members"
+            assert label == "MEMBERS — 2"
+        },
+        _ => assert false,
+    }
+    match rows[4u64].clone() {
+        .Participant { key, position, .. } => {
+            assert key == "m1@s.whatsapp.net"
+            assert position == 3u32
+        },
+        _ => assert false,
+    }
+    match rows[5u64].clone() {
+        .Participant { key, participant, position } => {
+            assert key == "me@s.whatsapp.net"
+            assert participant.is_me
+            assert position == 4u32
+        },
+        _ => assert false,
+    }
+
+    // Sin administradores solo esta la seccion de miembros.
+    let only_members: Vec<wf.protocol.ChatParticipant> = []
+    only_members.push(person("m1", "Marta", "1", false, false, false))
+    let member_rows = wf.app.members.roster_rows(only_members)
+    assert member_rows.len() == 2u64
+    match member_rows[0u64].clone() {
+        .Header { key, label } => {
+            assert key == "members"
+            assert label == "MEMBERS — 1"
+        },
+        _ => assert false,
+    }
+}
+
+test "members: cache, mention request, avatar warmup and row helpers" {
+    let state = wf.app.members.MemberPanelState.new()
+    assert !wf.app.members.MemberPanelState.is_open(state.clone())
+    assert state.requested.is_none()
+    assert state.rows == 0u64
+    assert state.cached_rows.is_empty()
+    assert !state.avatars_warmed
+
+    wf.app.members.MemberPanelState.set_open(mut state, true)
+    assert wf.app.members.MemberPanelState.is_open(state.clone())
+    assert state.open
+    wf.app.members.MemberPanelState.set_open(mut state, false)
+    assert !state.open
+
+    let group = sample_group()
+    let first_rows = wf.app.members.sync_roster_cache(mut state, "chat-1", group.clone())
+    assert first_rows.len() == 6u64
+    assert state.cached_chat == "chat-1"
+    assert state.cached_count == 4u64
+    assert state.cached_rows.len() == 6u64
+
+    // La misma clave devuelve la cache sin reconstruirla.
+    state.cached_rows = []
+    let hit = wf.app.members.sync_roster_cache(mut state, "chat-1", group.clone())
+    assert hit.is_empty()
+    // Otro chat reconstruye.
+    let other = wf.app.members.sync_roster_cache(mut state, "chat-2", group.clone())
+    assert other.len() == 6u64
+    assert state.cached_chat == "chat-2"
+    // Mismo chat con otra cantidad reconstruye.
+    let one: Vec<wf.protocol.ChatParticipant> = []
+    one.push(person("solo", "Solo", "1", false, false, false))
+    let rebuilt = wf.app.members.sync_roster_cache(mut state, "chat-2", one.clone())
+    assert rebuilt.len() == 2u64
+    assert state.cached_count == 1u64
+    match rebuilt[0u64].clone() {
+        .Header { label, .. } => assert label == "MEMBERS — 1",
+        _ => assert false,
+    }
+
+    assert wf.app.members.mark_roster_requested(mut state, "chat-1")
+    assert state.requested == Option.Some("chat-1")
+    assert !wf.app.members.mark_roster_requested(mut state, "chat-1")
+    assert wf.app.members.mark_roster_requested(mut state, "chat-2")
+    assert state.requested == Option.Some("chat-2")
+    assert !wf.app.members.mark_roster_requested(mut state, "chat-2")
+
+    let many: Vec<wf.protocol.ChatParticipant> = []
+    for i in 0..30u64 {
+        many.push(person("u${i}", "", "1${i}", false, false, false))
+    }
+    let ids = wf.app.members.warm_avatar_ids(many.clone())
+    assert ids.len() == 24u64
+    assert ids[0u64] == "u0"
+    assert ids[23u64] == "u23"
+    let few = wf.app.members.warm_avatar_ids(one.clone())
+    assert few.len() == 1u64 && few[0u64] == "solo"
+
+    let warm_state = wf.app.members.MemberPanelState.new()
+    let to_warm = wf.app.members.warm_avatars(mut warm_state, many.clone())
+    assert to_warm.len() == 24u64
+    assert warm_state.avatars_warmed
+    let again = wf.app.members.warm_avatars(mut warm_state, many)
+    assert again.is_empty()
+
+    let cat = wf.i18n.Catalog.fallback()
+    let me = core_person("me", "Yo", "5493816041868", false, false, true)
+    let other = core_person("otro", "  ", "5493816041868", false, false, false)
+    assert wf.app.members.row_name(me.clone(), cat.clone()) == "You"
+    assert wf.app.members.row_name(other.clone(), cat.clone()) == "5493816041868"
+    assert wf.app.members.phone_label(me.clone()) == "+54 9 381 604-1868"
+    assert wf.app.members.phone_label(other.clone()) == "+54 9 381 604-1868"
+    assert !wf.app.members.row_clickable(me)
+    assert wf.app.members.row_clickable(other)
+}
+
+test "members: update toggles the panel and emits open participant" {
+    let state = wf.app.members.MemberPanelState.new()
+    match wf.app.members.update(mut state, wf.app.members.MemberMsg.Toggle) {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.open
+    match wf.app.members.update(mut state, wf.app.members.MemberMsg.Toggle) {
+        .None => (),
+        _ => assert false,
+    }
+    assert !state.open
+    let action = wf.app.members.update(
+        mut state,
+        wf.app.members.MemberMsg.OpenParticipant { participant_id: "ana@s.whatsapp.net".clone() },
+    )
+    match action {
+        .OpenParticipant { participant_id } => assert participant_id == "ana@s.whatsapp.net",
+        _ => assert false,
+    }
+}
+
+test "members: draw hides closed or non-group panels and renders loading, empty and roster" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+    let avatars: Map<str, ui.ImageId> = Map.new()
+    let group = sample_group()
+
+    let closed = wf.app.members.MemberPanelState.new()
+    let v0 = ui.View.new<wf.app.members.MemberMsg>(512u64, 300.0, 500.0)
+    wf.app.members.draw(
+        mut v0,
+        closed.clone(),
+        "chat-1",
+        true,
+        Option.Some(group.clone()),
+        4u32,
+        avatars.clone(),
+        dark,
+        1.0,
+        cat.clone(),
+    )
+    assert v0.node_count() == 0u64
+
+    let non_group = wf.app.members.MemberPanelState { open: true }
+    let v1 = ui.View.new<wf.app.members.MemberMsg>(512u64, 300.0, 500.0)
+    wf.app.members.draw(
+        mut v1,
+        non_group,
+        "chat-direct",
+        false,
+        Option.Some(group.clone()),
+        2u32,
+        avatars.clone(),
+        dark,
+        1.0,
+        cat.clone(),
+    )
+    assert v1.node_count() == 0u64
+
+    let open = wf.app.members.MemberPanelState { open: true }
+    let none: Option<Vec<wf.protocol.ChatParticipant>> = Option.None
+    let v2 = ui.View.new<wf.app.members.MemberMsg>(512u64, 300.0, 500.0)
+    wf.app.members.draw(
+        mut v2,
+        open.clone(),
+        "chat-1",
+        true,
+        none,
+        12u32,
+        avatars.clone(),
+        dark,
+        1.0,
+        cat.clone(),
+    )
+    assert v2.node_count() > 5u64
+
+    let v3 = ui.View.new<wf.app.members.MemberMsg>(512u64, 300.0, 500.0)
+    wf.app.members.draw(
+        mut v3,
+        open.clone(),
+        "chat-empty",
+        true,
+        Option.Some([]),
+        0u32,
+        avatars.clone(),
+        light,
+        1.25,
+        cat.clone(),
+    )
+    assert v3.node_count() > 3u64
+
+    let v4 = ui.View.new<wf.app.members.MemberMsg>(512u64, 300.0, 500.0)
+    wf.app.members.draw(
+        mut v4,
+        open.clone(),
+        "chat-1",
+        true,
+        Option.Some(group.clone()),
+        4u32,
+        avatars.clone(),
+        dark,
+        1.0,
+        cat.clone(),
+    )
+    assert v4.node_count() > 20u64
+
+    let v5 = ui.View.new<wf.app.members.MemberMsg>(512u64, 300.0, 500.0)
+    wf.app.members.draw(
+        mut v5,
+        open,
+        "chat-1",
+        true,
+        Option.Some(group),
+        12u32,
+        avatars,
+        light,
+        1.25,
+        cat,
+    )
+    assert v5.node_count() > 20u64
+}

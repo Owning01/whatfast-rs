@@ -1,0 +1,878 @@
+namespace wf.app.message_actions_tests
+
+// Tests de wf.app.message_actions: constantes, acciones por tipo y estado
+// del mensaje, ventana de edicion, items/orden/separadores/peligro,
+// highlight/update del menu, floating_origin, escalado, filtrado y
+// seleccion del reenvio, poll y clip, y smoke render en ui.View.
+
+priv fn approx(a: f32, b: f32) -> bool {
+    let diff = a - b
+    if diff < 0.0 {
+        diff = -diff
+    }
+    diff < 0.001
+}
+
+priv fn text_message(id: str, from_me: bool, timestamp_ms: i64, body: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "chat-1"
+        from_me: from_me
+        timestamp_ms: timestamp_ms
+        content: .Some(.Text(wf.protocol.TextContent { text: body.clone() }))
+    }
+}
+
+priv fn image_message(id: str, from_me: bool, timestamp_ms: i64, image: wf.protocol.ImageContent) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "chat-1"
+        from_me: from_me
+        timestamp_ms: timestamp_ms
+        content: .Some(.Image(image.clone()))
+    }
+}
+
+priv fn view_once_message(id: str, from_me: bool, revoked: bool) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: "chat-1"
+        from_me: from_me
+        revoked: revoked
+        content: .Some(.Unsupported(wf.protocol.UnsupportedContent {
+            type_name: "view_once"
+            fallback_text: "view once"
+        }))
+    }
+}
+
+priv fn chat_of(id: str, title: str, phone: str, preview: str) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone()
+        title: title.clone()
+        phone_number: phone.clone()
+        last_message_preview: preview.clone()
+    }
+}
+
+priv fn two_chats() -> Vec<wf.protocol.Chat> {
+    let list: Vec<wf.protocol.Chat> = []
+    list.push(chat_of("c1", "Familia", "+54 9 381 604-1868", "hola"))
+    list.push(chat_of("c2", "", "5493816041868", "que tal"))
+    list
+}
+
+priv fn three_chats() -> Vec<wf.protocol.Chat> {
+    let list = two_chats()
+    list.push(chat_of("c3", "ÁRBOL", "12345678", "x"))
+    list
+}
+
+test "message_actions: constants, labels and icons match the oracle" {
+    assert wf.app.message_actions.EDIT_WINDOW_MS == 1_200_000i64
+    assert wf.app.message_actions.MENU_MIN_WIDTH == 210.0
+    assert wf.app.message_actions.MENU_WIDTH == 230.0
+    assert wf.app.message_actions.MENU_PADDING == 4.0
+    assert wf.app.message_actions.MENU_ITEM_PADDING_Y == 6.0
+    assert wf.app.message_actions.MENU_ITEM_PADDING_X == 12.0
+    assert wf.app.message_actions.MENU_ITEM_FONT_SIZE == 13.0
+    assert wf.app.message_actions.MENU_DIVIDER_MARGIN == 3.0
+    assert wf.app.message_actions.FORWARD_DIALOG_WIDTH == 440.0
+    assert wf.app.message_actions.FORWARD_DIALOG_MAX_HEIGHT == 680.0
+    assert wf.app.message_actions.FORWARD_DIALOG_PADDING == 22.0
+    assert wf.app.message_actions.FORWARD_SEARCH_MARGIN_TOP == 16.0
+    assert wf.app.message_actions.FORWARD_SEARCH_PADDING_Y == 8.0
+    assert wf.app.message_actions.FORWARD_SEARCH_PADDING_X == 10.0
+    assert wf.app.message_actions.FORWARD_LIST_MARGIN_TOP == 10.0
+    assert wf.app.message_actions.FORWARD_LIST_MIN_HEIGHT == 100.0
+    assert wf.app.message_actions.FORWARD_ROW_PADDING_Y == 10.0
+    assert wf.app.message_actions.FORWARD_ROW_PADDING_X == 4.0
+    assert wf.app.message_actions.FORWARD_ROW_GAP == 11.0
+    assert wf.app.message_actions.FORWARD_CHECK_SIZE == 16.0
+    assert wf.app.message_actions.POLL_WIDTH == 420.0
+    assert wf.app.message_actions.POLL_PADDING == 14.0
+    assert wf.app.message_actions.POLL_GAP == 10.0
+    assert wf.app.message_actions.POLL_LABEL_FONT_SIZE == 13.0
+    assert wf.app.message_actions.POLL_CHECKBOX_SIZE == 16.0
+    assert wf.app.message_actions.ATTACHMENT_MENU_WIDTH == 220.0
+    assert wf.app.message_actions.ATTACHMENT_MENU_PADDING == 6.0
+    assert wf.app.message_actions.ATTACHMENT_ITEM_MIN_HEIGHT == 40.0
+    assert wf.app.message_actions.ATTACHMENT_ITEM_GAP == 10.0
+    assert wf.app.message_actions.ATTACHMENT_ITEM_PADDING_X == 10.0
+    assert wf.app.message_actions.ATTACHMENT_ICON_SIZE == 22.0
+    assert wf.app.message_actions.ATTACHMENT_ROW_ICON_SIZE == 18.0
+    assert wf.app.message_actions.FORWARD_SEARCH_PLACEHOLDER == "Search chats"
+    assert wf.app.message_actions.LABEL_SAVE_AS == "Save as…"
+    assert wf.app.message_actions.LABEL_DELETE_FOR_EVERYONE == "Delete for everyone"
+
+    assert wf.app.message_actions.message_action_label(.Reply) == "Reply"
+    assert wf.app.message_actions.message_action_label(.Forward) == "Forward"
+    assert wf.app.message_actions.message_action_label(.Edit) == "Edit"
+    assert wf.app.message_actions.message_action_label(.Delete) == "Delete for me"
+    assert wf.app.message_actions.message_action_label(.DeleteForEveryone) == "Delete for everyone"
+    assert wf.app.message_actions.message_action_label(.Copy) == "Copy"
+    assert wf.app.message_actions.message_action_label(.Translate) == "Translate"
+    assert wf.app.message_actions.message_action_label(.Pin) == "Pin message"
+    assert wf.app.message_actions.message_action_label(.Unpin) == "Unpin message"
+    assert wf.app.message_actions.message_action_label(.Star) == "Star message"
+    assert wf.app.message_actions.message_action_label(.Unstar) == "Unstar message"
+    assert wf.app.message_actions.message_action_label(.SelectMessages) == "Select messages"
+    assert wf.app.message_actions.message_action_label(.Download) == "Download"
+    assert wf.app.message_actions.message_action_label(.SaveAs) == "Save as…"
+    assert wf.app.message_actions.message_action_label(.DownloadGroup) == "Download all"
+
+    assert wf.app.message_actions.message_menu_icon(.Reply) == wf.app.icons.Icon.Reply
+    assert wf.app.message_actions.message_menu_icon(.Forward) == wf.app.icons.Icon.Forward
+    assert wf.app.message_actions.message_menu_icon(.Edit) == wf.app.icons.Icon.Document
+    assert wf.app.message_actions.message_menu_icon(.Delete) == wf.app.icons.Icon.Trash
+    assert wf.app.message_actions.message_menu_icon(.DeleteForEveryone) == wf.app.icons.Icon.Trash
+    assert wf.app.message_actions.message_menu_icon(.Copy) == wf.app.icons.Icon.Copy
+    assert wf.app.message_actions.message_menu_icon(.Translate) == wf.app.icons.Icon.Sparkle
+    assert wf.app.message_actions.message_menu_icon(.Pin) == wf.app.icons.Icon.Pin
+    assert wf.app.message_actions.message_menu_icon(.Unpin) == wf.app.icons.Icon.Pin
+    assert wf.app.message_actions.message_menu_icon(.Star) == wf.app.icons.Icon.Star
+    assert wf.app.message_actions.message_menu_icon(.Unstar) == wf.app.icons.Icon.Star
+    assert wf.app.message_actions.message_menu_icon(.SelectMessages) == wf.app.icons.Icon.Check
+    assert wf.app.message_actions.message_menu_icon(.Download) == wf.app.icons.Icon.Download
+    assert wf.app.message_actions.message_menu_icon(.SaveAs) == wf.app.icons.Icon.Download
+    assert wf.app.message_actions.message_menu_icon(.DownloadGroup) == wf.app.icons.Icon.Download
+}
+
+test "message_actions: own text menu items, labels, order and edit window" {
+    let now = 1_700_000_000_000i64
+    let msg = text_message("m1", true, now, "hola")
+    let menu = wf.app.message_actions.MessageMenu.new("chat-1", msg, false, false, now, 1.0, 1u64)
+    assert menu.chat_id == "chat-1"
+    assert menu.message_id == "m1"
+    assert menu.text == "hola"
+    assert menu.has_text
+    assert menu.has_content
+    assert !menu.revoked
+    assert !menu.view_once
+    assert menu.editable
+    assert menu.scale == 1.0
+    assert menu.edit_deadline_ms == now + wf.app.message_actions.EDIT_WINDOW_MS
+    assert menu.highlighted is .None
+
+    let items = menu.items()
+    assert items.len() == 10u64
+    assert items[0u64].action == wf.app.message_actions.MessageAction.Reply && items[0u64].label == "Reply" && items[0u64].enabled && !items[0u64].danger
+    assert items[1u64].action == wf.app.message_actions.MessageAction.Forward && items[1u64].label == "Forward" && items[1u64].enabled && !items[1u64].danger
+    assert items[2u64].action == wf.app.message_actions.MessageAction.Edit && items[2u64].label == "Edit" && items[2u64].enabled && !items[2u64].danger
+    assert items[3u64].action == wf.app.message_actions.MessageAction.Copy && items[3u64].label == "Copy" && items[3u64].enabled && !items[3u64].danger
+    assert items[4u64].action == wf.app.message_actions.MessageAction.Translate && items[4u64].label == "Translate" && items[4u64].enabled && !items[4u64].danger
+    assert items[5u64].action == wf.app.message_actions.MessageAction.Pin && items[5u64].label == "Pin message" && items[5u64].enabled && !items[5u64].danger
+    assert items[6u64].action == wf.app.message_actions.MessageAction.Star && items[6u64].label == "Star message" && items[6u64].enabled && !items[6u64].danger
+    assert items[7u64].action == wf.app.message_actions.MessageAction.SelectMessages && items[7u64].label == "Select messages" && items[7u64].enabled && !items[7u64].danger
+    assert items[8u64].action == wf.app.message_actions.MessageAction.Delete && items[8u64].label == "Delete for me" && items[8u64].enabled && items[8u64].danger
+    assert items[9u64].action == wf.app.message_actions.MessageAction.DeleteForEveryone && items[9u64].label == "Delete for everyone" && items[9u64].enabled && items[9u64].danger
+
+    // La ventana de edicion es un deadline estricto (timestamp + 20 min > now).
+    let just_open = text_message("m2", true, now - wf.app.message_actions.EDIT_WINDOW_MS + 1i64, "hola")
+    let open_menu = wf.app.message_actions.MessageMenu.new("chat-1", just_open, false, false, now, 1.0, 1u64)
+    assert open_menu.editable
+    let boundary = text_message("m3", true, now - wf.app.message_actions.EDIT_WINDOW_MS, "hola")
+    let closed_menu = wf.app.message_actions.MessageMenu.new("chat-1", boundary, false, false, now, 1.0, 1u64)
+    assert !closed_menu.editable
+    let closed_items = closed_menu.items()
+    assert closed_items.len() == 9u64
+    for i in 0..closed_items.len() {
+        assert closed_items[i].label != "Edit"
+    }
+    assert closed_items[0u64].action == wf.app.message_actions.MessageAction.Reply
+    assert closed_items[2u64].action == wf.app.message_actions.MessageAction.Copy
+
+    // Un mensaje ajeno no se edita y no se puede borrar para todos.
+    let other = wf.app.message_actions.MessageMenu.new("chat-1", text_message("m4", false, now, "hola"), false, false, now, 1.0, 1u64)
+    assert !other.editable
+    let other_items = other.items()
+    assert other_items.len() == 8u64
+    for i in 0..other_items.len() {
+        assert other_items[i].label != "Edit"
+        assert other_items[i].label != "Delete for everyone"
+    }
+    assert other_items[other_items.len() - 1u64].action == wf.app.message_actions.MessageAction.Delete
+}
+
+test "message_actions: pinned, starred, revoked and view-once branch" {
+    let now = 1_700_000_000_000i64
+
+    // Fijado y destacado: se muestran Unpin/Unstar y se ocultan Pin/Star.
+    let both = wf.app.message_actions.MessageMenu.new("chat-1", text_message("m1", true, now, "hola"), true, true, now, 1.0, 1u64)
+    assert both.pinned && both.starred
+    let both_items = both.items()
+    assert both_items.len() == 10u64
+    assert both_items[5u64].action == wf.app.message_actions.MessageAction.Unpin && both_items[5u64].enabled
+    assert both_items[6u64].action == wf.app.message_actions.MessageAction.Unstar && both_items[6u64].enabled
+    for i in 0..both_items.len() {
+        assert both_items[i].action != wf.app.message_actions.MessageAction.Pin
+        assert both_items[i].action != wf.app.message_actions.MessageAction.Star
+    }
+
+    // Eliminado: sin edit/forward habilitado, DeleteForEveryone filtrado,
+    // Select/Delete deshabilitados, Copy/Translate siguen con texto.
+    let revoked_msg = wf.protocol.Message {
+        id: "m2"
+        chat_id: "chat-1"
+        from_me: true
+        revoked: true
+        timestamp_ms: now
+        content: .Some(.Text(wf.protocol.TextContent { text: "hola" }))
+    }
+    let revoked = wf.app.message_actions.MessageMenu.new("chat-1", revoked_msg, false, false, now, 1.0, 1u64)
+    assert revoked.revoked
+    assert revoked.text == "This message was deleted"
+    assert revoked.has_text
+    assert !revoked.editable
+    let revoked_items = revoked.items()
+    assert revoked_items.len() == 6u64
+    assert revoked_items[0u64].action == wf.app.message_actions.MessageAction.Reply && revoked_items[0u64].enabled
+    assert revoked_items[1u64].action == wf.app.message_actions.MessageAction.Forward && !revoked_items[1u64].enabled && !revoked_items[1u64].danger
+    assert revoked_items[2u64].action == wf.app.message_actions.MessageAction.Copy && revoked_items[2u64].enabled
+    assert revoked_items[3u64].action == wf.app.message_actions.MessageAction.Translate && revoked_items[3u64].enabled
+    assert revoked_items[4u64].action == wf.app.message_actions.MessageAction.SelectMessages && !revoked_items[4u64].enabled && !revoked_items[4u64].danger
+    assert revoked_items[5u64].action == wf.app.message_actions.MessageAction.Delete && !revoked_items[5u64].enabled && revoked_items[5u64].danger
+    for i in 0..revoked_items.len() {
+        assert revoked_items[i].action != wf.app.message_actions.MessageAction.Edit
+        assert revoked_items[i].action != wf.app.message_actions.MessageAction.DeleteForEveryone
+        assert revoked_items[i].action != wf.app.message_actions.MessageAction.Pin
+        assert revoked_items[i].action != wf.app.message_actions.MessageAction.Star
+    }
+
+    // Vista unica propia: solo Select, Delete y DeleteForEveryone, sin filtro.
+    let vo = wf.app.message_actions.MessageMenu.new("chat-1", view_once_message("m3", true, false), false, false, now, 1.0, 1u64)
+    assert vo.view_once
+    let vo_items = vo.items()
+    assert vo_items.len() == 3u64
+    assert vo_items[0u64].action == wf.app.message_actions.MessageAction.SelectMessages && vo_items[0u64].label == "Select messages" && vo_items[0u64].enabled && !vo_items[0u64].danger
+    assert vo_items[1u64].action == wf.app.message_actions.MessageAction.Delete && vo_items[1u64].label == "Delete for me" && vo_items[1u64].enabled && vo_items[1u64].danger
+    assert vo_items[2u64].action == wf.app.message_actions.MessageAction.DeleteForEveryone && vo_items[2u64].label == "Delete for everyone" && vo_items[2u64].enabled && vo_items[2u64].danger
+
+    // Vista unica ajena: DeleteForEveryone se dibuja deshabilitado (la rama
+    // no filtra), igual que el oraculo.
+    let vo_other = wf.app.message_actions.MessageMenu.new("chat-1", view_once_message("m4", false, false), false, false, now, 1.0, 1u64)
+    let vo_other_items = vo_other.items()
+    assert vo_other_items.len() == 3u64
+    assert vo_other_items[0u64].enabled
+    assert vo_other_items[1u64].enabled
+    assert !vo_other_items[2u64].enabled && vo_other_items[2u64].danger
+
+    let vo_revoked = wf.app.message_actions.MessageMenu.new("chat-1", view_once_message("m5", true, true), false, false, now, 1.0, 1u64)
+    let vo_revoked_items = vo_revoked.items()
+    assert vo_revoked_items.len() == 3u64
+    assert !vo_revoked_items[0u64].enabled
+    assert !vo_revoked_items[1u64].enabled
+    assert !vo_revoked_items[2u64].enabled
+}
+
+test "message_actions: image download, copy image and album size" {
+    let now = 1_700_000_000_000i64
+
+    let downloadable = wf.protocol.ImageContent { caption: "pie", downloadable: true }
+    let menu = wf.app.message_actions.MessageMenu.new("chat-1", image_message("m1", true, now, downloadable.clone()), false, false, now, 1.0, 1u64)
+    assert menu.has_text && menu.text == "pie"
+    assert !menu.copy_image
+    assert menu.can_download
+    let items = menu.items()
+    // Reply Forward Copy Download SaveAs Translate Pin Star Select Delete DeleteForEveryone
+    assert items.len() == 11u64
+    assert items[3u64].action == wf.app.message_actions.MessageAction.Download && items[3u64].enabled
+    assert items[4u64].action == wf.app.message_actions.MessageAction.SaveAs && items[4u64].enabled && items[4u64].label == "Save as…"
+    for i in 0..items.len() {
+        assert items[i].action != wf.app.message_actions.MessageAction.DownloadGroup
+    }
+
+    // Album de 3+: Download all aparece entre SaveAs y Translate.
+    let album = wf.app.message_actions.MessageMenu.new("chat-1", image_message("m1", true, now, downloadable.clone()), false, false, now, 1.0, 3u64)
+    let album_items = album.items()
+    assert album_items.len() == 12u64
+    assert album_items[5u64].action == wf.app.message_actions.MessageAction.DownloadGroup && album_items[5u64].enabled && album_items[5u64].label == "Download all"
+    assert album_items[6u64].action == wf.app.message_actions.MessageAction.Translate
+    // Album de 2 no lo muestra.
+    let album2 = wf.app.message_actions.MessageMenu.new("chat-1", image_message("m1", true, now, downloadable), false, false, now, 1.0, 2u64)
+    for i in 0..album2.items().len() {
+        assert album2.items()[i].action != wf.app.message_actions.MessageAction.DownloadGroup
+    }
+
+    // Foto en disco o miniatura: se puede copiar y guardar aunque no sea downloadable.
+    let local = wf.protocol.ImageContent { local_path: "foto.jpg" }
+    let local_menu = wf.app.message_actions.MessageMenu.new("chat-1", image_message("m2", false, now, local.clone()), false, false, now, 1.0, 1u64)
+    assert local_menu.copy_image && local_menu.can_download
+    let thumb = wf.protocol.ImageContent { thumbnail_path: "t.jpg" }
+    let thumb_menu = wf.app.message_actions.MessageMenu.new("chat-1", image_message("m3", false, now, thumb), false, false, now, 1.0, 1u64)
+    assert thumb_menu.copy_image && thumb_menu.can_download
+    let jpeg_bytes: Vec<u8> = []
+    jpeg_bytes.push(0xffu8)
+    let jpeg = wf.protocol.ImageContent { jpeg_thumbnail: jpeg_bytes }
+    let jpeg_menu = wf.app.message_actions.MessageMenu.new("chat-1", image_message("m4", false, now, jpeg), false, false, now, 1.0, 1u64)
+    assert jpeg_menu.copy_image && jpeg_menu.can_download
+
+    // Imagen sin rutas, sin miniatura y no downloadable: Copy y Translate
+    // quedan deshabilitados (no se filtran), Download/SaveAs se filtran.
+    let empty_img = wf.protocol.ImageContent {}
+    let empty_menu = wf.app.message_actions.MessageMenu.new("chat-1", image_message("m5", true, now, empty_img), false, false, now, 1.0, 3u64)
+    assert !empty_menu.has_text
+    assert !empty_menu.copy_image
+    assert !empty_menu.can_download
+    let empty_items = empty_menu.items()
+    assert empty_items.len() == 9u64
+    assert empty_items[2u64].action == wf.app.message_actions.MessageAction.Copy && !empty_items[2u64].enabled
+    assert empty_items[3u64].action == wf.app.message_actions.MessageAction.Translate && !empty_items[3u64].enabled
+    for i in 0..empty_items.len() {
+        assert empty_items[i].action != wf.app.message_actions.MessageAction.Download
+        assert empty_items[i].action != wf.app.message_actions.MessageAction.SaveAs
+        assert empty_items[i].action != wf.app.message_actions.MessageAction.DownloadGroup
+    }
+
+    // Imagen revocada: nunca se copia ni se descarga.
+    let revoked_img = wf.protocol.Message {
+        id: "m6"
+        chat_id: "chat-1"
+        from_me: true
+        revoked: true
+        timestamp_ms: now
+        content: .Some(.Image(wf.protocol.ImageContent { caption: "x", local_path: "foto.jpg", downloadable: true }))
+    }
+    let revoked_menu = wf.app.message_actions.MessageMenu.new("chat-1", revoked_img, false, false, now, 1.0, 5u64)
+    assert !revoked_menu.copy_image && !revoked_menu.can_download
+}
+
+test "message_actions: estimated height, highlight and update" {
+    let now = 1_700_000_000_000i64
+    let menu = wf.app.message_actions.MessageMenu.new("chat-1", text_message("m1", true, now, "hola"), false, false, now, 1.0, 1u64)
+    // 10 items * 28 + divider (1 + 3*2) + padding (4*2 + 2) = 280 + 7 + 10 = 297.
+    assert approx(menu.estimated_height(), 297.0)
+    let scaled = wf.app.message_actions.MessageMenu.new("chat-1", text_message("m1", true, now, "hola"), false, false, now, 1.25, 1u64)
+    assert scaled.scale == 1.3
+    assert approx(scaled.estimated_height(), 297.0 * 1.3)
+
+    // Escala normalizada: clamp [1, 1.5] y decimas.
+    assert wf.app.message_actions.normalized_ui_scale(1.0) == 1.0
+    assert wf.app.message_actions.normalized_ui_scale(0.5) == 1.0
+    assert wf.app.message_actions.normalized_ui_scale(2.0) == 1.5
+    assert wf.app.message_actions.normalized_ui_scale(1.24) == 1.2
+    assert wf.app.message_actions.normalized_ui_scale(1.25) == 1.3
+    assert wf.app.message_actions.normalized_ui_scale(4.0) == 1.5
+
+    // Highlight empieza en None: forward elige 0, backward elige el ultimo.
+    let nav = wf.app.message_actions.MessageMenu.new("chat-1", text_message("m2", true, now, "hola"), false, false, now, 1.0, 1u64)
+    nav.at(12.0, 34.0)
+    assert nav.position_x == 12.0 && nav.position_y == 34.0
+    assert nav.activate_highlighted() is .None
+    nav.move_highlight(true)
+    assert nav.highlighted is .Some(0u64)
+    assert nav.activate_highlighted() is .Some(wf.app.message_actions.MessageAction.Reply)
+    nav.move_highlight(true)
+    assert nav.highlighted is .Some(1u64)
+    nav.move_highlight(false)
+    assert nav.highlighted is .Some(0u64)
+    nav.highlighted = Option<u64>.None
+    nav.move_highlight(false)
+    assert nav.highlighted is .Some(9u64)
+    assert nav.activate_highlighted() is .Some(wf.app.message_actions.MessageAction.DeleteForEveryone)
+
+    // Revocado con items deshabilitados: el highlight los saltea.
+    let revoked_msg = wf.protocol.Message {
+        id: "m3"
+        chat_id: "chat-1"
+        from_me: true
+        revoked: true
+        timestamp_ms: now
+    }
+    let rev = wf.app.message_actions.MessageMenu.new("chat-1", revoked_msg, false, false, now, 1.0, 1u64)
+    // items: Reply(0,on) Forward(1,off) Copy(2,on) Translate(3,on) Select(4,off) Delete(5,off)
+    assert rev.items().len() == 6u64
+    rev.move_highlight(true)
+    assert rev.highlighted is .Some(0u64)
+    rev.move_highlight(true)
+    assert rev.highlighted is .Some(2u64)
+    rev.move_highlight(true)
+    assert rev.highlighted is .Some(3u64)
+    rev.move_highlight(true)
+    assert rev.highlighted is .Some(0u64)
+    rev.move_highlight(false)
+    assert rev.highlighted is .Some(3u64)
+    rev.move_highlight(false)
+    assert rev.highlighted is .Some(2u64)
+    assert rev.activate_highlighted() is .Some(wf.app.message_actions.MessageAction.Copy)
+
+    // Update: Choose solo entrega acciones habilitadas; Close cierra.
+    let upd = wf.app.message_actions.MessageMenu.new("chat-1", text_message("m4", true, now, "hola"), false, false, now, 1.0, 1u64)
+    match wf.app.message_actions.update_menu(mut upd, wf.app.message_actions.MessageMenuMsg.MoveNext) {
+        .None => (),
+        _ => assert false,
+    }
+    assert upd.highlighted is .Some(0u64)
+    match wf.app.message_actions.update_menu(mut upd, wf.app.message_actions.MessageMenuMsg.Activate) {
+        .Chosen { action } => assert action == wf.app.message_actions.MessageAction.Reply,
+        _ => assert false,
+    }
+    match wf.app.message_actions.update_menu(mut upd, wf.app.message_actions.MessageMenuMsg.MoveNext) {
+        .None => (),
+        _ => assert false,
+    }
+    match wf.app.message_actions.update_menu(mut upd, wf.app.message_actions.MessageMenuMsg.MovePrev) {
+        .None => (),
+        _ => assert false,
+    }
+    assert upd.highlighted is .Some(0u64)
+    // Edit no esta en el menu de un mensaje afuera de la ventana.
+    let old = wf.app.message_actions.MessageMenu.new("chat-1", text_message("m5", true, now - wf.app.message_actions.EDIT_WINDOW_MS, "hola"), false, false, now, 1.0, 1u64)
+    match wf.app.message_actions.update_menu(mut old, wf.app.message_actions.MessageMenuMsg.Choose { action: wf.app.message_actions.MessageAction.Edit }) {
+        .None => (),
+        _ => assert false,
+    }
+    match wf.app.message_actions.update_menu(mut old, wf.app.message_actions.MessageMenuMsg.Choose { action: wf.app.message_actions.MessageAction.Copy }) {
+        .Chosen { action } => assert action == wf.app.message_actions.MessageAction.Copy,
+        _ => assert false,
+    }
+    match wf.app.message_actions.update_menu(mut old, wf.app.message_actions.MessageMenuMsg.Close) {
+        .Closed => (),
+        _ => assert false,
+    }
+}
+
+test "message_actions: floating_origin clamps and flips" {
+    // Entra abajo y a la derecha: no se mueve.
+    let inside = wf.app.message_actions.floating_origin(100.0, 100.0, 800.0, 600.0, 230.0, 200.0, 8.0)
+    assert approx(inside.x, 100.0) && approx(inside.y, 100.0)
+    // Se pasa a la derecha: se clampa al borde (800 - 230 - 8 = 562).
+    let right = wf.app.message_actions.floating_origin(700.0, 100.0, 800.0, 600.0, 230.0, 200.0, 8.0)
+    assert approx(right.x, 562.0) && approx(right.y, 100.0)
+    // Izquierda y arriba fuera del margen: quedan en el margen.
+    let corner = wf.app.message_actions.floating_origin(-50.0, -20.0, 800.0, 600.0, 230.0, 200.0, 8.0)
+    assert approx(corner.x, 8.0) && approx(corner.y, 8.0)
+    // No entra abajo pero si arriba: se abre hacia arriba (y - height).
+    let up = wf.app.message_actions.floating_origin(100.0, 500.0, 800.0, 600.0, 230.0, 200.0, 8.0)
+    assert approx(up.x, 100.0) && approx(up.y, 300.0)
+    // No entra ni arriba ni abajo: se ajusta al alto visible
+    // (max_y = 300 - 200 - 8 = 92).
+    let squeeze = wf.app.message_actions.floating_origin(100.0, 120.0, 800.0, 300.0, 230.0, 200.0, 8.0)
+    assert approx(squeeze.x, 100.0) && approx(squeeze.y, 92.0)
+    // Ventana mas chica que el panel: x queda en el margen.
+    let tiny = wf.app.message_actions.floating_origin(100.0, 100.0, 200.0, 200.0, 230.0, 200.0, 8.0)
+    assert approx(tiny.x, 8.0)
+    assert approx(tiny.y, 8.0)
+}
+
+test "message_actions: forward chat matching, filter and selection toggle" {
+    let chats = three_chats()
+    let c1 = chats[0u64].clone()
+    let c2 = chats[1u64].clone()
+    let c3 = chats[2u64].clone()
+
+    assert wf.app.message_actions.chat_matches(c1.clone(), "")
+    assert wf.app.message_actions.chat_matches(c1.clone(), "familia")
+    assert wf.app.message_actions.chat_matches(c1.clone(), "FAMILIA")
+    assert wf.app.message_actions.chat_matches(c1.clone(), "604")
+    assert wf.app.message_actions.chat_matches(c1.clone(), "604-1868")
+    assert wf.app.message_actions.chat_matches(c1.clone(), "5493")
+    assert wf.app.message_actions.chat_matches(c2.clone(), "5493816041868")
+    assert wf.app.message_actions.chat_matches(c2.clone(), "381")
+    assert wf.app.message_actions.chat_matches(c3.clone(), "árbol")
+    assert !wf.app.message_actions.chat_matches(c3.clone(), "arbol")
+    assert !wf.app.message_actions.chat_matches(c1.clone(), "zzzz")
+    assert !wf.app.message_actions.chat_matches(c1.clone(), "  ")
+
+    let all = wf.app.message_actions.filter_chats(chats.clone(), "")
+    assert all.len() == 3u64
+    let spaced = wf.app.message_actions.filter_chats(chats.clone(), "   ")
+    assert spaced.len() == 3u64
+    let family = wf.app.message_actions.filter_chats(chats.clone(), "  Familia ")
+    assert family.len() == 1u64 && family[0u64].id == "c1"
+    // "604" aparece en el telefono de c1 y tambien en los digitos de c2.
+    let digits = wf.app.message_actions.filter_chats(chats.clone(), "604")
+    assert digits.len() == 2u64 && digits[0u64].id == "c1" && digits[1u64].id == "c2"
+    let tree = wf.app.message_actions.filter_chats(chats.clone(), "árbol")
+    assert tree.len() == 1u64 && tree[0u64].id == "c3"
+    let none = wf.app.message_actions.filter_chats(chats.clone(), "zzzz")
+    assert none.is_empty()
+
+    let sel: Vec<str> = []
+    wf.app.message_actions.toggle_selection(mut sel, "a")
+    assert sel.len() == 1u64 && sel[0u64] == "a"
+    wf.app.message_actions.toggle_selection(mut sel, "b")
+    assert sel.len() == 2u64 && sel[0u64] == "a" && sel[1u64] == "b"
+    wf.app.message_actions.toggle_selection(mut sel, "a")
+    assert sel.len() == 1u64 && sel[0u64] == "b"
+    wf.app.message_actions.toggle_selection(mut sel, "b")
+    assert sel.is_empty()
+}
+
+test "message_actions: forward picker state, update and labels" {
+    let cat = wf.i18n.Catalog.fallback()
+    let chats = three_chats()
+
+    let p = wf.app.message_actions.ForwardPicker.new("src", "m1")
+    assert p.source_chat_id == "src"
+    assert p.message_ids.len() == 1u64 && p.message_ids[0u64] == "m1"
+    assert p.share_text is .None
+    assert !p.share_contact
+    assert p.query.is_empty() && p.selected.is_empty()
+    assert p.scale == 1.0
+    assert !p.can_forward()
+    assert wf.app.message_actions.dialog_title(p.clone(), cat.clone()) == "Forward message"
+    assert wf.app.message_actions.confirm_label(p.clone(), cat.clone()) == "Forward"
+
+    let ids: Vec<str> = []
+    ids.push("m1")
+    ids.push("m2")
+    let many = wf.app.message_actions.ForwardPicker.new_many("src", ids)
+    assert many.message_ids.len() == 2u64
+    assert wf.app.message_actions.dialog_title(many.clone(), cat.clone()) == "Forward 2 messages"
+    assert wf.app.message_actions.confirm_label(many.clone(), cat.clone()) == "Forward"
+
+    let shared = wf.app.message_actions.ForwardPicker.new_share("hola")
+    assert shared.source_chat_id.is_empty()
+    assert shared.message_ids.is_empty()
+    match shared.share_text.clone() {
+        .Some(text) => assert text == "hola",
+        .None => assert false,
+    }
+    assert wf.app.message_actions.dialog_title(shared.clone(), cat.clone()) == "Share"
+
+    let contact = wf.app.message_actions.ForwardPicker.new_share_contact()
+    assert contact.share_contact
+    assert wf.app.message_actions.dialog_title(contact.clone(), cat.clone()) == "Share contact"
+    assert wf.app.message_actions.confirm_label(contact.clone(), cat.clone()) == "Send"
+
+    let p = wf.app.message_actions.ForwardPicker.new("src", "m1")
+    p.set_chats(chats.clone())
+    assert p.chats.len() == 3u64
+    p.set_scale(1.25)
+    assert p.scale == 1.3
+    p.set_query("familia")
+    let visible = p.visible_chats()
+    assert visible.len() == 1u64 && visible[0u64].id == "c1"
+    p.toggle("c1")
+    assert p.is_selected("c1") && p.selected.len() == 1u64
+    assert p.can_forward()
+    assert wf.app.message_actions.confirm_label(p.clone(), cat.clone()) == "Forward to 1"
+    let confirmed = p.confirm()
+    match confirmed {
+        .Some(wf.app.message_actions.ForwardAction.Forward(targets)) => {
+            assert targets.len() == 1u64 && targets[0u64] == "c1"
+        }
+        _ => assert false,
+    }
+    p.toggle("c1")
+    assert !p.is_selected("c1") && !p.can_forward()
+    assert p.confirm() is .None
+    match p.cancel() {
+        wf.app.message_actions.ForwardAction.Cancel => (),
+        _ => assert false,
+    }
+
+    // Update: search, toggle, confirm y cancel.
+    let q = wf.app.message_actions.ForwardPicker.new("src", "m1")
+    q.set_chats(chats.clone())
+    match wf.app.message_actions.update_forward(mut q, wf.app.message_actions.ForwardMsg.QueryChanged { text: "familia" }) {
+        .None => (),
+        _ => assert false,
+    }
+    assert q.query == "familia"
+    assert q.visible_chats().len() == 1u64
+    match wf.app.message_actions.update_forward(mut q, wf.app.message_actions.ForwardMsg.ToggleChat { chat_id: "c1" }) {
+        .None => (),
+        _ => assert false,
+    }
+    assert q.is_selected("c1")
+    match wf.app.message_actions.update_forward(mut q, wf.app.message_actions.ForwardMsg.Confirm) {
+        .Some(wf.app.message_actions.ForwardAction.Forward(targets)) => assert targets.len() == 1u64 && targets[0u64] == "c1",
+        _ => assert false,
+    }
+    match wf.app.message_actions.update_forward(mut q, wf.app.message_actions.ForwardMsg.ToggleChat { chat_id: "c1" }) {
+        .None => (),
+        _ => assert false,
+    }
+    assert !q.can_forward()
+    match wf.app.message_actions.update_forward(mut q, wf.app.message_actions.ForwardMsg.Confirm) {
+        .None => (),
+        _ => assert false,
+    }
+    match wf.app.message_actions.update_forward(mut q, wf.app.message_actions.ForwardMsg.Cancel) {
+        .Some(wf.app.message_actions.ForwardAction.Cancel) => (),
+        _ => assert false,
+    }
+
+    // Compartir contacto: una sola conversacion, el nuevo reemplaza al anterior.
+    let sc = wf.app.message_actions.ForwardPicker.new_share_contact()
+    sc.set_chats(chats.clone())
+    match wf.app.message_actions.update_forward(mut sc, wf.app.message_actions.ForwardMsg.ToggleChat { chat_id: "c1" }) {
+        .None => (),
+        _ => assert false,
+    }
+    assert sc.selected.len() == 1u64 && sc.selected[0u64] == "c1"
+    match wf.app.message_actions.update_forward(mut sc, wf.app.message_actions.ForwardMsg.ToggleChat { chat_id: "c2" }) {
+        .None => (),
+        _ => assert false,
+    }
+    assert sc.selected.len() == 1u64 && sc.selected[0u64] == "c2"
+    match wf.app.message_actions.update_forward(mut sc, wf.app.message_actions.ForwardMsg.ToggleChat { chat_id: "c2" }) {
+        .None => (),
+        _ => assert false,
+    }
+    assert sc.selected.len() == 1u64 && sc.selected[0u64] == "c2"
+
+    assert wf.app.message_actions.forward_chat_title(chats[0u64].clone()) == "Familia"
+    assert wf.app.message_actions.forward_chat_title(chats[1u64].clone()) == wf.core.phone.format("5493816041868")
+    assert approx(wf.app.message_actions.forward_list_max_height(1.0), 460.0)
+    assert approx(wf.app.message_actions.forward_list_max_height(1.25), 575.0)
+}
+
+test "message_actions: poll form, composer update and actions" {
+    let cat = wf.i18n.Catalog.fallback()
+    let form = wf.app.message_actions.PollForm.new()
+    assert form.question.is_empty()
+    assert form.options.len() == 2u64 && form.options[0u64] == "Yes" && form.options[1u64] == "No"
+    assert !form.multiple
+    assert !form.can_create()
+    assert form.selectable_options_count() == 1u32
+
+    let form = wf.app.message_actions.PollForm.new()
+    form.set_question("¿Vamos?")
+    assert form.can_create()
+    assert form.unique_options().len() == 2u64
+    form.set_multiple(true)
+    assert form.multiple
+    assert form.selectable_options_count() == 2u32
+    form.add_option()
+    assert form.options.len() == 3u64 && form.options[2u64].is_empty()
+    assert form.unique_options().len() == 2u64
+    form.set_option(2u64, "  Yes  ")
+    assert form.unique_options().len() == 2u64
+    form.set_option(2u64, "  Tal vez ")
+    let unique = form.unique_options()
+    assert unique.len() == 3u64 && unique[2u64] == "Tal vez"
+    assert form.selectable_options_count() == 3u32
+    form.set_option(99u64, "nope")
+    assert form.options.len() == 3u64
+    assert form.remove_option(0u64)
+    assert form.options.len() == 2u64 && form.options[0u64] == "No" && form.options[1u64] == "  Tal vez "
+    let trimmed_unique = form.unique_options()
+    assert trimmed_unique.len() == 2u64 && trimmed_unique[0u64] == "No" && trimmed_unique[1u64] == "Tal vez"
+    assert !form.remove_option(99u64)
+    form.remove_option(0u64)
+    assert !form.can_create()
+    form.set_multiple(false)
+    assert form.selectable_options_count() == 1u32
+    form.reset()
+    assert form.question.is_empty() && form.options.len() == 2u64 && form.options[0u64] == "Yes" && form.options[1u64] == "No" && !form.multiple
+
+    let state = wf.app.message_actions.PollComposerState.new(cat.clone())
+    assert state.scale == 1.0
+    assert state.form.options[0u64] == cat.t("Yes")
+    assert state.form.options[1u64] == cat.t("No")
+    match wf.app.message_actions.update_poll(mut state, wf.app.message_actions.PollMsg.QuestionChanged { text: "¿Vamos?" }) {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.form.question == "¿Vamos?"
+    match wf.app.message_actions.update_poll(mut state, wf.app.message_actions.PollMsg.OptionChanged { index: 0u64, text: "Sí" }) {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.form.options[0u64] == "Sí"
+    match wf.app.message_actions.update_poll(mut state, wf.app.message_actions.PollMsg.MultipleToggled) {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.form.multiple
+    match wf.app.message_actions.update_poll(mut state, wf.app.message_actions.PollMsg.AddOption) {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.form.options.len() == 3u64
+    match wf.app.message_actions.update_poll(mut state, wf.app.message_actions.PollMsg.OptionChanged { index: 2u64, text: "Tal vez" }) {
+        .None => (),
+        _ => assert false,
+    }
+    let created = wf.app.message_actions.update_poll(mut state, wf.app.message_actions.PollMsg.Create)
+    match created {
+        .Some(wf.app.message_actions.PollAction.Create { question, options, selectable_options_count }) => {
+            assert question == "¿Vamos?"
+            assert options.len() == 3u64 && options[0u64] == "Sí" && options[2u64] == "Tal vez"
+            assert selectable_options_count == 3u32
+        }
+        _ => assert false,
+    }
+    // El crear vacia el formulario y vuelve a Yes/No sin multiple.
+    assert state.form.question.is_empty()
+    assert state.form.options.len() == 2u64 && state.form.options[0u64] == "Yes" && state.form.options[1u64] == "No"
+    assert !state.form.multiple
+    // Sin pregunta no se puede crear.
+    let empty_state = wf.app.message_actions.PollComposerState.new(cat.clone())
+    match wf.app.message_actions.update_poll(mut empty_state, wf.app.message_actions.PollMsg.Create) {
+        .None => (),
+        _ => assert false,
+    }
+    assert empty_state.form.options.len() == 2u64
+    match wf.app.message_actions.update_poll(mut empty_state, wf.app.message_actions.PollMsg.RemoveOption { index: 0u64 }) {
+        .None => (),
+        _ => assert false,
+    }
+    assert empty_state.form.options.len() == 1u64
+    match wf.app.message_actions.update_poll(mut empty_state, wf.app.message_actions.PollMsg.Cancel) {
+        .Some(wf.app.message_actions.PollAction.Cancel) => (),
+        _ => assert false,
+    }
+}
+
+test "message_actions: attachment kinds, prompts and clip update" {
+    let cat = wf.i18n.Catalog.fallback()
+    let kinds = wf.app.message_actions.attachment_kinds()
+    assert kinds.len() == 3u64
+    assert kinds[0u64].label == "Document" && kinds[0u64].prompt == "Choose documents"
+    assert kinds[1u64].label == "Video" && kinds[1u64].prompt == "Choose videos"
+    assert kinds[2u64].label == "Audio" && kinds[2u64].prompt == "Choose audio files"
+    match kinds[0u64].kind {
+        .Document => (),
+        _ => assert false,
+    }
+    match kinds[1u64].kind {
+        .Video => (),
+        _ => assert false,
+    }
+    match kinds[2u64].kind {
+        .Audio => (),
+        _ => assert false,
+    }
+    assert wf.app.message_actions.attachment_prompt(.Document, cat.clone()) == "Choose documents"
+    assert wf.app.message_actions.attachment_prompt(.Video, cat.clone()) == "Choose videos"
+    assert wf.app.message_actions.attachment_prompt(.Audio, cat.clone()) == "Choose audio files"
+    assert wf.app.message_actions.attachment_prompt(.Unknown(9i32), cat.clone()) == "Choose a file to send"
+
+    let bar = wf.app.message_actions.AttachmentBar.new(1.25)
+    assert !bar.open
+    assert bar.scale == 1.3
+    bar.set_open(true)
+    assert bar.open
+    let bar = wf.app.message_actions.AttachmentBar.new(1.0)
+    match wf.app.message_actions.update_attachment(mut bar, wf.app.message_actions.AttachmentMsg.ToggleOpen) {
+        .None => (),
+        _ => assert false,
+    }
+    assert bar.open
+    match wf.app.message_actions.update_attachment(mut bar, wf.app.message_actions.AttachmentMsg.Close) {
+        .None => (),
+        _ => assert false,
+    }
+    assert !bar.open
+    match wf.app.message_actions.update_attachment(mut bar, wf.app.message_actions.AttachmentMsg.ToggleOpen) {
+        .None => (),
+        _ => assert false,
+    }
+    match wf.app.message_actions.update_attachment(mut bar, wf.app.message_actions.AttachmentMsg.ChooseKind { kind: .Audio }) {
+        .ChooseFile { kind } => match kind {
+            .Audio => (),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    assert !bar.open
+    match wf.app.message_actions.update_attachment(mut bar, wf.app.message_actions.AttachmentMsg.Photo) {
+        .Do { action } => match action {
+            .Photo => (),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    match wf.app.message_actions.update_attachment(mut bar, wf.app.message_actions.AttachmentMsg.Poll) {
+        .Do { action } => match action {
+            .Poll => (),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    match wf.app.message_actions.update_attachment(mut bar, wf.app.message_actions.AttachmentMsg.Sticker) {
+        .Do { action } => match action {
+            .Sticker => (),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    match wf.app.message_actions.update_attachment(mut bar, wf.app.message_actions.AttachmentMsg.MakeSticker) {
+        .Do { action } => match action {
+            .MakeSticker => (),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    match wf.app.message_actions.update_attachment(mut bar, wf.app.message_actions.AttachmentMsg.Contact) {
+        .Do { action } => match action {
+            .Contact => (),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    match wf.app.message_actions.update_attachment(mut bar, wf.app.message_actions.AttachmentMsg.Zap) {
+        .Do { action } => match action {
+            .Zap => (),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "message_actions: menu, forward, poll and clip draw in ui views" {
+    let cat = wf.i18n.Catalog.fallback()
+    let pal = wf.app.theme.palette_for_id("whatsapp-dark")
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+    let now = 1_700_000_000_000i64
+
+    // Menu contextual con todos los items y su divisor de eliminacion.
+    let menu = wf.app.message_actions.MessageMenu.new("chat-1", text_message("m1", true, now, "hola"), false, false, now, 1.0, 1u64)
+    menu.at(100.0, 100.0)
+    let v = ui.View.new<wf.app.message_actions.MessageMenuMsg>(2048u64, 800.0, 600.0)
+    wf.app.message_actions.draw_menu(mut v, menu, pal.clone(), cat.clone())
+    assert v.node_count() > 20u64
+
+    // Menu vista unica, escala mayor y ventana chica (ejercita el clamp).
+    let vo = wf.app.message_actions.MessageMenu.new("chat-1", view_once_message("m2", false, false), false, false, now, 1.25, 1u64)
+    vo.at(200.0, 160.0)
+    let v2 = ui.View.new<wf.app.message_actions.MessageMenuMsg>(1024u64, 220.0, 180.0)
+    wf.app.message_actions.draw_menu(mut v2, vo, light.clone(), cat.clone())
+    assert v2.node_count() > 10u64
+
+    // Dialogo de reenvio con lista, seleccion y boton habilitado.
+    let picker = wf.app.message_actions.ForwardPicker.new("src", "m1")
+    picker.set_chats(three_chats())
+    picker.toggle("c1")
+    picker.set_query("")
+    let v3 = ui.View.new<wf.app.message_actions.ForwardMsg>(2048u64, 900.0, 700.0)
+    wf.app.message_actions.draw_forward(mut v3, picker, pal.clone(), cat.clone())
+    assert v3.node_count() > 25u64
+
+    // Compartir texto y busqueda sin resultados.
+    let shared = wf.app.message_actions.ForwardPicker.new_share("un texto compartido")
+    shared.set_chats(three_chats())
+    shared.set_query("zzzz")
+    let v4 = ui.View.new<wf.app.message_actions.ForwardMsg>(1024u64, 800.0, 600.0)
+    wf.app.message_actions.draw_forward(mut v4, shared, pal.clone(), cat.clone())
+    assert v4.node_count() >= 12u64
+
+    // Compartir contacto: boton habilitado solo al elegir una conversacion.
+    let contact = wf.app.message_actions.ForwardPicker.new_share_contact()
+    contact.set_chats(two_chats())
+    contact.toggle("c2")
+    let v5 = ui.View.new<wf.app.message_actions.ForwardMsg>(1024u64, 800.0, 600.0)
+    wf.app.message_actions.draw_forward(mut v5, contact, light.clone(), cat.clone())
+    assert v5.node_count() > 20u64
+
+    // Poll composer.
+    let state = wf.app.message_actions.PollComposerState.new(cat.clone())
+    let v6 = ui.View.new<wf.app.message_actions.PollMsg>(2048u64, 800.0, 600.0)
+    wf.app.message_actions.draw_poll(mut v6, state, pal.clone(), cat.clone())
+    assert v6.node_count() > 20u64
+
+    // Clip menu abierto y cerrado.
+    let bar = wf.app.message_actions.AttachmentBar.new(1.0)
+    bar.set_open(true)
+    let v7 = ui.View.new<wf.app.message_actions.AttachmentMsg>(2048u64, 500.0, 500.0)
+    wf.app.message_actions.draw_attachment_bar(mut v7, bar, pal.clone(), cat.clone())
+    assert v7.node_count() > 20u64
+    let closed = wf.app.message_actions.AttachmentBar.new(1.0)
+    let v8 = ui.View.new<wf.app.message_actions.AttachmentMsg>(256u64, 200.0, 200.0)
+    wf.app.message_actions.draw_attachment_bar(mut v8, closed, light, cat.clone())
+    assert v8.node_count() >= 3u64
+}

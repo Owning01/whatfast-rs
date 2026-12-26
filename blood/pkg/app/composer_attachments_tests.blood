@@ -1,0 +1,536 @@
+namespace wf.app.composer_attachments_tests
+
+// Tests de wf.app.composer_attachments: limites y validaciones de la
+// bandeja de fotos y archivos, miniaturas, tarjeta del drop, update y smoke
+// render en un ui.View.
+
+priv fn solid_png(width: u32, height: u32, red: u8, green: u8, blue: u8, alpha: u8) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4u64, 0u8)
+    let at: u64 = 0u64
+    while at + 4u64 <= pixels.len() {
+        pixels[at] = red
+        pixels[at + 1u64] = green
+        pixels[at + 2u64] = blue
+        pixels[at + 3u64] = alpha
+        at += 4u64
+    }
+    let made: Result<Vec<u8>, image.Error> = try {
+        .Ok(image.png_encode(image.Image { w: width, h: height, pixels: pixels })?)
+    } catch {
+        e => .Err(e)
+    }
+    match made {
+        .Ok(bytes) => bytes,
+        .Err(_) => {
+            assert false
+            []
+        },
+    }
+}
+
+priv fn seed_pending(mut images: wf.app.composer_attachments.PendingImages, count: u64) {
+    for i in 0..count {
+        images.images.push(wf.app.composer_attachments.PendingImage {
+            id: i
+            path: "img-${i}.png"
+            thumbnail: Option<wf.app.image_cache.RenderImage>.None
+        })
+    }
+}
+
+test "composer_attachments: constants, pure helpers and localized labels match the oracle" {
+    assert wf.app.composer_attachments.MAX_PENDING_IMAGES == 32u64
+    assert wf.app.composer_attachments.MAX_PENDING_FILES == 32u64
+    assert wf.app.composer_attachments.DROP_FLASH_DURATION_MS == 1700u64
+    assert wf.app.composer_attachments.THUMB == 62.0
+    assert wf.app.composer_attachments.THUMB_GAP == 8.0
+    assert wf.app.composer_attachments.TRAY_PADDING == 8.0
+    assert wf.app.composer_attachments.THUMB_BUFFER == 124u32
+    assert wf.app.composer_attachments.GREEN == 0x25d366u32
+    assert wf.app.composer_attachments.FILE_CHIP_RADIUS == 10.0
+    assert wf.app.composer_attachments.TEXT_ADD_CAPTION == "Add a caption…"
+
+    assert wf.app.composer_attachments.center_square(10u32, 6u32) == Option.Some((2u32, 0u32, 6u32))
+    assert wf.app.composer_attachments.center_square(6u32, 10u32) == Option.Some((0u32, 2u32, 6u32))
+    assert wf.app.composer_attachments.center_square(5u32, 5u32) == Option.Some((0u32, 0u32, 5u32))
+    assert wf.app.composer_attachments.center_square(0u32, 9u32) is .None
+    assert wf.app.composer_attachments.center_square(9u32, 0u32) is .None
+
+    assert wf.app.composer_attachments.path_name("C:/fotos/gato.png") == "gato.png"
+    assert wf.app.composer_attachments.path_name("suelto.txt") == "suelto.txt"
+    assert wf.app.composer_attachments.path_name("") == ""
+
+    match wf.app.composer_attachments.pending_file_icon(wf.protocol.AttachmentKind.Video) {
+        .Video => (),
+        _ => assert false,
+    }
+    match wf.app.composer_attachments.pending_file_icon(wf.protocol.AttachmentKind.Audio) {
+        .Mic => (),
+        _ => assert false,
+    }
+    match wf.app.composer_attachments.pending_file_icon(wf.protocol.AttachmentKind.Document) {
+        .Document => (),
+        _ => assert false,
+    }
+    match wf.app.composer_attachments.pending_file_icon(wf.protocol.AttachmentKind.Unspecified) {
+        .Document => (),
+        _ => assert false,
+    }
+
+    let cat = wf.i18n.Catalog.fallback()
+    assert wf.app.composer_attachments.drop_flash_title(1u64, cat.clone()) == "Ready to send"
+    assert wf.app.composer_attachments.drop_flash_title(0u64, cat.clone()) == "0 attachments ready to send"
+    assert wf.app.composer_attachments.drop_flash_title(3u64, cat.clone()) == "3 attachments ready to send"
+
+    let one: Vec<(str, u64)> = [("foto.png".clone(), 2048u64)]
+    assert wf.app.composer_attachments.drop_flash_detail(one.clone(), cat.clone()) == "foto.png  ·  2.0 KB"
+    let zero: Vec<(str, u64)> = []
+    assert wf.app.composer_attachments.drop_flash_detail(zero, cat.clone()) == ""
+    let two: Vec<(str, u64)> = [("a.png".clone(), 1u64), ("b.pdf".clone(), 2u64)]
+    assert wf.app.composer_attachments.drop_flash_detail(two, cat.clone()) == "a.png, b.pdf"
+    let three: Vec<(str, u64)> = [("a.png".clone(), 1u64), ("b.pdf".clone(), 2u64), ("c.txt".clone(), 3u64)]
+    assert wf.app.composer_attachments.drop_flash_detail(three.clone(), cat.clone()) == "a.png, b.pdf and 1 more"
+    let four: Vec<(str, u64)> = [("a".clone(), 1u64), ("b".clone(), 2u64), ("c".clone(), 3u64), ("d".clone(), 4u64)]
+    assert wf.app.composer_attachments.drop_flash_detail(four, cat.clone()) == "a, b and 2 more"
+
+    assert wf.app.composer_attachments.green_color() == ui.Color.srgb(0x25u8, 0xd3u8, 0x66u8, 1.0)
+    assert wf.app.composer_attachments.scrim_color() != wf.app.composer_attachments.scrim_hover_color()
+    assert wf.app.composer_attachments.white_color() != wf.app.composer_attachments.check_ink_color()
+    assert wf.app.composer_attachments.drop_flash_bg(true) != wf.app.composer_attachments.drop_flash_bg(false)
+    assert wf.app.composer_attachments.drop_flash_border_color() != wf.app.composer_attachments.green_color()
+}
+
+test "composer_attachments: pending images stage, select, replace, remove, take and clear" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-composer-images")?;
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let cat = wf.i18n.Catalog.fallback()
+        let first_path = wf.model.join_path(dir.clone(), "rojo.png")
+        let second_path = wf.model.join_path(dir.clone(), "azul.png")
+        let bad_path = wf.model.join_path(dir.clone(), "nota.txt")
+        let missing_path = wf.model.join_path(dir.clone(), "missing.png")
+        let png1 = solid_png(8u32, 4u32, 255u8, 0u8, 0u8, 255u8)
+        let png2 = solid_png(3u32, 9u32, 0u8, 0u8, 255u8, 255u8)
+        std.sys.Fs.write(first_path.clone(), png1)?
+        std.sys.Fs.write(second_path.clone(), png2)?
+        std.sys.Fs.write(bad_path.clone(), std.bytes.of_str("no es una imagen"))?
+
+        let images = wf.app.composer_attachments.PendingImages {}
+        assert images.is_empty()
+        assert images.len() == 0u64
+        assert images.can_add_more()
+        assert images.get(0u64) is .None
+        assert images.selected_index() == 0u64
+        images.select(4u64)
+        assert images.selected_index() == 0u64
+
+        match images.stage(first_path.clone(), cat.clone()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        assert images.len() == 1u64
+        assert images.selected_index() == 0u64
+        assert images.next_id == 1u64
+        let first = match images.get(0u64) {
+            Option.Some(value) => value,
+            Option.None => return,
+        }
+        assert first.id == 0u64
+        assert first.path == first_path
+        let thumb = match first.thumbnail.clone() {
+            Option.Some(value) => value,
+            Option.None => return,
+        }
+        assert wf.app.image_cache.RenderImage.size(thumb) == (124u32, 124u32)
+        assert thumb.frames.len() == 1u64
+        assert thumb.frames[0u64].pixels.len() == 124u64 * 124u64 * 4u64
+        // El pixel rojo queda en BGRA: azul 0, verde 0, rojo 255.
+        assert thumb.frames[0u64].pixels[2u64] == 255u8
+        assert thumb.frames[0u64].pixels[0u64] == 0u8
+
+        // Un archivo que no es una imagen valida no se agrega ni gasta id.
+        match images.stage(bad_path.clone(), cat.clone()) {
+            .Err(_) => (),
+            .Ok(_) => assert false,
+        }
+        assert images.len() == 1u64 && images.next_id == 1u64
+        match images.stage(missing_path.clone(), cat.clone()) {
+            .Err(_) => (),
+            .Ok(_) => assert false,
+        }
+        assert images.len() == 1u64 && images.next_id == 1u64
+
+        match images.stage(second_path.clone(), cat.clone()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        assert images.len() == 2u64
+        assert images.selected_index() == 1u64
+        assert images.next_id == 2u64
+        images.select(0u64)
+        assert images.selected_index() == 0u64
+        images.select(1u64)
+        assert images.selected_index() == 1u64
+
+        // replace: cambia la foto por ruta, conserva el id y la selecciona.
+        assert images.replace(first_path.clone(), second_path.clone())
+        assert images.selected_index() == 0u64
+        let replaced = match images.get(0u64) {
+            Option.Some(value) => value,
+            Option.None => return,
+        }
+        assert replaced.id == 0u64
+        assert replaced.path == second_path
+        assert !images.replace(missing_path.clone(), first_path.clone())
+        assert images.len() == 2u64
+        assert images.next_id == 2u64
+
+        // remove: saca la foto y ajusta la seleccion.
+        images.select(1u64)
+        images.remove(0u64)
+        assert images.len() == 1u64
+        assert images.selected_index() == 0u64
+        let kept = match images.get(0u64) {
+            Option.Some(value) => value,
+            Option.None => return,
+        }
+        assert kept.id == 1u64
+        assert kept.path == second_path
+        images.remove(9u64)
+        assert images.len() == 1u64
+        images.remove(0u64)
+        assert images.is_empty()
+        assert images.selected_index() == 0u64
+
+        match images.stage(first_path.clone(), cat.clone()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match images.stage(second_path.clone(), cat.clone()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        images.select(1u64)
+        let taken = images.take_all()
+        assert taken.len() == 2u64
+        assert taken[0u64].id == 2u64 && taken[1u64].id == 3u64
+        assert images.is_empty()
+        assert images.selected_index() == 0u64
+        match images.stage(first_path.clone(), cat.clone()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        images.select(0u64)
+        images.clear()
+        assert images.is_empty() && images.selected_index() == 0u64
+
+        // La bandeja llena rechaza la foto numero 33 con el texto del oraculo.
+        let full = wf.app.composer_attachments.PendingImages {}
+        seed_pending(mut full, 32u64)
+        assert full.len() == 32u64
+        assert !full.can_add_more()
+        match full.stage(first_path.clone(), cat.clone()) {
+            .Err(message) => assert message == "You can send up to 32 photos at once",
+            .Ok(_) => assert false,
+        }
+        assert full.len() == 32u64
+    }
+}
+
+test "composer_attachments: pending files stage, reject unreadable and empty, remove, take and clear" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-composer-files")?;
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let cat = wf.i18n.Catalog.fallback()
+        let good_path = wf.model.join_path(dir.clone(), "informe.pdf")
+        let empty_path = wf.model.join_path(dir.clone(), "vacio.txt")
+        let missing_path = wf.model.join_path(dir.clone(), "missing.pdf")
+        let folder_path = wf.model.join_path(dir.clone(), "carpeta")
+        std.sys.Fs.write(good_path.clone(), std.bytes.of_str("hola"))?
+        let empty: Vec<u8> = []
+        std.sys.Fs.write(empty_path.clone(), empty)?
+        std.sys.Fs.make_dir_all(folder_path.clone())?
+
+        let label = wf.app.composer_attachments.file_label(good_path.clone())
+        assert label.0 == "informe.pdf"
+        assert label.1 == 4u64
+        let missing_label = wf.app.composer_attachments.file_label(missing_path.clone())
+        assert missing_label.0 == "missing.pdf"
+        assert missing_label.1 == 0u64
+
+        let files = wf.app.composer_attachments.PendingFiles {}
+        assert files.is_empty()
+        assert files.len() == 0u64
+        assert files.can_add_more()
+        assert files.get(0u64) is .None
+
+        match files.stage(good_path.clone(), wf.protocol.AttachmentKind.Document, cat.clone()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        assert files.len() == 1u64
+        assert files.next_id == 1u64
+        let staged = match files.get(0u64) {
+            Option.Some(value) => value,
+            Option.None => return,
+        }
+        assert staged.id == 0u64
+        assert staged.path == good_path
+        assert staged.name == "informe.pdf"
+        assert staged.size == 4u64
+        match staged.kind {
+            .Document => (),
+            _ => assert false,
+        }
+
+        match files.stage(missing_path.clone(), wf.protocol.AttachmentKind.Document, cat.clone()) {
+            .Err(message) => assert message == cat.t("The selected file cannot be read"),
+            .Ok(_) => assert false,
+        }
+        assert files.len() == 1u64 && files.next_id == 1u64
+        match files.stage(empty_path.clone(), wf.protocol.AttachmentKind.Document, cat.clone()) {
+            .Err(message) => assert message == cat.t("The selected file is empty"),
+            .Ok(_) => assert false,
+        }
+        assert files.len() == 1u64
+        match files.stage(folder_path.clone(), wf.protocol.AttachmentKind.Document, cat.clone()) {
+            .Err(message) => assert message == cat.t("The selected file is empty"),
+            .Ok(_) => assert false,
+        }
+        assert files.len() == 1u64
+
+        match files.stage(good_path.clone(), wf.protocol.AttachmentKind.Video, cat.clone()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        let second = match files.get(1u64) {
+            Option.Some(value) => value,
+            Option.None => return,
+        }
+        assert second.id == 1u64
+        match second.kind {
+            .Video => (),
+            _ => assert false,
+        }
+        files.remove(0u64)
+        assert files.len() == 1u64
+        let remaining = match files.get(0u64) {
+            Option.Some(value) => value,
+            Option.None => return,
+        }
+        assert remaining.id == 1u64
+        files.remove(8u64)
+        assert files.len() == 1u64
+        let taken = files.take_all()
+        assert taken.len() == 1u64
+        assert taken[0u64].id == 1u64
+        assert files.is_empty()
+        match files.stage(good_path.clone(), wf.protocol.AttachmentKind.Document, cat.clone()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        assert files.len() == 1u64
+        files.clear()
+        assert files.is_empty()
+
+        // La bandeja llena rechaza el archivo numero 33.
+        let full = wf.app.composer_attachments.PendingFiles {}
+        let full_files: Vec<wf.app.composer_attachments.PendingFile> = []
+        for i in 0..32u64 {
+            full_files.push(wf.app.composer_attachments.PendingFile { id: i, name: "f${i}" })
+        }
+        full.files = full_files
+        assert !full.can_add_more()
+        match full.stage(good_path.clone(), wf.protocol.AttachmentKind.Document, cat.clone()) {
+            .Err(message) => assert message == "You can send up to 32 files at once",
+            .Ok(_) => assert false,
+        }
+        assert full.len() == 32u64
+    }
+}
+
+test "composer_attachments: thumbnails decode png and fail softly on bad or missing files" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-composer-thumb")?;
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let png_path = wf.model.join_path(dir.clone(), "verde.png")
+        let bad_path = wf.model.join_path(dir.clone(), "roto.png")
+        let missing_path = wf.model.join_path(dir.clone(), "missing.png")
+        std.sys.Fs.write(png_path.clone(), solid_png(2u32, 2u32, 10u8, 20u8, 30u8, 255u8))?
+        std.sys.Fs.write(bad_path.clone(), std.bytes.of_str("roto"))?
+
+        let good = wf.app.composer_attachments.load_thumbnail(png_path.clone())
+        let thumb = match good {
+            Option.Some(value) => value,
+            Option.None => return,
+        }
+        assert wf.app.image_cache.RenderImage.size(thumb) == (124u32, 124u32)
+        // RGBA (10,20,30) pasa a BGRA (30,20,10).
+        assert thumb.frames[0u64].pixels[0u64] == 30u8
+        assert thumb.frames[0u64].pixels[1u64] == 20u8
+        assert thumb.frames[0u64].pixels[2u64] == 10u8
+        assert thumb.frames[0u64].pixels[3u64] == 255u8
+
+        assert wf.app.composer_attachments.load_thumbnail(bad_path.clone()) is .None
+        assert wf.app.composer_attachments.load_thumbnail(missing_path.clone()) is .None
+
+        let single = wf.app.composer_attachments.thumbnail_of(image.Image { w: 0u32, h: 4u32, pixels: Vec.new<u8>() })
+        assert single is .None
+
+        let pending = wf.app.composer_attachments.pending_image(bad_path.clone(), 7u64)
+        assert pending.id == 7u64
+        assert pending.path == bad_path
+        assert pending.thumbnail is .None
+        let pending_good = wf.app.composer_attachments.pending_image(png_path.clone(), 8u64)
+        assert pending_good.thumbnail.is_some()
+    }
+}
+
+test "composer_attachments: drop flash serial, expiration and update actions" {
+    let state = wf.app.composer_attachments.ComposerAttachmentsState.new()
+    assert state.drop_flash.is_none()
+    assert state.pending_images.is_empty() && state.pending_files.is_empty()
+    let files: Vec<(str, u64)> = [("a.png".clone(), 10u64)]
+    let serial = wf.app.composer_attachments.show_drop_flash(mut state, files.clone())
+    assert serial == 1u64
+    match state.drop_flash.clone() {
+        Option.Some(flash) => {
+            assert flash.serial == 1u64
+            assert flash.files.len() == 1u64
+        },
+        Option.None => assert false,
+    }
+    let serial2 = wf.app.composer_attachments.show_drop_flash(mut state, files.clone())
+    assert serial2 == 2u64
+    assert !wf.app.composer_attachments.expire_drop_flash(mut state, 1u64)
+    assert state.drop_flash.is_some()
+    assert wf.app.composer_attachments.expire_drop_flash(mut state, 2u64)
+    assert state.drop_flash.is_none()
+    assert !wf.app.composer_attachments.expire_drop_flash(mut state, 2u64)
+
+    let choose = wf.app.composer_attachments.update(mut state, wf.app.composer_attachments.AttachmentsMsg.ChooseImage)
+    match choose {
+        .ChooseImage => (),
+        _ => assert false,
+    }
+    match wf.app.composer_attachments.update(mut state, wf.app.composer_attachments.AttachmentsMsg.SelectImage { index: 0u64 }) {
+        .None => (),
+        _ => assert false,
+    }
+    match wf.app.composer_attachments.update(mut state, wf.app.composer_attachments.AttachmentsMsg.RemoveImage { index: 0u64 }) {
+        .None => (),
+        _ => assert false,
+    }
+    match wf.app.composer_attachments.update(mut state, wf.app.composer_attachments.AttachmentsMsg.EditImage { index: 0u64 }) {
+        .None => (),
+        _ => assert false,
+    }
+    state.pending_images.images.push(wf.app.composer_attachments.PendingImage { id: 5u64, path: "foto.png" })
+    let edit = wf.app.composer_attachments.update(mut state, wf.app.composer_attachments.AttachmentsMsg.EditImage { index: 0u64 })
+    match edit {
+        .EditImage { index, path } => {
+            assert index == 0u64
+            assert path == "foto.png"
+        },
+        _ => assert false,
+    }
+    let selected = wf.app.composer_attachments.update(mut state, wf.app.composer_attachments.AttachmentsMsg.SelectImage { index: 0u64 })
+    match selected {
+        .None => (),
+        _ => assert false,
+    }
+    let removed = wf.app.composer_attachments.update(mut state, wf.app.composer_attachments.AttachmentsMsg.RemoveImage { index: 0u64 })
+    match removed {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.pending_images.is_empty()
+
+    state.pending_files.files.push(wf.app.composer_attachments.PendingFile { id: 9u64, path: "doc.pdf", name: "doc.pdf" })
+    let removed_file = wf.app.composer_attachments.update(mut state, wf.app.composer_attachments.AttachmentsMsg.RemoveFile { index: 0u64 })
+    match removed_file {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.pending_files.is_empty()
+
+    let serial3 = wf.app.composer_attachments.show_drop_flash(mut state, files)
+    assert serial3 == 3u64
+    let expired = wf.app.composer_attachments.update(mut state, wf.app.composer_attachments.AttachmentsMsg.DropFlashExpired { serial: serial3 })
+    match expired {
+        .None => (),
+        _ => assert false,
+    }
+    assert state.drop_flash.is_none()
+    let stale = wf.app.composer_attachments.update(mut state, wf.app.composer_attachments.AttachmentsMsg.DropFlashExpired { serial: serial3 })
+    match stale {
+        .None => (),
+        _ => assert false,
+    }
+}
+
+test "composer_attachments: draw trays, placeholders, badges and drop flash in a ui view" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+    let empty_thumbs: Map<u64, ui.ImageId> = Map.new()
+
+    // Bandeja de fotos vacia: la tira y el boton de agregar.
+    let empty_images = wf.app.composer_attachments.PendingImages {}
+    let v = ui.View.new<wf.app.composer_attachments.AttachmentsMsg>(512u64, 420.0, 180.0)
+    wf.app.composer_attachments.draw_pending_images(mut v, empty_images, empty_thumbs.clone(), dark, 1.0)
+    assert v.node_count() >= 3u64
+
+    // Fotos sin miniatura: icono de adjunto, quitar y editar en la seleccionada.
+    let with_images = wf.app.composer_attachments.PendingImages {}
+    with_images.images.push(wf.app.composer_attachments.PendingImage { id: 0u64, path: "a.png" })
+    with_images.images.push(wf.app.composer_attachments.PendingImage { id: 1u64, path: "b.png" })
+    with_images.selected = 1u64
+    let v2 = ui.View.new<wf.app.composer_attachments.AttachmentsMsg>(512u64, 420.0, 180.0)
+    wf.app.composer_attachments.draw_pending_images(mut v2, with_images, empty_thumbs.clone(), light, 1.25)
+    assert v2.node_count() > 10u64
+
+    // Bandeja llena: no hay boton de agregar.
+    let full = wf.app.composer_attachments.PendingImages {}
+    seed_pending(mut full, 32u64)
+    let v_full = ui.View.new<wf.app.composer_attachments.AttachmentsMsg>(512u64, 420.0, 180.0)
+    wf.app.composer_attachments.draw_pending_images(mut v_full, full, empty_thumbs.clone(), dark, 1.0)
+    assert v_full.node_count() > 150u64
+
+    // Bandeja de archivos: vacia y con un archivo.
+    let empty_files = wf.app.composer_attachments.PendingFiles {}
+    let vf = ui.View.new<wf.app.composer_attachments.AttachmentsMsg>(512u64, 420.0, 120.0)
+    wf.app.composer_attachments.draw_pending_files(mut vf, true, empty_files, dark, 1.0)
+    assert vf.node_count() >= 1u64
+    let with_file = wf.app.composer_attachments.PendingFiles {}
+    with_file.files.push(wf.app.composer_attachments.PendingFile {
+        id: 3u64
+        path: "C:/docs/informe.pdf"
+        name: "informe.pdf"
+        size: 2048u64
+        kind: wf.protocol.AttachmentKind.Document
+    })
+    let vf2 = ui.View.new<wf.app.composer_attachments.AttachmentsMsg>(512u64, 420.0, 120.0)
+    wf.app.composer_attachments.draw_pending_files(mut vf2, false, with_file, light, 1.0)
+    assert vf2.node_count() > 10u64
+
+    // Tarjeta del drop: ausente no dibuja nada; presente dibuja icono, titulo y detalle.
+    let empty_flash: Option<wf.app.composer_attachments.DropFlash> = Option.None
+    let vd0 = ui.View.new<wf.app.composer_attachments.AttachmentsMsg>(512u64, 420.0, 120.0)
+    wf.app.composer_attachments.draw_drop_flash(mut vd0, empty_flash, dark, 1.0, cat.clone())
+    assert vd0.node_count() == 0u64
+
+    let flash = wf.app.composer_attachments.DropFlash {
+        files: [("a.png".clone(), 10u64), ("b.pdf".clone(), 20u64)]
+        serial: 7u64
+    }
+    let vd = ui.View.new<wf.app.composer_attachments.AttachmentsMsg>(512u64, 480.0, 120.0)
+    wf.app.composer_attachments.draw_drop_flash(mut vd, Option.Some(flash.clone()), dark, 1.0, cat.clone())
+    assert vd.node_count() > 5u64
+    let vd2 = ui.View.new<wf.app.composer_attachments.AttachmentsMsg>(512u64, 480.0, 120.0)
+    wf.app.composer_attachments.draw_drop_flash(mut vd2, Option.Some(flash), light, 1.5, cat.clone())
+    assert vd2.node_count() > 5u64
+}

@@ -1,0 +1,1008 @@
+namespace wf.app.audio
+
+// Port 1:1 de crates/whatfast-ui/src/audio.rs: estado visible de la nota de
+// voz (VoiceState), comandos/eventos (VoiceAudio), DecodedAudio, peaks,
+// clamp_speed, el estirador temporal WSOLA (WsolaSource, puro) y los helpers
+// de transcripcion.
+//
+// Lo que depende del decodificador real (Symphonia, Ogg Opus, rodio) y del
+// hilo del dispositivo no se porta: el estado y los comandos quedan aca y el
+// host alimenta AudioEvent cuando el decodificador real los produce.
+// SPEEDS, WAVE_BARS, format_speed y wave_seek_seconds ya viven en
+// wf.app.attachments y se reutilizan desde alla; no se duplican.
+
+// ---------------------------------------------------------------------------
+// Constantes (audio.rs)
+// ---------------------------------------------------------------------------
+
+/// La barra mas baja, para que un silencio igual muestre la onda.
+pub const MIN_BAR: f32 = 0.12
+
+/// La frecuencia de muestreo de todo flujo Opus, en hertz.
+pub const OPUS_RATE: u32 = 48_000u32
+
+/// El intervalo del reloj que mueve la onda de la nota (80 ms).
+pub const VOICE_TICK_MS: u64 = 80u64
+
+/// La ventana de WSOLA: 40 ms, la mitad compartida con la siguiente.
+pub const WSOLA_WINDOW_SECONDS: f32 = 0.040
+
+/// Cuanto puede moverse la ventana para seguir el ultimo sonido: 6 ms.
+pub const WSOLA_SEARCH_SECONDS: f32 = 0.006
+
+/// Los binarios de whisper que prueba la transcripcion local, en orden.
+pub const TRANSCRIBE_BINS: [str; 3] = ["whisper", "whisper-cli", "whisper.cpp"]
+
+/// Error cuando el archivo de la nota todavia no esta en el disco.
+pub const ERR_AUDIO_NOT_DOWNLOADED: str = "Audio file not downloaded yet"
+
+/// Error cuando no hay ningun whisper instalado en PATH.
+pub const ERR_INSTALL_WHISPER: str = "Install `whisper` CLI in PATH for local voice-note transcription"
+
+// ---------------------------------------------------------------------------
+// Helpers privados
+// ---------------------------------------------------------------------------
+
+priv fn aclamp01(value: f32) -> f32 {
+    if value < 0.0 { 0.0 } else if value > 1.0 { 1.0 } else { value }
+}
+
+priv fn next_session(session: u64) -> u64 {
+    if session == std.u64.MAX { 0u64 } else { session + 1u64 }
+}
+
+/// La clave con la que se guarda la onda de una nota en waves.
+pub fn wave_key(chat_id: str, message_id: str) -> str {
+    "${chat_id}\n${message_id}"
+}
+
+// ---------------------------------------------------------------------------
+// Audio decodificado y onda (DecodedAudio, peaks)
+// ---------------------------------------------------------------------------
+
+/// Un archivo de audio ya decodificado a muestras.
+pub struct DecodedAudio {
+    /// Las muestras de todos los canales, intercaladas.
+    pub samples: Vec<f32>
+    pub sample_rate: u32
+    pub channels: u16
+    /// La altura de cada barra de la onda, de cero a uno.
+    pub peaks: Vec<f32>
+}
+
+/// La duracion del archivo, en segundos.
+pub fn DecodedAudio.duration_seconds(decoded: DecodedAudio) -> f32 {
+    let channels = std.num.max(decoded.channels.to_u32(), 1u32).to_u64()
+    let frames = decoded.samples.len() / channels
+    frames.to_f32() / std.num.max(decoded.sample_rate, 1u32).to_f32()
+}
+
+/// Construye el audio decodificado con la onda de la burbuja.
+pub fn finish(move samples: Vec<f32>, sample_rate: u32, channels: u16) -> DecodedAudio {
+    let peaks_out = peaks(samples, std.num.max(channels, 1u16).to_u64(), wf.app.attachments.WAVE_BARS)
+    DecodedAudio {
+        samples: samples
+        sample_rate: sample_rate
+        channels: channels
+        peaks: peaks_out
+    }
+}
+
+/// La altura de cada barra de la onda: la muestra mas fuerte de su tramo,
+/// dividida por la mas fuerte del archivo.
+pub fn peaks(samples: [f32], channels: u64, bars: u64) -> Vec<f32> {
+    if bars == 0u64 || samples.len() == 0u64 || channels == 0u64 {
+        return Vec.new<f32>()
+    }
+    let frames = samples.len() / channels
+    if frames == 0u64 {
+        return Vec.filled<f32>(bars, MIN_BAR)
+    }
+    let per_bar = (frames + bars - 1u64) / bars
+    let heights: Vec<f32> = []
+    let loudest: f32 = 0.0
+    let bar = 0u64
+    while bar < bars {
+        let start = bar * per_bar
+        if start >= frames {
+            break
+        }
+        let end = std.num.min((bar + 1u64) * per_bar, frames)
+        let height: f32 = 0.0
+        let frame = start
+        while frame < end {
+            let sample = samples[frame * channels]
+            height = std.f32.max(height, std.f32.abs(sample))
+            frame += 1u64
+        }
+        loudest = std.f32.max(loudest, height)
+        heights.push(height)
+        bar += 1u64
+    }
+    if loudest <= std.f32.EPSILON {
+        return Vec.filled<f32>(bars, MIN_BAR)
+    }
+    let out: Vec<f32> = []
+    for height in heights {
+        out.push(std.f32.clamp(height / loudest, MIN_BAR, 1.0))
+    }
+    out
+}
+
+/// La velocidad queda en el rango que ofrece el chip.
+pub fn clamp_speed(speed: f32) -> f32 {
+    if std.f32.is_finite(speed) {
+        std.f32.clamp(
+            speed,
+            wf.app.attachments.SPEEDS[0u64],
+            wf.app.attachments.SPEEDS[2u64],
+        )
+    } else {
+        wf.app.attachments.SPEEDS[0u64]
+    }
+}
+
+/// La velocidad que sigue al ciclar el chip: 1x, 1.5x y 2x.
+pub fn next_speed(current: f32) -> f32 {
+    for speed in wf.app.attachments.SPEEDS {
+        if speed > current + 0.01 {
+            return speed
+        }
+    }
+    wf.app.attachments.SPEEDS[0u64]
+}
+
+// ---------------------------------------------------------------------------
+// Eventos y comandos (AudioEvent, Command)
+// ---------------------------------------------------------------------------
+
+/// Lo que el hilo del sonido dice de vuelta a la ventana.
+pub enum AudioEvent {
+    /// El archivo esta decodificado y el sonido arranca en este segundo.
+    Started { session: u64, position: f32, duration: f32, peaks: Vec<f32> }
+    /// El dispositivo o el archivo no se pudieron usar.
+    Failed { session: u64, message: str }
+}
+
+/// Un comando para el hilo del sonido (audio.rs Command).
+pub enum AudioCommand {
+    /// Decodifica el archivo (se guarda el ultimo) y lo reproduce desde un
+    /// segundo. La sesion es el id del pedido.
+    Play { path: str, from_seconds: f32, speed: f32, session: u64 }
+    Pause
+    /// Cambia la velocidad de la nota que suena o esta en pausa.
+    Speed { speed: f32 }
+    Stop
+}
+
+// ---------------------------------------------------------------------------
+// Estado visible de la nota (VoiceState)
+// ---------------------------------------------------------------------------
+
+/// La nota de voz que la ventana sigue: la posicion corre en un reloj, asi la
+/// onda se mueve tambien entre ticks.
+pub struct VoiceState {
+    /// El chat y el mensaje de la nota que suena o esta en pausa.
+    pub key: Option<(str, str)>
+    /// El id del pedido de reproduccion: una respuesta con otro id es vieja.
+    pub session: u64
+    /// El archivo de la nota que suena o esta en pausa.
+    pub path: str
+    /// El segundo donde arranco el reloj de la burbuja.
+    pub base: f32
+    /// El instante (ms monotono) en que arranco el reloj.
+    pub clock_ms: u64
+    /// Si el sonido esta detenido en base.
+    pub paused: bool
+    /// La velocidad que ofrece el chip.
+    pub speed: f32
+    /// La duracion del archivo, una vez decodificado.
+    pub duration: f32
+    /// Si el archivo se esta decodificando: el reloj espera.
+    pub waiting: bool
+    /// La onda de cada nota decodificada en esta sesion.
+    pub waves: Map<str, Vec<f32>>
+    /// El ultimo error de reproduccion (el toast del oracle).
+    pub last_error: Option<str>
+}
+
+pub fn VoiceState.default() -> VoiceState {
+    VoiceState {
+        key: Option<(str, str)>.None
+        session: 0u64
+        path: ""
+        base: 0.0
+        clock_ms: 0u64
+        paused: false
+        speed: wf.app.attachments.SPEEDS[0u64]
+        duration: 0.0
+        waiting: false
+        waves: Map.new<str, Vec<f32>>()
+        last_error: Option<str>.None
+    }
+}
+
+/// El segundo de la nota que la burbuja pinta en el instante now_ms.
+pub fn VoiceState.position_at(voice: VoiceState, now_ms: u64) -> f32 {
+    if voice.key.is_none() || voice.paused || voice.waiting {
+        voice.base
+    } else {
+        let elapsed = if now_ms > voice.clock_ms {
+            (now_ms - voice.clock_ms).to_f32() / 1000.0
+        } else {
+            0.0
+        }
+        voice.base + elapsed * voice.speed
+    }
+}
+
+/// Si la nota de este mensaje es la de la burbuja.
+pub fn VoiceState.is_on(voice: VoiceState, key: (str, str)) -> bool {
+    match voice.key {
+        .Some((chat_id, message_id)) => chat_id == key.0 && message_id == key.1,
+        .None => false,
+    }
+}
+
+/// La onda guardada para el mensaje, si ya se decodifico alguna vez.
+pub fn VoiceState.wave_for(voice: VoiceState, key: (str, str)) -> Option<Vec<f32>> {
+    let k = wave_key(key.0, key.1)
+    match voice.waves.lookup(k) {
+        .Some(wave) => Option.Some(wave.slice(0u64, wave.len())),
+        .None => Option<Vec<f32>>.None,
+    }
+}
+
+/// Arranca una nota desde el segundo dado.
+pub fn VoiceState.start(
+    mut voice: VoiceState,
+    key: (str, str),
+    path: str,
+    from: f32,
+    speed: f32,
+    now_ms: u64,
+) {
+    voice.session = next_session(voice.session)
+    voice.key = Option<(str, str)>.Some(key.clone())
+    voice.path = path.clone()
+    voice.base = std.f32.max(from, 0.0)
+    voice.clock_ms = now_ms
+    voice.paused = false
+    voice.speed = speed
+    voice.duration = 0.0
+    voice.waiting = true
+    voice.last_error = Option<str>.None
+}
+
+/// Mueve el reloj de la nota a otro segundo (el sonido se reinicia afuera).
+pub fn VoiceState.seek(mut voice: VoiceState, seconds: f32, now_ms: u64) {
+    voice.session = next_session(voice.session)
+    let limit = if voice.duration > 0.0 { voice.duration } else { std.f32.MAX }
+    voice.base = std.f32.clamp(seconds, 0.0, limit)
+    voice.clock_ms = now_ms
+}
+
+/// Congela el reloj donde se detiene el sonido.
+pub fn VoiceState.pause(mut voice: VoiceState, now_ms: u64) {
+    voice.base = voice.position_at(now_ms)
+    voice.paused = true
+}
+
+/// Sigue desde el segundo congelado.
+pub fn VoiceState.resume(mut voice: VoiceState, now_ms: u64) {
+    voice.session = next_session(voice.session)
+    voice.clock_ms = now_ms
+    voice.paused = false
+}
+
+/// Cambia la velocidad sin perder el segundo donde esta el sonido.
+pub fn VoiceState.rebase(mut voice: VoiceState, speed: f32, now_ms: u64) {
+    voice.base = voice.position_at(now_ms)
+    voice.clock_ms = now_ms
+    voice.speed = speed
+}
+
+/// Cicla el chip de velocidad como cycle_voice_speed: 1x, 1.5x y 2x.
+pub fn VoiceState.cycle_speed(mut voice: VoiceState, now_ms: u64) -> f32 {
+    let next = next_speed(voice.speed)
+    voice.rebase(next, now_ms)
+    next
+}
+
+/// Suelta la nota: la burbuja vuelve a su primer segundo. La onda decodificada
+/// queda guardada en waves.
+pub fn VoiceState.clear(mut voice: VoiceState, now_ms: u64) {
+    voice.session = next_session(voice.session)
+    voice.key = Option<(str, str)>.None
+    voice.path = ""
+    voice.base = 0.0
+    voice.clock_ms = now_ms
+    voice.paused = false
+    voice.duration = 0.0
+    voice.waiting = false
+}
+
+/// Aplica un evento del hilo del sonido (tick_voice de audio.rs).
+pub fn VoiceState.apply_event(mut voice: VoiceState, move event: AudioEvent, now_ms: u64) {
+    match move event {
+        .Started { session, position, duration, peaks } => {
+            // La respuesta de una nota que otro clic reemplazo no dice nada de
+            // la nota de la burbuja.
+            if session != voice.session {
+                return
+            }
+            match voice.key {
+                .Some((chat_id, message_id)) => {
+                    let key = wave_key(chat_id, message_id)
+                    voice.waves.insert(key, peaks)
+                }
+                .None => (),
+            }
+            voice.duration = duration
+            // El sonido arranca ahora, no cuando se hizo el clic.
+            voice.base = position
+            voice.clock_ms = now_ms
+            voice.waiting = false
+        }
+        .Failed { session, message } => {
+            if session != voice.session {
+                return
+            }
+            voice.clear(now_ms)
+            voice.last_error = Option<str>.Some(message)
+        }
+    }
+}
+
+/// El avance de la nota: si ya llego al final, la suelta.
+pub fn VoiceState.tick(mut voice: VoiceState, now_ms: u64) {
+    if voice.key.is_none() || voice.paused || voice.waiting {
+        return
+    }
+    let duration = voice.duration
+    if duration > 0.0 && voice.position_at(now_ms) >= duration {
+        voice.clear(now_ms)
+    }
+}
+
+/// El avance de 0 a 1 de la nota en el instante now_ms.
+pub fn VoiceState.progress_at(voice: VoiceState, now_ms: u64) -> f32 {
+    if voice.duration > 0.0 {
+        aclamp01(voice.position_at(now_ms) / voice.duration)
+    } else {
+        0.0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handle puro del hilo del sonido (VoiceAudio)
+// ---------------------------------------------------------------------------
+
+/// El handle de la maquina de estados del hilo del sonido: encola comandos
+/// para el reproductor y entrega los eventos que el reproductor devuelve.
+pub struct VoiceAudio {
+    commands: Vec<AudioCommand>
+    events: Vec<AudioEvent>
+    /// La velocidad vigente del reproductor (en audio.rs vive en un AtomicU32).
+    pub current_speed: f32
+}
+
+pub fn VoiceAudio.new() -> VoiceAudio {
+    VoiceAudio {
+        commands: Vec.new<AudioCommand>()
+        events: Vec.new<AudioEvent>()
+        current_speed: wf.app.attachments.SPEEDS[0u64]
+    }
+}
+
+/// Reproduce un archivo desde el segundo dado.
+pub fn VoiceAudio.play(mut audio: VoiceAudio, path: str, from_seconds: f32, speed: f32, session: u64) {
+    audio.commands.push(AudioCommand.Play {
+        path: path.clone()
+        from_seconds: from_seconds
+        speed: speed
+        session: session
+    })
+}
+
+/// Detiene el sonido sin perder la posicion de la burbuja.
+pub fn VoiceAudio.pause(mut audio: VoiceAudio) {
+    audio.commands.push(AudioCommand.Pause)
+}
+
+/// Cambia la velocidad de lo que ya suena. El comando lleva el valor crudo;
+/// la velocidad efectiva se clampa como en el hilo del sonido.
+pub fn VoiceAudio.speed(mut audio: VoiceAudio, value: f32) {
+    audio.current_speed = clamp_speed(value)
+    audio.commands.push(AudioCommand.Speed { speed: value })
+}
+
+/// Suelta el sonido de la nota.
+pub fn VoiceAudio.stop(mut audio: VoiceAudio) {
+    audio.commands.push(AudioCommand.Stop)
+}
+
+/// Los comandos encolados, en orden, y vacia la cola.
+pub fn VoiceAudio.take_commands(mut audio: VoiceAudio) -> Vec<AudioCommand> {
+    let out: Vec<AudioCommand> = []
+    while true {
+        match audio.commands.try_remove(0u64) {
+            .Some(command) => out.push(command),
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Cuantos comandos esperan al reproductor.
+pub fn VoiceAudio.pending_commands(audio: VoiceAudio) -> u64 {
+    audio.commands.len()
+}
+
+/// El reproductor deja un evento listo para la ventana.
+pub fn VoiceAudio.push_event(mut audio: VoiceAudio, event: AudioEvent) {
+    audio.events.push(event.clone())
+}
+
+/// Toma el evento mas viejo, si hay.
+pub fn VoiceAudio.try_recv(mut audio: VoiceAudio) -> Option<AudioEvent> {
+    audio.events.try_remove(0u64)
+}
+
+/// Cuantos eventos esperan que la ventana los recoja.
+pub fn VoiceAudio.pending_events(audio: VoiceAudio) -> u64 {
+    audio.events.len()
+}
+
+// ---------------------------------------------------------------------------
+// WSOLA: estirado temporal puro (WsolaSource)
+// ---------------------------------------------------------------------------
+
+/// Las muestras de una nota que el reproductor lee, estiradas en tiempo
+/// mientras la nota suena (WSOLA: ventanas solapadas alineadas por
+/// correlacion cruzada con el ultimo sonido).
+pub struct WsolaSource {
+    pub samples: Vec<f32>
+    pub channels: u64
+    pub sample_rate: u64
+    pub speed: f32
+    /// La longitud de una ventana, en cuadros.
+    pub window: u64
+    /// Los cuadros que cada ventana suma a la salida.
+    pub hop: u64
+    /// Cuanto puede moverse una ventana para seguir la anterior.
+    pub search: u64
+    hann: Vec<f32>
+    /// La ventana que se mezcla: los proximos window cuadros de salida.
+    accumulator: Vec<f32>
+    /// Los cuadros listos para el dispositivo.
+    ready: Vec<f32>
+    ready_index: u64
+    /// El cuadro del archivo donde deberia arrancar la proxima ventana.
+    ideal: f64
+    /// El cuadro donde arranco la ultima ventana.
+    previous: Option<u64>
+    finished: bool
+    tail_taken: bool
+}
+
+pub fn WsolaSource.new(
+    move samples: Vec<f32>,
+    sample_rate: u32,
+    channels: u16,
+    from_seconds: f32,
+    speed: f32,
+) -> WsolaSource {
+    let rate = std.num.max(sample_rate, 1u32).to_u64()
+    let window = std.num.max((rate.to_f32() * WSOLA_WINDOW_SECONDS).to_u64(), 2u64)
+    let hop = window / 2u64
+    let search = std.num.max((rate.to_f32() * WSOLA_SEARCH_SECONDS).to_u64(), 1u64)
+    let hann: Vec<f32> = []
+    let index = 0u64
+    while index < window {
+        let phase = std.f32.TAU * index.to_f32() / window.to_f32()
+        hann.push(0.5 - 0.5 * std.f32.cos(phase))
+        index += 1u64
+    }
+    let ch = std.num.max(channels, 1u16).to_u64()
+    let sr = std.num.max(sample_rate, 1u32)
+    let frames = samples.len() / ch
+    let frame = std.num.min(
+        (std.f32.max(from_seconds, 0.0) * rate.to_f32()).round().to_u64(),
+        frames,
+    )
+    WsolaSource {
+        samples: samples
+        channels: ch
+        sample_rate: sr.to_u64()
+        speed: speed
+        window: window
+        hop: hop
+        search: search
+        hann: hann
+        accumulator: Vec.filled<f32>(window * ch, 0.0)
+        ready: Vec.filled<f32>(hop * ch, 0.0)
+        ready_index: hop * ch
+        ideal: frame.to_f64()
+        previous: Option<u64>.None
+        finished: false
+        tail_taken: false
+    }
+}
+
+/// Cambia la velocidad sin cortar el sonido: la proxima ventana ya la lee.
+pub fn WsolaSource.set_speed(mut source: WsolaSource, speed: f32) {
+    source.speed = clamp_speed(speed)
+}
+
+/// El cuadro donde arranca la proxima ventana, si el archivo tiene lugar.
+fn next_start(source: WsolaSource) -> Option<u64> {
+    let channels = source.channels
+    let frames = source.samples.len() / channels
+    if frames < source.window {
+        return Option<u64>.None
+    }
+    let ideal = if source.ideal < 0.0 { 0u64 } else { source.ideal.round().to_u64() }
+    let highest = std.num.min(ideal + source.search, frames - source.window)
+    if ideal > highest {
+        return Option<u64>.None
+    }
+    let lowest = std.num.min(if ideal > source.search { ideal - source.search } else { 0u64 }, highest)
+    let speed = clamp_speed(source.speed)
+    match source.previous {
+        .Some(previous) => {
+            // La voz no se estira: la ventana que sigue a la ultima es el
+            // mismo sonido, un hop despues.
+            if std.f32.abs(speed - 1.0) < 0.01 {
+                Option.Some(std.num.clamp(previous + source.hop, lowest, highest))
+            } else {
+                Option.Some(best_start(
+                    source.samples,
+                    channels,
+                    previous + source.hop,
+                    ideal,
+                    source.hop,
+                    lowest,
+                    highest,
+                ))
+            }
+        }
+        .None => Option.Some(std.num.clamp(ideal, lowest, highest)),
+    }
+}
+
+/// Mezcla la proxima ventana y deja un hop de sonido listo.
+fn produce(mut source: WsolaSource) {
+    let channels = source.channels
+    let start: Option<u64> = Option<u64>.None
+    if !source.finished {
+        start = next_start(source)
+    }
+    match start {
+        .Some(at) => {
+            let index = 0u64
+            while index < source.window {
+                let target = index * channels
+                let source_at = (at + index) * channels
+                let gain = source.hann[index]
+                let channel = 0u64
+                while channel < channels {
+                    let sample = source.samples[source_at + channel]
+                    let mixed = source.accumulator[target + channel] + sample * gain
+                    source.accumulator[target + channel] = mixed
+                    channel += 1u64
+                }
+                index += 1u64
+            }
+            // La cabeza de la ventana es lo que el dispositivo oye ahora.
+            let hop_samples = source.hop * channels
+            let i = 0u64
+            while i < hop_samples {
+                source.ready[i] = source.accumulator[i]
+                i += 1u64
+            }
+            // La cola de la ventana es lo que la siguiente tiene que continuar:
+            // queda al frente del acumulador.
+            let total = source.window * channels
+            let j = hop_samples
+            while j < total {
+                source.accumulator[j - hop_samples] = source.accumulator[j]
+                j += 1u64
+            }
+            let tail_start = (source.window - source.hop) * channels
+            let k = tail_start
+            while k < total {
+                source.accumulator[k] = 0.0
+                k += 1u64
+            }
+            source.ready_index = 0u64
+            source.previous = Option<u64>.Some(at)
+            let speed = clamp_speed(source.speed)
+            source.ideal += source.hop.to_f64() * speed.to_f64()
+        }
+        .None => {
+            source.finished = true
+            let hop_samples = source.hop * channels
+            if source.tail_taken {
+                source.ready_index = source.ready.len()
+            } else {
+                // La cola de la ultima ventana es el ultimo sonido del archivo:
+                // se entrega antes de que termine la nota.
+                let i = 0u64
+                while i < hop_samples {
+                    source.ready[i] = source.accumulator[i]
+                    source.accumulator[i] = 0.0
+                    i += 1u64
+                }
+                source.ready_index = 0u64
+                source.tail_taken = true
+            }
+        }
+    }
+}
+
+/// El proximo sample que lee el dispositivo, o None cuando la nota termino.
+pub fn WsolaSource.next_sample(mut source: WsolaSource) -> Option<f32> {
+    if source.ready_index >= source.ready.len() {
+        if source.finished && source.tail_taken {
+            return Option<f32>.None
+        }
+        produce(mut source)
+        if source.ready_index >= source.ready.len() {
+            return Option<f32>.None
+        }
+    }
+    let sample = source.ready[source.ready_index]
+    source.ready_index += 1u64
+    Option.Some(sample)
+}
+
+/// El arranque de una ventana, cerca de ideal, cuyo sonido continua mejor el
+/// que sigue a continuation (correlacion cruzada muestreada cada 4 cuadros).
+pub fn best_start(
+    samples: [f32],
+    channels: u64,
+    continuation: u64,
+    ideal: u64,
+    span: u64,
+    lowest: u64,
+    highest: u64,
+) -> u64 {
+    let best = std.num.clamp(ideal, lowest, highest)
+    let best_score = std.f32.NEG_INFINITY
+    let best_distance = std.u64.MAX
+    let candidate = lowest
+    while candidate <= highest {
+        let score: f32 = 0.0
+        let index = 0u64
+        while index < span {
+            score += samples[(candidate + index) * channels]
+                * samples[(continuation + index) * channels]
+            index += 4u64
+        }
+        let distance = if candidate > ideal { candidate - ideal } else { ideal - candidate }
+        if score > best_score || (score == best_score && distance < best_distance) {
+            best_score = score
+            best = candidate
+            best_distance = distance
+        }
+        if candidate == highest {
+            break
+        }
+        candidate += 1u64
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Transcripcion local (transcribe_voice_note)
+// ---------------------------------------------------------------------------
+
+/// El estado de una transcripcion pedida a whisper.
+pub enum TranscriptionState {
+    Idle
+    Running { path: str }
+    Ready { text: str }
+    Failed { message: str }
+}
+
+pub fn TranscriptionState.idle() -> TranscriptionState {
+    TranscriptionState.Idle
+}
+
+pub fn TranscriptionState.begin(path: str) -> TranscriptionState {
+    TranscriptionState.Running { path: path.clone() }
+}
+
+pub fn TranscriptionState.succeed(text: str) -> TranscriptionState {
+    TranscriptionState.Ready { text: text.clone() }
+}
+
+pub fn TranscriptionState.fail(message: str) -> TranscriptionState {
+    TranscriptionState.Failed { message: message.clone() }
+}
+
+pub fn TranscriptionState.is_busy(state: TranscriptionState) -> bool {
+    match state {
+        .Running { path: _path } => true,
+        _ => false,
+    }
+}
+
+/// El chequeo previo de transcribe_voice_note: devuelve el error si el
+/// archivo de la nota todavia no esta en el disco.
+pub fn transcribe_precheck(file_exists: bool) -> Option<str> {
+    if !file_exists {
+        Option<str>.Some(ERR_AUDIO_NOT_DOWNLOADED)
+    } else {
+        Option<str>.None
+    }
+}
+
+/// Los argumentos que recibe whisper despues del binario (el archivo va
+/// primero, como en Command::arg(path).args(...)).
+pub fn whisper_args(path: str, out_dir: str) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push(path.clone())
+    args.push("--output_format")
+    args.push("txt")
+    args.push("--output_dir")
+    args.push(out_dir.clone())
+    args
+}
+
+/// La ruta del .txt que deja whisper en el directorio de salida.
+pub fn transcript_txt_path(out_dir: str, stem: str) -> str {
+    let name = "${stem}.txt"
+    wf.model.join_path(out_dir, name)
+}
+
+/// Que texto devuelve una corrida de whisper: primero el .txt (recortado),
+/// si no el stdout; None si los dos estan vacios y hay que probar el proximo
+/// binario.
+pub fn transcribe_outcome(file_text: Option<str>, stdout: str) -> Option<str> {
+    match file_text {
+        .Some(text) => {
+            let trimmed = text.trim().clone()
+            if !trimmed.is_empty() {
+                return Option<str>.Some(trimmed)
+            }
+        }
+        .None => (),
+    }
+    let out = stdout.trim().clone()
+    if !out.is_empty() {
+        Option<str>.Some(out)
+    } else {
+        Option<str>.None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vista: controles de la nota de voz
+// ---------------------------------------------------------------------------
+
+/// Cuantas barras de la onda quedaron atras segun el avance.
+pub fn played_bar_count(progress: f32, bars: u64) -> u64 {
+    if bars == 0u64 {
+        return 0u64
+    }
+    std.f32.floor(aclamp01(progress) * bars.to_f32()).to_u64()
+}
+
+/// Las barras que pinta la onda: las muestras o el relleno por defecto.
+pub fn wave_bars(wave: [f32]) -> Vec<f32> {
+    let bars: Vec<f32> = []
+    if wave.len() == 0u64 {
+        let i = 0u64
+        while i < wf.app.attachments.WAVE_BARS {
+            bars.push(wf.app.attachments.WAVE_DEFAULT_HEIGHT)
+            i += 1u64
+        }
+    } else {
+        for i in 0..wave.len() {
+            bars.push(wave[i])
+        }
+    }
+    bars
+}
+
+/// La burbuja de una nota de voz con sus controles: chip de velocidad, play o
+/// pausa, onda con progreso, reloj, guardar y (si se pide) transcribir.
+pub fn render_voice_controls<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+    state: VoiceState,
+    active: bool,
+    now_ms: u64,
+    duration_fallback: f32,
+    wave: [f32],
+    transcript: TranscriptionState,
+    move on_play: Option<Msg>,
+    move on_speed: Option<Msg>,
+    move on_wave: Option<Msg>,
+    move on_transcribe: Option<Msg>,
+    move on_save: Option<Msg>,
+) {
+    let position = if active { state.position_at(now_ms) } else { 0.0 }
+    let duration = if active && state.duration > 0.0 {
+        state.duration
+    } else {
+        duration_fallback
+    }
+    let progress = if duration > 0.0 { aclamp01(position / duration) } else { 0.0 }
+    let playing = active && !state.paused
+    let bars = wave_bars(wave)
+    let bar_count = bars.len()
+    let played = played_bar_count(progress, bar_count)
+    let played_color = pal.fg
+    let rest_color = pal.fg.scale_alpha(0.35)
+    let chip_color = pal.fg.with_alpha(0.08)
+    let hover_color = pal.fg.with_alpha(0.10)
+    let row_st = v.style(ui.Style { border: .Some(ui.Color.clear()), border_w: 1.0 })
+    let chip_st = v.style(ui.Style {
+        bg: .Some(chip_color)
+        hover_bg: .Some(hover_color)
+        radius: 999.0
+    })
+    let chip_text = v.style(wf.app.theme.semi_style(12.0 * scale, played_color))
+    let wave_st = v.style(ui.Style { clip_children: true })
+    let played_st = v.style(ui.Style { bg: .Some(played_color), radius: 999.0 })
+    let rest_st = v.style(ui.Style { bg: .Some(rest_color), radius: 999.0 })
+    let clock_st = v.style(wf.app.theme.text_style(wf.app.attachments.DETAILS_SIZE * scale, rest_color))
+    let save_st = v.style(ui.Style {
+        hover_bg: .Some(hover_color)
+        pressed_bg: .Some(hover_color)
+        radius: 6.0 * scale
+        pad: ui.Insets.all(4.0 * scale)
+    })
+    let link_st = v.style(ui.Style {
+        hover_bg: .Some(hover_color)
+        pressed_bg: .Some(hover_color)
+        radius: 6.0 * scale
+        pad: ui.Insets.xy(6.0 * scale, 2.0 * scale)
+    })
+    let link_text = v.style(wf.app.theme.semi_style(11.5 * scale, pal.accent))
+    let text_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.fg_muted))
+    let bad_st = v.style(wf.app.theme.text_style(11.5 * scale, pal.danger))
+    let clock = wf.app.attachments.format_clock(if active { position } else { duration })
+    let speed_text = wf.app.attachments.format_speed(state.speed)
+    let has_footer = on_transcribe.is_some() || match transcript {
+        .Idle => false,
+        _ => true,
+    }
+
+    v.col(key, ui.Box {
+        w: .Fixed { pt: wf.app.attachments.CARD_WIDTH * scale }
+        h: .Hug
+        gap: 4.0 * scale
+    }, { mut v =>
+        v.row("main", ui.Box {
+            w: .Fixed { pt: wf.app.attachments.CARD_WIDTH * scale }
+            h: .Fixed { pt: wf.app.attachments.ICON_SIZE * scale }
+            align: .Center
+            gap: wf.app.attachments.CARD_GAP * scale
+            style: row_st
+        }, { mut v =>
+            v.row("speed", ui.Box {
+                w: .Fixed { pt: 46.0 * scale }
+                h: .Fixed { pt: 28.0 * scale }
+                align: .Center
+                justify: .Center
+                style: chip_st
+            }, { mut v =>
+                match on_speed {
+                    .Some(msg) => v.on_click(move msg),
+                    .None => (),
+                }
+                v.text("sp", speed_text.clone(), chip_text)
+            })
+            v.row("play", ui.Box {
+                w: .Fixed { pt: 26.0 * scale }
+                h: .Fixed { pt: 26.0 * scale }
+                align: .Center
+                justify: .Center
+            }, { mut v =>
+                match on_play {
+                    .Some(msg) => v.on_click(move msg),
+                    .None => (),
+                }
+                let glyph: wf.app.icons.Icon = if playing { .Pause } else { .Play }
+                wf.app.uix.icon_view(mut v, "ic", 22.0 * scale, glyph, played_color, 1.7)
+            })
+            v.row("wave", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: wf.app.attachments.ICON_SIZE * scale }
+                align: .Center
+                gap: 0.0
+                style: wave_st
+            }, { mut v =>
+                match on_wave {
+                    .Some(msg) => v.on_click(move msg),
+                    .None => (),
+                }
+                let i = 0u64
+                while i < bar_count {
+                    let height = bars[i]
+                    let tall = (6.0 + 24.0 * height) * scale
+                    let bar_style = if i < played { played_st } else { rest_st }
+                    v.row("vb-${i}", ui.Box {
+                        w: .Fixed { pt: 5.0 * scale }
+                        h: .Fixed { pt: wf.app.attachments.ICON_SIZE * scale }
+                        align: .Center
+                        justify: .Center
+                    }, { mut v =>
+                        v.rect("bar", ui.Box {
+                            w: .Fixed { pt: 3.0 * scale }
+                            h: .Fixed { pt: tall }
+                            style: bar_style
+                        })
+                    })
+                    i += 1u64
+                }
+            })
+            v.text("clock", clock.clone(), clock_st)
+            v.row("save", ui.Box {
+                w: .Hug
+                h: .Hug
+                align: .Center
+                justify: .Center
+                style: save_st
+            }, { mut v =>
+                match on_save {
+                    .Some(msg) => v.on_click(move msg),
+                    .None => (),
+                }
+                wf.app.uix.icon_view(
+                    mut v,
+                    "ic",
+                    wf.app.attachments.DOWNLOAD_SIZE * scale,
+                    .Download,
+                    rest_color,
+                    1.7,
+                )
+            })
+        })
+        if has_footer {
+            v.row("footer", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                gap: 6.0 * scale
+            }, { mut v =>
+                match on_transcribe {
+                    .Some(msg) => {
+                        v.row("transcribe", ui.Box {
+                            w: .Hug
+                            h: .Hug
+                            align: .Center
+                            justify: .Center
+                            style: link_st
+                        }, { mut v =>
+                            v.on_click(move msg)
+                            v.text("t", catalog.t("Transcribe"), link_text)
+                        })
+                    }
+                    .None => (),
+                }
+                match transcript {
+                    .Idle => (),
+                    .Running { path: _p } => {
+                        v.text("tr", catalog.t("Transcribing…"), text_st)
+                    }
+                    .Ready { text } => {
+                        let shown = wf.app.uix.ellipsize_chars(text.clone(), 48u64)
+                        v.text("tr", shown.clone(), text_st)
+                    }
+                    .Failed { message } => {
+                        let shown = wf.app.uix.ellipsize_chars(message.clone(), 48u64)
+                        v.text("tr", shown.clone(), bad_st)
+                    }
+                }
+            })
+        }
+    })
+}

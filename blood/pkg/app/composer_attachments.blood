@@ -1,0 +1,934 @@
+namespace wf.app.composer_attachments
+
+// La bandeja de fotos y archivos que esperan el boton de enviar
+// (port 1:1 de crates/whatfast-ui/src/composer_attachments.rs).
+//
+// El oraculo guardaba el estado dentro de Whatfast y dibujaba con GPUI.
+// Aca el estado vive en PendingImages, PendingFiles y
+// ComposerAttachmentsState; update devuelve la accion externa (elegir foto
+// o abrir el editor) y las funciones draw_* pintan con ui.View.
+//
+// Adaptaciones documentadas:
+// - PathBuf es str; Arc<gpui::RenderImage> es
+//   wf.app.image_cache.RenderImage (los pixeles ya decodificados).
+// - El lienzo de ui 0.0.23 no tiene posicion absoluta: las chapitas de
+//   quitar/editar se montan con v.stack en un relleno de esquina, igual
+//   que la insignia GIF de attachments.blood.
+// - No hay flex_wrap ni border_t_1 por lado: la bandeja de archivos es
+//   una fila y el borde superior se aproxima con el borde del contenedor.
+// - Las animaciones with_animation del oraculo se omiten; el estado del
+//   flash conserva el serial y el vencimiento.
+// - El icono WhatfastIcon::Edit no existe en wf.app.icons; se usa
+//   .Image como icono mas cercano del editor de fotos.
+
+/// Cuantas fotos entran en la bandeja a la vez.
+pub const MAX_PENDING_IMAGES: u64 = 32u64
+
+/// Cuantos archivos entran en la bandeja a la vez.
+pub const MAX_PENDING_FILES: u64 = 32u64
+
+/// Cuanto dura la tarjeta de un archivo soltado, en milisegundos.
+pub const DROP_FLASH_DURATION_MS: u64 = 1700u64
+
+/// La espera extra del temporizador que limpia la tarjeta del drop.
+pub const DROP_FLASH_SETTLE_MS: u64 = 120u64
+
+/// El radio de la ficha de un archivo de la bandeja, antes de la escala.
+pub const FILE_CHIP_RADIUS: f32 = 10.0
+
+/// El lado de una miniatura, antes de la escala.
+pub const THUMB: f32 = 62.0
+
+/// El espacio entre dos miniaturas, antes de la escala.
+pub const THUMB_GAP: f32 = 8.0
+
+/// El relleno de la bandeja, antes de la escala.
+pub const TRAY_PADDING: f32 = 8.0
+
+/// El radio de una miniatura, antes de la escala.
+pub const THUMB_RADIUS: f32 = 8.0
+
+/// El lado de la chapita de una miniatura, antes de la escala.
+pub const BADGE: f32 = 20.0
+
+/// El borde del buffer de una miniatura: el doble de la caja para pantallas
+/// de doble densidad.
+pub const THUMB_BUFFER: u32 = 124u32
+
+/// El verde de la referencia: bordes de la foto seleccionada y acento.
+pub const GREEN: u32 = 0x25d366u32
+
+/// El ancho maximo de la ficha de un archivo, antes de la escala.
+pub const FILE_CHIP_MAX_WIDTH: f32 = 300.0
+
+/// El lado del circulo del icono de un archivo, antes de la escala.
+pub const FILE_ICON_SIZE: f32 = 30.0
+
+/// El lado del glifo del icono de un archivo, antes de la escala.
+pub const FILE_ICON_GLYPH: f32 = 16.0
+
+/// El ancho maximo de la tarjeta del flash, antes de la escala.
+pub const FLASH_MAX_WIDTH: f32 = 460.0
+
+/// El radio de la tarjeta del flash, antes de la escala.
+pub const FLASH_RADIUS: f32 = 14.0
+
+/// El lado del circulo del check del flash, antes de la escala.
+pub const FLASH_BADGE: f32 = 28.0
+
+/// El lado del check del flash, antes de la escala.
+pub const FLASH_BADGE_GLYPH: f32 = 17.0
+
+/// El texto que muestra la bandeja cuando no hay fotos ni archivos.
+pub const TEXT_ADD_CAPTION: str = "Add a caption…"
+
+/// Una foto que espera el boton de enviar.
+pub struct PendingImage {
+    /// El numero que nombra la miniatura en el arbol de la interfaz.
+    pub id: u64 = 0u64
+    /// El archivo que va al backend cuando el usuario la envia.
+    pub path: str = ""
+    /// La foto ya cuadrada y reducida al tamano de la caja.
+    pub thumbnail: Option<wf.app.image_cache.RenderImage> = Option<wf.app.image_cache.RenderImage>.None
+}
+
+/// Las fotos que esperan el boton de enviar, en el orden en que se eligieron.
+pub struct PendingImages {
+    pub images: Vec<PendingImage> = []
+    /// La foto cuyas opciones se muestran: la del borde verde.
+    pub selected: u64 = 0u64
+    pub next_id: u64 = 0u64
+}
+
+/// Un archivo que no es una foto, esperando el boton de enviar.
+pub struct PendingFile {
+    /// El numero que nombra el archivo en el arbol de la interfaz.
+    pub id: u64 = 0u64
+    /// El archivo que va al backend cuando el usuario lo envia.
+    pub path: str = ""
+    /// El nombre del archivo, tal como lo conoce el usuario.
+    pub name: str = ""
+    pub size: u64 = 0u64
+    pub kind: wf.protocol.AttachmentKind = wf.protocol.AttachmentKind.Unspecified
+}
+
+/// Los archivos que esperan el boton de enviar.
+pub struct PendingFiles {
+    pub files: Vec<PendingFile> = []
+    pub next_id: u64 = 0u64
+}
+
+/// La tarjeta que avisa que un archivo soltado cayo sobre el campo.
+pub struct DropFlash {
+    pub files: Vec<(str, u64)> = []
+    /// Distingue un drop del siguiente para que un temporizador viejo no
+    /// borre una tarjeta mas nueva.
+    pub serial: u64 = 0u64
+}
+
+/// El estado completo de la bandeja del compositor.
+pub struct ComposerAttachmentsState {
+    pub pending_images: PendingImages
+    pub pending_files: PendingFiles
+    pub drop_flash: Option<DropFlash> = Option<DropFlash>.None
+    pub drop_flash_serial: u64 = 0u64
+}
+
+pub fn ComposerAttachmentsState.new() -> ComposerAttachmentsState {
+    ComposerAttachmentsState {
+        pending_images: PendingImages {}
+        pending_files: PendingFiles {}
+    }
+}
+
+/// Eventos que llegan desde la bandeja.
+pub enum AttachmentsMsg {
+    SelectImage { index: u64 }
+    RemoveImage { index: u64 }
+    EditImage { index: u64 }
+    ChooseImage
+    RemoveFile { index: u64 }
+    DropFlashExpired { serial: u64 }
+}
+
+/// Lo que la bandeja le pide al dueno del estado.
+pub enum AttachmentsAction {
+    None
+    ChooseImage
+    EditImage { index: u64, path: str }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers puros de imagen y nombres
+// ---------------------------------------------------------------------------
+
+/// El rectangulo del cuadrado central: (x, y, lado).
+///
+/// port: el recorte del centro que hace load_thumbnail para que la caja
+/// pinte la foto entera sin dejar bandas vacias.
+pub fn center_square(width: u32, height: u32) -> Option<(u32, u32, u32)> {
+    let side = if width < height { width } else { height }
+    if side == 0u32 {
+        return Option.None
+    }
+    Option.Some(((width - side) / 2u32, (height - side) / 2u32, side))
+}
+
+/// La miniatura de una foto ya decodificada: cuadrado central de
+/// THUMB_BUFFER por THUMB_BUFFER en BGRA.
+pub fn thumbnail_of(source: image.Image) -> Option<wf.app.image_cache.RenderImage> {
+    let side = if source.w < source.h { source.w } else { source.h }
+    if side == 0u32 {
+        return Option.None
+    }
+    let x = (source.w - side) / 2u32
+    let y = (source.h - side) / 2u32
+    let square = wf.app.media_editor.crop_image(source, x, y, side, side)
+    let resized = try {
+        image.resample(square, THUMB_BUFFER, THUMB_BUFFER, image.Filter.Bilinear)?
+    } catch {
+        _ => return Option.None
+    }
+    let render = wf.app.media_editor.to_render_image(resized)
+    let pixels = render.pixels.clone()
+    let frames: Vec<wf.app.image_cache.Frame> = []
+    frames.push(wf.app.image_cache.Frame.new(render.w, render.h, pixels, 0u32))
+    Option.Some(wf.app.image_cache.RenderImage.new(move frames))
+}
+
+/// Lee y decodifica una foto para la miniatura.
+///
+/// Una foto que no se puede decodificar deja la miniatura vacia y la bandeja
+/// pinta el icono de archivo; la foto todavia puede enviarse.
+pub fn load_thumbnail(path: str) -> Option<wf.app.image_cache.RenderImage> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => return Option.None
+    }
+    let decoded = try {
+        image.decode(bytes, image.Caps.default())?
+    } catch {
+        _ => return Option.None
+    }
+    thumbnail_of(decoded)
+}
+
+/// Una foto lista para la bandeja, con su miniatura.
+pub fn pending_image(path: str, id: u64) -> PendingImage needs { std.sys.Fs } {
+    PendingImage {
+        id: id
+        path: path.clone()
+        thumbnail: load_thumbnail(path.clone())
+    }
+}
+
+/// El nombre de archivo de una ruta, o la ruta entera cuando no tiene nombre.
+pub fn path_name(path: str) -> str {
+    match wf.platform.path_file_name(path.clone()) {
+        Option.Some(name) => name
+        Option.None => path.clone()
+    }
+}
+
+/// El nombre y el tamano de un archivo, para la tarjeta del drop.
+pub fn file_label(path: str) -> (str, u64) needs { std.sys.Fs } {
+    let name = path_name(path.clone())
+    let size: u64 = try {
+        let metadata = std.sys.Fs.stat(path)?
+        metadata.len
+    } catch {
+        _ => 0u64
+    }
+    (name, size)
+}
+
+/// El icono de un archivo segun su tipo de adjunto.
+pub fn pending_file_icon(kind: wf.protocol.AttachmentKind) -> wf.app.icons.Icon {
+    match kind {
+        .Video => .Video
+        .Audio => .Mic
+        _ => .Document
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Colores de la bandeja
+// ---------------------------------------------------------------------------
+
+pub fn green_color() -> ui.Color {
+    ui.Color.srgb(0x25u8, 0xd3u8, 0x66u8, 1.0)
+}
+
+pub fn scrim_color() -> ui.Color {
+    ui.Color.srgb(0u8, 0u8, 0u8, 184.0 / 255.0)
+}
+
+pub fn scrim_hover_color() -> ui.Color {
+    ui.Color.srgb(0u8, 0u8, 0u8, 230.0 / 255.0)
+}
+
+pub fn white_color() -> ui.Color {
+    ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 1.0)
+}
+
+pub fn check_ink_color() -> ui.Color {
+    ui.Color.srgb(0x0bu8, 0x14u8, 0x1au8, 1.0)
+}
+
+pub fn drop_flash_border_color() -> ui.Color {
+    ui.Color.srgb(0x25u8, 0xd3u8, 0x66u8, 89.0 / 255.0)
+}
+
+pub fn drop_flash_bg(dark: bool) -> ui.Color {
+    if dark {
+        ui.Color.srgb(0x10u8, 0x23u8, 0x1bu8, 242.0 / 255.0)
+    } else {
+        ui.Color.srgb(0xf4u8, 0xffu8, 0xf7u8, 247.0 / 255.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Textos del flash y medidas de composicion
+// ---------------------------------------------------------------------------
+
+/// El titulo de la tarjeta del drop: "Ready to send" o cuantos adjuntos son.
+pub fn drop_flash_title(count: u64, catalog: wf.i18n.Catalog) -> str {
+    if count == 1u64 {
+        catalog.t("Ready to send")
+    } else {
+        catalog.t_args("{n} attachments ready to send", [("n", "${count}")])
+    }
+}
+
+/// El detalle de la tarjeta del drop: nombre y tamano, o los dos primeros
+/// nombres y cuantos faltan.
+pub fn drop_flash_detail(files: Vec<(str, u64)>, catalog: wf.i18n.Catalog) -> str {
+    let count = files.len()
+    if count == 1u64 {
+        let item = files[0u64].clone()
+        return "${item.0}  ·  ${wf.app.attachments.format_bytes(item.1)}"
+    }
+    let names: Vec<str> = []
+    for i in 0..count {
+        if i >= 2u64 {
+            break
+        }
+        names.push(files[i].0.clone())
+    }
+    let rest = count - names.len()
+    let joined = std.text.join(names, ", ")
+    if rest == 0u64 {
+        joined
+    } else {
+        catalog.t_args("{names} and {n} more", [("names", joined), ("n", "${rest}")])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PendingImages
+// ---------------------------------------------------------------------------
+
+pub fn PendingImages.new() -> PendingImages {
+    PendingImages {}
+}
+
+pub fn PendingImages.images(state: PendingImages) -> Vec<PendingImage> {
+    state.images.clone()
+}
+
+pub fn PendingImages.len(state: PendingImages) -> u64 {
+    state.images.len()
+}
+
+pub fn PendingImages.get(state: PendingImages, index: u64) -> Option<PendingImage> {
+    state.images.get_cloned(index)
+}
+
+pub fn PendingImages.is_empty(state: PendingImages) -> bool {
+    state.images.is_empty()
+}
+
+pub fn PendingImages.can_add_more(state: PendingImages) -> bool {
+    state.images.len() < MAX_PENDING_IMAGES
+}
+
+pub fn PendingImages.selected_index(state: PendingImages) -> u64 {
+    state.selected
+}
+
+pub fn PendingImages.select(mut state: PendingImages, index: u64) {
+    if index < state.images.len() {
+        state.selected = index
+    }
+}
+
+/// Agrega una foto despues de comprobar que se puede enviar.
+pub fn PendingImages.stage(
+    mut state: PendingImages,
+    path: str,
+    catalog: wf.i18n.Catalog,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if !state.can_add_more() {
+        return .Err("You can send up to ${MAX_PENDING_IMAGES} photos at once")
+    }
+    wf.app.text.validate_image_message(path.clone(), "", catalog)?
+    let id = state.next_id
+    state.next_id = std.u64.wrapping_add(state.next_id, 1u64)
+    let image = pending_image(path, id)
+    state.images.push(image)
+    state.selected = state.images.len() - 1u64
+    .Ok(())
+}
+
+/// Reemplaza la foto de un archivo por la que escribio el editor.
+///
+/// Devuelve false cuando el archivo no estaba en la bandeja, para que el
+/// llamador pueda agregar la foto editada como una nueva.
+pub fn PendingImages.replace(mut state: PendingImages, source: str, path: str) -> bool needs { std.sys.Fs } {
+    let found: Option<u64> = Option<u64>.None
+    for i in 0..state.images.len() {
+        if state.images[i].path == source {
+            found = Option.Some(i)
+            break
+        }
+    }
+    let index = match found {
+        Option.Some(value) => value
+        Option.None => return false
+    }
+    let id = state.images[index].id
+    let image = pending_image(path, id)
+    state.images[index] = image
+    state.selected = index
+    true
+}
+
+/// Quita una foto de la bandeja.
+pub fn PendingImages.remove(mut state: PendingImages, index: u64) {
+    if index >= state.images.len() {
+        return
+    }
+    let kept: Vec<PendingImage> = []
+    for i in 0..state.images.len() {
+        if i != index {
+            kept.push(state.images[i].clone())
+        }
+    }
+    state.images = kept
+    if state.selected > index {
+        state.selected -= 1u64
+    }
+    if state.selected >= state.images.len() {
+        state.selected = state.images.len().saturating_sub(1u64)
+    }
+}
+
+/// Vacia la bandeja y devuelve lo que tenia, para el envio.
+pub fn PendingImages.take_all(mut state: PendingImages) -> Vec<PendingImage> {
+    state.selected = 0u64
+    let out = state.images.clone()
+    state.images.clear()
+    out
+}
+
+/// Vacia la bandeja.
+pub fn PendingImages.clear(mut state: PendingImages) {
+    state.selected = 0u64
+    state.images.clear()
+}
+
+// ---------------------------------------------------------------------------
+// PendingFiles
+// ---------------------------------------------------------------------------
+
+pub fn PendingFiles.new() -> PendingFiles {
+    PendingFiles {}
+}
+
+pub fn PendingFiles.files(state: PendingFiles) -> Vec<PendingFile> {
+    state.files.clone()
+}
+
+pub fn PendingFiles.len(state: PendingFiles) -> u64 {
+    state.files.len()
+}
+
+pub fn PendingFiles.get(state: PendingFiles, index: u64) -> Option<PendingFile> {
+    state.files.get_cloned(index)
+}
+
+pub fn PendingFiles.is_empty(state: PendingFiles) -> bool {
+    state.files.is_empty()
+}
+
+pub fn PendingFiles.can_add_more(state: PendingFiles) -> bool {
+    state.files.len() < MAX_PENDING_FILES
+}
+
+/// Agrega un archivo despues de comprobar que el backend puede leerlo.
+pub fn PendingFiles.stage(
+    mut state: PendingFiles,
+    path: str,
+    kind: wf.protocol.AttachmentKind,
+    catalog: wf.i18n.Catalog,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if state.files.len() >= MAX_PENDING_FILES {
+        let n = "${MAX_PENDING_FILES}"
+        return .Err(catalog.t_args("You can send up to {n} files at once", [("n", n)]))
+    }
+    let metadata = try {
+        std.sys.Fs.stat(path.clone())?
+    } catch {
+        _ => return .Err(catalog.t("The selected file cannot be read"))
+    }
+    if !(metadata.kind is .File) || metadata.len == 0u64 {
+        return .Err(catalog.t("The selected file is empty"))
+    }
+    let name = path_name(path.clone())
+    let id = state.next_id
+    state.next_id = std.u64.wrapping_add(state.next_id, 1u64)
+    state.files.push(PendingFile {
+        id: id
+        path: path.clone()
+        name: name
+        size: metadata.len
+        kind: kind.clone()
+    })
+    .Ok(())
+}
+
+/// Quita un archivo de la bandeja.
+pub fn PendingFiles.remove(mut state: PendingFiles, index: u64) {
+    if index >= state.files.len() {
+        return
+    }
+    let kept: Vec<PendingFile> = []
+    for i in 0..state.files.len() {
+        if i != index {
+            kept.push(state.files[i].clone())
+        }
+    }
+    state.files = kept
+}
+
+/// Vacia la bandeja y devuelve lo que tenia, para el envio.
+pub fn PendingFiles.take_all(mut state: PendingFiles) -> Vec<PendingFile> {
+    let out = state.files.clone()
+    state.files.clear()
+    out
+}
+
+/// Vacia la bandeja.
+pub fn PendingFiles.clear(mut state: PendingFiles) {
+    state.files.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Flash del drop y transiciones
+// ---------------------------------------------------------------------------
+
+/// Muestra la tarjeta del drop con un serial nuevo.
+pub fn show_drop_flash(mut state: ComposerAttachmentsState, files: Vec<(str, u64)>) -> u64 {
+    state.drop_flash_serial = std.u64.wrapping_add(state.drop_flash_serial, 1u64)
+    let serial = state.drop_flash_serial
+    state.drop_flash = Option.Some(DropFlash { files: files.clone(), serial: serial })
+    serial
+}
+
+/// Apaga la tarjeta del drop solo si el serial es el vigente.
+pub fn expire_drop_flash(mut state: ComposerAttachmentsState, serial: u64) -> bool {
+    let current = match state.drop_flash.clone() {
+        Option.Some(flash) => flash.serial
+        Option.None => return false
+    }
+    if current != serial {
+        return false
+    }
+    state.drop_flash = Option<DropFlash>.None
+    true
+}
+
+/// Aplica un evento de la bandeja al estado y devuelve la accion externa.
+pub fn update(mut state: ComposerAttachmentsState, move msg: AttachmentsMsg) -> AttachmentsAction {
+    match move msg {
+        .SelectImage { index } => {
+            state.pending_images.select(index)
+            AttachmentsAction.None
+        },
+        .RemoveImage { index } => {
+            state.pending_images.remove(index)
+            AttachmentsAction.None
+        },
+        .EditImage { index } => {
+            match state.pending_images.get(index) {
+                Option.Some(image) => AttachmentsAction.EditImage { index: index, path: image.path.clone() },
+                Option.None => AttachmentsAction.None,
+            }
+        },
+        .ChooseImage => AttachmentsAction.ChooseImage,
+        .RemoveFile { index } => {
+            state.pending_files.remove(index)
+            AttachmentsAction.None
+        },
+        .DropFlashExpired { serial } => {
+            let _ = expire_drop_flash(mut state, serial)
+            AttachmentsAction.None
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo (ui.View)
+// ---------------------------------------------------------------------------
+
+/// La tira de miniaturas de las fotos que esperan el envio.
+pub fn draw_pending_images(
+    mut v: ui.View<AttachmentsMsg>,
+    images: PendingImages,
+    thumbs: Map<u64, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let tray_st = v.style(ui.Style {
+        bg: .Some(pal.bg_app)
+        border: .Some(pal.border)
+        border_w: 1.0
+        clip_children: true
+    })
+    let add_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        hover_bg: .Some(pal.bg_hover)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: THUMB_RADIUS * scale
+    })
+    let scrim = v.style(ui.Style {
+        bg: .Some(scrim_color())
+        hover_bg: .Some(scrim_hover_color())
+        radius: 999.0
+    })
+    let selected_index = images.selected_index()
+    v.row("pending-images", ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Center
+        gap: THUMB_GAP * scale
+        pad: ui.Insets.xy(TRAY_PADDING * scale, TRAY_PADDING * scale)
+        style: tray_st
+    }, { mut v =>
+        for i in 0..images.images.len() {
+            draw_pending_image(
+                mut v,
+                i,
+                images.images[i].clone(),
+                i == selected_index,
+                thumbs.clone(),
+                pal,
+                scale,
+                scrim,
+            )
+        }
+        if images.can_add_more() {
+            v.row("add-pending-image", ui.Box {
+                w: .Fixed { pt: THUMB * scale }
+                h: .Fixed { pt: THUMB * scale }
+                align: .Center
+                justify: .Center
+                style: add_st
+            }, { mut v =>
+                v.on_click(AttachmentsMsg.ChooseImage)
+                wf.app.uix.icon_view(mut v, "ic", 24.0 * scale, .Plus, pal.fg, 1.7)
+            })
+        }
+    })
+}
+
+priv fn draw_pending_image(
+    mut v: ui.View<AttachmentsMsg>,
+    index: u64,
+    image: PendingImage,
+    selected: bool,
+    thumbs: Map<u64, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    scrim: ui.StyleId,
+) {
+    let border = if selected { green_color() } else { pal.border }
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(pal.bg_hover)
+        border: .Some(border)
+        border_w: 2.0
+        radius: THUMB_RADIUS * scale
+        clip_children: true
+    })
+    let image_id = match thumbs.lookup(image.id) {
+        Option.Some(value) => value
+        Option.None => ui.ImageId.none()
+    }
+    let has_picture = match image.thumbnail {
+        Option.Some(_) => !image_id.is_none(),
+        Option.None => false,
+    }
+    let key = "pending-image-${image.id}"
+    v.stack(key, ui.Box {
+        w: .Fixed { pt: THUMB * scale }
+        h: .Fixed { pt: THUMB * scale }
+        style: thumb_st
+    }, { mut v =>
+        v.on_click(AttachmentsMsg.SelectImage { index: index })
+        if has_picture {
+            v.image("img", ui.Size { w: THUMB * scale, h: THUMB * scale }, image_id)
+        } else {
+            v.row("placeholder", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+            }, { mut v =>
+                wf.app.uix.icon_view(mut v, "ic", 24.0 * scale, .Paperclip, pal.fg_muted, 1.7)
+            })
+        }
+        v.row("remove-wrap", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Start
+            justify: .End
+            pad: ui.Insets.all(2.0 * scale)
+        }, { mut v =>
+            v.row("remove-pending-image-${image.id}", ui.Box {
+                w: .Fixed { pt: BADGE * scale }
+                h: .Fixed { pt: BADGE * scale }
+                align: .Center
+                justify: .Center
+                style: scrim
+            }, { mut v =>
+                v.on_click(AttachmentsMsg.RemoveImage { index: index })
+                wf.app.uix.icon_view(mut v, "ic", 12.0 * scale, .Close, white_color(), 1.7)
+            })
+        })
+        if selected {
+            v.row("edit-wrap", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .End
+                justify: .End
+                pad: ui.Insets.all(2.0 * scale)
+            }, { mut v =>
+                v.row("edit-pending-image-${image.id}", ui.Box {
+                    w: .Fixed { pt: BADGE * scale }
+                    h: .Fixed { pt: BADGE * scale }
+                    align: .Center
+                    justify: .Center
+                    style: scrim
+                }, { mut v =>
+                    v.on_click(AttachmentsMsg.EditImage { index: index })
+                    wf.app.uix.icon_view(mut v, "ic", 12.0 * scale, .Image, white_color(), 1.7)
+                })
+            })
+        }
+    })
+}
+
+/// La tira de fichas de los archivos que esperan el envio.
+///
+/// images_empty conserva el borde superior que el oraculo solo pinta cuando
+/// no hay miniaturas arriba.
+pub fn draw_pending_files(
+    mut v: ui.View<AttachmentsMsg>,
+    images_empty: bool,
+    files: PendingFiles,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let border_color: Option<ui.Color> = if images_empty { .Some(pal.border) } else { .None }
+    let border_w = if images_empty { 1.0 } else { 0.0 }
+    let tray_st = v.style(ui.Style {
+        bg: .Some(pal.bg_app)
+        border: border_color
+        border_w: border_w
+        clip_children: true
+    })
+    v.row("pending-files", ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Center
+        gap: THUMB_GAP * scale
+        pad: ui.Insets.xy(TRAY_PADDING * scale, TRAY_PADDING * scale)
+        style: tray_st
+    }, { mut v =>
+        for i in 0..files.files.len() {
+            draw_pending_file(mut v, i, files.files[i].clone(), pal, scale)
+        }
+    })
+}
+
+priv fn draw_pending_file(
+    mut v: ui.View<AttachmentsMsg>,
+    index: u64,
+    file: PendingFile,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let chip_st = v.style(ui.Style {
+        bg: .Some(pal.bg_input)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: FILE_CHIP_RADIUS * scale
+        clip_children: true
+    })
+    let icon_well_st = v.style(ui.Style {
+        bg: .Some(pal.bg_hover)
+        radius: 8.0 * scale
+    })
+    let close_st = v.style(ui.Style {
+        hover_bg: .Some(pal.bg_hover)
+        radius: 999.0
+    })
+    let name_st = v.style(wf.app.theme.semi_style(12.5 * scale, pal.fg))
+    let size_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    let shown_name = wf.app.uix.ellipsize_chars(file.name.clone(), 24u64)
+    let size_text = wf.app.attachments.format_bytes(file.size)
+    let key = "pending-file-${file.id}"
+    v.stack(key, ui.Box {
+        w: .Hug
+        h: .Hug
+        max_w: FILE_CHIP_MAX_WIDTH * scale
+        style: chip_st
+    }, { mut v =>
+        v.row("chip", ui.Box {
+            w: .Hug
+            h: .Hug
+            align: .Center
+            gap: 8.0 * scale
+            pad: ui.Insets {
+                left: 8.0 * scale
+                top: 6.0 * scale
+                right: 30.0 * scale
+                bottom: 6.0 * scale
+            }
+        }, { mut v =>
+            v.row("icon", ui.Box {
+                w: .Fixed { pt: FILE_ICON_SIZE * scale }
+                h: .Fixed { pt: FILE_ICON_SIZE * scale }
+                align: .Center
+                justify: .Center
+                style: icon_well_st
+            }, { mut v =>
+                wf.app.uix.icon_view(
+                    mut v,
+                    "glyph",
+                    FILE_ICON_GLYPH * scale,
+                    pending_file_icon(file.kind),
+                    pal.fg_muted,
+                    1.7,
+                )
+            })
+            v.col("meta", ui.Box {
+                w: .Hug
+                h: .Hug
+                gap: 0.0
+            }, { mut v =>
+                v.text("name", shown_name.clone(), name_st)
+                v.text("size", size_text.clone(), size_st)
+            })
+        })
+        v.row("remove-wrap", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Start
+            justify: .End
+            pad: ui.Insets.all(3.0 * scale)
+        }, { mut v =>
+            v.row("remove-pending-file-${file.id}", ui.Box {
+                w: .Fixed { pt: BADGE * scale }
+                h: .Fixed { pt: BADGE * scale }
+                align: .Center
+                justify: .Center
+                style: close_st
+            }, { mut v =>
+                v.on_click(AttachmentsMsg.RemoveFile { index: index })
+                wf.app.uix.icon_view(mut v, "ic", 12.0 * scale, .Close, pal.fg_muted, 1.7)
+            })
+        })
+    })
+}
+
+/// La tarjeta que avisa que un archivo soltado cayo sobre el campo.
+pub fn draw_drop_flash(
+    mut v: ui.View<AttachmentsMsg>,
+    flash: Option<DropFlash>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let current = match flash {
+        Option.Some(value) => value
+        Option.None => return
+    }
+    let count = current.files.len()
+    let title = drop_flash_title(count, catalog.clone())
+    let detail = drop_flash_detail(current.files.clone(), catalog.clone())
+    let card_st = v.style(ui.Style {
+        bg: .Some(drop_flash_bg(pal.is_dark))
+        border: .Some(drop_flash_border_color())
+        border_w: 1.0
+        radius: FLASH_RADIUS * scale
+        shadow_blur: 20.0 * scale
+        shadow_dy: 4.0 * scale
+        shadow_alpha: 0.22
+        clip_children: true
+    })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(green_color())
+        radius: 999.0
+    })
+    let title_st = v.style(wf.app.theme.semi_style(12.5 * scale, pal.fg))
+    let detail_st = v.style(wf.app.theme.text_style(11.0 * scale, pal.fg_muted))
+    v.row("drop-flash-wrap", ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Center
+        justify: .Center
+        pad: ui.Insets {
+            left: 12.0 * scale
+            top: 0.0
+            right: 12.0 * scale
+            bottom: 8.0 * scale
+        }
+    }, { mut v =>
+        v.row("drop-flash-${current.serial}", ui.Box {
+            w: .Hug
+            h: .Hug
+            max_w: FLASH_MAX_WIDTH * scale
+            align: .Center
+            gap: 10.0 * scale
+            pad: ui.Insets {
+                left: 10.0 * scale
+                top: 8.0 * scale
+                right: 14.0 * scale
+                bottom: 8.0 * scale
+            }
+            style: card_st
+        }, { mut v =>
+            v.row("badge", ui.Box {
+                w: .Fixed { pt: FLASH_BADGE * scale }
+                h: .Fixed { pt: FLASH_BADGE * scale }
+                align: .Center
+                justify: .Center
+                style: badge_st
+            }, { mut v =>
+                wf.app.uix.icon_view(mut v, "ic", FLASH_BADGE_GLYPH * scale, .Check, check_ink_color(), 1.8)
+            })
+            v.col("copy", ui.Box {
+                w: .Hug
+                h: .Hug
+                max_w: (FLASH_MAX_WIDTH - 82.0) * scale
+                gap: 0.0
+            }, { mut v =>
+                v.text("title", title.clone(), title_st)
+                v.text("detail", detail.clone(), detail_st)
+            })
+        })
+    })
+}
