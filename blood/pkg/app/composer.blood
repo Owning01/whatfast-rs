@@ -1,0 +1,3819 @@
+namespace wf.app.composer
+
+// El compositor: texto, borradores, menciones, emojis, reacciones, adjuntos,
+// notas de voz, enlaces, quick ask y encuestas.
+//
+// Port 1:1 de `crates/whatfast-ui/src/app/composer.rs` y del estado del
+// compositor de `app/mod.rs`, `app/state.rs`, `app/navigation.rs` y
+// `app/rpc_events.rs`.
+//
+// El oraculo mutaba `Whatfast` y usaba GPUI (Window, Context, Entity,
+// InputState, clipboard, prompt de archivos, spawn de tareas). Aca el estado
+// es puro (`ComposerState`), cada flujo muta el estado y devuelve
+// `Vec<ComposerAction>` con lo que el host debe ejecutar (RPC, foco, input,
+// archivos, grabador, editor). Las funciones puras auxiliares se pueden
+// llamar sin el reductor.
+//
+// Adaptaciones documentadas:
+// - `Instant` / `Duration` se reemplazan por `now_ms: i64` / milisegundos.
+// - `PathBuf` es `str`; `Uuid::new_v4()` es un contador puro
+//   (`new_client_id`) para que `update` siga siendo deterministico y
+//   testeable; el host puede reemplazar los ids por UUID reales.
+// - Los `HashMap<(String, String), ...>` usan `Map<str, ...>` con la clave
+//   compuesta `pair_key`.
+// - El estado de la bandeja de adjuntos es
+//   `wf.app.composer_attachments.ComposerAttachmentsState`; el panel de
+//   emojis reutiliza `wf.app.emoji_panel.EmojiPanelState`; quick ask
+//   reutiliza `wf.app.quick_ask.QuickAskState`; las acciones de adjunto y
+//   encuesta reutilizan `wf.app.message_actions`.
+// - `submit_on_enter` del InputState se modela con `handle_enter` y
+//   `should_send_on_enter`.
+// - El visor de estados abierto se modela con `status_viewer_open` y la
+//   accion `ReplyToOpenStatus`.
+// - Lo que depende de GPUI/InputState/clipboard/hilo de grabacion/ffmpeg/
+//   editor de imagenes/IO de archivos se devuelve como accion; ver el informe
+//   de omisiones en `composer_tests.blood`.
+
+// ---------------------------------------------------------------------------
+// Constantes (1:1 con composer.rs, app/mod.rs, rpc.rs, audio.rs y recording)
+// ---------------------------------------------------------------------------
+
+/// Espera del debounce de la tarjeta de enlace (COMPOSER_LINK_DEBOUNCE).
+pub const COMPOSER_LINK_DEBOUNCE_MS: u64 = 800u64
+
+/// Debounce de guardado de borradores (save_drafts_if_due, 500 ms).
+pub const DRAFT_SAVE_DEBOUNCE_MS: u64 = 500u64
+
+/// Maximo de participantes visibles en el picker de menciones.
+pub const MAX_MENTION_ROWS: u64 = 8u64
+
+/// Barras de la onda de la nota de voz (audio::WAVE_BARS).
+pub const WAVE_BARS: u64 = 32u64
+
+/// Intervalo del tick de grabacion (Timer::after(100ms)).
+pub const RECORDING_TICK_MS: u64 = 100u64
+
+/// Duracion minima de una nota de voz, en milisegundos (0.4 s).
+pub const MIN_VOICE_MS: i64 = 400i64
+
+/// Duracion maxima de una nota de voz, en milisegundos (300 s).
+pub const MAX_VOICE_MS: i64 = 300_000i64
+
+/// Duracion minima de una nota de voz, en segundos.
+pub const MIN_DURATION_SECONDS: f32 = 0.4
+
+/// Duracion maxima de una nota de voz, en segundos.
+pub const MAX_DURATION_SECONDS: f32 = 300.0
+
+/// Ganancia del pico de audio para la barra de la onda.
+pub const RECORDING_BAR_GAIN: f32 = 4.0
+
+/// Altura minima de una barra de la onda.
+pub const RECORDING_BAR_MIN: f32 = 0.08
+
+/// Altura maxima de una barra de la onda.
+pub const RECORDING_BAR_MAX: f32 = 1.0
+
+/// Tiempo total que queda visible la tarjeta del drop:
+/// DROP_FLASH_DURATION (1700) + 120 ms del temporizador.
+pub const DROP_FLASH_CLEAR_MS: u64 = 1820u64
+
+/// Limites de texto y adjuntos re-exportados de app/mod.rs.
+pub const MAX_TEXT_BYTES: u64 = 65_536u64
+pub const MAX_CAPTION_BYTES: u64 = 4_096u64
+pub const MAX_IMAGE_BYTES: u64 = 33_554_432u64
+
+/// Filas del campo del mensaje.
+pub const COMPOSER_MIN_ROWS: u64 = 1u64
+pub const COMPOSER_MAX_ROWS: u64 = 6u64
+
+/// Claves i18n reales usadas por el compositor.
+pub const TEXT_CHOOSE_CONVERSATION: str = "Choose a conversation before sending"
+pub const TEXT_RECONNECT_BEFORE_SEND: str = "Reconnect to WhatsApp before sending"
+pub const TEXT_TYPE_MESSAGE: str = "Type a message"
+pub const TEXT_ADD_CAPTION: str = "Add a caption…"
+pub const TEXT_OFFLINE_QUEUED: str = "Offline: message queued and will send on reconnect"
+pub const TEXT_VOICE_TOO_SHORT: str = "The voice note is too short"
+pub const TEXT_PHOTO_BACK_IN_TRAY: str = "The photo could not be sent; it is back in the tray"
+pub const TEXT_STICKER_UNAVAILABLE: str = "That sticker is no longer available"
+pub const TEXT_CHOOSE_PHOTOS: str = "Choose photos to send"
+pub const TEXT_CHOOSE_FILE: str = "Choose a file to send"
+pub const TEXT_CHOOSE_STICKER_IMAGE: str = "Choose an image to turn into a sticker"
+pub const TEXT_CAPTION_TOO_LONG: str = "Caption is too long ({count} of {max} bytes)"
+pub const TEXT_REACTION_TIMED_OUT: str = "Reaction timed out. Try again."
+pub const TEXT_AGENT_NO_ANSWER: str = "The agent did not answer. Try again."
+pub const TEXT_STICKER_SEND_FAILED: str = "The sticker could not be sent. Try again."
+pub const TEXT_EDIT_FAILED: str = "The message could not be edited. Try again."
+pub const TEXT_VOTE_FAILED: str = "The vote could not be sent. Try again."
+
+pub const TEXT_EMOJI: str = "Emoji"
+pub const TEXT_SEARCH_EMOJI: str = "Search emoji"
+pub const TEXT_CLEAR_EMOJIS: str = "Clear emojis"
+pub const TEXT_NO_EMOJI_FOUND: str = "No emoji found"
+pub const TEXT_RECENT: str = "Recent"
+pub const TEXT_REMOVE_MINE: str = "Remove mine"
+pub const TEXT_REMOVE_LINK_PREVIEW: str = "Remove the link preview"
+pub const TEXT_READY_TO_SEND: str = "Ready to send"
+pub const TEXT_RECORDING: str = "Recording"
+pub const TEXT_ADD_CAPTION_OPTIONAL: str = "Add a caption (optional)"
+pub const TEXT_CANCEL: str = "Cancel"
+pub const TEXT_RETRY: str = "Retry"
+pub const TEXT_SEND_A_ZAP: str = "Send a Zap"
+pub const TEXT_CREATE_POLL: str = "Create poll"
+pub const TEXT_PASTED_IMAGE_TOO_BIG: str = "The pasted image is too big"
+pub const TEXT_PASTED_IMAGE_UNREADABLE: str = "The pasted image could not be read"
+pub const TEXT_PASTED_IMAGE_UNSAVED: str = "The pasted image could not be saved"
+pub const TEXT_GROUP_MEMBERS_LOADING: str = "Loading group members…"
+pub const TEXT_SENDING_VOICE_NOTE: str = "Sending voice note…"
+pub const TEXT_CHOOSE_EMOJI_TO_REACT: str = "Choose one emoji to react"
+
+// ---------------------------------------------------------------------------
+// Tipos puros del compositor
+// ---------------------------------------------------------------------------
+
+/// Pestana del panel del compositor.
+@derive(Copy, Eq)
+pub enum PanelTab {
+    Emoji
+    Gif
+    Sticker
+}
+
+/// Destino del emoji elegido: el campo de texto o una reaccion.
+@derive(Eq)
+pub enum EmojiTarget {
+    Composer
+    Reaction {
+        chat_id: str
+        message_id: str
+    }
+}
+
+/// El picker de menciones abierto sobre el campo.
+@derive(Eq)
+pub struct MentionPicker {
+    pub chat_id: str = ""
+    pub token_start: u64 = 0u64
+    pub query: str = ""
+    pub highlighted: u64 = 0u64
+}
+
+/// Las reacciones de un emoji de un mensaje.
+pub struct ReactionDetails {
+    pub chat_id: str = ""
+    pub message_id: str = ""
+    pub emoji: str = ""
+    pub reactions: Vec<wf.protocol.Reaction> = []
+}
+
+/// Lo que el usuario escribio en una conversacion y a que responde.
+pub struct ChatDraft {
+    pub text: str = ""
+    pub reply_to_message_id: Option<str> = Option<str>.None
+    pub mentions: Vec<wf.app.text.MentionEntry> = []
+    pub editing_message_id: Option<str> = Option<str>.None
+    pub pending_attachment_paths: Vec<str> = []
+}
+
+pub fn ChatDraft.new() -> ChatDraft {
+    ChatDraft {}
+}
+
+/// Si el borrador no tiene nada (los adjuntos pendientes no cuentan, como en
+/// el oraculo).
+pub fn ChatDraft.is_empty(draft: ChatDraft) -> bool {
+    draft.text.is_empty()
+        && draft.reply_to_message_id.is_none()
+        && draft.editing_message_id.is_none()
+        && draft.mentions.len() == 0u64
+}
+
+/// La tarjeta del enlace del borrador.
+pub struct ComposerLinkPreview {
+    pub url: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub loading: bool = false
+    pub dismissed_url: str = ""
+    pub pending_url: str = ""
+    pub pending_since_ms: Option<i64> = Option<i64>.None
+}
+
+pub fn ComposerLinkPreview.new() -> ComposerLinkPreview {
+    ComposerLinkPreview {}
+}
+
+/// Si la tarjeta del enlace tiene algo que mostrar.
+pub fn ComposerLinkPreview.visible(preview: ComposerLinkPreview) -> bool {
+    !preview.url.is_empty() && (!preview.title.is_empty() || !preview.description.is_empty())
+}
+
+/// El estado de la nota de voz que el microfono esta grabando.
+pub struct RecordingState {
+    pub started_ms: i64 = 0i64
+    pub finishing: bool = false
+    pub chat_id: str = ""
+    pub discarded: bool = false
+    pub paused: bool = false
+    pub paused_at_ms: Option<i64> = Option<i64>.None
+    pub paused_total_ms: i64 = 0i64
+    pub levels: Vec<f32> = []
+}
+
+pub fn RecordingState.new() -> RecordingState {
+    RecordingState {}
+}
+
+/// Milisegundos transcurridos de la nota (descontando pausas).
+pub fn RecordingState.elapsed_ms(state: RecordingState, now_ms: i64) -> i64 {
+    let raw = std.i64.saturating_sub(now_ms, state.started_ms)
+    let elapsed = std.i64.saturating_sub(raw, state.paused_total_ms)
+    let after_pause = match state.paused_at_ms {
+        .Some(paused_at) => {
+            let paused_for = std.i64.saturating_sub(now_ms.clone(), paused_at)
+            std.i64.saturating_sub(elapsed, paused_for)
+        },
+        .None => elapsed,
+    }
+    if after_pause < 0i64 {
+        return 0i64
+    }
+    after_pause
+}
+
+/// Segundos transcurridos de la nota.
+pub fn RecordingState.elapsed_seconds(state: RecordingState, now_ms: i64) -> f32 {
+    state.elapsed_ms(now_ms).to_f32() / 1000.0
+}
+
+/// Evento del hilo del microfono (whatfast_media::recording::RecorderEvent).
+pub enum RecorderEvent {
+    Started { generation: u64 }
+    Finished { path: str, duration_ms: i64, generation: u64 }
+    Failed { message: str, generation: u64 }
+    Cancelled { generation: u64 }
+}
+
+/// La generacion de la nota a la que pertenece el evento.
+pub fn RecorderEvent.generation(event: RecorderEvent) -> u64 {
+    match event {
+        .Started { generation } => generation,
+        .Finished { generation, .. } => generation,
+        .Failed { generation, .. } => generation,
+        .Cancelled { generation } => generation,
+    }
+}
+
+/// Convierte la duracion en segundos del hilo real a milisegundos.
+pub fn duration_ms_from_seconds(seconds: f32) -> i64 {
+    if seconds <= 0.0 {
+        return 0i64
+    }
+    (seconds * 1000.0).to_i64()
+}
+
+/// La respuesta privada armada desde un mensaje de grupo.
+@derive(Eq)
+pub struct PrivateReply {
+    pub group_chat_id: str = ""
+    pub message_id: str = ""
+    pub author: str = ""
+    pub preview: str = ""
+}
+
+/// Un sticker ya preparado (WebP) listo para enviar.
+pub struct PreparedSticker {
+    pub webp_data: Vec<u8> = []
+}
+
+/// Destino de una edicion de imagen.
+@derive(Copy, Eq)
+pub enum MediaEditorTarget {
+    Chat
+    Status
+}
+
+/// Evento que devuelve el editor de imagenes.
+pub enum MediaEditorEvent {
+    Applied { source: str, destination: str, target: MediaEditorTarget }
+    SendSticker { webp_data: Vec<u8> }
+    Cancelled
+}
+
+/// Texto escrito sin conexion, con su cita y menciones.
+pub struct QueuedText {
+    pub chat_id: str = ""
+    pub text: str = ""
+    pub reply_to_message_id: Option<str> = Option<str>.None
+    pub reply_to_chat_id: str = ""
+    pub mentions: Vec<wf.app.text.MentionEntry> = []
+}
+
+/// Datos para restaurar un envio de texto que fallo.
+pub struct PendingText {
+    pub chat_id: str = ""
+    pub draft_text: str = ""
+    pub reply_to_message_id: Option<str> = Option<str>.None
+    pub mentions: Vec<wf.app.text.MentionEntry> = []
+    pub draft_id: Option<i64> = Option<i64>.None
+}
+
+/// Datos para restaurar una edicion que fallo.
+pub struct PendingEdit {
+    pub chat_id: str = ""
+    pub message_id: str = ""
+    pub draft_text: str = ""
+}
+
+/// Datos para restaurar una foto que fallo.
+pub struct PendingImage {
+    pub chat_id: str = ""
+    pub draft_text: str = ""
+    pub reply_to_message_id: Option<str> = Option<str>.None
+    pub image_path: str = ""
+}
+
+/// Datos para restaurar un archivo que fallo.
+pub struct PendingAttachment {
+    pub chat_id: str = ""
+    pub draft_text: str = ""
+    pub reply_to_message_id: Option<str> = Option<str>.None
+    pub tray_file: Option<(str, wf.protocol.AttachmentKind)> = Option<(str, wf.protocol.AttachmentKind)>.None
+}
+
+/// Datos para reintentar o descartar una reaccion.
+pub struct PendingReaction {
+    pub chat_id: str = ""
+    pub message_id: str = ""
+    pub emoji: str = ""
+    pub client_reaction_id: str = ""
+    pub attempt: u8 = 0u8
+}
+
+/// Confirma que el microfono puede seguir con la nota.
+pub struct PollVoteIntent {
+    pub generation: u64 = 0u64
+    pub previous: wf.protocol.PollContent = wf.protocol.PollContent {}
+}
+
+/// Resultado de enviar un borrador de agente.
+pub struct AgentDraftOutcome {
+    pub accepted: bool = false
+    pub error: Option<str> = Option<str>.None
+    pub action: Option<ComposerAction> = Option<ComposerAction>.None
+}
+
+// ---------------------------------------------------------------------------
+// Estado del compositor
+// ---------------------------------------------------------------------------
+
+pub struct ComposerState {
+    /// Store compartido: chat seleccionado, conexion, chats y mensajes.
+    pub store: wf.model.Store = wf.model.Store.new()
+
+    // Campo y citas.
+    pub text: str = ""
+    pub cursor: u64 = 0u64
+    pub replying_to_message_id: Option<str> = Option<str>.None
+    pub private_reply: Option<PrivateReply> = Option<PrivateReply>.None
+
+    // Borradores.
+    pub chat_drafts: Map<str, ChatDraft> = Map.new()
+    pub drafts_dirty: bool = false
+    pub drafts_saved_at_ms: i64 = 0i64
+
+    // Menciones.
+    pub mention_picker: Option<MentionPicker> = Option<MentionPicker>.None
+    pub mention_directories: Map<str, Vec<wf.protocol.ChatParticipant>> = Map.new()
+    pub mention_directory_pending: Set<str> = Set.new()
+
+    // Emojis, panel, reacciones y stickers.
+    pub emoji_panel: wf.app.emoji_panel.EmojiPanelState = wf.app.emoji_panel.EmojiPanelState.new()
+    pub emoji_results: Vec<wf.model.Emoji> = []
+    pub emoji_target: Option<EmojiTarget> = Option<EmojiTarget>.None
+    pub panel_tab: PanelTab = PanelTab.Emoji
+    pub sticker_tray_open: bool = false
+    pub gif_tray_open: bool = false
+    pub sticker_library_loading: bool = false
+    pub sticker_refresh_pending: bool = false
+    pub sticker_preparing: bool = false
+    pub reaction_details: Option<ReactionDetails> = Option<ReactionDetails>.None
+    pub latest_reaction_intents: Map<str, str> = Map.new()
+    pub sticker_sound_wanted: Set<str> = Set.new()
+
+    // Adjuntos y enlace.
+    pub attachments: wf.app.composer_attachments.ComposerAttachmentsState = wf.app.composer_attachments.ComposerAttachmentsState.new()
+    pub composer_link: ComposerLinkPreview = ComposerLinkPreview {}
+
+    // Quick ask.
+    pub quick_ask: wf.app.quick_ask.QuickAskState = wf.app.quick_ask.QuickAskState.new()
+    pub screen_is_chats: bool = true
+
+    // Offline y encuestas.
+    pub offline_outbox: Vec<QueuedText> = []
+    pub poll_vote_generations: Map<str, u64> = Map.new()
+    pub pending_poll_votes: Map<str, PollVoteIntent> = Map.new()
+    pub poll_composer_open: bool = false
+
+    // Escritura, pantalla y notas de voz.
+    pub typing_signal: Option<str> = Option<str>.None
+    pub enter_to_send: bool = true
+    pub status_viewer_open: bool = false
+    pub recording: Option<RecordingState> = Option<RecordingState>.None
+    pub recorder_generation: u64 = 0u64
+    pub recorder_events: Vec<RecorderEvent> = []
+    pub recorder_levels: Vec<f32> = []
+    pub recorder_tick: bool = false
+
+    // Avisos e ids.
+    pub toast_error: Option<str> = Option<str>.None
+    pub toast_info: Option<str> = Option<str>.None
+    pub id_counter: u64 = 0u64
+}
+
+pub fn ComposerState.new() -> ComposerState {
+    let state = ComposerState {}
+    rebuild_emoji_results(mut state)
+    state
+}
+
+// ---------------------------------------------------------------------------
+// Acciones externas y mensajes del reductor
+// ---------------------------------------------------------------------------
+
+pub enum ComposerAction {
+    None
+    SetText { text: str, cursor: u64 }
+    FocusComposer
+    ScrollToBottom
+    InsertEmoji { emoji: str }
+    ToastError { message: str }
+    ToastInfo { message: str }
+    SaveDrafts
+    LoadStickers
+    EnsureGifLoaded
+    RequestLinkPreview { url: str }
+    RequestMentionDirectory { chat_id: str }
+    OpenUrl { url: str }
+    ChooseImages { prompt: str }
+    ChooseAttachment { kind: wf.protocol.AttachmentKind, prompt: str }
+    ChooseSticker { prompt: str, chat_id: str, reply_to_message_id: Option<str> }
+    OpenMediaEditor { index: u64, path: str, target: MediaEditorTarget }
+    PublishEditedStatus { source: str, destination: str }
+    DeleteFile { path: str }
+    ScheduleDropFlashClear { serial: u64, delay_ms: u64 }
+    DropFlashExpired { serial: u64 }
+    ScheduleRecordingTick { interval_ms: u64 }
+    RecorderStart { generation: u64 }
+    RecorderStop { generation: u64 }
+    RecorderPause { generation: u64 }
+    RecorderResume { generation: u64 }
+    RecorderCancel { generation: u64 }
+    SendText { request: wf.protocol.SendTextRequest, pending: PendingText }
+    EditMessage { request: wf.protocol.EditMessageRequest, pending: PendingEdit }
+    SendImage { request: wf.protocol.SendImageRequest, pending: PendingImage }
+    SendAttachment { outgoing: wf.app.rpc.OutgoingAttachment, pending: PendingAttachment }
+    SendReaction { request: wf.protocol.SendReactionRequest, pending: PendingReaction }
+    SendSticker { request: wf.protocol.SendStickerRequest }
+    SendStickerFromLibrary { client_message_id: str, chat_id: str, sticker_id: str }
+    CreatePoll { client_message_id: str, chat_id: str, question: str, options: Vec<str>, selectable_options_count: u32 }
+    SendInteractiveReply { request: wf.protocol.SendInteractiveReplyRequest }
+    VotePoll { chat_id: str, poll_message_id: str, selected_options: Vec<str>, generation: u64 }
+    AgentAsk { request: wf.protocol.AgentAskRequest }
+    RequestMessageSound { chat_id: str, message_id: str }
+    ToggleStickerSound { chat_id: str, message_id: str }
+    QuickAskOpened { chat_id: str }
+    OpenShareContactPicker
+    OpenZapComposer
+    OpenPollComposer
+    ReplyToOpenStatus
+}
+
+pub enum ComposerMsg {
+    TextChanged { text: str, cursor: u64, now_ms: i64 }
+    SetComposerText { text: str, cursor: u64 }
+    EnterPressed { secondary: bool, shift: bool }
+    SendText
+    Submit
+    SetPanelTab { tab: PanelTab }
+    ToggleEmoji
+    ToggleStickerTray
+    EmojiQueryChanged { query: str }
+    EmojiCategoryChanged { category: wf.model.EmojiCategory }
+    ChooseEmoji { emoji: str }
+    PickEmoji { emoji: str }
+    OpenReactionPicker { chat_id: str, message_id: str }
+    CloseEmojiPanel
+    ClickReactionChip { chat_id: str, message_id: str, emoji: str, from_me: bool }
+    RemoveReaction
+    OpenReactionDetails { chat_id: str, message_id: str, emoji: str }
+    CloseReactionDetails
+    RefreshReactionDetails
+    StartReply { message_id: str }
+    CancelReply
+    StartEdit { message_id: str }
+    CancelEdit
+    SaveDraftsIfDue { now_ms: i64 }
+    SaveDraftsNow { now_ms: i64 }
+    ClearAllDrafts { now_ms: i64 }
+    RefreshMention
+    ApplyMention { index: u64 }
+    MentionDown
+    MentionUp
+    MentionConfirm
+    MentionCancel
+    SetMentionDirectory { chat_id: str, participants: Vec<wf.protocol.ChatParticipant> }
+    MentionDirectoryFailed { chat_id: str }
+    RefreshLink { text: str, now_ms: i64 }
+    PollLink { now_ms: i64 }
+    DismissLink
+    LinkPreviewResponse { url: str, preview: Option<wf.protocol.LinkPreview> }
+    LinkPreviewFailed { url: str }
+    DropFlashExpired { serial: u64 }
+    StageImages { paths: Vec<str> }
+    DropPaths { paths: Vec<str> }
+    ReturnFailedImage { path: str }
+    ReturnFailedFile { path: str, kind: wf.protocol.AttachmentKind }
+    SendPendingAttachments
+    SelectPendingImage { index: u64 }
+    RemovePendingImage { index: u64 }
+    RemovePendingFile { index: u64 }
+    EditPendingImage { index: u64 }
+    ApplyEditedPicture { source: str, destination: str }
+    ChooseImage
+    ChooseAttachment { kind: wf.protocol.AttachmentKind }
+    ChooseSticker
+    BeginStickerPreparation
+    StickerPrepared { chat_id: str, reply_to_message_id: Option<str>, webp_data: Vec<u8> }
+    StickerPrepareFailed { message: str }
+    SendStickerFromLibrary { sticker_id: str }
+    LoadStickers
+    StickerLibraryFinished
+    SweepStickers
+    RequestStickerSound { chat_id: str, message_id: str }
+    TapStickerSound { chat_id: str, message_id: str, cached: bool }
+    SendAttachment { path: str, kind: wf.protocol.AttachmentKind, caption: str, voice_note: bool }
+    VoiceNoteFinished { chat_id: str, path: str }
+    StartVoiceRecording { now_ms: i64 }
+    PauseVoiceRecording { now_ms: i64 }
+    ResumeVoiceRecording { now_ms: i64 }
+    StopVoiceRecording
+    CancelVoiceRecording
+    DiscardVoiceRecording
+    TickRecording { now_ms: i64 }
+    RecorderEvent { event: RecorderEvent }
+    RecorderLevels { levels: Vec<f32> }
+    OpenQuickAsk { agents: Vec<wf.app.quick_ask.AskAgent> }
+    CloseQuickAsk
+    SubmitQuickAsk { messages: Vec<wf.protocol.Message> }
+    QuickAskFailed
+    QuickAskCancelled
+    ReceiveAgentAnswer { text: str }
+    OpenPollComposer
+    PollAction { action: wf.app.message_actions.PollAction }
+    AttachmentAction { action: wf.app.message_actions.AttachmentAction }
+    CreatePoll { question: str, options: Vec<str>, selectable_options_count: u32 }
+    VotePoll { poll_message_id: str, selected_options: Vec<str> }
+    RollbackPollVote { chat_id: str, poll_message_id: str, generation: u64 }
+    AnswerInteractive { message_id: str, option: wf.protocol.InteractiveOption, button_text: str }
+    SwitchChat { chat_id: str }
+    MediaEditorEvent { event: MediaEditorEvent }
+    AgentDraftSend { draft_id: i64, chat_id: str, text: str }
+    ClearToasts
+}
+
+// ---------------------------------------------------------------------------
+// Helpers basicos
+// ---------------------------------------------------------------------------
+
+/// Si el store esta conectado a WhatsApp.
+pub fn store_connected(store: wf.model.Store) -> bool {
+    match store.connection_state {
+        .Connected => true,
+        _ => false,
+    }
+}
+
+/// Clave compuesta para los mapas que el oraculo indexaba con tuplas
+/// `(chat_id, message_id)`.
+pub fn pair_key(a: str, b: str) -> str {
+    "${a.len()}:${a}${b}"
+}
+
+/// Id de cliente deterministico (reemplaza Uuid::new_v4 para que el reductor
+/// sea puro y testeable). El host puede sustituirlo por un UUID real.
+pub fn new_client_id(mut state: ComposerState) -> str {
+    state.id_counter = std.u64.wrapping_add(state.id_counter, 1u64)
+    "wf-${state.id_counter}"
+}
+
+/// Busca un mensaje por id en todas las conversaciones del store.
+pub fn find_message(store: wf.model.Store, message_id: str) -> Option<wf.protocol.Message> {
+    let keys = store.messages_by_chat.keys()
+    for i in 0..keys.len() {
+        match store.message_by_id(keys[i].clone(), message_id.clone()) {
+            .Some(message) => return Option<wf.protocol.Message>.Some(message),
+            .None => (),
+        }
+    }
+    Option<wf.protocol.Message>.None
+}
+
+/// Guarda un error en el estado y devuelve la accion para mostrarlo.
+pub fn reject(mut state: ComposerState, message: str) -> Vec<ComposerAction> {
+    state.toast_error = Option<str>.Some(message.clone())
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.ToastError { message: message.clone() })
+    actions
+}
+
+/// Guarda un aviso informativo y devuelve la accion para mostrarlo.
+pub fn announce(mut state: ComposerState, message: str) -> Vec<ComposerAction> {
+    state.toast_info = Option<str>.Some(message.clone())
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.ToastInfo { message: message.clone() })
+    actions
+}
+
+/// Deja el campo de texto en un valor y posicion de cursor.
+pub fn set_composer_value(mut state: ComposerState, text: str, cursor: u64) {
+    state.text = text.clone()
+    state.cursor = cursor
+}
+
+priv fn clear_toast_error(mut state: ComposerState) {
+    state.toast_error = Option<str>.None
+}
+
+// ---------------------------------------------------------------------------
+// Borradores (drafts)
+// ---------------------------------------------------------------------------
+
+/// El borrador de una conversacion, o uno vacio si no existe.
+pub fn get_draft(state: ComposerState, chat_id: str) -> ChatDraft {
+    match state.chat_drafts.lookup_str(chat_id) {
+        .Some(draft) => draft.clone(),
+        .None => ChatDraft.new(),
+    }
+}
+
+/// Actualiza el texto del borrador de la conversacion abierta.
+pub fn update_active_draft_text(mut state: ComposerState, text: str) {
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(id) => id,
+        .None => return,
+    }
+    let draft = get_draft(state, chat_id.clone())
+    draft.text = text.clone()
+    if draft.is_empty() {
+        let _ = state.chat_drafts.remove(chat_id.clone())
+    } else {
+        state.chat_drafts.insert(chat_id.clone(), draft)
+    }
+    state.drafts_dirty = true
+}
+
+/// Actualiza la cita del borrador de la conversacion abierta.
+pub fn update_active_draft_reply(mut state: ComposerState, reply_to_message_id: Option<str>) {
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(id) => id,
+        .None => return,
+    }
+    let draft = get_draft(state, chat_id.clone())
+    draft.reply_to_message_id = reply_to_message_id.clone()
+    if draft.is_empty() {
+        let _ = state.chat_drafts.remove(chat_id.clone())
+    } else {
+        state.chat_drafts.insert(chat_id.clone(), draft)
+    }
+    state.drafts_dirty = true
+}
+
+/// Borra el borrador de la conversacion abierta y limpia la cita.
+pub fn clear_active_draft(mut state: ComposerState) {
+    match state.store.selected_chat_id.clone() {
+        .Some(chat_id) => {
+            let _ = state.chat_drafts.remove(chat_id)
+        },
+        .None => (),
+    }
+    state.replying_to_message_id = Option<str>.None
+    state.private_reply = Option<PrivateReply>.None
+    state.drafts_dirty = true
+}
+
+/// Si el debounce de guardado de borradores ya vencio.
+pub fn drafts_save_due(state: ComposerState, now_ms: i64) -> bool {
+    if !state.drafts_dirty {
+        return false
+    }
+    let elapsed = std.i64.saturating_sub(now_ms, state.drafts_saved_at_ms)
+    elapsed >= DRAFT_SAVE_DEBOUNCE_MS.to_i64()
+}
+
+/// Pide guardar los borradores cuando el debounce de 500 ms vencio.
+pub fn save_drafts_if_due(mut state: ComposerState, now_ms: i64) -> Vec<ComposerAction> {
+    if !drafts_save_due(state, now_ms) {
+        return []
+    }
+    state.drafts_dirty = false
+    state.drafts_saved_at_ms = now_ms
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.SaveDrafts)
+    actions
+}
+
+/// Pide guardar los borradores ahora (cierre, actualizacion, logout).
+pub fn save_drafts_now(mut state: ComposerState, now_ms: i64) -> Vec<ComposerAction> {
+    state.drafts_dirty = false
+    state.drafts_saved_at_ms = now_ms
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.SaveDrafts)
+    actions
+}
+
+/// Pone un borrador fallido de vuelta si el campo del borrador esta libre.
+pub fn restore_draft(mut state: ComposerState, chat_id: str, failed_draft: ChatDraft) -> bool {
+    let can_restore = match state.chat_drafts.lookup_str(chat_id.clone()) {
+        .Some(existing) => existing.is_empty(),
+        .None => true,
+    }
+    if !can_restore {
+        return false
+    }
+    state.chat_drafts.insert(chat_id.clone(), failed_draft.clone())
+    state.drafts_dirty = true
+    let is_selected = match state.store.selected_chat_id.clone() {
+        .Some(selected) => selected == chat_id,
+        .None => false,
+    }
+    if is_selected && state.text.is_empty() {
+        state.replying_to_message_id = failed_draft.reply_to_message_id.clone()
+        state.text = failed_draft.text.clone()
+        state.cursor = state.text.len()
+    }
+    true
+}
+
+/// Restaura el borrador de un texto que no se pudo enviar.
+pub fn restore_failed_draft(
+    mut state: ComposerState,
+    chat_id: str,
+    draft_text: str,
+    reply_to_message_id: Option<str>,
+    mentions: Vec<wf.app.text.MentionEntry>,
+) -> bool {
+    let failed = ChatDraft {
+        text: draft_text.clone()
+        reply_to_message_id: reply_to_message_id.clone()
+        mentions: mentions.clone()
+    }
+    restore_draft(mut state, chat_id, failed)
+}
+
+/// Restaura el borrador de un texto a partir de pares (nombre, jid), como el
+/// PendingRequest::SendText del oraculo.
+pub fn restore_failed_draft_pairs(
+    mut state: ComposerState,
+    chat_id: str,
+    draft_text: str,
+    reply_to_message_id: Option<str>,
+    mentions: Vec<(str, str)>,
+) -> bool {
+    let entries: Vec<wf.app.text.MentionEntry> = []
+    for i in 0..mentions.len() {
+        entries.push(wf.app.text.MentionEntry {
+            display_name: mentions[i].0.clone()
+            jid: mentions[i].1.clone()
+        })
+    }
+    restore_failed_draft(mut state, chat_id, draft_text, reply_to_message_id, entries)
+}
+
+/// Restaura el borrador de una edicion que no se pudo enviar.
+pub fn restore_failed_edit(
+    mut state: ComposerState,
+    chat_id: str,
+    message_id: str,
+    draft_text: str,
+) -> bool {
+    let failed = ChatDraft {
+        text: draft_text.clone()
+        reply_to_message_id: Option<str>.None
+        mentions: []
+        editing_message_id: Option<str>.Some(message_id.clone())
+    }
+    restore_draft(mut state, chat_id, failed)
+}
+
+/// Elimina el borrador de una conversacion (chat borrado).
+pub fn remove_chat_draft(mut state: ComposerState, chat_id: str) {
+    let _ = state.chat_drafts.remove(chat_id.clone())
+    state.drafts_dirty = true
+}
+
+/// Sigue el borrador de una conversacion que se fusiono en otra.
+pub fn remap_chat_draft(
+    mut state: ComposerState,
+    old_id: str,
+    new_id: str,
+    old_was_selected: bool,
+) {
+    let old_draft = match state.chat_drafts.remove(old_id.clone()) {
+        .Some(draft) => draft,
+        .None => return,
+    }
+    if old_was_selected {
+        state.chat_drafts.insert(new_id.clone(), old_draft)
+    } else {
+        let exists = match state.chat_drafts.lookup_str(new_id.clone()) {
+            .Some(_) => true,
+            .None => false,
+        }
+        if !exists {
+            state.chat_drafts.insert(new_id.clone(), old_draft)
+        }
+    }
+}
+
+/// Copia un borrador de enlace a una conversacion si su campo esta vacio.
+pub fn apply_link_draft(mut state: ComposerState, chat_id: str, text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let draft = get_draft(state, chat_id.clone())
+    if draft.text.is_empty() {
+        draft.text = text.clone()
+        state.drafts_dirty = true
+        state.chat_drafts.insert(chat_id.clone(), draft)
+        return true
+    }
+    false
+}
+
+/// Limpia todos los borradores (logout) y pide guardarlos vacios.
+pub fn clear_all_drafts(mut state: ComposerState, now_ms: i64) -> Vec<ComposerAction> {
+    state.chat_drafts.clear()
+    state.replying_to_message_id = Option<str>.None
+    state.private_reply = Option<PrivateReply>.None
+    state.emoji_target = Option<EmojiTarget>.None
+    state.reaction_details = Option<ReactionDetails>.None
+    refresh_emoji_target_flags(mut state)
+    state.drafts_dirty = true
+    save_drafts_now(mut state, now_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Menciones
+// ---------------------------------------------------------------------------
+
+priv fn strip_leading_plus(value: str) -> str {
+    let out = value.clone()
+    while out.starts_with("+") && !out.is_empty() {
+        out = out[1u64..out.len()].clone()
+    }
+    out
+}
+
+/// Pide el directorio de participantes del grupo si falta y hay conexion.
+pub fn ensure_mention_directory(mut state: ComposerState, chat_id: str) -> Vec<ComposerAction> {
+    let has_directory = match state.mention_directories.lookup_str(chat_id.clone()) {
+        .Some(_) => true,
+        .None => false,
+    }
+    if has_directory
+        || state.mention_directory_pending.contains(chat_id.clone())
+        || !store_connected(state.store) {
+        return []
+    }
+    let _ = state.mention_directory_pending.insert(chat_id.clone())
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.RequestMentionDirectory { chat_id: chat_id.clone() })
+    actions
+}
+
+/// Re-evalua el texto alrededor del cursor y abre o cierra el picker de
+/// menciones. Solo los grupos permiten etiquetar miembros.
+pub fn refresh_mention_picker(mut state: ComposerState) -> Vec<ComposerAction> {
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(id) => id,
+        .None => {
+            state.mention_picker = Option<MentionPicker>.None
+            return []
+        },
+    }
+    let chat = match state.store.chat_by_id(chat_id.clone()) {
+        .Some(value) => value,
+        .None => {
+            state.mention_picker = Option<MentionPicker>.None
+            return []
+        },
+    }
+    let is_group = match chat.kind {
+        .Group => true,
+        _ => false,
+    }
+    if !is_group {
+        state.mention_picker = Option<MentionPicker>.None
+        return []
+    }
+    let text = state.text.clone()
+    let text_len = text.len()
+    let cursor = if state.cursor < text_len { state.cursor } else { text_len }
+    let token_start = match wf.app.text.mention_token_start(text.clone(), cursor) {
+        .Some(value) => value,
+        .None => {
+            state.mention_picker = Option<MentionPicker>.None
+            return []
+        },
+    }
+    let query = text[token_start + 1u64..cursor].clone()
+    let highlighted = match state.mention_picker.clone() {
+        .Some(picker) => {
+            if picker.chat_id == chat_id && picker.token_start == token_start {
+                picker.highlighted
+            } else {
+                0u64
+            }
+        },
+        .None => 0u64,
+    }
+    let picker_was_open = state.mention_picker.is_some()
+    state.mention_picker = Option<MentionPicker>.Some(MentionPicker {
+        chat_id: chat_id.clone()
+        token_start: token_start
+        query: query
+        highlighted: highlighted
+    })
+    let actions: Vec<ComposerAction> = []
+    if !picker_was_open {
+        actions.push(ComposerAction.ScrollToBottom)
+    }
+    let load = ensure_mention_directory(mut state, chat_id)
+    for i in 0..load.len() {
+        actions.push(load[i].clone())
+    }
+    actions
+}
+
+/// Participantes que coinciden con la consulta del picker (maximo 8).
+pub fn mention_matches(state: ComposerState) -> Vec<wf.protocol.ChatParticipant> {
+    let picker = match state.mention_picker.clone() {
+        .Some(value) => value,
+        .None => return [],
+    }
+    let participants = match state.mention_directories.lookup_str(picker.chat_id.clone()) {
+        .Some(value) => value.clone(),
+        .None => return [],
+    }
+    let query = std.text.lower(picker.query.clone())
+    let digits = strip_leading_plus(query.clone())
+    let out: Vec<wf.protocol.ChatParticipant> = []
+    for i in 0..participants.len() {
+        if out.len() >= MAX_MENTION_ROWS {
+            break
+        }
+        let participant = participants[i].clone()
+        if participant.is_me {
+            continue
+        }
+        let name_matches = std.text.lower(participant.display_name.clone()).contains(query.clone())
+        let phone_matches = !digits.is_empty()
+            && strip_leading_plus(participant.phone_number.clone()).contains(digits.clone())
+        if query.is_empty() || name_matches || phone_matches {
+            out.push(participant)
+        }
+    }
+    out
+}
+
+/// Si el popup de menciones se dibuja: hay picker en el chat abierto y
+/// participantes cargados o un pedido en vuelo.
+pub fn mention_popup_visible(state: ComposerState) -> bool {
+    let picker = match state.mention_picker.clone() {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let selected = state.store.selected_chat_id.clone()
+    let same_chat = match selected {
+        .Some(chat_id) => chat_id == picker.chat_id,
+        .None => false,
+    }
+    if !same_chat {
+        return false
+    }
+    if state.mention_directory_pending.contains(picker.chat_id.clone()) {
+        return true
+    }
+    !mention_matches(state).is_empty()
+}
+
+/// Reemplaza el token @query en curso por @Name y registra la mencion.
+pub fn apply_mention(mut state: ComposerState, index: u64) -> Vec<ComposerAction> {
+    let picker = match state.mention_picker.clone() {
+        .Some(value) => value,
+        .None => return [],
+    }
+    let matches = mention_matches(state)
+    let participant = match matches.get_cloned(index) {
+        .Some(value) => value,
+        .None => return [],
+    }
+    let name = wf.app.text.mention_display_name(participant.clone())
+    let text = state.text.clone()
+    let text_len = text.len()
+    let cursor = if state.cursor < text_len { state.cursor } else { text_len }
+    state.mention_picker = Option<MentionPicker>.None
+    let still_same = match wf.app.text.mention_token_start(text.clone(), cursor) {
+        .Some(start) => start == picker.token_start,
+        .None => false,
+    }
+    if !still_same {
+        return []
+    }
+    let before = text[0u64..picker.token_start].clone()
+    let after = text[cursor..text_len].trim_start().clone()
+    let new_text = "${before}@${name} ${after}"
+    let draft = get_draft(state, picker.chat_id.clone())
+    let known = false
+    for i in 0..draft.mentions.len() {
+        if draft.mentions[i].jid == participant.participant_id {
+            known = true
+            break
+        }
+    }
+    if !known {
+        draft.mentions.push(wf.app.text.MentionEntry {
+            display_name: name.clone()
+            jid: participant.participant_id.clone()
+        })
+        state.drafts_dirty = true
+    }
+    state.chat_drafts.insert(picker.chat_id.clone(), draft)
+    state.text = new_text.clone()
+    state.cursor = new_text.len()
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.SetText { text: new_text.clone(), cursor: new_text.len() })
+    actions.push(ComposerAction.FocusComposer)
+    actions
+}
+
+/// Mueve el resaltado del picker hacia abajo (circular).
+pub fn mention_move_down(mut state: ComposerState) -> Vec<ComposerAction> {
+    let picker = match state.mention_picker.clone() {
+        .Some(value) => value,
+        .None => return [],
+    }
+    let count = mention_matches(state).len()
+    if count == 0u64 {
+        return []
+    }
+    let next = picker.clone()
+    next.highlighted = (picker.highlighted + 1u64) % count
+    state.mention_picker = Option<MentionPicker>.Some(next)
+    []
+}
+
+/// Mueve el resaltado del picker hacia arriba (circular).
+pub fn mention_move_up(mut state: ComposerState) -> Vec<ComposerAction> {
+    let picker = match state.mention_picker.clone() {
+        .Some(value) => value,
+        .None => return [],
+    }
+    let count = mention_matches(state).len()
+    if count == 0u64 {
+        return []
+    }
+    let next = picker.clone()
+    next.highlighted = (picker.highlighted + count - 1u64) % count
+    state.mention_picker = Option<MentionPicker>.Some(next)
+    []
+}
+
+/// Aplica la mencion resaltada (Enter / Tab).
+pub fn mention_confirm(mut state: ComposerState) -> Vec<ComposerAction> {
+    let picker = match state.mention_picker.clone() {
+        .Some(value) => value,
+        .None => return [],
+    }
+    let count = mention_matches(state).len()
+    if count == 0u64 {
+        return []
+    }
+    let index = if picker.highlighted < count { picker.highlighted } else { count - 1u64 }
+    apply_mention(mut state, index)
+}
+
+/// Cierra el picker de menciones (Escape).
+pub fn mention_cancel(mut state: ComposerState) {
+    state.mention_picker = Option<MentionPicker>.None
+}
+
+/// Guarda el directorio de participantes de un grupo.
+pub fn set_mention_directory(
+    mut state: ComposerState,
+    chat_id: str,
+    participants: Vec<wf.protocol.ChatParticipant>,
+) {
+    state.mention_directories.insert(chat_id.clone(), participants.clone())
+    let _ = state.mention_directory_pending.remove(chat_id.clone())
+}
+
+/// Aplica la respuesta de GetChatInfo del directorio de menciones.
+pub fn apply_mention_directory_response(
+    mut state: ComposerState,
+    chat_id: str,
+    participants: Vec<wf.protocol.ChatParticipant>,
+    chat: Option<wf.protocol.Chat>,
+) {
+    match chat {
+        .Some(value) => state.store.upsert_chat(value),
+        .None => (),
+    }
+    set_mention_directory(mut state, chat_id, participants)
+}
+
+/// El pedido del directorio fallo: se suelta el pendiente para reintentar.
+pub fn mention_directory_failed(mut state: ComposerState, chat_id: str) {
+    let _ = state.mention_directory_pending.remove(chat_id.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Emojis y panel del compositor
+// ---------------------------------------------------------------------------
+
+priv fn composer_tab_of(tab: PanelTab) -> wf.app.emoji_panel.ComposerTab {
+    match tab {
+        .Emoji => wf.app.emoji_panel.ComposerTab.Emoji,
+        .Gif => wf.app.emoji_panel.ComposerTab.Gif,
+        .Sticker => wf.app.emoji_panel.ComposerTab.Sticker,
+    }
+}
+
+priv fn is_reaction_target(state: ComposerState) -> bool {
+    match state.emoji_target.clone() {
+        .Some(.Reaction { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Sincroniza open/reaction_mode/has_own_reaction del panel con el destino.
+pub fn refresh_emoji_target_flags(mut state: ComposerState) {
+    match state.emoji_target.clone() {
+        .Some(.Composer) => {
+            state.emoji_panel.open = true
+            state.emoji_panel.reaction_mode = false
+            state.emoji_panel.has_own_reaction = false
+        },
+        .Some(.Reaction { chat_id: _, message_id }) => {
+            state.emoji_panel.open = true
+            state.emoji_panel.reaction_mode = true
+            let has_own = false
+            match find_message(state.store, message_id) {
+                .Some(message) => {
+                    for i in 0..message.reactions.len() {
+                        if message.reactions[i].from_me {
+                            has_own = true
+                            break
+                        }
+                    }
+                },
+                .None => (),
+            }
+            state.emoji_panel.has_own_reaction = has_own
+        },
+        .None => {
+            state.emoji_panel.open = false
+            state.emoji_panel.reaction_mode = false
+            state.emoji_panel.has_own_reaction = false
+        },
+    }
+}
+
+/// Reconstruye los resultados filtrados del panel de emojis.
+pub fn rebuild_emoji_results(mut state: ComposerState) {
+    state.emoji_results = wf.app.emoji_panel.filter_emojis(
+        state.emoji_panel.category,
+        state.emoji_panel.query.clone(),
+        state.emoji_panel.recent.clone(),
+    )
+}
+
+/// Cambia la categoria activa y reconstruye los resultados.
+pub fn set_emoji_category(mut state: ComposerState, category: wf.model.EmojiCategory) {
+    state.emoji_panel.category = category
+    rebuild_emoji_results(mut state)
+}
+
+/// Cambia la consulta del buscador y reconstruye los resultados.
+pub fn set_emoji_query(mut state: ComposerState, query: str) {
+    state.emoji_panel.query = query.clone()
+    rebuild_emoji_results(mut state)
+}
+
+/// Abre el panel del compositor en una de sus pestanas.
+pub fn set_panel_tab(mut state: ComposerState, tab: PanelTab) -> Vec<ComposerAction> {
+    state.panel_tab = tab
+    state.emoji_panel.tab = composer_tab_of(tab)
+    let actions: Vec<ComposerAction> = []
+    match tab {
+        .Emoji => {
+            state.sticker_tray_open = false
+            state.gif_tray_open = false
+            if state.emoji_target.is_none() {
+                state.emoji_target = Option<EmojiTarget>.Some(EmojiTarget.Composer)
+            }
+            refresh_emoji_target_flags(mut state)
+        },
+        .Sticker => {
+            if !is_reaction_target(state) {
+                state.emoji_target = Option<EmojiTarget>.None
+            }
+            refresh_emoji_target_flags(mut state)
+            state.gif_tray_open = false
+            state.sticker_tray_open = true
+            let load = load_stickers(mut state)
+            for i in 0..load.len() {
+                actions.push(load[i].clone())
+            }
+        },
+        .Gif => {
+            if !is_reaction_target(state) {
+                state.emoji_target = Option<EmojiTarget>.None
+            }
+            refresh_emoji_target_flags(mut state)
+            state.sticker_tray_open = false
+            state.gif_tray_open = true
+            actions.push(ComposerAction.EnsureGifLoaded)
+        },
+    }
+    actions
+}
+
+/// Abre o cierra el panel de emojis del compositor.
+pub fn toggle_composer_emoji(mut state: ComposerState) -> Vec<ComposerAction> {
+    let is_composer_emoji = match state.emoji_target.clone() {
+        .Some(.Composer) => state.panel_tab == PanelTab.Emoji,
+        _ => false,
+    }
+    if is_composer_emoji {
+        state.emoji_target = Option<EmojiTarget>.None
+    } else {
+        state.panel_tab = PanelTab.Emoji
+        state.emoji_panel.tab = wf.app.emoji_panel.ComposerTab.Emoji
+        state.sticker_tray_open = false
+        state.emoji_target = Option<EmojiTarget>.Some(EmojiTarget.Composer)
+    }
+    refresh_emoji_target_flags(mut state)
+    []
+}
+
+/// Abre el picker de reacciones de un mensaje.
+pub fn open_reaction_picker(mut state: ComposerState, chat_id: str, message_id: str) {
+    state.reaction_details = Option<ReactionDetails>.None
+    state.emoji_target = Option<EmojiTarget>.Some(EmojiTarget.Reaction {
+        chat_id: chat_id.clone()
+        message_id: message_id.clone()
+    })
+    refresh_emoji_target_flags(mut state)
+}
+
+/// Cierra el panel de emojis o reacciones.
+pub fn close_emoji_panel(mut state: ComposerState) {
+    state.emoji_target = Option<EmojiTarget>.None
+    refresh_emoji_target_flags(mut state)
+}
+
+/// Recuerda un emoji en la lista pura de recientes (sin tocar disco).
+pub fn remember_recent_emoji(mut state: ComposerState, emoji: str) {
+    state.emoji_panel.recent = wf.model.remember_emoji(state.emoji_panel.recent.clone(), emoji.clone())
+    state.emoji_panel.last_picked = emoji.clone()
+}
+
+/// Persiste el emoji en el almacen de recientes y refresca la lista visible.
+pub fn record_emoji_recent(mut state: ComposerState, emoji: str) needs { std.sys.Env, std.sys.Fs } {
+    state.emoji_panel.recent_store.remember_emoji(emoji.clone())
+    state.emoji_panel.load_recents()
+    state.emoji_panel.last_picked = emoji.clone()
+}
+
+/// Elige un emoji: lo inserta en el campo o lo manda como reaccion.
+pub fn choose_emoji(mut state: ComposerState, emoji: str) -> Vec<ComposerAction> {
+    let target = state.emoji_target.clone()
+    match target {
+        .Some(.Composer) => {
+            let actions: Vec<ComposerAction> = []
+            actions.push(ComposerAction.InsertEmoji { emoji: emoji.clone() })
+            actions
+        },
+        .Some(.Reaction { chat_id, message_id }) => {
+            let id = new_client_id(mut state)
+            let actions = send_reaction_request(mut state, chat_id, message_id, emoji, id, 0u8)
+            state.emoji_target = Option<EmojiTarget>.None
+            refresh_emoji_target_flags(mut state)
+            actions
+        },
+        .None => [],
+    }
+}
+
+/// Recuerda el emoji y lo elige (flujo del click de la grilla).
+pub fn pick_emoji(mut state: ComposerState, emoji: str) -> Vec<ComposerAction> {
+    remember_recent_emoji(mut state, emoji.clone())
+    choose_emoji(mut state, emoji)
+}
+
+/// Inserta texto en la posicion del cursor y re-evalua enlace y menciones.
+pub fn insert_composer_text(mut state: ComposerState, snippet: str, now_ms: i64) -> Vec<ComposerAction> {
+    let len = state.text.len()
+    let cursor = if state.cursor < len { state.cursor } else { len }
+    let before = state.text[0u64..cursor].clone()
+    let after = state.text[cursor..len].clone()
+    let new_text = "${before}${snippet}${after}"
+    let new_cursor = cursor + snippet.len()
+    state.text = new_text.clone()
+    state.cursor = new_cursor
+    update_active_draft_text(mut state, new_text.clone())
+    refresh_composer_link(mut state, new_text.clone(), now_ms)
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.SetText { text: new_text.clone(), cursor: new_cursor })
+    let mention_actions = refresh_mention_picker(mut state)
+    for i in 0..mention_actions.len() {
+        actions.push(mention_actions[i].clone())
+    }
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Reacciones
+// ---------------------------------------------------------------------------
+
+/// Las reacciones de un emoji de un mensaje, deduplicadas por remitente y
+/// ordenadas con la reaccion propia primero y luego por nombre.
+pub fn reactions_for_emoji(message: wf.protocol.Message, emoji: str) -> Vec<wf.protocol.Reaction> {
+    let kept: Vec<wf.protocol.Reaction> = []
+    for i in 0..message.reactions.len() {
+        let reaction = message.reactions[i].clone()
+        if reaction.emoji != emoji {
+            continue
+        }
+        let found: Option<u64> = Option<u64>.None
+        for j in 0..kept.len() {
+            let candidate = kept[j].clone()
+            let same_me = reaction.from_me && candidate.from_me
+            let same_sender = !reaction.sender_id.is_empty() && reaction.sender_id == candidate.sender_id
+            if same_me || same_sender {
+                found = Option<u64>.Some(j)
+                break
+            }
+        }
+        match found {
+            .Some(index) => {
+                if reaction.timestamp_ms >= kept[index].timestamp_ms {
+                    kept[index] = reaction.clone()
+                }
+            },
+            .None => kept.push(reaction.clone()),
+        }
+    }
+    // Orden estable por insercion, como slice::sort_by de Rust.
+    let n = kept.len()
+    let pos: u64 = 1u64
+    while pos < n {
+        let current = kept[pos].clone()
+        let j = pos
+        while j > 0u64 && reaction_precedes(current.clone(), kept[j - 1u64].clone()) {
+            kept[j] = kept[j - 1u64].clone()
+            j -= 1u64
+        }
+        kept[j] = current
+        pos += 1u64
+    }
+    kept
+}
+
+priv fn reaction_precedes(left: wf.protocol.Reaction, right: wf.protocol.Reaction) -> bool {
+    if left.from_me != right.from_me {
+        return left.from_me
+    }
+    let left_name = std.text.lower(wf.app.chat_info.reaction_sender_name(left))
+    let right_name = std.text.lower(wf.app.chat_info.reaction_sender_name(right))
+    match std.text.cmp(left_name, right_name) {
+        .Less => true,
+        _ => false,
+    }
+}
+
+/// Construye los detalles de las reacciones de un emoji si hay alguna.
+pub fn ReactionDetails.new(
+    chat_id: str,
+    message: wf.protocol.Message,
+    emoji: str,
+) -> Option<ReactionDetails> {
+    let reactions = reactions_for_emoji(message.clone(), emoji.clone())
+    if reactions.is_empty() {
+        return Option<ReactionDetails>.None
+    }
+    Option<ReactionDetails>.Some(ReactionDetails {
+        chat_id: chat_id.clone()
+        message_id: message.id.clone()
+        emoji: emoji.clone()
+        reactions: reactions
+    })
+}
+
+/// Abre el detalle de quienes reaccionaron con un emoji.
+pub fn open_reaction_details(
+    mut state: ComposerState,
+    chat_id: str,
+    message_id: str,
+    emoji: str,
+) -> bool {
+    let selected = state.store.selected_chat_id.clone()
+    let same_chat = match selected {
+        .Some(value) => value == chat_id,
+        .None => false,
+    }
+    if !same_chat {
+        return false
+    }
+    let message = match find_message(state.store, message_id) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let details = match ReactionDetails.new(chat_id.clone(), message, emoji.clone()) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    state.emoji_target = Option<EmojiTarget>.None
+    state.reaction_details = Option<ReactionDetails>.Some(details)
+    refresh_emoji_target_flags(mut state)
+    true
+}
+
+/// Refresca la lista del modal de reacciones o lo cierra si ya no hay.
+pub fn refresh_reaction_details(mut state: ComposerState) {
+    let details = match state.reaction_details.clone() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let selected = state.store.selected_chat_id.clone()
+    let same_chat = match selected {
+        .Some(chat_id) => chat_id == details.chat_id,
+        .None => false,
+    }
+    if !same_chat {
+        state.reaction_details = Option<ReactionDetails>.None
+        return
+    }
+    let message = match find_message(state.store, details.message_id.clone()) {
+        .Some(value) => value,
+        .None => {
+            state.reaction_details = Option<ReactionDetails>.None
+            return
+        },
+    }
+    let reactions = reactions_for_emoji(message, details.emoji.clone())
+    if reactions.is_empty() {
+        state.reaction_details = Option<ReactionDetails>.None
+    } else {
+        let next = details.clone()
+        next.reactions = reactions
+        state.reaction_details = Option<ReactionDetails>.Some(next)
+    }
+}
+
+/// Cierra el modal de reacciones.
+pub fn close_reaction_details(mut state: ComposerState) {
+    state.reaction_details = Option<ReactionDetails>.None
+}
+
+/// Si el id de reaccion sigue siendo el ultimo intento de ese mensaje.
+pub fn reaction_intent_is_current(
+    state: ComposerState,
+    chat_id: str,
+    message_id: str,
+    client_reaction_id: str,
+) -> bool {
+    let key = pair_key(chat_id, message_id)
+    match state.latest_reaction_intents.lookup_str(key) {
+        .Some(latest) => latest == client_reaction_id,
+        .None => false,
+    }
+}
+
+/// Suelta el intento si sigue siendo el vigente.
+pub fn clear_reaction_intent_if_current(
+    mut state: ComposerState,
+    chat_id: str,
+    message_id: str,
+    client_reaction_id: str,
+) {
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    let matches = match state.latest_reaction_intents.lookup_str(key.clone()) {
+        .Some(latest) => latest == client_reaction_id,
+        .None => false,
+    }
+    if matches {
+        let _ = state.latest_reaction_intents.remove(key)
+    }
+}
+
+/// Pide una reaccion (o su borrado con emoji vacio). attempt > 0 solo sale
+/// si el intento sigue vigente.
+pub fn send_reaction_request(
+    mut state: ComposerState,
+    chat_id: str,
+    message_id: str,
+    emoji: str,
+    client_reaction_id: str,
+    attempt: u8,
+) -> Vec<ComposerAction> {
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    if attempt == 0u8 {
+        state.latest_reaction_intents.insert(key, client_reaction_id.clone())
+    } else {
+        if !reaction_intent_is_current(state, chat_id.clone(), message_id.clone(), client_reaction_id.clone()) {
+            return []
+        }
+    }
+    let pending = PendingReaction {
+        chat_id: chat_id.clone()
+        message_id: message_id.clone()
+        emoji: emoji.clone()
+        client_reaction_id: client_reaction_id.clone()
+        attempt: attempt
+    }
+    let request = wf.protocol.SendReactionRequest {
+        chat_id: chat_id.clone()
+        message_id: message_id.clone()
+        emoji: emoji.clone()
+        client_reaction_id: client_reaction_id.clone()
+    }
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.SendReaction { request: request, pending: pending })
+    actions
+}
+
+/// Un chip de reaccion: quita la mia o suma la del emoji del chip.
+pub fn click_reaction_chip(
+    mut state: ComposerState,
+    chat_id: str,
+    message_id: str,
+    emoji: str,
+    from_me: bool,
+) -> Vec<ComposerAction> {
+    let chosen = if from_me { "".clone() } else { emoji.clone() }
+    let id = new_client_id(mut state)
+    let actions = send_reaction_request(mut state, chat_id, message_id, chosen, id, 0u8)
+    state.reaction_details = Option<ReactionDetails>.None
+    actions
+}
+
+/// Quita la reaccion propia del mensaje abierto en el picker.
+pub fn remove_reaction(mut state: ComposerState) -> Vec<ComposerAction> {
+    let target = state.emoji_target.clone()
+    let (chat_id, message_id) = match target {
+        .Some(.Reaction { chat_id, message_id }) => (chat_id, message_id),
+        _ => return [],
+    }
+    let id = new_client_id(mut state)
+    let actions = send_reaction_request(mut state, chat_id, message_id, "".clone(), id, 0u8)
+    state.emoji_target = Option<EmojiTarget>.None
+    refresh_emoji_target_flags(mut state)
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Enlace del borrador
+// ---------------------------------------------------------------------------
+
+/// Re-evalua el primer enlace del borrador tras escribir.
+pub fn refresh_composer_link(mut state: ComposerState, text: str, now_ms: i64) {
+    let link = match wf.app.text.first_web_url(text) {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+    if link == state.composer_link.url {
+        state.composer_link.pending_url = "".clone()
+        state.composer_link.pending_since_ms = Option<i64>.None
+        return
+    }
+    if link.is_empty() || link == state.composer_link.dismissed_url {
+        state.composer_link.url = "".clone()
+        state.composer_link.title = "".clone()
+        state.composer_link.description = "".clone()
+        state.composer_link.loading = false
+        state.composer_link.pending_url = "".clone()
+        state.composer_link.pending_since_ms = Option<i64>.None
+        return
+    }
+    if link != state.composer_link.pending_url {
+        state.composer_link.pending_url = link.clone()
+    }
+    state.composer_link.pending_since_ms = Option<i64>.Some(now_ms)
+}
+
+/// Alias del oraculo con reloj explicito.
+pub fn refresh_composer_link_at(mut state: ComposerState, text: str, now_ms: i64) {
+    refresh_composer_link(mut state, text, now_ms)
+}
+
+/// Pide la tarjeta del enlace cuando paso el debounce de 800 ms.
+pub fn poll_composer_link(mut state: ComposerState, now_ms: i64) -> Vec<ComposerAction> {
+    if state.composer_link.pending_url.is_empty()
+        || state.composer_link.pending_url == state.composer_link.url {
+        return []
+    }
+    let settled = match state.composer_link.pending_since_ms {
+        .Some(since) => std.i64.saturating_sub(now_ms, since) >= COMPOSER_LINK_DEBOUNCE_MS.to_i64(),
+        .None => false,
+    }
+    if !settled {
+        return []
+    }
+    let link = state.composer_link.pending_url.clone()
+    state.composer_link.pending_url = "".clone()
+    state.composer_link.pending_since_ms = Option<i64>.None
+    state.composer_link.url = link.clone()
+    state.composer_link.title = "".clone()
+    state.composer_link.description = "".clone()
+    state.composer_link.loading = true
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.RequestLinkPreview { url: link })
+    actions
+}
+
+/// Cierra la tarjeta del enlace y recuerda la url descartada.
+pub fn dismiss_composer_link(mut state: ComposerState) {
+    state.composer_link.dismissed_url = state.composer_link.url.clone()
+    if state.composer_link.dismissed_url.is_empty() {
+        state.composer_link.dismissed_url = state.composer_link.pending_url.clone()
+    }
+    state.composer_link.url = "".clone()
+    state.composer_link.title = "".clone()
+    state.composer_link.description = "".clone()
+    state.composer_link.loading = false
+    state.composer_link.pending_url = "".clone()
+    state.composer_link.pending_since_ms = Option<i64>.None
+}
+
+/// Aplica la respuesta del backend para el enlace pedido.
+pub fn apply_link_preview_response(
+    mut state: ComposerState,
+    url: str,
+    preview: Option<wf.protocol.LinkPreview>,
+) {
+    if state.composer_link.url != url {
+        return
+    }
+    state.composer_link.loading = false
+    match preview {
+        .Some(card) => {
+            if !card.title.trim().is_empty() || !card.description.trim().is_empty() {
+                state.composer_link.title = card.title.clone()
+                state.composer_link.description = card.description.clone()
+            } else {
+                state.composer_link.title = "".clone()
+                state.composer_link.description = "".clone()
+            }
+        },
+        .None => {
+            state.composer_link.title = "".clone()
+            state.composer_link.description = "".clone()
+        },
+    }
+}
+
+/// El pedido de la tarjeta fallo: solo apaga el loading si sigue vigente.
+pub fn apply_link_preview_failed(mut state: ComposerState, url: str) {
+    if state.composer_link.url == url {
+        state.composer_link.loading = false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Responder, editar y cambio de chat
+// ---------------------------------------------------------------------------
+
+/// Arma una respuesta al mensaje indicado.
+pub fn start_reply(mut state: ComposerState, message_id: str) -> bool {
+    if find_message(state.store, message_id.clone()).is_none() {
+        return false
+    }
+    state.replying_to_message_id = Option<str>.Some(message_id.clone())
+    update_active_draft_reply(mut state, Option<str>.Some(message_id.clone()))
+    state.emoji_target = Option<EmojiTarget>.None
+    state.reaction_details = Option<ReactionDetails>.None
+    refresh_emoji_target_flags(mut state)
+    true
+}
+
+/// Cancela la cita del compositor.
+pub fn cancel_reply(mut state: ComposerState) {
+    state.replying_to_message_id = Option<str>.None
+    state.private_reply = Option<PrivateReply>.None
+    update_active_draft_reply(mut state, Option<str>.None)
+}
+
+/// Pone el texto de un mensaje propio en el compositor para editarlo.
+pub fn start_edit(mut state: ComposerState, message_id: str) -> bool {
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let message = match find_message(state.store, message_id.clone()) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if !message.from_me || message.revoked {
+        return false
+    }
+    let text = match message.content.clone() {
+        .Some(.Text(content)) => content.text.clone(),
+        _ => return false,
+    }
+    let draft = get_draft(state, chat_id.clone())
+    draft.text = text.clone()
+    draft.reply_to_message_id = Option<str>.None
+    draft.mentions.clear()
+    draft.editing_message_id = Option<str>.Some(message_id.clone())
+    state.chat_drafts.insert(chat_id.clone(), draft)
+    state.drafts_dirty = true
+    state.replying_to_message_id = Option<str>.None
+    state.text = text.clone()
+    state.cursor = text.len()
+    true
+}
+
+/// Cancela la edicion y vacia el campo y el borrador.
+pub fn cancel_edit(mut state: ComposerState) -> Vec<ComposerAction> {
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return []
+    }
+    let _ = state.chat_drafts.remove(chat_id)
+    state.replying_to_message_id = Option<str>.None
+    state.drafts_dirty = true
+    state.text = "".clone()
+    state.cursor = 0u64
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.SetText { text: "".clone(), cursor: 0u64 })
+    actions
+}
+
+/// Cambia de conversacion y carga su borrador. Conserva una nota que ya se
+/// esta codificando; descarta la que seguia grabando.
+pub fn switch_chat(mut state: ComposerState, chat_id: str) -> Vec<ComposerAction> {
+    if state.store.chat_by_id(chat_id.clone()).is_none() {
+        return []
+    }
+    let previous = state.store.selected_chat_id.clone()
+    let switching = match previous {
+        .Some(old) => old != chat_id,
+        .None => true,
+    }
+    state.store.select_chat(chat_id.clone())
+    state.emoji_target = Option<EmojiTarget>.None
+    state.reaction_details = Option<ReactionDetails>.None
+    state.mention_picker = Option<MentionPicker>.None
+    refresh_emoji_target_flags(mut state)
+    let actions: Vec<ComposerAction> = []
+    if switching {
+        state.attachments.pending_images.clear()
+        state.attachments.pending_files.clear()
+        state.attachments.drop_flash = Option<wf.app.composer_attachments.DropFlash>.None
+        state.private_reply = Option<PrivateReply>.None
+        let discard = match state.recording.clone() {
+            .Some(rec) => !rec.finishing,
+            .None => false,
+        }
+        if discard {
+            let cancel = discard_voice_recording(mut state)
+            for i in 0..cancel.len() {
+                actions.push(cancel[i].clone())
+            }
+        }
+    }
+    state.typing_signal = Option<str>.None
+    let draft = get_draft(state, chat_id.clone())
+    state.replying_to_message_id = draft.reply_to_message_id.clone()
+    state.text = draft.text.clone()
+    state.cursor = state.text.len()
+    actions.push(ComposerAction.SetText { text: draft.text.clone(), cursor: state.text.len() })
+    actions.push(ComposerAction.FocusComposer)
+    let mention = ensure_mention_directory(mut state, chat_id)
+    for i in 0..mention.len() {
+        actions.push(mention[i].clone())
+    }
+    actions
+}
+
+/// Evento de cambio de texto del campo (InputEvent::Change).
+pub fn text_changed(
+    mut state: ComposerState,
+    text: str,
+    cursor: u64,
+    now_ms: i64,
+) -> Vec<ComposerAction> {
+    state.text = text.clone()
+    state.cursor = cursor
+    update_active_draft_text(mut state, text.clone())
+    refresh_composer_link(mut state, text, now_ms)
+    refresh_mention_picker(mut state)
+}
+
+/// Quita el salto de linea que el input agrega antes de enviar con Enter.
+pub fn strip_submit_newline(text: str) -> str {
+    if text.ends_with("\n") {
+        return text[0u64..text.len() - 1u64].clone()
+    }
+    text.clone()
+}
+
+/// Decide si Enter envia: Ctrl+Enter siempre, o Enter simple si el ajuste
+/// enter_to_send esta encendido y no se apreto Shift.
+pub fn should_send_on_enter(state: ComposerState, secondary: bool, shift: bool) -> bool {
+    secondary || (state.enter_to_send && !shift)
+}
+
+/// Procesa PressEnter del campo: quita el salto final y envia si corresponde.
+pub fn handle_enter(
+    mut state: ComposerState,
+    secondary: bool,
+    shift: bool,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> needs { std.sys.Fs } {
+    if !should_send_on_enter(state, secondary, shift) {
+        return []
+    }
+    if state.text.ends_with("\n") {
+        let trimmed = strip_submit_newline(state.text.clone())
+        state.text = trimmed.clone()
+        state.cursor = trimmed.len()
+    }
+    submit_composer(mut state, catalog)
+}
+
+// ---------------------------------------------------------------------------
+// Envio de texto (send_text)
+// ---------------------------------------------------------------------------
+
+pub fn send_text(mut state: ComposerState, catalog: wf.i18n.Catalog) -> Vec<ComposerAction> {
+    let draft_text = state.text.clone()
+    let text = draft_text.trim().clone()
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return reject(mut state, catalog.t(TEXT_CHOOSE_CONVERSATION)),
+    }
+    match wf.app.text.validate_text_message(text.clone(), catalog.clone()) {
+        .Err(error) => return reject(mut state, error),
+        .Ok(()) => (),
+    }
+    if !store_connected(state.store) {
+        let reply_to_message_id = match state.private_reply.clone() {
+            .Some(reply) => Option<str>.Some(reply.message_id.clone()),
+            .None => state.replying_to_message_id.clone(),
+        }
+        let reply_to_chat_id = match state.private_reply.clone() {
+            .Some(reply) => reply.group_chat_id.clone(),
+            .None => "".clone(),
+        }
+        let mentions = match state.chat_drafts.lookup_str(chat_id.clone()) {
+            .Some(draft) => draft.mentions.clone(),
+            .None => [],
+        }
+        state.offline_outbox.push(QueuedText {
+            chat_id: chat_id.clone()
+            text: text.clone()
+            reply_to_message_id: reply_to_message_id.clone()
+            reply_to_chat_id: reply_to_chat_id.clone()
+            mentions: mentions.clone()
+        })
+        state.mention_picker = Option<MentionPicker>.None
+        state.typing_signal = Option<str>.None
+        clear_active_draft(mut state)
+        state.text = "".clone()
+        state.cursor = 0u64
+        let message = catalog.t(TEXT_OFFLINE_QUEUED)
+        state.toast_info = Option<str>.Some(message.clone())
+        let actions: Vec<ComposerAction> = []
+        actions.push(ComposerAction.SetText { text: "".clone(), cursor: 0u64 })
+        actions.push(ComposerAction.ToastInfo { message: message })
+        return actions
+    }
+    clear_toast_error(mut state)
+    let reply_to_message_id = state.replying_to_message_id.clone()
+    let private_reply = state.private_reply.clone()
+    let editing_message_id = match state.chat_drafts.lookup_str(chat_id.clone()) {
+        .Some(draft) => draft.editing_message_id.clone(),
+        .None => Option<str>.None,
+    }
+    match editing_message_id {
+        .Some(message_id) => {
+            state.mention_picker = Option<MentionPicker>.None
+            state.typing_signal = Option<str>.None
+            clear_active_draft(mut state)
+            state.text = "".clone()
+            state.cursor = 0u64
+            let request = wf.protocol.EditMessageRequest {
+                chat_id: chat_id.clone()
+                message_id: message_id.clone()
+                text: text.clone()
+            }
+            let pending = PendingEdit {
+                chat_id: chat_id
+                message_id: message_id
+                draft_text: text
+            }
+            let actions: Vec<ComposerAction> = []
+            actions.push(ComposerAction.SetText { text: "".clone(), cursor: 0u64 })
+            actions.push(ComposerAction.EditMessage { request: request, pending: pending })
+            return actions
+        },
+        .None => (),
+    }
+    let draft_mentions = match state.chat_drafts.lookup_str(chat_id.clone()) {
+        .Some(draft) => draft.mentions.clone(),
+        .None => [],
+    }
+    let encoded = wf.app.text.encode_mentions(text.clone(), draft_mentions.clone())
+    let wire_text = encoded.0.clone()
+    let mentioned_jids = encoded.1.clone()
+    state.mention_picker = Option<MentionPicker>.None
+    state.typing_signal = Option<str>.None
+    clear_active_draft(mut state)
+    state.text = "".clone()
+    state.cursor = 0u64
+    let client_message_id = new_client_id(mut state)
+    let wire_reply_id = match private_reply.clone() {
+        .Some(reply) => reply.message_id.clone(),
+        .None => match reply_to_message_id.clone() {
+            .Some(id) => id,
+            .None => "".clone(),
+        },
+    }
+    let wire_reply_chat = match private_reply.clone() {
+        .Some(reply) => reply.group_chat_id.clone(),
+        .None => "".clone(),
+    }
+    let request = wf.protocol.SendTextRequest {
+        client_message_id: client_message_id
+        chat_id: chat_id.clone()
+        text: wire_text
+        reply_to_message_id: wire_reply_id
+        mentioned_jids: mentioned_jids
+        reply_to_chat_id: wire_reply_chat
+    }
+    let pending_chat = match state.store.selected_chat_id.clone() {
+        .Some(id) => id,
+        .None => "".clone(),
+    }
+    let pending = PendingText {
+        chat_id: pending_chat
+        draft_text: draft_text
+        reply_to_message_id: reply_to_message_id
+        mentions: draft_mentions
+        draft_id: Option<i64>.None
+    }
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.SetText { text: "".clone(), cursor: 0u64 })
+    actions.push(ComposerAction.SendText { request: request, pending: pending })
+    actions
+}
+
+/// El boton de enviar: despacha el texto o la bandeja de adjuntos.
+pub fn submit_composer(mut state: ComposerState, catalog: wf.i18n.Catalog) -> Vec<ComposerAction> needs { std.sys.Fs } {
+    if state.status_viewer_open {
+        let actions: Vec<ComposerAction> = []
+        actions.push(ComposerAction.ReplyToOpenStatus)
+        return actions
+    }
+    if state.attachments.pending_images.is_empty() && state.attachments.pending_files.is_empty() {
+        send_text(mut state, catalog)
+    } else {
+        send_pending_attachments(mut state, catalog)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adjuntos: envio, staging, drop y placeholders
+// ---------------------------------------------------------------------------
+
+/// Envia la bandeja: fotos primero, archivos despues, con el texto como
+/// epigrafe de la primera pieza y la cita solo en la primera.
+pub fn send_pending_attachments(
+    mut state: ComposerState,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> needs { std.sys.Fs } {
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return reject(mut state, catalog.t(TEXT_CHOOSE_CONVERSATION)),
+    }
+    if !store_connected(state.store) {
+        return reject(mut state, catalog.t(TEXT_RECONNECT_BEFORE_SEND))
+    }
+    let draft_text = state.text.clone()
+    let caption = draft_text.trim().clone()
+    let images_now = state.attachments.pending_images.images()
+    for i in 0..images_now.len() {
+        match wf.app.text.validate_image_message(
+            images_now[i].path.clone(),
+            caption.clone(),
+            catalog.clone(),
+        ) {
+            .Err(error) => return reject(mut state, error),
+            .Ok(()) => (),
+        }
+    }
+    if !caption.is_empty() && caption.len() > MAX_CAPTION_BYTES {
+        let count_text = "${caption.len()}"
+        let max_text = "${MAX_CAPTION_BYTES}"
+        let message = catalog.t_args(TEXT_CAPTION_TOO_LONG, [("count", count_text), ("max", max_text)])
+        return reject(mut state, message)
+    }
+    let images = state.attachments.pending_images.take_all()
+    let files = state.attachments.pending_files.take_all()
+    clear_toast_error(mut state)
+    let reply_to_message_id = state.replying_to_message_id.clone()
+    state.mention_picker = Option<MentionPicker>.None
+    state.typing_signal = Option<str>.None
+    clear_active_draft(mut state)
+    state.text = "".clone()
+    state.cursor = 0u64
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.SetText { text: "".clone(), cursor: 0u64 })
+    let had_images = !images.is_empty()
+    for i in 0..images.len() {
+        let image = images[i].clone()
+        let item_caption = if i == 0u64 { caption.clone() } else { "".clone() }
+        let item_reply = if i == 0u64 { reply_to_message_id.clone() } else { Option<str>.None }
+        let client_message_id = new_client_id(mut state)
+        let wire_reply = match item_reply.clone() {
+            .Some(id) => id,
+            .None => "".clone(),
+        }
+        let request = wf.protocol.SendImageRequest {
+            client_message_id: client_message_id
+            chat_id: chat_id.clone()
+            image_path: image.path.clone()
+            caption: item_caption
+            reply_to_message_id: wire_reply
+            reply_to_chat_id: ""
+            is_zap: false
+        }
+        let pending_chat = match state.store.selected_chat_id.clone() {
+            .Some(id) => id,
+            .None => "".clone(),
+        }
+        let pending = PendingImage {
+            chat_id: pending_chat
+            draft_text: draft_text.clone()
+            reply_to_message_id: item_reply
+            image_path: image.path.clone()
+        }
+        actions.push(ComposerAction.SendImage { request: request, pending: pending })
+    }
+    for i in 0..files.len() {
+        let file = files[i].clone()
+        let first = !had_images && i == 0u64
+        let file_path = file.path.clone()
+        let client_message_id = new_client_id(mut state)
+        let item_caption = if first { caption.clone() } else { "".clone() }
+        let item_reply = if first { reply_to_message_id.clone() } else { Option<str>.None }
+        let wire_reply = match item_reply.clone() {
+            .Some(id) => id,
+            .None => "".clone(),
+        }
+        let outgoing = wf.app.rpc.OutgoingAttachment {
+            client_message_id: client_message_id
+            chat_id: chat_id.clone()
+            file_path: file_path.clone()
+            kind: file.kind.clone()
+            caption: item_caption
+            reply_to_message_id: wire_reply
+            voice_note: false
+            reply_to_chat_id: ""
+            is_zap: false
+        }
+        let pending_chat = match state.store.selected_chat_id.clone() {
+            .Some(id) => id,
+            .None => "".clone(),
+        }
+        let pending = PendingAttachment {
+            chat_id: pending_chat
+            draft_text: if first { draft_text.clone() } else { "".clone() }
+            reply_to_message_id: item_reply
+            tray_file: Option<(str, wf.protocol.AttachmentKind)>.Some((file_path, file.kind.clone()))
+        }
+        actions.push(ComposerAction.SendAttachment { outgoing: outgoing, pending: pending })
+    }
+    actions
+}
+
+/// Devuelve a la bandeja una foto de un envio que fallo.
+pub fn return_failed_image(
+    mut state: ComposerState,
+    path: str,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> needs { std.sys.Fs } {
+    if path.is_empty() || !state.attachments.pending_images.can_add_more() {
+        return []
+    }
+    match state.attachments.pending_images.stage(path.clone(), catalog.clone()) {
+        .Ok(()) => {
+            let message = catalog.t(TEXT_PHOTO_BACK_IN_TRAY)
+            state.toast_error = Option<str>.Some(message.clone())
+            let actions: Vec<ComposerAction> = []
+            actions.push(ComposerAction.ToastError { message: message })
+            actions
+        },
+        .Err(_) => [],
+    }
+}
+
+/// Devuelve a la bandeja un archivo de un envio que fallo.
+pub fn return_failed_file(
+    mut state: ComposerState,
+    path: str,
+    kind: wf.protocol.AttachmentKind,
+    catalog: wf.i18n.Catalog,
+) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return
+    }
+    let _ = state.attachments.pending_files.stage(path.clone(), kind, catalog)
+}
+
+/// Apaga la tarjeta del drop solo si el serial sigue siendo el vigente.
+pub fn expire_drop_flash(mut state: ComposerState, serial: u64) -> bool {
+    wf.app.composer_attachments.expire_drop_flash(mut state.attachments, serial)
+}
+
+/// Pone una o mas fotos en la bandeja; la primera rechazada corta el lote.
+pub fn stage_images(
+    mut state: ComposerState,
+    paths: Vec<str>,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> needs { std.sys.Fs } {
+    if state.store.selected_chat_id.is_none() {
+        return reject(mut state, catalog.t(TEXT_CHOOSE_CONVERSATION))
+    }
+    if !store_connected(state.store) {
+        return reject(mut state, catalog.t(TEXT_RECONNECT_BEFORE_SEND))
+    }
+    let failure: Option<str> = Option<str>.None
+    for i in 0..paths.len() {
+        match state.attachments.pending_images.stage(paths[i].clone(), catalog.clone()) {
+            .Err(error) => {
+                failure = Option<str>.Some(error)
+                break
+            },
+            .Ok(()) => (),
+        }
+    }
+    state.toast_error = failure.clone()
+    match failure {
+        .Some(message) => {
+            let actions: Vec<ComposerAction> = []
+            actions.push(ComposerAction.ToastError { message: message })
+            actions
+        },
+        .None => [],
+    }
+}
+
+/// Resuelve una ruta soltada, incluidos los URI file:/// y file://.
+pub fn resolve_dropped_path(raw: str) -> str {
+    if raw.starts_with("file:///") {
+        return std.text.replace(raw[8u64..raw.len()].clone(), "/", "\\")
+    }
+    if raw.starts_with("file://") {
+        return raw[7u64..raw.len()].clone()
+    }
+    raw.clone()
+}
+
+/// Extensiones de foto aceptadas por el compositor.
+pub fn is_image_extension(ext: str) -> bool {
+    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" || ext == "gif" || ext == "bmp"
+}
+
+/// Tipo de adjunto segun la extension del archivo soltado.
+pub fn attachment_kind_for_extension(ext: str) -> wf.protocol.AttachmentKind {
+    if ext == "mp4" || ext == "mkv" || ext == "mov" || ext == "webm" || ext == "avi" {
+        return wf.protocol.AttachmentKind.Video
+    }
+    if ext == "mp3" || ext == "ogg" || ext == "opus" || ext == "wav" || ext == "m4a" {
+        return wf.protocol.AttachmentKind.Audio
+    }
+    wf.protocol.AttachmentKind.Document
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let metadata = try {
+        std.sys.Fs.stat(path.clone())?
+    } catch {
+        _ => return false
+    }
+    metadata.kind is .File
+}
+
+/// Pone en la bandeja los archivos soltados sobre el compositor. Nada sale
+/// solo: esperan el boton de enviar y el campo toma el epigrafe.
+pub fn handle_dropped_paths(
+    mut state: ComposerState,
+    paths: Vec<str>,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> needs { std.sys.Fs } {
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return reject(mut state, catalog.t(TEXT_CHOOSE_CONVERSATION)),
+    }
+    if !store_connected(state.store) {
+        return reject(mut state, catalog.t(TEXT_RECONNECT_BEFORE_SEND))
+    }
+    let landed: Vec<(str, u64)> = []
+    let new_error: Option<str> = Option<str>.None
+    for i in 0..paths.len() {
+        let resolved = resolve_dropped_path(paths[i].clone())
+        if !is_regular_file(resolved.clone()) {
+            continue
+        }
+        let ext = wf.media.audio.extension_of(resolved.clone())
+        if is_image_extension(ext.clone()) {
+            match state.attachments.pending_images.stage(resolved.clone(), catalog.clone()) {
+                .Err(error) => {
+                    state.toast_error = Option<str>.Some(error.clone())
+                    new_error = Option<str>.Some(error)
+                },
+                .Ok(()) => {
+                    let draft = get_draft(state, chat_id.clone())
+                    draft.pending_attachment_paths.push(resolved.clone())
+                    state.chat_drafts.insert(chat_id.clone(), draft)
+                    state.drafts_dirty = true
+                    landed.push(wf.app.composer_attachments.file_label(resolved.clone()))
+                },
+            }
+        } else {
+            let kind = attachment_kind_for_extension(ext.clone())
+            match state.attachments.pending_files.stage(resolved.clone(), kind, catalog.clone()) {
+                .Ok(()) => {
+                    let draft = get_draft(state, chat_id.clone())
+                    draft.pending_attachment_paths.push(resolved.clone())
+                    state.chat_drafts.insert(chat_id.clone(), draft)
+                    state.drafts_dirty = true
+                    landed.push(wf.app.composer_attachments.file_label(resolved.clone()))
+                },
+                .Err(error) => {
+                    state.toast_error = Option<str>.Some(error.clone())
+                    new_error = Option<str>.Some(error)
+                },
+            }
+        }
+    }
+    let actions: Vec<ComposerAction> = []
+    if !landed.is_empty() {
+        let serial = wf.app.composer_attachments.show_drop_flash(mut state.attachments, landed)
+        actions.push(ComposerAction.ScheduleDropFlashClear {
+            serial: serial
+            delay_ms: DROP_FLASH_CLEAR_MS
+        })
+    }
+    match new_error {
+        .Some(message) => actions.push(ComposerAction.ToastError { message: message }),
+        .None => (),
+    }
+    actions
+}
+
+/// El campo dice que va a salir: texto o epigrafe de los adjuntos.
+pub fn refresh_composer_placeholder(state: ComposerState, catalog: wf.i18n.Catalog) -> str {
+    if state.attachments.pending_images.is_empty() && state.attachments.pending_files.is_empty() {
+        return catalog.t(TEXT_TYPE_MESSAGE)
+    }
+    catalog.t(TEXT_ADD_CAPTION)
+}
+
+/// Si el compositor tiene texto o adjuntos para enviar.
+pub fn composer_has_content(state: ComposerState) -> bool {
+    !state.text.trim().is_empty()
+        || !state.attachments.pending_images.is_empty()
+        || !state.attachments.pending_files.is_empty()
+}
+
+/// Pone las opciones de una foto de la bandeja en frente.
+pub fn select_pending_image(mut state: ComposerState, index: u64) {
+    state.attachments.pending_images.select(index)
+}
+
+/// Quita una foto de la bandeja.
+pub fn remove_pending_image(mut state: ComposerState, index: u64) {
+    state.attachments.pending_images.remove(index)
+}
+
+/// Quita un archivo de la bandeja.
+pub fn remove_pending_file(mut state: ComposerState, index: u64) {
+    state.attachments.pending_files.remove(index)
+}
+
+/// Abre el editor de imagen sobre una foto de la bandeja.
+pub fn edit_pending_image(state: ComposerState, index: u64) -> Vec<ComposerAction> {
+    let image = match state.attachments.pending_images.get(index) {
+        .Some(value) => value,
+        .None => return [],
+    }
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.OpenMediaEditor {
+        index: index
+        path: image.path.clone()
+        target: MediaEditorTarget.Chat
+    })
+    actions
+}
+
+/// Reemplaza en la bandeja la foto editada por la nueva; si no estaba, la
+/// agrega como una foto nueva.
+pub fn apply_edited_picture(
+    mut state: ComposerState,
+    source: str,
+    destination: str,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> needs { std.sys.Fs } {
+    if state.store.selected_chat_id.is_none() {
+        return []
+    }
+    if state.attachments.pending_images.replace(source.clone(), destination.clone()) {
+        return []
+    }
+    let one: Vec<str> = []
+    one.push(destination.clone())
+    stage_images(mut state, one, catalog)
+}
+
+/// Procesa un evento devuelto por el editor de imagenes.
+pub fn on_media_editor_event(
+    mut state: ComposerState,
+    move event: MediaEditorEvent,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> needs { std.sys.Fs } {
+    match move event {
+        .Applied { source, destination, target } => match target {
+            .Chat => apply_edited_picture(mut state, source, destination, catalog),
+            .Status => {
+                let actions: Vec<ComposerAction> = []
+                actions.push(ComposerAction.PublishEditedStatus { source: source, destination: destination })
+                actions
+            },
+        },
+        .SendSticker { webp_data } => {
+            let chat_id = match state.store.selected_chat_id.clone() {
+                .Some(value) => value,
+                .None => return reject(mut state, catalog.t(TEXT_CHOOSE_CONVERSATION)),
+            }
+            let prepared = PreparedSticker { webp_data: webp_data }
+            send_sticker(mut state, prepared, chat_id, Option<str>.None, catalog)
+        },
+        .Cancelled => [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Envio de archivos y notas de voz
+// ---------------------------------------------------------------------------
+
+/// Envia un archivo que no es una foto a la conversacion abierta.
+pub fn send_attachment(
+    mut state: ComposerState,
+    path: str,
+    kind: wf.protocol.AttachmentKind,
+    caption: str,
+    voice_note: bool,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> {
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return reject(mut state, catalog.t(TEXT_CHOOSE_CONVERSATION)),
+    }
+    send_attachment_to(mut state, chat_id, path, kind, caption, voice_note, catalog)
+}
+
+/// Envia la nota que el microfono termino de codificar al chat donde empezo.
+pub fn send_voice_note(
+    mut state: ComposerState,
+    chat_id: str,
+    path: str,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> {
+    send_attachment_to(
+        mut state,
+        chat_id,
+        path,
+        wf.protocol.AttachmentKind.Audio,
+        "".clone(),
+        true,
+        catalog,
+    )
+}
+
+/// Envia un archivo a una conversacion concreta, citando si es la abierta.
+pub fn send_attachment_to(
+    mut state: ComposerState,
+    chat_id: str,
+    path: str,
+    kind: wf.protocol.AttachmentKind,
+    caption: str,
+    voice_note: bool,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> {
+    if !store_connected(state.store) {
+        return reject(mut state, catalog.t(TEXT_RECONNECT_BEFORE_SEND))
+    }
+    let is_selected = match state.store.selected_chat_id.clone() {
+        .Some(value) => value == chat_id,
+        .None => false,
+    }
+    let reply_to_message_id = if is_selected {
+        state.replying_to_message_id.clone()
+    } else {
+        Option<str>.None
+    }
+    clear_toast_error(mut state)
+    let client_message_id = new_client_id(mut state)
+    let wire_reply = match reply_to_message_id.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+    let outgoing = wf.app.rpc.OutgoingAttachment {
+        client_message_id: client_message_id
+        chat_id: chat_id.clone()
+        file_path: path.clone()
+        kind: kind.clone()
+        caption: caption.clone()
+        reply_to_message_id: wire_reply
+        voice_note: voice_note
+        reply_to_chat_id: "".clone()
+        is_zap: false
+    }
+    let pending = PendingAttachment {
+        chat_id: chat_id.clone()
+        draft_text: "".clone()
+        reply_to_message_id: Option<str>.None
+        tray_file: Option<(str, wf.protocol.AttachmentKind)>.None
+    }
+    let had_draft = match state.chat_drafts.lookup_str(chat_id.clone()) {
+        .Some(_) => true,
+        .None => false,
+    }
+    if had_draft {
+        let draft = get_draft(state, chat_id.clone())
+        draft.reply_to_message_id = Option<str>.None
+        if draft.is_empty() {
+            let _ = state.chat_drafts.remove(chat_id.clone())
+        } else {
+            state.chat_drafts.insert(chat_id.clone(), draft)
+        }
+        state.drafts_dirty = true
+    }
+    if is_selected && state.replying_to_message_id == reply_to_message_id {
+        state.replying_to_message_id = Option<str>.None
+    }
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.SendAttachment { outgoing: outgoing, pending: pending })
+    actions
+}
+
+/// Ruta de destino de un video recortado dentro del directorio de datos.
+pub fn trimmed_video_destination(data_dir: str, source_path: str, id: str) -> str {
+    let ext = wf.media.audio.extension_of(source_path)
+    let chosen = if ext.is_empty() { "mp4".clone() } else { ext }
+    let folder = wf.model.join_path(data_dir, "trimmed")
+    wf.model.join_path(folder, "${id}.${chosen}")
+}
+
+/// Resultado del recorte de video (el ffmpeg real vive en el host).
+pub fn finish_trimmed_video(
+    mut state: ComposerState,
+    destination: str,
+    caption: str,
+    result: Result<(), str>,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> {
+    match result {
+        .Ok(()) => send_attachment(
+            mut state,
+            destination,
+            wf.protocol.AttachmentKind.Video,
+            caption,
+            false,
+            catalog,
+        ),
+        .Err(error) => reject(mut state, error),
+    }
+}
+
+/// Abre el selector de fotos.
+pub fn choose_image(state: ComposerState, catalog: wf.i18n.Catalog) -> Vec<ComposerAction> {
+    if !store_connected(state.store)
+        || state.store.selected_chat_id.is_none() {
+        return []
+    }
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.ChooseImages { prompt: catalog.t(TEXT_CHOOSE_PHOTOS) })
+    actions
+}
+
+/// Abre el selector de archivo para enviar.
+pub fn choose_attachment(
+    state: ComposerState,
+    kind: wf.protocol.AttachmentKind,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> {
+    if !store_connected(state.store)
+        || state.store.selected_chat_id.is_none() {
+        return []
+    }
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.ChooseAttachment {
+        kind: kind.clone()
+        prompt: catalog.t(TEXT_CHOOSE_FILE)
+    })
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Stickers
+// ---------------------------------------------------------------------------
+
+/// Abre el selector de imagen para preparar un sticker.
+pub fn choose_sticker(state: ComposerState, catalog: wf.i18n.Catalog) -> Vec<ComposerAction> {
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return []
+    }
+    if !store_connected(state.store) || state.sticker_preparing {
+        return []
+    }
+    let reply_to_message_id = state.replying_to_message_id.clone()
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.ChooseSticker {
+        prompt: catalog.t(TEXT_CHOOSE_STICKER_IMAGE)
+        chat_id: chat_id
+        reply_to_message_id: reply_to_message_id
+    })
+    actions
+}
+
+/// Marca que la imagen elegida se esta convirtiendo en sticker.
+pub fn begin_sticker_preparation(mut state: ComposerState) {
+    state.sticker_preparing = true
+    clear_toast_error(mut state)
+}
+
+/// Resultado de convertir la imagen elegida en sticker WebP.
+pub fn sticker_prepare_result(
+    mut state: ComposerState,
+    result: Result<PreparedSticker, str>,
+    chat_id: str,
+    reply_to_message_id: Option<str>,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> {
+    state.sticker_preparing = false
+    match result {
+        .Ok(prepared) => send_sticker(mut state, prepared, chat_id, reply_to_message_id, catalog),
+        .Err(error) => reject(mut state, error),
+    }
+}
+
+/// Envia un sticker preparado a una conversacion.
+pub fn send_sticker(
+    mut state: ComposerState,
+    prepared: PreparedSticker,
+    chat_id: str,
+    reply_to_message_id: Option<str>,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> {
+    if !store_connected(state.store) {
+        return reject(mut state, catalog.t(TEXT_RECONNECT_BEFORE_SEND))
+    }
+    clear_toast_error(mut state)
+    let client_message_id = new_client_id(mut state)
+    let wire_reply = match reply_to_message_id.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+    let request = wf.protocol.SendStickerRequest {
+        client_message_id: client_message_id
+        chat_id: chat_id.clone()
+        webp_data: prepared.webp_data.clone()
+        reply_to_message_id: wire_reply
+        reply_to_chat_id: ""
+    }
+    let had_draft = match state.chat_drafts.lookup_str(chat_id.clone()) {
+        .Some(_) => true,
+        .None => false,
+    }
+    if had_draft {
+        let draft = get_draft(state, chat_id.clone())
+        draft.reply_to_message_id = Option<str>.None
+        if draft.is_empty() {
+            let _ = state.chat_drafts.remove(chat_id.clone())
+        } else {
+            state.chat_drafts.insert(chat_id.clone(), draft)
+        }
+        state.drafts_dirty = true
+    }
+    let is_selected = match state.store.selected_chat_id.clone() {
+        .Some(value) => value == chat_id,
+        .None => false,
+    }
+    if is_selected && state.replying_to_message_id == reply_to_message_id {
+        state.replying_to_message_id = Option<str>.None
+    }
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.SendSticker { request: request })
+    actions
+}
+
+/// Pide la biblioteca de stickers; si ya hay un pedido en vuelo solo marca
+/// que hace falta refrescar en el proximo barrido.
+pub fn load_stickers(mut state: ComposerState) -> Vec<ComposerAction> {
+    if state.sticker_library_loading {
+        state.sticker_refresh_pending = true
+        return []
+    }
+    state.sticker_refresh_pending = false
+    state.sticker_library_loading = true
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.LoadStickers)
+    actions
+}
+
+/// La respuesta de la biblioteca llego (o fallo): se apaga el loading.
+pub fn finish_sticker_load(mut state: ComposerState) {
+    state.sticker_library_loading = false
+}
+
+/// Barrido de un segundo: refresca la biblioteca una vez por tanda.
+pub fn sweep_stickers(mut state: ComposerState) -> Vec<ComposerAction> {
+    if state.sticker_refresh_pending {
+        if !state.sticker_tray_open {
+            state.sticker_refresh_pending = false
+        } else if !state.sticker_library_loading {
+            return load_stickers(mut state)
+        }
+    }
+    []
+}
+
+/// Envia un sticker de la biblioteca a la conversacion abierta.
+pub fn send_sticker_from_library(
+    mut state: ComposerState,
+    sticker_id: str,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> {
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return reject(mut state, catalog.t(TEXT_CHOOSE_CONVERSATION)),
+    }
+    if !store_connected(state.store) {
+        return reject(mut state, catalog.t(TEXT_RECONNECT_BEFORE_SEND))
+    }
+    if sticker_id.trim().is_empty() {
+        return reject(mut state, catalog.t(TEXT_STICKER_UNAVAILABLE))
+    }
+    clear_toast_error(mut state)
+    let client_message_id = new_client_id(mut state)
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.SendStickerFromLibrary {
+        client_message_id: client_message_id
+        chat_id: chat_id
+        sticker_id: sticker_id.clone()
+    })
+    actions
+}
+
+/// Pide el sonido de un sticker una sola vez (el host lo descarga).
+pub fn request_sticker_sound(
+    mut state: ComposerState,
+    chat_id: str,
+    message_id: str,
+) -> Vec<ComposerAction> {
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    if state.sticker_sound_wanted.contains(key.clone()) {
+        return []
+    }
+    let _ = state.sticker_sound_wanted.insert(key)
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.RequestMessageSound {
+        chat_id: chat_id.clone()
+        message_id: message_id.clone()
+    })
+    actions
+}
+
+/// El pedido del sonido fallo: se suelta para poder reintentar.
+pub fn sticker_sound_failed(mut state: ComposerState, chat_id: str, message_id: str) {
+    let key = pair_key(chat_id, message_id)
+    let _ = state.sticker_sound_wanted.remove(key)
+}
+
+/// Un toque sobre un sticker con sonido.
+pub fn tap_sticker_sound(
+    mut state: ComposerState,
+    chat_id: str,
+    message_id: str,
+    cached: bool,
+) -> Vec<ComposerAction> {
+    if cached {
+        let actions: Vec<ComposerAction> = []
+        actions.push(ComposerAction.ToggleStickerSound {
+            chat_id: chat_id.clone()
+            message_id: message_id.clone()
+        })
+        actions
+    } else {
+        request_sticker_sound(mut state, chat_id, message_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quick ask
+// ---------------------------------------------------------------------------
+
+/// Abre el modo rapido sobre el chat abierto.
+pub fn open_quick_ask(
+    mut state: ComposerState,
+    agents: Vec<wf.app.quick_ask.AskAgent>,
+) -> Vec<ComposerAction> {
+    if !state.screen_is_chats {
+        return []
+    }
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return []
+    }
+    wf.app.quick_ask.open(mut state.quick_ask, chat_id.clone(), agents)
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.QuickAskOpened { chat_id: chat_id })
+    actions
+}
+
+/// Cierra el modo rapido y devuelve el foco al compositor.
+pub fn close_quick_ask(mut state: ComposerState) -> Vec<ComposerAction> {
+    wf.app.quick_ask.close(mut state.quick_ask)
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.FocusComposer)
+    actions
+}
+
+/// Envia la pregunta del modo rapido al agente elegido.
+pub fn submit_quick_ask(
+    mut state: ComposerState,
+    messages: Vec<wf.protocol.Message>,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> {
+    let request = match wf.app.quick_ask.take_question(mut state.quick_ask) {
+        .Some(value) => value,
+        .None => return []
+    }
+    let selected = state.store.selected_chat_id.clone()
+    let same_chat = match selected {
+        .Some(chat_id) => chat_id == request.chat_id,
+        .None => false,
+    }
+    let context = if same_chat {
+        wf.app.quick_ask.question_context(messages, catalog)
+    } else {
+        []
+    }
+    wf.app.quick_ask.mark_pending(mut state.quick_ask, request.chat_id.clone())
+    let ask = wf.protocol.AgentAskRequest {
+        agent_id: request.agent
+        chat_id: request.chat_id
+        question: request.question
+        context: context
+    }
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.AgentAsk { request: ask })
+    actions
+}
+
+/// El backend fallo la pregunta del modo rapido.
+pub fn quick_ask_failed(mut state: ComposerState, message: str) {
+    wf.app.quick_ask.fail(mut state.quick_ask, message)
+}
+
+/// El usuario cancelo la pregunta en vuelo.
+pub fn quick_ask_cancelled(mut state: ComposerState) {
+    wf.app.quick_ask.cancel(mut state.quick_ask)
+}
+
+/// Escribe la respuesta del agente en el compositor del chat abierto.
+pub fn apply_agent_answer(mut state: ComposerState, text: str) -> Vec<ComposerAction> {
+    let existing = state.text.clone()
+    let merged = if existing.trim().is_empty() {
+        text.clone()
+    } else {
+        "${existing.trim_end()}
+${text}"
+    }
+    state.text = merged.clone()
+    state.cursor = merged.len()
+    update_active_draft_text(mut state, merged.clone())
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.SetText { text: merged.clone(), cursor: merged.len() })
+    actions.push(ComposerAction.FocusComposer)
+    actions
+}
+
+/// Aplica la respuesta de AgentAsk: si el chat sigue abierto la escribe en el
+/// campo; si no, la guarda en el borrador de su conversacion.
+pub fn apply_agent_answer_for_chat(
+    mut state: ComposerState,
+    chat_id: str,
+    text: str,
+) -> bool {
+    let selected = state.store.selected_chat_id.clone()
+    let same_chat = match selected {
+        .Some(value) => value == chat_id,
+        .None => false,
+    }
+    if same_chat {
+        apply_agent_answer(mut state, text)
+        return true
+    }
+    let existing = match state.chat_drafts.lookup_str(chat_id.clone()) {
+        .Some(value) => Option<ChatDraft>.Some(value),
+        .None => Option<ChatDraft>.None,
+    }
+    match existing {
+        .Some(draft) => {
+            let next = if draft.text.trim().is_empty() {
+                text.clone()
+            } else {
+                "${draft.text.trim_end()}
+${text}"
+            }
+            draft.text = next
+            state.chat_drafts.insert(chat_id.clone(), draft)
+        },
+        .None => {
+            state.chat_drafts.insert(chat_id.clone(), ChatDraft { text: text.clone() })
+        },
+    }
+    state.drafts_dirty = true
+    true
+}
+
+/// Toma la respuesta de AgentAsk del quick ask y la aplica a su chat.
+pub fn receive_agent_answer(mut state: ComposerState, answer_text: str) -> Option<str> {
+    let answer = match wf.app.quick_ask.take_answer(mut state.quick_ask, answer_text) {
+        .Some(value) => value,
+        .None => return Option<str>.None,
+    }
+    let chat_id = answer.0.clone()
+    let text = answer.1.clone()
+    let _ = apply_agent_answer_for_chat(mut state, chat_id.clone(), text)
+    Option<str>.Some(chat_id)
+}
+
+/// Envia el texto de un borrador de la bandeja de agentes.
+pub fn send_agent_draft(
+    mut state: ComposerState,
+    draft_id: i64,
+    chat_id: str,
+    text: str,
+    catalog: wf.i18n.Catalog,
+) -> AgentDraftOutcome {
+    if !store_connected(state.store) {
+        return AgentDraftOutcome {
+            accepted: false
+            error: Option<str>.Some(catalog.t(TEXT_RECONNECT_BEFORE_SEND))
+            action: Option<ComposerAction>.None
+        }
+    }
+    match wf.app.text.validate_text_message(text.clone(), catalog.clone()) {
+        .Err(error) => {
+            return AgentDraftOutcome {
+                accepted: false
+                error: Option<str>.Some(error)
+                action: Option<ComposerAction>.None
+            }
+        },
+        .Ok(()) => (),
+    }
+    let client_message_id = new_client_id(mut state)
+    let request = wf.protocol.SendTextRequest {
+        client_message_id: client_message_id
+        chat_id: chat_id.clone()
+        text: text.clone()
+        reply_to_message_id: ""
+        mentioned_jids: []
+        reply_to_chat_id: ""
+    }
+    let pending = PendingText {
+        chat_id: chat_id.clone()
+        draft_text: text.clone()
+        reply_to_message_id: Option<str>.None
+        mentions: []
+        draft_id: Option<i64>.Some(draft_id)
+    }
+    AgentDraftOutcome {
+        accepted: true
+        error: Option<str>.None
+        action: Option<ComposerAction>.Some(ComposerAction.SendText { request: request, pending: pending })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encuestas y respuestas interactivas
+// ---------------------------------------------------------------------------
+
+priv fn vec_has_str(values: Vec<str>, needle: str) -> bool {
+    for i in 0..values.len() {
+        if values[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Aplica un voto completo al contenido de una encuesta y devuelve el nuevo
+/// contenido (port de optimistic_poll_vote de whatfast-model).
+pub fn optimistic_poll_vote(
+    poll: wf.protocol.PollContent,
+    selected_options: Vec<str>,
+) -> wf.protocol.PollContent {
+    let previous: Vec<str> = []
+    for i in 0..poll.options.len() {
+        if poll.options[i].selected_by_me {
+            previous.push(poll.options[i].name.clone())
+        }
+    }
+    let had_previous = !previous.is_empty()
+    let has_next = !selected_options.is_empty()
+    let total_voters = if !had_previous && has_next {
+        std.u32.saturating_add(poll.total_voters, 1u32)
+    } else if had_previous && !has_next {
+        std.u32.saturating_sub(poll.total_voters, 1u32)
+    } else {
+        poll.total_voters
+    }
+    let options: Vec<wf.protocol.PollOption> = []
+    for i in 0..poll.options.len() {
+        let option = poll.options[i].clone()
+        let was_selected = vec_has_str(previous.clone(), option.name.clone())
+        let is_selected = vec_has_str(selected_options.clone(), option.name.clone())
+        let vote_count = if was_selected && !is_selected {
+            std.u32.saturating_sub(option.vote_count, 1u32)
+        } else if !was_selected && is_selected {
+            std.u32.saturating_add(option.vote_count, 1u32)
+        } else {
+            option.vote_count
+        }
+        options.push(wf.protocol.PollOption {
+            name: option.name.clone()
+            vote_count: vote_count
+            selected_by_me: is_selected
+            voters: option.voters.clone()
+        })
+    }
+    wf.protocol.PollContent {
+        question: poll.question.clone()
+        options: options
+        selectable_options_count: poll.selectable_options_count
+        total_voters: total_voters
+    }
+}
+
+/// Aplica el voto al mensaje de encuesta del store y devuelve la encuesta
+/// anterior para poder revertirla.
+pub fn apply_poll_vote(
+    mut store: wf.model.Store,
+    chat_id: str,
+    message_id: str,
+    selected_options: Vec<str>,
+) -> Option<wf.protocol.PollContent> {
+    let message = match store.message_by_id(chat_id.clone(), message_id.clone()) {
+        .Some(value) => value,
+        .None => return Option<wf.protocol.PollContent>.None,
+    }
+    if message.chat_id != chat_id {
+        return Option<wf.protocol.PollContent>.None
+    }
+    match message.content.clone() {
+        .Some(.Poll(poll)) => {
+            let previous = poll.clone()
+            let next = optimistic_poll_vote(poll, selected_options)
+            let updated = message.clone()
+            updated.content = Option.Some(wf.protocol.Message_Content.Poll(next))
+            store.upsert_message(updated)
+            Option<wf.protocol.PollContent>.Some(previous)
+        },
+        _ => Option<wf.protocol.PollContent>.None,
+    }
+}
+
+/// Pone la encuesta anterior en el mensaje del store.
+pub fn restore_poll_content(
+    mut store: wf.model.Store,
+    chat_id: str,
+    message_id: str,
+    content: wf.protocol.PollContent,
+) -> bool {
+    let message = match store.message_by_id(chat_id.clone(), message_id.clone()) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if message.chat_id != chat_id {
+        return false
+    }
+    match message.content.clone() {
+        .Some(.Poll(_)) => {
+            let updated = message.clone()
+            updated.content = Option.Some(wf.protocol.Message_Content.Poll(content.clone()))
+            store.upsert_message(updated)
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Vota una encuesta del chat abierto con generacion para descartar
+/// respuestas viejas.
+pub fn vote_poll(
+    mut state: ComposerState,
+    poll_message_id: str,
+    selected_options: Vec<str>,
+) -> Vec<ComposerAction> {
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return []
+    }
+    let key = pair_key(chat_id.clone(), poll_message_id.clone())
+    let previous_generation = match state.poll_vote_generations.lookup_str(key.clone()) {
+        .Some(value) => value,
+        .None => 0u64,
+    }
+    let generation = std.u64.wrapping_add(previous_generation, 1u64)
+    state.poll_vote_generations.insert(key.clone(), generation)
+    let previous = match apply_poll_vote(
+        mut state.store,
+        chat_id.clone(),
+        poll_message_id.clone(),
+        selected_options.clone(),
+    ) {
+        .Some(value) => value,
+        .None => return []
+    }
+    state.pending_poll_votes.insert(key, PollVoteIntent {
+        generation: generation
+        previous: previous
+    })
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.VotePoll {
+        chat_id: chat_id.clone()
+        poll_message_id: poll_message_id.clone()
+        selected_options: selected_options.clone()
+        generation: generation
+    })
+    actions
+}
+
+/// Revierte un voto fallido solo si su generacion sigue siendo la vigente.
+pub fn rollback_poll_vote(
+    mut state: ComposerState,
+    chat_id: str,
+    poll_message_id: str,
+    generation: u64,
+) -> bool {
+    let key = pair_key(chat_id.clone(), poll_message_id.clone())
+    let current = match state.poll_vote_generations.lookup_str(key.clone()) {
+        .Some(value) => value,
+        .None => 0u64,
+    }
+    if current != generation {
+        return false
+    }
+    let pending = match state.pending_poll_votes.remove(key) {
+        .Some(value) => value,
+        .None => return false
+    }
+    let _ = restore_poll_content(mut state.store, chat_id, poll_message_id, pending.previous)
+    true
+}
+
+/// Aplica la respuesta de VotePoll: solo la generacion vigente actualiza el
+/// mensaje y limpia el intento pendiente.
+pub fn apply_poll_vote_response(
+    mut state: ComposerState,
+    chat_id: str,
+    poll_message_id: str,
+    generation: u64,
+    message: Option<wf.protocol.Message>,
+) -> bool {
+    let key = pair_key(chat_id, poll_message_id)
+    let current = match state.poll_vote_generations.lookup_str(key.clone()) {
+        .Some(value) => value,
+        .None => 0u64,
+    }
+    if current != generation {
+        return false
+    }
+    let _ = state.pending_poll_votes.remove(key)
+    match message {
+        .Some(value) => state.store.upsert_message(value),
+        .None => (),
+    }
+    true
+}
+
+/// Repone el voto pendiente en una instantanea de la encuesta para que un
+/// snapshot no pise el intento del usuario.
+pub fn preserve_pending_poll_intent(
+    state: ComposerState,
+    message: wf.protocol.Message,
+) -> wf.protocol.Message {
+    let key = pair_key(message.chat_id.clone(), message.id.clone())
+    let pending = match state.pending_poll_votes.lookup_str(key) {
+        .Some(value) => value,
+        .None => return message.clone(),
+    }
+    let output = message.clone()
+    match output.content.clone() {
+        .Some(.Poll(_)) => {
+            output.content = Option.Some(wf.protocol.Message_Content.Poll(pending.previous.clone()))
+        },
+        _ => (),
+    }
+    output
+}
+
+/// Crea una encuesta en la conversacion abierta.
+pub fn create_poll(
+    mut state: ComposerState,
+    question: str,
+    options: Vec<str>,
+    selectable_options_count: u32,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> {
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return reject(mut state, catalog.t(TEXT_CHOOSE_CONVERSATION)),
+    }
+    if !store_connected(state.store) {
+        return reject(mut state, catalog.t(TEXT_RECONNECT_BEFORE_SEND))
+    }
+    clear_toast_error(mut state)
+    let client_message_id = new_client_id(mut state)
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.CreatePoll {
+        client_message_id: client_message_id
+        chat_id: chat_id
+        question: question.clone()
+        options: options.clone()
+        selectable_options_count: selectable_options_count
+    })
+    actions
+}
+
+/// Responde una opcion de un mensaje interactivo.
+pub fn answer_interactive_option(
+    mut state: ComposerState,
+    message_id: str,
+    option: wf.protocol.InteractiveOption,
+    button_text: str,
+) -> Vec<ComposerAction> {
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return []
+    }
+    let client_message_id = new_client_id(mut state)
+    let request = wf.protocol.SendInteractiveReplyRequest {
+        client_message_id: client_message_id
+        chat_id: chat_id
+        message_id: message_id.clone()
+        label: option.label.clone()
+        kind: option.kind.clone()
+        flow_name: option.flow_name.clone()
+        payload_json: option.payload_json.clone()
+        option_id: option.id.clone()
+        button_text: button_text.clone()
+    }
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.SendInteractiveReply { request: request })
+    actions
+}
+
+/// Abre el formulario de encuesta.
+pub fn open_poll_composer(mut state: ComposerState, catalog: wf.i18n.Catalog) -> Vec<ComposerAction> {
+    if state.store.selected_chat_id.is_none() {
+        return reject(mut state, catalog.t(TEXT_CHOOSE_CONVERSATION))
+    }
+    state.poll_composer_open = true
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.OpenPollComposer)
+    actions
+}
+
+/// Respuesta del formulario de encuesta.
+pub fn on_poll_action(
+    mut state: ComposerState,
+    move action: wf.app.message_actions.PollAction,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> {
+    state.poll_composer_open = false
+    match move action {
+        .Create { question, options, selectable_options_count } => {
+            create_poll(mut state, question, options, selectable_options_count, catalog)
+        },
+        .Cancel => [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Acciones del clip y de la bandeja de stickers
+// ---------------------------------------------------------------------------
+
+/// Abre o cierra la bandeja de stickers.
+pub fn toggle_sticker_tray(mut state: ComposerState) -> Vec<ComposerAction> {
+    let is_sticker_tab = state.sticker_tray_open && state.panel_tab == PanelTab.Sticker
+    if is_sticker_tab {
+        state.sticker_tray_open = false
+        return []
+    }
+    state.panel_tab = PanelTab.Sticker
+    state.emoji_panel.tab = wf.app.emoji_panel.ComposerTab.Sticker
+    if !is_reaction_target(state) {
+        state.emoji_target = Option<EmojiTarget>.None
+    }
+    refresh_emoji_target_flags(mut state)
+    state.sticker_tray_open = true
+    load_stickers(mut state)
+}
+
+/// Respuesta de una accion del menu del clip.
+pub fn on_attachment_action(
+    mut state: ComposerState,
+    move action: wf.app.message_actions.AttachmentAction,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> {
+    match move action {
+        .Send { path, kind } => {
+            send_attachment(mut state, path, kind, "".clone(), false, catalog)
+        },
+        .Open { path } => {
+            let normalized = std.text.replace(path, "\\", "/")
+            let url = "file:///${normalized}"
+            let actions: Vec<ComposerAction> = []
+            actions.push(ComposerAction.OpenUrl { url: url })
+            actions
+        },
+        .Saved { path: _ } => {
+            clear_toast_error(mut state)
+            []
+        },
+        .SaveFailed { message } => reject(mut state, message),
+        .Failed { message } => reject(mut state, message),
+        .Photo => choose_image(state, catalog),
+        .Poll => open_poll_composer(mut state, catalog),
+        .Sticker => toggle_sticker_tray(mut state),
+        .MakeSticker => choose_sticker(state, catalog),
+        .Contact => {
+            let actions: Vec<ComposerAction> = []
+            actions.push(ComposerAction.OpenShareContactPicker)
+            actions
+        },
+        .Zap => {
+            let actions: Vec<ComposerAction> = []
+            actions.push(ComposerAction.OpenZapComposer)
+            actions
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nota de voz
+// ---------------------------------------------------------------------------
+
+/// Cuantas barras tiene la onda de la nota de voz.
+pub fn recording_wave_level(levels: Vec<f32>) -> f32 {
+    let peak: f32 = 0.0
+    for i in 0..levels.len() {
+        peak = std.f32.max(peak, levels[i])
+    }
+    let scaled = peak * RECORDING_BAR_GAIN
+    std.f32.max(RECORDING_BAR_MIN, std.f32.min(RECORDING_BAR_MAX, scaled))
+}
+
+/// La conversacion que recibe la nota, o None si se descarto.
+pub fn note_target(state: Option<RecordingState>) -> Option<str> {
+    match state {
+        .Some(rec) => {
+            if rec.discarded {
+                Option<str>.None
+            } else {
+                Option<str>.Some(rec.chat_id.clone())
+            }
+        },
+        .None => Option<str>.None,
+    }
+}
+
+/// Empieza a grabar una nota en la conversacion abierta.
+pub fn start_voice_recording(
+    mut state: ComposerState,
+    now_ms: i64,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> {
+    if state.recording.is_some() {
+        return []
+    }
+    if !store_connected(state.store) {
+        return reject(mut state, catalog.t(TEXT_RECONNECT_BEFORE_SEND))
+    }
+    let chat_id = match state.store.selected_chat_id.clone() {
+        .Some(value) => value,
+        .None => return reject(mut state, catalog.t(TEXT_CHOOSE_CONVERSATION)),
+    }
+    clear_toast_error(mut state)
+    state.recorder_generation = std.u64.wrapping_add(state.recorder_generation, 1u64)
+    let generation = state.recorder_generation
+    state.recording = Option<RecordingState>.Some(RecordingState {
+        started_ms: now_ms
+        finishing: false
+        chat_id: chat_id
+        discarded: false
+        paused: false
+        paused_at_ms: Option<i64>.None
+        paused_total_ms: 0i64
+        levels: []
+    })
+    state.recorder_levels.clear()
+    let actions: Vec<ComposerAction> = []
+    if !state.recorder_tick {
+        state.recorder_tick = true
+        actions.push(ComposerAction.ScheduleRecordingTick { interval_ms: RECORDING_TICK_MS })
+    }
+    actions.push(ComposerAction.RecorderStart { generation: generation })
+    actions
+}
+
+/// Pausa la captura: el reloj y la onda quedan quietos.
+pub fn pause_voice_recording(mut state: ComposerState, now_ms: i64) -> Vec<ComposerAction> {
+    let rec = match state.recording.clone() {
+        .Some(value) => value,
+        .None => return []
+    }
+    if rec.paused || rec.finishing {
+        return []
+    }
+    let updated = rec.clone()
+    updated.paused = true
+    updated.paused_at_ms = Option<i64>.Some(now_ms)
+    state.recording = Option<RecordingState>.Some(updated)
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.RecorderPause { generation: state.recorder_generation })
+    actions
+}
+
+/// Reanuda la captura descontando el tiempo pausado.
+pub fn resume_voice_recording(mut state: ComposerState, now_ms: i64) -> Vec<ComposerAction> {
+    let rec = match state.recording.clone() {
+        .Some(value) => value,
+        .None => return []
+    }
+    if !rec.paused || rec.finishing {
+        return []
+    }
+    let updated = rec.clone()
+    match rec.paused_at_ms {
+        .Some(paused_at) => {
+            updated.paused_total_ms = std.i64.saturating_add(
+                rec.paused_total_ms,
+                std.i64.saturating_sub(now_ms, paused_at),
+            )
+            updated.paused_at_ms = Option<i64>.None
+        },
+        .None => (),
+    }
+    updated.paused = false
+    state.recording = Option<RecordingState>.Some(updated)
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.RecorderResume { generation: state.recorder_generation })
+    actions
+}
+
+/// Cierra el microfono y pide codificar la nota.
+pub fn stop_voice_recording(mut state: ComposerState) -> Vec<ComposerAction> {
+    let rec = match state.recording.clone() {
+        .Some(value) => value,
+        .None => return []
+    }
+    if rec.finishing {
+        return []
+    }
+    let updated = rec.clone()
+    updated.finishing = true
+    state.recording = Option<RecordingState>.Some(updated)
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.RecorderStop { generation: state.recorder_generation })
+    actions
+}
+
+/// Descarta la nota sin enviarla, dejando el estado hasta que el hilo avise.
+pub fn discard_voice_recording(mut state: ComposerState) -> Vec<ComposerAction> {
+    let rec = match state.recording.clone() {
+        .Some(value) => value,
+        .None => return []
+    }
+    if rec.discarded {
+        return []
+    }
+    let updated = rec.clone()
+    updated.discarded = true
+    state.recording = Option<RecordingState>.Some(updated)
+    let actions: Vec<ComposerAction> = []
+    actions.push(ComposerAction.RecorderCancel { generation: state.recorder_generation })
+    actions
+}
+
+/// Cancela la nota (boton de descartar).
+pub fn cancel_voice_recording(mut state: ComposerState) -> Vec<ComposerAction> {
+    discard_voice_recording(mut state)
+}
+
+/// Encola un evento del hilo del microfono para el proximo tick.
+pub fn push_recorder_event(mut state: ComposerState, event: RecorderEvent) {
+    state.recorder_events.push(event.clone())
+}
+
+/// Encola niveles de audio capturados para el proximo tick.
+pub fn push_recorder_levels(mut state: ComposerState, levels: Vec<f32>) {
+    for i in 0..levels.len() {
+        state.recorder_levels.push(levels[i])
+    }
+}
+
+/// Lee los eventos del microfono, actualiza la onda y corta sola a los 5 min.
+pub fn tick_recording(
+    mut state: ComposerState,
+    now_ms: i64,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> {
+    let generation = state.recorder_generation
+    let events = state.recorder_events.clone()
+    state.recorder_events.clear()
+    let actions: Vec<ComposerAction> = []
+    for i in 0..events.len() {
+        let event = events[i].clone()
+        if event.generation() != generation {
+            continue
+        }
+        match event {
+            .Started { generation: _ } => (),
+            .Finished { path, duration_ms, generation: _ } => {
+                let taken = state.recording.clone()
+                state.recording = Option<RecordingState>.None
+                match note_target(taken) {
+                    .Some(chat_id) => {
+                        if duration_ms >= MIN_VOICE_MS {
+                            let sent = send_voice_note(mut state, chat_id, path.clone(), catalog.clone())
+                            for j in 0..sent.len() {
+                                actions.push(sent[j].clone())
+                            }
+                        } else {
+                            actions.push(ComposerAction.DeleteFile { path: path.clone() })
+                            let message = catalog.t(TEXT_VOICE_TOO_SHORT)
+                            state.toast_error = Option<str>.Some(message.clone())
+                            actions.push(ComposerAction.ToastError { message: message })
+                        }
+                    },
+                    .None => {
+                        actions.push(ComposerAction.DeleteFile { path: path.clone() })
+                    },
+                }
+            },
+            .Failed { message, generation: _ } => {
+                let discarded = match state.recording.clone() {
+                    .Some(rec) => rec.discarded,
+                    .None => false,
+                }
+                state.recording = Option<RecordingState>.None
+                if !discarded {
+                    state.toast_error = Option<str>.Some(message.clone())
+                    actions.push(ComposerAction.ToastError { message: message })
+                }
+            },
+            .Cancelled { generation: _ } => {
+                state.recording = Option<RecordingState>.None
+            },
+        }
+    }
+    let new_levels = state.recorder_levels.clone()
+    state.recorder_levels.clear()
+    let bar = recording_wave_level(new_levels)
+    match state.recording.clone() {
+        .Some(rec) => {
+            if !rec.paused && !rec.finishing {
+                let levels = rec.levels.clone()
+                if levels.len() >= WAVE_BARS {
+                    let shifted: Vec<f32> = []
+                    for k in 1..levels.len() {
+                        shifted.push(levels[k])
+                    }
+                    levels = shifted
+                }
+                levels.push(bar)
+                let updated = rec.clone()
+                updated.levels = levels
+                state.recording = Option<RecordingState>.Some(updated)
+            }
+        },
+        .None => (),
+    }
+    let too_long = match state.recording.clone() {
+        .Some(rec) => {
+            !rec.finishing && !rec.discarded && rec.elapsed_seconds(now_ms) >= MAX_DURATION_SECONDS
+        },
+        .None => false,
+    }
+    if too_long {
+        let stopped = stop_voice_recording(mut state)
+        for i in 0..stopped.len() {
+            actions.push(stopped[i].clone())
+        }
+    }
+    if state.recording.is_none() {
+        state.recorder_tick = false
+    }
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Reductor (Msg -> update)
+// ---------------------------------------------------------------------------
+
+pub fn update(
+    mut state: ComposerState,
+    move msg: ComposerMsg,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ComposerAction> needs { std.sys.Fs } {
+    match move msg {
+        .TextChanged { text, cursor, now_ms } => text_changed(mut state, text, cursor, now_ms),
+        .SetComposerText { text, cursor } => {
+            set_composer_value(mut state, text, cursor)
+            []
+        },
+        .EnterPressed { secondary, shift } => handle_enter(mut state, secondary, shift, catalog),
+        .SendText => send_text(mut state, catalog),
+        .Submit => submit_composer(mut state, catalog),
+        .SetPanelTab { tab } => set_panel_tab(mut state, tab),
+        .ToggleEmoji => toggle_composer_emoji(mut state),
+        .ToggleStickerTray => toggle_sticker_tray(mut state),
+        .EmojiQueryChanged { query } => {
+            set_emoji_query(mut state, query)
+            []
+        },
+        .EmojiCategoryChanged { category } => {
+            set_emoji_category(mut state, category)
+            []
+        },
+        .ChooseEmoji { emoji } => choose_emoji(mut state, emoji),
+        .PickEmoji { emoji } => pick_emoji(mut state, emoji),
+        .OpenReactionPicker { chat_id, message_id } => {
+            open_reaction_picker(mut state, chat_id, message_id)
+            []
+        },
+        .CloseEmojiPanel => {
+            close_emoji_panel(mut state)
+            []
+        },
+        .ClickReactionChip { chat_id, message_id, emoji, from_me } => {
+            click_reaction_chip(mut state, chat_id, message_id, emoji, from_me)
+        },
+        .RemoveReaction => remove_reaction(mut state),
+        .OpenReactionDetails { chat_id, message_id, emoji } => {
+            let _ = open_reaction_details(mut state, chat_id, message_id, emoji)
+            []
+        },
+        .CloseReactionDetails => {
+            close_reaction_details(mut state)
+            []
+        },
+        .RefreshReactionDetails => {
+            refresh_reaction_details(mut state)
+            []
+        },
+        .StartReply { message_id } => {
+            if start_reply(mut state, message_id) {
+                let actions: Vec<ComposerAction> = []
+                actions.push(ComposerAction.ScrollToBottom)
+                actions
+            } else {
+                []
+            }
+        },
+        .CancelReply => {
+            cancel_reply(mut state)
+            []
+        },
+        .StartEdit { message_id } => {
+            if start_edit(mut state, message_id) {
+                let text = state.text.clone()
+                let cursor = text.len()
+                let actions: Vec<ComposerAction> = []
+                actions.push(ComposerAction.SetText { text: text, cursor: cursor })
+                actions
+            } else {
+                []
+            }
+        },
+        .CancelEdit => cancel_edit(mut state),
+        .SaveDraftsIfDue { now_ms } => save_drafts_if_due(mut state, now_ms),
+        .SaveDraftsNow { now_ms } => save_drafts_now(mut state, now_ms),
+        .ClearAllDrafts { now_ms } => clear_all_drafts(mut state, now_ms),
+        .RefreshMention => refresh_mention_picker(mut state),
+        .ApplyMention { index } => apply_mention(mut state, index),
+        .MentionDown => mention_move_down(mut state),
+        .MentionUp => mention_move_up(mut state),
+        .MentionConfirm => mention_confirm(mut state),
+        .MentionCancel => {
+            mention_cancel(mut state)
+            []
+        },
+        .SetMentionDirectory { chat_id, participants } => {
+            set_mention_directory(mut state, chat_id, participants)
+            []
+        },
+        .MentionDirectoryFailed { chat_id } => {
+            mention_directory_failed(mut state, chat_id)
+            []
+        },
+        .RefreshLink { text, now_ms } => {
+            refresh_composer_link(mut state, text, now_ms)
+            []
+        },
+        .PollLink { now_ms } => poll_composer_link(mut state, now_ms),
+        .DismissLink => {
+            dismiss_composer_link(mut state)
+            []
+        },
+        .LinkPreviewResponse { url, preview } => {
+            apply_link_preview_response(mut state, url, preview)
+            []
+        },
+        .LinkPreviewFailed { url } => {
+            apply_link_preview_failed(mut state, url)
+            []
+        },
+        .DropFlashExpired { serial } => {
+            let _ = wf.app.composer_attachments.expire_drop_flash(mut state.attachments, serial)
+            []
+        },
+        .StageImages { paths } => stage_images(mut state, paths, catalog),
+        .DropPaths { paths } => handle_dropped_paths(mut state, paths, catalog),
+        .ReturnFailedImage { path } => return_failed_image(mut state, path, catalog),
+        .ReturnFailedFile { path, kind } => {
+            return_failed_file(mut state, path, kind, catalog)
+            []
+        },
+        .SendPendingAttachments => send_pending_attachments(mut state, catalog),
+        .SelectPendingImage { index } => {
+            select_pending_image(mut state, index)
+            []
+        },
+        .RemovePendingImage { index } => {
+            remove_pending_image(mut state, index)
+            []
+        },
+        .RemovePendingFile { index } => {
+            remove_pending_file(mut state, index)
+            []
+        },
+        .EditPendingImage { index } => edit_pending_image(state, index),
+        .ApplyEditedPicture { source, destination } => {
+            apply_edited_picture(mut state, source, destination, catalog)
+        },
+        .ChooseImage => choose_image(state, catalog),
+        .ChooseAttachment { kind } => choose_attachment(state, kind, catalog),
+        .ChooseSticker => choose_sticker(state, catalog),
+        .BeginStickerPreparation => {
+            begin_sticker_preparation(mut state)
+            []
+        },
+        .StickerPrepared { chat_id, reply_to_message_id, webp_data } => {
+            let prepared = PreparedSticker { webp_data: webp_data }
+            sticker_prepare_result(mut state, Result.Ok(prepared), chat_id, reply_to_message_id, catalog)
+        },
+        .StickerPrepareFailed { message } => {
+            let failed: Result<PreparedSticker, str> = Result.Err(message)
+            sticker_prepare_result(mut state, failed, "".clone(), Option<str>.None, catalog)
+        },
+        .SendStickerFromLibrary { sticker_id } => send_sticker_from_library(mut state, sticker_id, catalog),
+        .LoadStickers => load_stickers(mut state),
+        .StickerLibraryFinished => {
+            finish_sticker_load(mut state)
+            []
+        },
+        .SweepStickers => sweep_stickers(mut state),
+        .RequestStickerSound { chat_id, message_id } => {
+            request_sticker_sound(mut state, chat_id, message_id)
+        },
+        .TapStickerSound { chat_id, message_id, cached } => {
+            tap_sticker_sound(mut state, chat_id, message_id, cached)
+        },
+        .SendAttachment { path, kind, caption, voice_note } => {
+            send_attachment(mut state, path, kind, caption, voice_note, catalog)
+        },
+        .VoiceNoteFinished { chat_id, path } => send_voice_note(mut state, chat_id, path, catalog),
+        .StartVoiceRecording { now_ms } => start_voice_recording(mut state, now_ms, catalog),
+        .PauseVoiceRecording { now_ms } => pause_voice_recording(mut state, now_ms),
+        .ResumeVoiceRecording { now_ms } => resume_voice_recording(mut state, now_ms),
+        .StopVoiceRecording => stop_voice_recording(mut state),
+        .CancelVoiceRecording => cancel_voice_recording(mut state),
+        .DiscardVoiceRecording => discard_voice_recording(mut state),
+        .TickRecording { now_ms } => tick_recording(mut state, now_ms, catalog),
+        .RecorderEvent { event } => {
+            push_recorder_event(mut state, event)
+            []
+        },
+        .RecorderLevels { levels } => {
+            push_recorder_levels(mut state, levels)
+            []
+        },
+        .OpenQuickAsk { agents } => open_quick_ask(mut state, agents),
+        .CloseQuickAsk => close_quick_ask(mut state),
+        .SubmitQuickAsk { messages } => submit_quick_ask(mut state, messages, catalog),
+        .QuickAskFailed => {
+            quick_ask_failed(mut state, catalog.t(TEXT_AGENT_NO_ANSWER))
+            []
+        },
+        .QuickAskCancelled => {
+            quick_ask_cancelled(mut state)
+            []
+        },
+        .ReceiveAgentAnswer { text } => {
+            let before = state.text.clone()
+            let applied = receive_agent_answer(mut state, text)
+            match applied {
+                .Some(chat_id) => {
+                    let selected = state.store.selected_chat_id.clone()
+                    let same = match selected {
+                        .Some(value) => value == chat_id,
+                        .None => false,
+                    }
+                    if same && state.text != before {
+                        let answer = state.text.clone()
+                        let cursor = answer.len()
+                        let actions: Vec<ComposerAction> = []
+                        actions.push(ComposerAction.SetText { text: answer, cursor: cursor })
+                        actions.push(ComposerAction.FocusComposer)
+                        actions
+                    } else {
+                        []
+                    }
+                },
+                .None => [],
+            }
+        },
+        .OpenPollComposer => open_poll_composer(mut state, catalog),
+        .PollAction { action } => on_poll_action(mut state, action, catalog),
+        .AttachmentAction { action } => on_attachment_action(mut state, action, catalog),
+        .CreatePoll { question, options, selectable_options_count } => {
+            create_poll(mut state, question, options, selectable_options_count, catalog)
+        },
+        .VotePoll { poll_message_id, selected_options } => {
+            vote_poll(mut state, poll_message_id, selected_options)
+        },
+        .RollbackPollVote { chat_id, poll_message_id, generation } => {
+            let _ = rollback_poll_vote(mut state, chat_id, poll_message_id, generation)
+            []
+        },
+        .AnswerInteractive { message_id, option, button_text } => {
+            answer_interactive_option(mut state, message_id, option, button_text)
+        },
+        .SwitchChat { chat_id } => switch_chat(mut state, chat_id),
+        .MediaEditorEvent { event } => on_media_editor_event(mut state, event, catalog),
+        .AgentDraftSend { draft_id, chat_id, text } => {
+            let outcome = send_agent_draft(mut state, draft_id, chat_id, text, catalog)
+            match outcome.action.clone() {
+                .Some(action) => {
+                    let actions: Vec<ComposerAction> = []
+                    actions.push(action)
+                    actions
+                },
+                .None => match outcome.error.clone() {
+                    .Some(message) => reject(mut state, message),
+                    .None => [],
+                },
+            }
+        },
+        .ClearToasts => {
+            clear_toast_error(mut state)
+            state.toast_info = Option<str>.None
+            []
+        },
+    }
+}

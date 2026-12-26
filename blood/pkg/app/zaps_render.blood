@@ -1,0 +1,2567 @@
+namespace wf.app.zaps_render
+
+// El dibujo de los Zaps: la pila, la burbuja, el visor a pantalla completa y
+// el modal para enviar un Zap (port 1:1 de
+// crates/whatfast-ui/src/render/zaps.rs).
+//
+// Adaptaciones documentadas a ui 0.0.23:
+// - No hay posicion absoluta: las capas (fondo de la pila, zonas del visor,
+//   overlays de vencido/carga/error, modal) se montan con v.stack y cajas
+//   Fill; los margenes se logran con padding de una capa exterior.
+// - No hay object_fit: las fotos y los cuadros de video se dibujan al tamano
+//   calculado (zap_bubble_media_area, zap_viewer_media_size); las vistas
+//   previas fijas (pila y compositor) llenan su caja con ese tamano.
+// - No hay animaciones repetibles (zap_pulse, zap_burst, zap_slide,
+//   zap_flash, enter): la barra de progreso se dibuja con la fraccion del
+//   reloj y las claves conservan el epoch/serial del estado; el pulso, el
+//   golpe y el deslizamiento del oracle quedan documentados como omitidos.
+// - No hay hover con closure ni clic secundario: los estilos usan
+//   hover_bg/pressed_bg y el menu contextual se expone como
+//   ZapMsg.OpenMessageMenu (el host lo inyecta; el dibujo no inventa boton).
+// - No hay Input: la leyenda del compositor usa v.field con
+//   ZapMsg.CaptionChanged; cuando el envio esta pendiente se dibuja una caja
+//   deshabilitada con el texto.
+// - El reloj de GPUI (Instant) y window.viewport_size() se reemplazan por
+//   now_ms, viewport_w y viewport_h explicitos.
+// - Los textos de una linea se recortan con ellipsize_chars (no hay
+//   truncate por ancho); las leyendas largas usan text_box.
+// - El icono StarFill del oracle se dibuja con .Star en color de acento.
+// - El fondo del visor usa wf.app.theme.zap_backdrop (0x050a08 con alpha
+//   0.96 frente al rgb opaco del oracle); el resto de los colores de Zaps
+//   reutiliza wf.app.theme.zap_green/zap_bright/zap_glow.
+// - La medida (zap_pile_height, zap_caption_from, zap_vertical_padding,
+//   zap_image_area_for_text_width, measure_zap_message_height) vive en
+//   wf.app.measure y se reutiliza desde aca.
+
+// ---------------------------------------------------------------------------
+// Constantes del oracle
+// ---------------------------------------------------------------------------
+
+/// El verde electrico del acento de un Zap.
+pub const ZAP_GREEN: u32 = 0x10b981u32
+/// El verde claro del rayo encendido.
+pub const ZAP_BRIGHT: u32 = 0x34d399u32
+/// El verde casi blanco de la barra de progreso.
+pub const ZAP_GLOW: u32 = 0x6ee7b7u32
+/// El verde oscuro del fondo del visor.
+pub const ZAP_BACKDROP: u32 = 0x050a08u32
+
+/// Alto de la fila de la cabecera de la burbuja de un Zap.
+pub const ZAP_HEADER_H: f32 = 22.0
+/// Alto de la fila de la hora y la tilde.
+pub const ZAP_FOOTER_H: f32 = 18.0
+/// Alto de una linea de pie de foto.
+pub const ZAP_CAPTION_H: f32 = 18.0
+
+/// Ancho maximo de la pila de Zaps.
+pub const ZAP_PILE_WIDTH: f32 = 236.0
+/// Lo que sobresale cada tarjeta de atras por arriba.
+pub const ZAP_PILE_PEEK: f32 = 8.0
+/// El relleno interior de la tarjeta de adelante.
+pub const ZAP_PILE_PADDING: f32 = 8.0
+/// Alto de la cabecera de la pila.
+pub const ZAP_PILE_HEADER: f32 = 22.0
+/// Alto de la vista previa de la pila.
+pub const ZAP_PILE_IMAGE: f32 = 152.0
+/// Alto del pie de la pila.
+pub const ZAP_PILE_FOOTER: f32 = 18.0
+/// El hueco entre los hijos de la pila.
+pub const ZAP_PILE_GAP: f32 = 4.0
+/// El alto total de la burbuja de la pila, antes de la escala
+/// (8 + 8*2 + 22 + 4 + 152 + 4 + 18 = 224).
+pub const ZAP_PILE_HEIGHT: f32 = 224.0
+
+/// Radio de las tarjetas (rounded_lg de GPUI, como en wf.app.viewers).
+pub const ZAP_RADIUS_LG: f32 = 12.0
+/// Radio de las cajas de media y pastillas (rounded_md de GPUI).
+pub const ZAP_RADIUS_MD: f32 = 6.0
+
+/// El fondo de la caja de un video (rgb(0x0b1412)).
+pub const ZAP_VIDEO_BG_RGB: u32 = 0x0b1412u32
+
+/// Tamano del rayo en la burbuja y en la pila.
+pub const ZAP_BADGE_SIZE: f32 = 18.0
+/// Tamano del rayo en el visor.
+pub const ZAP_VIEWER_BADGE_SIZE: f32 = 26.0
+/// Tamano del rayo en el modal del compositor.
+pub const ZAP_COMPOSER_BADGE_SIZE: f32 = 28.0
+
+/// Alto de la barra de progreso segmentada del visor.
+pub const ZAP_PROGRESS_H: f32 = 3.5
+/// Hueco entre los tramos de la barra de progreso.
+pub const ZAP_PROGRESS_GAP: f32 = 4.0
+/// Relleno lateral de la cabecera del visor.
+pub const ZAP_VIEWER_HEADER_PAD_X: f32 = 16.0
+/// Aire superior de la cabecera del visor.
+pub const ZAP_VIEWER_HEADER_PAD_TOP: f32 = 12.0
+/// Aire inferior de la cabecera del visor.
+pub const ZAP_VIEWER_HEADER_PAD_BOTTOM: f32 = 6.0
+/// Hueco entre el progreso y la fila del remitente.
+pub const ZAP_VIEWER_HEADER_GAP: f32 = 8.0
+/// Hueco entre avatar, nombre, insignia y botones.
+pub const ZAP_VIEWER_ROW_GAP: f32 = 10.0
+/// Tamano del avatar del remitente en el visor.
+pub const ZAP_AVATAR_SIZE: f32 = 36.0
+/// Tamano de los botones redondos de la cabecera (pausa y cerrar).
+pub const ZAP_HEADER_BUTTON_SIZE: f32 = 32.0
+/// Tamano del icono de pausa/reanudar.
+pub const ZAP_PAUSE_ICON_SIZE: f32 = 17.0
+/// Tamano del icono de cerrar.
+pub const ZAP_CLOSE_ICON_SIZE: f32 = 18.0
+/// Lo que descuenta el ancho disponible del visor: 120 * escala.
+pub const ZAP_MEDIA_MAX_WIDTH_MARGIN: f32 = 120.0
+/// Lo que descuenta el alto disponible del visor: 230 * escala.
+pub const ZAP_MEDIA_MAX_HEIGHT_MARGIN: f32 = 230.0
+/// El lado minimo disponible para la media del visor.
+pub const ZAP_MEDIA_MIN_SIDE: f32 = 220.0
+/// La escala minima del encaje de la media.
+pub const ZAP_MEDIA_MIN_FIT: f32 = 0.01
+/// Ancho maximo de la leyenda flotante del visor.
+pub const ZAP_VIEWER_CAPTION_MAX_WIDTH: f32 = 520.0
+/// Relleno horizontal del cuerpo del visor.
+pub const ZAP_VIEWER_BODY_PAD_X: f32 = 24.0
+/// Hueco entre la media y la leyenda.
+pub const ZAP_VIEWER_BODY_GAP: f32 = 12.0
+/// Relleno de la caja de la leyenda.
+pub const ZAP_CAPTION_BOX_PAD_X: f32 = 12.0
+/// Relleno vertical de la caja de la leyenda.
+pub const ZAP_CAPTION_BOX_PAD_Y: f32 = 6.0
+/// Fraccion del ancho que ocupan las zonas laterales (anterior/siguiente).
+pub const ZAP_VIEWER_ZONE_FRACTION: f32 = 0.28
+/// Tamano del circulo de pausa central del visor.
+pub const ZAP_PAUSE_CIRCLE_SIZE: f32 = 64.0
+/// Tamano del icono de reproducir del circulo de pausa.
+pub const ZAP_PAUSE_PLAY_ICON_SIZE: f32 = 30.0
+/// Tamano del icono de reproducir del boton Repetir.
+pub const ZAP_REPEAT_ICON_SIZE: f32 = 14.0
+/// Relleno horizontal del boton Repetir.
+pub const ZAP_REPEAT_PAD_X: f32 = 14.0
+/// Relleno vertical del boton Repetir.
+pub const ZAP_REPEAT_PAD_Y: f32 = 7.0
+/// Hueco entre el icono y el texto de Repetir.
+pub const ZAP_REPEAT_GAP: f32 = 6.0
+/// Hueco del pie del visor.
+pub const ZAP_VIEWER_FOOTER_GAP: f32 = 12.0
+/// Aire superior del pie del visor.
+pub const ZAP_VIEWER_FOOTER_PAD_TOP: f32 = 8.0
+/// Aire inferior del pie del visor.
+pub const ZAP_VIEWER_FOOTER_PAD_BOTTOM: f32 = 18.0
+/// Tamano del contador "{i} / {n}" del visor.
+pub const ZAP_VIEWER_COUNTER_SIZE: f32 = 12.0
+
+/// Lo que se mete cada tarjeta de atras por los costados.
+pub const ZAP_PILE_BACK1_INSET: f32 = 12.0
+/// Lo que se mete la segunda tarjeta de atras por los costados.
+pub const ZAP_PILE_BACK2_INSET: f32 = 6.0
+/// Lo que baja la segunda tarjeta de atras desde el tope.
+pub const ZAP_PILE_BACK2_TOP: f32 = 4.0
+/// Opacidad de la primera tarjeta de atras sobre el color de la burbuja.
+pub const ZAP_PILE_BACK1_OPACITY: f32 = 0.55
+/// Opacidad de la segunda tarjeta de atras sobre el color de la burbuja.
+pub const ZAP_PILE_BACK2_OPACITY: f32 = 0.8
+/// Icono del marcador de posicion de la vista previa de la pila.
+pub const ZAP_PILE_PLACEHOLDER_ICON: f32 = 34.0
+/// Tamano del contador de Zaps de la pila.
+pub const ZAP_PILE_COUNT_SIZE: f32 = 11.0
+/// Tamano de la leyenda del pie de la pila.
+pub const ZAP_PILE_FOOTER_SIZE: f32 = 11.0
+
+/// Relleno horizontal de la burbuja de un Zap.
+pub const ZAP_BUBBLE_PAD_X: f32 = 12.0
+/// Hueco entre los bloques de la burbuja.
+pub const ZAP_BUBBLE_GAP: f32 = 4.0
+/// Lo que descuenta el ancho del texto de la burbuja (24 * escala).
+pub const ZAP_BUBBLE_TEXT_INSET: f32 = 24.0
+/// Ancho minimo del texto de la burbuja.
+pub const ZAP_BUBBLE_MIN_TEXT_WIDTH: f32 = 80.0
+/// Tamano del circulo de reproducir del video en la burbuja.
+pub const ZAP_BUBBLE_PLAY_CIRCLE: f32 = 46.0
+/// Tamano del icono de reproducir del video en la burbuja.
+pub const ZAP_BUBBLE_PLAY_ICON: f32 = 22.0
+/// Tamano del rayo del overlay de vencido.
+pub const ZAP_EXPIRED_ICON_SIZE: f32 = 24.0
+/// Tamano del circulo de seleccion.
+pub const ZAP_SELECTION_BADGE: f32 = 22.0
+/// Tamano de la tilde del circulo de seleccion.
+pub const ZAP_SELECTION_CHECK: f32 = 13.0
+/// Aire a la derecha del circulo de seleccion.
+pub const ZAP_SELECTION_GAP_RIGHT: f32 = 8.0
+/// Tamano de la estrella del pie.
+pub const ZAP_STAR_SIZE: f32 = 11.0
+/// Tamano de la tilde de estado del pie.
+pub const ZAP_STATUS_ICON_SIZE: f32 = 15.0
+/// Caracteres maximos de una leyenda en una linea de burbuja.
+pub const ZAP_CAPTION_MAX_CHARS: u64 = 64u64
+
+/// Alto de la pastilla del separador de dia.
+pub const ZAP_DAY_SEPARATOR_HEIGHT: f32 = 22.0
+/// Aire vertical del separador de dia.
+pub const ZAP_DAY_PAD_Y: f32 = 8.0
+/// Relleno horizontal de la pastilla del dia.
+pub const ZAP_DAY_PAD_X: f32 = 12.0
+/// Aire antes de un grupo nuevo.
+pub const ZAP_CLUSTER_SEPARATOR_GAP: f32 = 10.0
+
+/// Ancho del modal del compositor.
+pub const ZAP_COMPOSER_WIDTH: f32 = 470.0
+/// Relleno del modal del compositor.
+pub const ZAP_COMPOSER_PAD: f32 = 18.0
+/// Hueco entre los bloques del modal.
+pub const ZAP_COMPOSER_GAP: f32 = 12.0
+/// Alto de la caja de vista previa del compositor.
+pub const ZAP_COMPOSER_PREVIEW_H: f32 = 240.0
+/// Tamano del circulo de reproducir de la vista previa.
+pub const ZAP_COMPOSER_PLAY: f32 = 54.0
+/// Tamano del icono de reproducir de la vista previa.
+pub const ZAP_COMPOSER_PLAY_ICON: f32 = 26.0
+/// Tamano del boton de quitar la media.
+pub const ZAP_COMPOSER_REMOVE_SIZE: f32 = 26.0
+/// Tamano del icono de quitar la media.
+pub const ZAP_COMPOSER_REMOVE_ICON: f32 = 14.0
+/// Tamano del icono de video del compositor.
+pub const ZAP_COMPOSER_VIDEO_ICON: f32 = 42.0
+/// Tamano del rayo del estado vacio del compositor.
+pub const ZAP_COMPOSER_EMPTY_ICON: f32 = 36.0
+/// Tamano del reloj de la linea informativa.
+pub const ZAP_COMPOSER_CLOCK_ICON: f32 = 15.0
+/// Alto del campo de leyenda.
+pub const ZAP_COMPOSER_FIELD_H: f32 = 36.0
+/// Radio de los botones del compositor.
+pub const ZAP_BUTTON_RADIUS: f32 = 6.0
+/// Relleno horizontal de los botones.
+pub const ZAP_BUTTON_PAD_X: f32 = 10.0
+/// Relleno vertical de los botones.
+pub const ZAP_BUTTON_PAD_Y: f32 = 5.0
+/// Tamano de fuente de los botones.
+pub const ZAP_BUTTON_FONT_SIZE: f32 = 12.5
+/// Tamano de los iconos de los botones.
+pub const ZAP_BUTTON_ICON_SIZE: f32 = 14.0
+
+// ---------------------------------------------------------------------------
+// Colores (helpers puros)
+// ---------------------------------------------------------------------------
+
+priv fn rgb_hex(rgb: u32) -> ui.Color {
+    let r = ((rgb >> 16u32) & 255u32).to_u8()
+    let g = ((rgb >> 8u32) & 255u32).to_u8()
+    let b = (rgb & 255u32).to_u8()
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+priv fn rgba_byte(rgb: u32, alpha_byte: u32) -> ui.Color {
+    let r = ((rgb >> 16u32) & 255u32).to_u8()
+    let g = ((rgb >> 8u32) & 255u32).to_u8()
+    let b = (rgb & 255u32).to_u8()
+    ui.Color.srgb(r, g, b, alpha_byte.to_f32() / 255.0)
+}
+
+pub fn zap_green_color() -> ui.Color { wf.app.theme.zap_green() }
+pub fn zap_bright_color() -> ui.Color { wf.app.theme.zap_bright() }
+pub fn zap_glow_color() -> ui.Color { wf.app.theme.zap_glow() }
+pub fn zap_backdrop_color() -> ui.Color { wf.app.theme.zap_backdrop() }
+pub fn zap_video_bg_color() -> ui.Color { rgb_hex(ZAP_VIDEO_BG_RGB) }
+
+/// Multiplica el alfa de un color por un factor (equivalente a opacity()).
+pub fn zap_opacity(color: ui.Color, factor: f32) -> ui.Color {
+    color.scale_alpha(factor)
+}
+
+pub fn zap_badge_bg_color(active: bool) -> ui.Color {
+    if active { rgba_byte(ZAP_GREEN, 0x44u32) } else { rgba_byte(0x808080u32, 0x22u32) }
+}
+
+pub fn zap_badge_border_color(active: bool) -> ui.Color {
+    if active { zap_bright_color() } else { rgba_byte(0x808080u32, 0x66u32) }
+}
+
+pub fn zap_badge_icon_color(active: bool) -> ui.Color {
+    if active { zap_bright_color() } else { rgb_hex(0x8a8a8au32) }
+}
+
+pub fn zap_bubble_border_color(active: bool) -> ui.Color {
+    if active { zap_bright_color() } else { rgba_byte(0x808080u32, 0x55u32) }
+}
+
+pub fn zap_pile_back1_border_color() -> ui.Color { rgba_byte(0x34d399u32, 0x33u32) }
+pub fn zap_pile_back2_border_color() -> ui.Color { rgba_byte(0x34d399u32, 0x55u32) }
+
+pub fn zap_bubble_play_circle_color() -> ui.Color { rgba_byte(0x000000u32, 0x99u32) }
+pub fn zap_expired_overlay_color() -> ui.Color { rgba_byte(0x000000u32, 0xb8u32) }
+pub fn zap_expired_icon_color() -> ui.Color { rgba_byte(0xffffffu32, 0x99u32) }
+pub fn zap_pile_video_icon_color() -> ui.Color { rgba_byte(0xffffffu32, 0xccu32) }
+pub fn zap_pile_empty_icon_color() -> ui.Color { rgba_byte(0xffffffu32, 0x99u32) }
+
+pub fn zap_progress_track_color() -> ui.Color { rgba_byte(0xffffffu32, 0x33u32) }
+pub fn zap_progress_done_color() -> ui.Color { rgba_byte(0xffffffu32, 0xddu32) }
+pub fn zap_progress_active_color() -> ui.Color { zap_glow_color() }
+
+pub fn zap_viewer_text_color() -> ui.Color { rgb_hex(0xffffffu32) }
+pub fn zap_viewer_subtext_color() -> ui.Color { rgba_byte(0xffffffu32, 0xaau32) }
+pub fn zap_viewer_loading_color() -> ui.Color { rgba_byte(0xffffffu32, 0xbbu32) }
+pub fn zap_viewer_error_color() -> ui.Color { rgb_hex(0xff8a8au32) }
+pub fn zap_viewer_icon_color() -> ui.Color { rgba_byte(0xffffffu32, 0xddu32) }
+pub fn zap_viewer_hover_color() -> ui.Color { rgba_byte(0xffffffu32, 0x22u32) }
+pub fn zap_viewer_pause_circle_color() -> ui.Color { rgba_byte(0x000000u32, 0x99u32) }
+pub fn zap_viewer_counter_color() -> ui.Color { rgba_byte(0xffffffu32, 0x88u32) }
+pub fn zap_viewer_video_icon_color() -> ui.Color { rgba_byte(0xffffffu32, 0x55u32) }
+pub fn zap_caption_box_color() -> ui.Color { rgba_byte(0x000000u32, 0x88u32) }
+pub fn zap_repeat_bg_color() -> ui.Color { rgba_byte(0xffffffu32, 0x1au32) }
+pub fn zap_repeat_hover_color() -> ui.Color { rgba_byte(0xffffffu32, 0x2eu32) }
+
+pub fn zap_composer_remove_bg_color() -> ui.Color { rgba_byte(0x000000u32, 0x99u32) }
+pub fn zap_composer_remove_hover_color() -> ui.Color { rgba_byte(0x000000u32, 0xccu32) }
+pub fn zap_composer_probing_overlay_color() -> ui.Color { rgba_byte(0x000000u32, 0x88u32) }
+pub fn zap_composer_duration_bg_color() -> ui.Color { rgba_byte(0x000000u32, 0xb3u32) }
+pub fn zap_composer_video_icon_color() -> ui.Color { rgba_byte(0xffffffu32, 0xbbu32) }
+pub fn zap_composer_video_name_color() -> ui.Color { rgba_byte(0xffffffu32, 0xddu32) }
+pub fn zap_composer_duration_text_color() -> ui.Color { rgba_byte(0xffffffu32, 0x99u32) }
+
+// ---------------------------------------------------------------------------
+// Etiquetas y textos
+// ---------------------------------------------------------------------------
+
+/// El aviso de tiempo de la cabecera de la burbuja: cuenta regresiva o vencido.
+pub fn zap_bubble_remaining_label(
+    active: bool,
+    expires_at_ms: i64,
+    now_ms: i64,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    if active {
+        wf.app.zaps.zap_remaining_label(expires_at_ms, now_ms, catalog)
+    } else {
+        catalog.t("Zap expired")
+    }
+}
+
+/// El contador "{i} / {n}" del pie del visor (vacio en el primer Zap).
+pub fn zap_counter_label(index: u64, count: u64) -> str {
+    if index == 0u64 {
+        return ""
+    }
+    let shown = index + 1u64
+    "${shown} / ${count}"
+}
+
+/// El contador "{count} Zaps" del pie de la pila.
+pub fn zap_pile_count_label(count: u64, catalog: wf.i18n.Catalog) -> str {
+    let text = "${count}"
+    catalog.t_args("{count} Zaps", [("count", text)])
+}
+
+/// La etiqueta de carga de la media de un Zap.
+pub fn zap_media_loading_label(is_video: bool, catalog: wf.i18n.Catalog) -> str {
+    if is_video {
+        catalog.t("Loading the video…")
+    } else {
+        catalog.t("Loading the photo…")
+    }
+}
+
+/// La etiqueta de estado del video en el visor ("Downloading the video" o
+/// "Loading the video…").
+pub fn zap_video_loading_label(waiting: bool, catalog: wf.i18n.Catalog) -> str {
+    if waiting {
+        catalog.t("Downloading the video")
+    } else {
+        catalog.t("Loading the video…")
+    }
+}
+
+/// La etiqueta del boton de enviar del compositor.
+pub fn zap_send_label(pending: bool, catalog: wf.i18n.Catalog) -> str {
+    if pending { catalog.t("Sending…") } else { catalog.t("Send Zap") }
+}
+
+/// La etiqueta del boton de camara del compositor.
+pub fn zap_camera_label(capturing: bool, catalog: wf.i18n.Catalog) -> str {
+    if capturing { catalog.t("Capturing…") } else { catalog.t("Take photo") }
+}
+
+/// El nombre de archivo de una ruta (ultimo tramo tras / o \\), o vacio.
+pub fn zap_file_name(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 {
+        return ""
+    }
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start >= n {
+        return ""
+    }
+    path[start..n].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Geometria y progreso (helpers puros)
+// ---------------------------------------------------------------------------
+
+pub fn zap_scale(scale_in: f32) -> f32 {
+    if scale_in > 0.0 && std.f32.is_finite(scale_in) {
+        scale_in
+    } else {
+        1.0
+    }
+}
+
+/// El alto de la pila de Zaps, escalado (reutiliza wf.app.measure).
+pub fn zap_pile_height(scale: f32) -> f32 {
+    wf.app.measure.zap_pile_height(scale)
+}
+
+/// El ancho de la pila: min(bubble_width, 236 * escala).
+pub fn zap_pile_width(bubble_width: f32, scale: f32) -> f32 {
+    let s = zap_scale(scale)
+    let max_w = ZAP_PILE_WIDTH * s
+    if bubble_width < max_w { bubble_width } else { max_w }
+}
+
+/// El ancho util para el texto de la burbuja de un Zap.
+pub fn zap_bubble_text_width(bubble_width: f32, scale: f32) -> f32 {
+    let s = zap_scale(scale)
+    let raw = bubble_width - ZAP_BUBBLE_TEXT_INSET * s
+    if raw > ZAP_BUBBLE_MIN_TEXT_WIDTH { raw } else { ZAP_BUBBLE_MIN_TEXT_WIDTH }
+}
+
+/// El tamano (ancho, alto) de la foto o de la caja del video de un Zap en la
+/// burbuja, con el ancho de la burbuja.
+pub fn zap_bubble_media_area(
+    message: wf.protocol.Message,
+    bubble_width: f32,
+    scale: f32,
+) -> (f32, f32) {
+    let s = zap_scale(scale)
+    let text_w = zap_bubble_text_width(bubble_width, s)
+    wf.app.measure.zap_image_area_for_text_width(message, text_w, s)
+}
+
+/// El relleno vertical de la burbuja de un Zap segun el racimo y la densidad.
+pub fn zap_bubble_vertical_padding(starts_cluster: bool, compact: bool, scale: f32) -> f32 {
+    let s = zap_scale(scale)
+    let base = if compact {
+        if starts_cluster { 4.0 } else { 3.0 }
+    } else if starts_cluster {
+        7.0
+    } else {
+        5.0
+    }
+    base * s
+}
+
+/// El ancho y el alto maximos de la media del visor.
+pub fn zap_media_max_size(viewport_w: f32, viewport_h: f32, scale: f32) -> (f32, f32) {
+    let s = zap_scale(scale)
+    let raw_w = viewport_w - ZAP_MEDIA_MAX_WIDTH_MARGIN * s
+    let raw_h = viewport_h - ZAP_MEDIA_MAX_HEIGHT_MARGIN * s
+    let max_w = std.f32.max(raw_w, ZAP_MEDIA_MIN_SIDE)
+    let max_h = std.f32.max(raw_h, ZAP_MEDIA_MIN_SIDE)
+    (max_w, max_h)
+}
+
+/// El tamano encajado de la media del visor (equivalente a object_fit Contain).
+pub fn zap_viewer_media_size(
+    natural_w: u32,
+    natural_h: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+    scale: f32,
+) -> (f32, f32) {
+    let nw = (if natural_w < 1u32 { 1u32 } else { natural_w }).to_f32()
+    let nh = (if natural_h < 1u32 { 1u32 } else { natural_h }).to_f32()
+    let max_size = zap_media_max_size(viewport_w, viewport_h, scale)
+    let by_w = max_size.0 / nw
+    let by_h = max_size.1 / nh
+    let fit = std.f32.max(std.f32.min(by_w, by_h), ZAP_MEDIA_MIN_FIT)
+    (nw * fit, nh * fit)
+}
+
+/// La duracion del video de un Zap: la del reproductor, la del archivo o 0.1.
+pub fn zap_video_duration(
+    entry: wf.app.zaps.ZapViewerItem,
+    playback: wf.app.video.VideoPlayback,
+) -> f32 {
+    let declared = match entry.video.clone() {
+        .Some(video) => video.duration_seconds.to_f32(),
+        .None => 0.0,
+    }
+    let d = std.f32.max(playback.duration, declared)
+    if d < 0.1 { 0.1 } else { d }
+}
+
+/// La fraccion [0, 1] de avance de un video.
+pub fn zap_video_progress(position: f32, duration: f32) -> f32 {
+    let d = if duration > 0.1 { duration } else { 0.1 }
+    std.f32.clamp(position / d, 0.0, 1.0)
+}
+
+/// El estado de un tramo de la barra de progreso del visor.
+@derive(Copy, Eq)
+pub enum ZapSegmentState {
+    Pending
+    Done
+    Active
+}
+
+/// El estado de un tramo de la barra: hecho, actual o pendiente.
+pub fn zap_segment_state(item_index: u64, active_index: u64) -> ZapSegmentState {
+    if item_index < active_index {
+        .Done
+    } else if item_index == active_index {
+        .Active
+    } else {
+        .Pending
+    }
+}
+
+/// La fraccion de avance del Zap actual del visor.
+pub fn zap_active_progress(
+    viewer: wf.app.zaps.ZapViewerState,
+    now_ms: i64,
+    playback: wf.app.video.VideoPlayback,
+) -> f32 {
+    let entry = match viewer.current() {
+        .Some(value) => value,
+        .None => return 0.0,
+    }
+    match entry.video.clone() {
+        .Some(_) => {
+            let duration = zap_video_duration(entry.clone(), playback.clone())
+            let key = (viewer.chat_id.clone(), entry.message_id.clone())
+            if playback.is_for(key) {
+                zap_video_progress(playback.position, duration)
+            } else {
+                0.0
+            }
+        },
+        .None => viewer.progress_fraction(now_ms),
+    }
+}
+
+/// La fraccion de avance de un tramo de la barra del visor.
+pub fn zap_segment_progress(
+    viewer: wf.app.zaps.ZapViewerState,
+    item_index: u64,
+    now_ms: i64,
+    playback: wf.app.video.VideoPlayback,
+) -> f32 {
+    let state = zap_segment_state(item_index, viewer.index)
+    match state {
+        .Done => 1.0,
+        .Pending => 0.0,
+        .Active => {
+            match viewer.items.get_cloned(item_index) {
+                .Some(entry) => {
+                    match entry.video.clone() {
+                        .Some(_) => {
+                            let duration = zap_video_duration(entry.clone(), playback.clone())
+                            let key = (viewer.chat_id.clone(), entry.message_id.clone())
+                            if playback.is_for(key) {
+                                zap_video_progress(playback.position, duration)
+                            } else {
+                                0.0
+                            }
+                        },
+                        .None => viewer.progress_fraction(now_ms),
+                    }
+                },
+                .None => 0.0,
+            }
+        },
+    }
+}
+
+/// El ancho total de la barra de progreso del visor.
+pub fn zap_progress_track_width(viewport_w: f32, scale: f32) -> f32 {
+    let s = zap_scale(scale)
+    std.f32.max(viewport_w - ZAP_VIEWER_HEADER_PAD_X * 2.0 * s, 0.0)
+}
+
+/// El ancho de cada tramo de la barra de progreso.
+pub fn zap_progress_segment_width(viewport_w: f32, count: u64, scale: f32) -> f32 {
+    if count == 0u64 {
+        return 0.0
+    }
+    let s = zap_scale(scale)
+    let total = zap_progress_track_width(viewport_w, s)
+    let gaps = ZAP_PROGRESS_GAP * s * (count - 1u64).to_f32()
+    let each = (total - gaps) / count.to_f32()
+    std.f32.max(each, 0.0)
+}
+
+/// El ancho de una zona lateral del visor (28% del ancho).
+pub fn zap_viewer_zone_width(viewport_w: f32) -> f32 {
+    std.f32.max(viewport_w * ZAP_VIEWER_ZONE_FRACTION, 0.0)
+}
+
+/// El ancho de la zona central de pausa (el 44% restante).
+pub fn zap_viewer_toggle_width(viewport_w: f32) -> f32 {
+    let zone = zap_viewer_zone_width(viewport_w)
+    std.f32.max(viewport_w - zone * 2.0, 0.0)
+}
+
+/// El ancho de la caja de leyenda del visor.
+pub fn zap_viewer_caption_width(viewport_w: f32, scale: f32) -> f32 {
+    let s = zap_scale(scale)
+    let side = ZAP_VIEWER_BODY_PAD_X * 2.0 * s
+    let avail = std.f32.max(viewport_w - side, 120.0 * s)
+    std.f32.min(ZAP_VIEWER_CAPTION_MAX_WIDTH * s, avail)
+}
+
+/// El ancho maximo del modal del compositor para el ancho disponible.
+pub fn zap_composer_card_width(viewport_w: f32, scale: f32) -> f32 {
+    let s = zap_scale(scale)
+    let max_w = std.f32.max(viewport_w - 32.0 * s, 200.0 * s)
+    std.f32.min(ZAP_COMPOSER_WIDTH * s, max_w)
+}
+
+// ---------------------------------------------------------------------------
+// Helpers de dibujo
+// ---------------------------------------------------------------------------
+
+priv fn medium_style(size: f32, color: ui.Color) -> ui.Style {
+    ui.Style.plain().with_color(color).with_font(ui.Font.sized(size, ui.FACE_MEDIUM))
+}
+
+priv fn centered_text_style(size: f32, color: ui.Color, face: u8) -> ui.Style {
+    ui.Style.plain().with_color(color).with_font(ui.Font.aligned(size, face, ui.TextAlign.Center))
+}
+
+/// El rayo del Zap: insignia circular con el icono, activo o apagado.
+priv fn draw_zap_badge(
+    mut v: ui.View<wf.app.zaps.ZapMsg>,
+    key: str,
+    active: bool,
+    size: f32,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(zap_badge_bg_color(active))
+        border: .Some(zap_badge_border_color(active))
+        border_w: 1.0
+        radius: 999.0
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: size }
+        h: .Fixed { pt: size }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        wf.app.uix.icon_view(
+            mut v,
+            "ic",
+            size * 0.62,
+            .Zap,
+            zap_badge_icon_color(active),
+            1.7,
+        )
+    })
+}
+
+/// El circulo de seleccion multiple de una burbuja o de una pila.
+priv fn draw_selection_check(
+    mut v: ui.View<wf.app.zaps.ZapMsg>,
+    key: str,
+    checked: bool,
+    ids: Vec<str>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let box_st = v.style(ui.Style {
+        bg: if checked { Option.Some(pal.accent) } else { Option.None }
+        border: .Some(if checked { pal.accent } else { pal.fg_muted })
+        border_w: 1.0
+        radius: 999.0
+    })
+    v.row(key, ui.Box {
+        w: .Hug
+        h: .Hug
+        pad: ui.Insets {
+            left: 0.0
+            top: 0.0
+            right: ZAP_SELECTION_GAP_RIGHT * scale
+            bottom: 0.0
+        }
+    }, { mut v =>
+        v.row("check", ui.Box {
+            w: .Fixed { pt: ZAP_SELECTION_BADGE * scale }
+            h: .Fixed { pt: ZAP_SELECTION_BADGE * scale }
+            align: .Center
+            justify: .Center
+            style: box_st
+        }, { mut v =>
+            v.on_click(wf.app.zaps.ZapMsg.ToggleSelection { ids: ids.clone() })
+            if checked {
+                wf.app.uix.icon_view(
+                    mut v,
+                    "ic",
+                    ZAP_SELECTION_CHECK * scale,
+                    .Check,
+                    pal.accent_fg,
+                    1.7,
+                )
+            }
+        })
+    })
+}
+
+/// La pastilla centrada del separador de dia.
+priv fn draw_day_separator(
+    mut v: ui.View<wf.app.zaps.ZapMsg>,
+    key: str,
+    label: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pal.bg_elevated)
+        radius: 999.0
+    })
+    let txt_st = v.style(wf.app.theme.text_style(12.0 * scale, pal.fg_muted))
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.xy(0.0, ZAP_DAY_PAD_Y * scale)
+    }, { mut v =>
+        v.row("pill", ui.Box {
+            w: .Hug
+            h: .Fixed { pt: ZAP_DAY_SEPARATOR_HEIGHT * scale }
+            align: .Center
+            pad: ui.Insets.xy(ZAP_DAY_PAD_X * scale, 0.0)
+            style: pill_st
+        }, { mut v =>
+            v.text("label", wf.app.uix.ellipsize_chars(label.clone(), 28u64), txt_st)
+        })
+    })
+}
+
+/// La tilde de estado de un mensaje propio.
+priv fn draw_status_tick(
+    mut v: ui.View<wf.app.zaps.ZapMsg>,
+    key: str,
+    glyph: wf.app.helpers.StatusGlyph,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+) {
+    let color = wf.app.message_view.status_color(glyph.clone(), pal.clone(), pal.fg_muted)
+    let icon = wf.app.message_view.status_icon(glyph.clone())
+    wf.app.uix.icon_view(mut v, key, ZAP_STATUS_ICON_SIZE * scale, icon, color, 1.7)
+}
+
+/// Un boton redondo con icono y fondo al pasar el puntero.
+priv fn draw_round_icon_button(
+    mut v: ui.View<wf.app.zaps.ZapMsg>,
+    key: str,
+    box_size: f32,
+    icon: wf.app.icons.Icon,
+    icon_size: f32,
+    color: ui.Color,
+    hover: ui.Color,
+    msg: wf.app.zaps.ZapMsg,
+) {
+    let st = v.style(ui.Style {
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(hover)
+        radius: 999.0
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: box_size }
+        h: .Fixed { pt: box_size }
+        align: .Center
+        justify: .Center
+        style: st
+    }, { mut v =>
+        v.on_click(msg.clone())
+        wf.app.uix.icon_view(mut v, "ic", icon_size, icon, color, 1.7)
+    })
+}
+
+/// Un boton de texto con icono opcional, primario, fantasma o deshabilitado.
+priv fn draw_zap_button(
+    mut v: ui.View<wf.app.zaps.ZapMsg>,
+    key: str,
+    label: str,
+    icon: Option<wf.app.icons.Icon>,
+    primary: bool,
+    ghost: bool,
+    disabled: bool,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    msg: wf.app.zaps.ZapMsg,
+) {
+    let bg: Option<ui.Color> = if disabled {
+        Option.Some(pal.bg_input)
+    } else if primary {
+        Option.Some(pal.accent)
+    } else if ghost {
+        Option.None
+    } else {
+        Option.Some(pal.bg_input)
+    }
+    let hover: Option<ui.Color> = if disabled {
+        Option.None
+    } else if primary {
+        Option.Some(pal.accent_hover)
+    } else {
+        Option.Some(pal.bg_hover)
+    }
+    let border: Option<ui.Color> = if disabled || !primary && !ghost {
+        Option.Some(pal.border)
+    } else {
+        Option.None
+    }
+    let border_w = if disabled || !primary && !ghost { 1.0 } else { 0.0 }
+    let fg = if disabled {
+        pal.fg_subtle
+    } else if primary {
+        pal.accent_fg
+    } else {
+        pal.fg
+    }
+    let st = v.style(ui.Style {
+        bg: bg
+        hover_bg: hover
+        pressed_bg: hover
+        border: border
+        border_w: border_w
+        radius: ZAP_BUTTON_RADIUS * scale
+    })
+    let txt_st = v.style(wf.app.theme.semi_style(ZAP_BUTTON_FONT_SIZE * scale, fg))
+    v.row(key, ui.Box {
+        w: .Hug
+        h: .Hug
+        align: .Center
+        justify: .Center
+        gap: 6.0 * scale
+        pad: ui.Insets.xy(ZAP_BUTTON_PAD_X * scale, ZAP_BUTTON_PAD_Y * scale)
+        style: st
+    }, { mut v =>
+        if !disabled {
+            v.on_click(msg.clone())
+        }
+        match icon {
+            .Some(symbol) => {
+                wf.app.uix.icon_view(
+                    mut v,
+                    "ic",
+                    ZAP_BUTTON_ICON_SIZE * scale,
+                    symbol,
+                    fg,
+                    1.7,
+                )
+            },
+            .None => (),
+        }
+        v.text("lbl", label.clone(), txt_st)
+    })
+}
+
+/// La leyenda de carga centrada de una caja de media.
+pub fn render_zap_loading(
+    mut v: ui.View<wf.app.zaps.ZapMsg>,
+    key: str,
+    label: str,
+    color: ui.Color,
+    scale: f32,
+) {
+    let s = zap_scale(scale)
+    let st = v.style(centered_text_style(14.0 * s, color, ui.FACE_REGULAR))
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.xy(12.0 * s, 4.0 * s)
+    }, { mut v =>
+        let short = wf.app.uix.ellipsize_chars(label.clone(), 32u64)
+        v.text("label", short, st)
+    })
+}
+
+/// El estado vacio del compositor: el rayo y el texto para elegir media.
+pub fn render_zap_empty_preview(
+    mut v: ui.View<wf.app.zaps.ZapMsg>,
+    key: str,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let s = zap_scale(scale)
+    let txt_st = v.style(centered_text_style(14.0 * s, pal.fg_muted, ui.FACE_REGULAR))
+    v.col(key, ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        gap: 8.0 * s
+        pad: ui.Insets.xy(12.0 * s, 0.0)
+    }, { mut v =>
+        wf.app.uix.icon_view(
+            mut v,
+            "ic",
+            ZAP_COMPOSER_EMPTY_ICON * s,
+            .Zap,
+            zap_bright_color(),
+            1.7,
+        )
+        v.text_box(
+            "hint",
+            catalog.t("Choose a photo or video to send as a Zap"),
+            .Fill,
+            .Hug,
+            txt_st,
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Burbuja de un Zap suelto
+// ---------------------------------------------------------------------------
+
+/// El contexto de dibujo de una burbuja o una pila de Zaps.
+pub struct ZapBubbleCtx {
+    pub pal: wf.app.theme.Palette
+    pub catalog: wf.i18n.Catalog
+    pub scale: f32 = 1.0
+    pub now_ms: i64 = 0i64
+    pub tz_offset_min: i32 = 0i32
+    pub bubble_width: f32 = 420.0
+    pub starts_cluster: bool = true
+    pub compact: bool = false
+    pub selecting: bool = false
+    pub checked: bool = false
+    pub starred: bool = false
+    pub cluster_gap: bool = false
+    pub day_label: Option<str> = Option<str>.None
+}
+
+/// Dibuja la burbuja de un Zap suelto: activo con su rayo y su cuenta
+/// regresiva, o vencido con la foto apagada y "Zap expired".
+pub fn render_zap_message(
+    mut v: ui.View<wf.app.zaps.ZapMsg>,
+    key: str,
+    message: wf.protocol.Message,
+    ctx: ZapBubbleCtx,
+    exists: |str| -> bool,
+    images: Map<str, ui.ImageId>,
+) {
+    let s = zap_scale(ctx.scale)
+    let pal = ctx.pal.clone()
+    let catalog = ctx.catalog.clone()
+    let active = wf.app.zaps.zap_active_at(message.clone(), ctx.now_ms)
+    let expired = wf.app.zaps.zap_expired_at(message.clone(), ctx.now_ms)
+    let caption = wf.app.measure.zap_caption_from(message.clone())
+    let expires_at = wf.app.zaps.zap_expires_at_ms(message.clone())
+    let from_me = message.from_me
+    let message_id = message.id.clone()
+    let chat_id = message.chat_id.clone()
+
+    let image: Option<wf.protocol.ImageContent> = Option.None
+    let video: Option<wf.protocol.AttachmentContent> = Option.None
+    match message.content.clone() {
+        .Some(.Image(img)) => {
+            image = Option.Some(img.clone())
+        },
+        .Some(.Attachment(att)) => {
+            if wf.app.attachments.is_video(att.clone()) {
+                video = Option.Some(att.clone())
+            }
+        },
+        _ => (),
+    }
+    let is_video = match video.clone() {
+        .Some(_) => true,
+        .None => false,
+    }
+    let media_path = if is_video {
+        match video.clone() {
+            .Some(att) => wf.app.zaps.zap_video_path(att, exists),
+            .None => "",
+        }
+    } else {
+        match image.clone() {
+            .Some(img) => wf.app.zaps.zap_image_path(img, exists),
+            .None => "",
+        }
+    }
+    let media_cached = !media_path.is_empty()
+    let media_id: ui.ImageId = if media_cached {
+        match images.lookup(media_path.clone()) {
+            .Some(id) => id,
+            .None => ui.ImageId.none(),
+        }
+    } else {
+        ui.ImageId.none()
+    }
+    let media_area = zap_bubble_media_area(message.clone(), ctx.bubble_width, s)
+    let media_w = media_area.0
+    let media_h = media_area.1
+    let bubble_bg = if from_me { pal.bubble_out_bg } else { pal.bubble_in_bg }
+    let remaining_label = zap_bubble_remaining_label(active, expires_at, ctx.now_ms, catalog.clone())
+    let time_label = wf.core.message_format.bubble_time_label(message.timestamp_ms, ctx.tz_offset_min)
+    let glyph: Option<wf.app.helpers.StatusGlyph> = if from_me {
+        wf.app.helpers.message_status_glyph(message.status.clone())
+    } else {
+        Option<wf.app.helpers.StatusGlyph>.None
+    }
+    let meta_label = wf.app.message_view.meta_label(message.clone(), catalog.clone())
+
+    let pad_top = if ctx.cluster_gap { ZAP_CLUSTER_SEPARATOR_GAP * s } else { 0.0 }
+    v.col("${key}-wrap", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets {
+            left: 0.0
+            top: pad_top
+            right: 0.0
+            bottom: 0.0
+        }
+    }, { mut v =>
+        match ctx.day_label.clone() {
+            .Some(label) => draw_day_separator(mut v, "${key}-day", label, pal.clone(), s),
+            .None => (),
+        }
+        let row_bg: Option<ui.Color> = if ctx.selecting && ctx.checked {
+            Option.Some(zap_opacity(pal.accent, 0.12))
+        } else {
+            Option.None
+        }
+        let row_st = v.style(ui.Style {
+            bg: row_bg
+            radius: ZAP_RADIUS_MD * s
+        })
+        v.row("${key}-row", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            justify: if from_me { .End } else { .Start }
+            style: row_st
+        }, { mut v =>
+            if ctx.selecting {
+                let ids: Vec<str> = []
+                ids.push(message_id.clone())
+                draw_selection_check(
+                    mut v,
+                    "${key}-check",
+                    ctx.checked,
+                    ids,
+                    pal.clone(),
+                    s,
+                )
+            }
+            let bubble_st = v.style(ui.Style {
+                bg: .Some(bubble_bg)
+                border: .Some(zap_bubble_border_color(active))
+                border_w: 1.0
+                radius: ZAP_RADIUS_LG * s
+            })
+            v.col("${key}-bubble", ui.Box {
+                w: .Fixed { pt: ctx.bubble_width }
+                h: .Hug
+                gap: ZAP_BUBBLE_GAP * s
+                pad: ui.Insets.xy(
+                    ZAP_BUBBLE_PAD_X * s,
+                    zap_bubble_vertical_padding(ctx.starts_cluster, ctx.compact, s),
+                )
+                style: bubble_st
+            }, { mut v =>
+                if ctx.selecting {
+                    let ids: Vec<str> = []
+                    ids.push(message_id.clone())
+                    v.on_click(wf.app.zaps.ZapMsg.ToggleSelection { ids: ids })
+                }
+                // Cabecera: rayo + "Zap" + cuenta regresiva.
+                let title_st = v.style(wf.app.theme.semi_style(
+                    12.0 * s,
+                    if active { zap_bright_color() } else { pal.fg_muted },
+                ))
+                let remaining_st = v.style(medium_style(
+                    12.0 * s,
+                    if active { pal.bubble_out_fg } else { pal.fg_muted },
+                ))
+                v.row("${key}-header", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: ZAP_HEADER_H * s }
+                    align: .Center
+                    justify: .SpaceBetween
+                    gap: 8.0 * s
+                }, { mut v =>
+                    v.row("${key}-header-left", ui.Box {
+                        w: .Hug
+                        h: .Hug
+                        align: .Center
+                        gap: 6.0 * s
+                    }, { mut v =>
+                        draw_zap_badge(mut v, "${key}-badge", active, ZAP_BADGE_SIZE * s)
+                        v.text("title", catalog.t("Zap"), title_st)
+                    })
+                    v.text(
+                        "remaining",
+                        wf.app.uix.ellipsize_chars(remaining_label.clone(), 16u64),
+                        remaining_st,
+                    )
+                })
+                // Media: foto, caja de video con play o carga, y overlay vencido.
+                if media_h > 0.0 {
+                    let media_st = v.style(ui.Style {
+                        bg: .Some(if is_video {
+                            zap_video_bg_color()
+                        } else {
+                            pal.bg_elevated
+                        })
+                        radius: ZAP_RADIUS_MD * s
+                        clip_children: true
+                    })
+                    v.stack("${key}-media", ui.Box {
+                        w: .Fixed { pt: media_w }
+                        h: .Fixed { pt: media_h }
+                        style: media_st
+                    }, { mut v =>
+                        if active && !ctx.selecting {
+                            let ids: Vec<str> = []
+                            ids.push(message_id.clone())
+                            v.on_click(wf.app.zaps.ZapMsg.OpenViewer {
+                                chat_id: chat_id.clone()
+                                message_ids: ids
+                                start: 0u64
+                            })
+                        }
+                        if is_video {
+                            let play_st = v.style(ui.Style {
+                                bg: .Some(zap_bubble_play_circle_color())
+                                radius: 999.0
+                            })
+                            v.row("${key}-media-play-layer", ui.Box {
+                                w: .Fill
+                                h: .Fill
+                                align: .Center
+                                justify: .Center
+                            }, { mut v =>
+                                v.row("${key}-media-play", ui.Box {
+                                    w: .Fixed { pt: ZAP_BUBBLE_PLAY_CIRCLE * s }
+                                    h: .Fixed { pt: ZAP_BUBBLE_PLAY_CIRCLE * s }
+                                    align: .Center
+                                    justify: .Center
+                                    style: play_st
+                                }, { mut v =>
+                                    wf.app.uix.icon_view(
+                                        mut v,
+                                        "ic",
+                                        ZAP_BUBBLE_PLAY_ICON * s,
+                                        .Play,
+                                        zap_viewer_text_color(),
+                                        1.7,
+                                    )
+                                })
+                            })
+                        } else if media_cached && !media_id.is_none() {
+                            v.image("img", ui.Size { w: media_w, h: media_h }, media_id)
+                        } else {
+                            render_zap_loading(
+                                mut v,
+                                "${key}-loading",
+                                zap_media_loading_label(is_video, catalog.clone()),
+                                pal.fg_muted,
+                                s,
+                            )
+                        }
+                        if expired {
+                            let overlay_st = v.style(ui.Style {
+                                bg: .Some(zap_expired_overlay_color())
+                            })
+                            let expired_text = v.style(wf.app.theme.semi_style(
+                                12.0 * s,
+                                zap_viewer_text_color(),
+                            ))
+                            v.row("${key}-expired", ui.Box {
+                                w: .Fill
+                                h: .Fill
+                                align: .Center
+                                justify: .Center
+                                style: overlay_st
+                            }, { mut v =>
+                                v.col("content", ui.Box {
+                                    w: .Hug
+                                    h: .Hug
+                                    align: .Center
+                                    gap: 4.0 * s
+                                }, { mut v =>
+                                    wf.app.uix.icon_view(
+                                        mut v,
+                                        "ic",
+                                        ZAP_EXPIRED_ICON_SIZE * s,
+                                        .Zap,
+                                        zap_expired_icon_color(),
+                                        1.7,
+                                    )
+                                    v.text("label", catalog.t("Zap expired"), expired_text)
+                                })
+                            })
+                        }
+                    })
+                }
+                // Leyenda (una linea recortada).
+                if !caption.is_empty() {
+                    let caption_st = v.style(wf.app.theme.text_style(14.0 * s, pal.bubble_out_fg))
+                    v.row("${key}-caption-row", ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: ZAP_CAPTION_H * s }
+                        align: .Center
+                    }, { mut v =>
+                        v.text(
+                            "caption",
+                            wf.app.uix.ellipsize_chars(caption.clone(), ZAP_CAPTION_MAX_CHARS),
+                            caption_st,
+                        )
+                    })
+                }
+                // Pie: estrella, editado, hora y tilde.
+                let meta_st = v.style(wf.app.theme.text_style(12.0 * s, pal.fg_muted))
+                v.row("${key}-footer", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: ZAP_FOOTER_H * s }
+                    align: .Center
+                    justify: .End
+                    gap: 3.0 * s
+                }, { mut v =>
+                    if ctx.starred {
+                        wf.app.uix.icon_view(
+                            mut v,
+                            "star",
+                            ZAP_STAR_SIZE * s,
+                            .Star,
+                            pal.accent,
+                            1.7,
+                        )
+                    }
+                    if !meta_label.is_empty() {
+                        v.text("edited", meta_label.clone(), meta_st)
+                    }
+                    v.text("time", time_label.clone(), meta_st)
+                    match glyph {
+                        .Some(g) => draw_status_tick(
+                            mut v,
+                            "${key}-tick",
+                            g,
+                            pal.clone(),
+                            s,
+                        ),
+                        .None => (),
+                    }
+                })
+            })
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pila de Zaps activos del mismo remitente
+// ---------------------------------------------------------------------------
+
+/// Dibuja la pila de Zaps activos del mismo remitente: dos tarjetas de atras
+/// asomando y la de adelante con cabecera, vista previa y pie.
+pub fn render_zap_pile(
+    mut v: ui.View<wf.app.zaps.ZapMsg>,
+    key: str,
+    messages: Vec<wf.protocol.Message>,
+    indices: Vec<u64>,
+    ctx: ZapBubbleCtx,
+    exists: |str| -> bool,
+    images: Map<str, ui.ImageId>,
+) {
+    let s = zap_scale(ctx.scale)
+    let pal = ctx.pal.clone()
+    let catalog = ctx.catalog.clone()
+    let valid: Vec<wf.protocol.Message> = []
+    for position in 0..indices.len() {
+        let index = indices[position]
+        if index < messages.len() {
+            valid.push(messages[index].clone())
+        }
+    }
+    if valid.is_empty() {
+        return
+    }
+    let first = valid[0].clone()
+    let last = valid[valid.len() - 1u64].clone()
+    let from_me = first.from_me
+    let chat_id = first.chat_id.clone()
+    let bubble_bg = if from_me { pal.bubble_out_bg } else { pal.bubble_in_bg }
+    let pile_width = zap_pile_width(ctx.bubble_width, s)
+    let pile_h = zap_pile_height(s)
+    let mut_expires = 0i64
+    let has_expiry = false
+    for i in 0..valid.len() {
+        let e = wf.app.zaps.zap_expires_at_ms(valid[i].clone())
+        if e > 0i64 {
+            if !has_expiry || e < mut_expires {
+                mut_expires = e
+                has_expiry = true
+            }
+        }
+    }
+    let expires_at = if has_expiry { mut_expires } else { 0i64 }
+    let remaining_label = wf.app.zaps.zap_remaining_label(expires_at, ctx.now_ms, catalog.clone())
+    let ids: Vec<str> = []
+    for i in 0..valid.len() {
+        ids.push(valid[i].id.clone())
+    }
+    let count = ids.len()
+    let selection_ids = ids.clone()
+    let view_ids = ids.clone()
+    let time_label = wf.core.message_format.bubble_time_label(last.timestamp_ms, ctx.tz_offset_min)
+    let glyph: Option<wf.app.helpers.StatusGlyph> = if from_me {
+        wf.app.helpers.message_status_glyph(last.status.clone())
+    } else {
+        Option<wf.app.helpers.StatusGlyph>.None
+    }
+    let preview_path = match last.content.clone() {
+        .Some(.Image(img)) => wf.app.zaps.zap_image_path(img, exists),
+        _ => "",
+    }
+    let preview_video = match last.content.clone() {
+        .Some(.Attachment(att)) => wf.app.attachments.is_video(att),
+        _ => false,
+    }
+    let preview_id: ui.ImageId = if !preview_video && !preview_path.is_empty() {
+        match images.lookup(preview_path.clone()) {
+            .Some(id) => id,
+            .None => ui.ImageId.none(),
+        }
+    } else {
+        ui.ImageId.none()
+    }
+    let preview_w = std.f32.max(
+        pile_width - ZAP_PILE_PADDING * 2.0 * s - 2.0,
+        0.0,
+    )
+    let preview_h = ZAP_PILE_IMAGE * s
+
+    let pad_top = if ctx.cluster_gap { ZAP_CLUSTER_SEPARATOR_GAP * s } else { 0.0 }
+    v.col("${key}-wrap", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets {
+            left: 0.0
+            top: pad_top
+            right: 0.0
+            bottom: 0.0
+        }
+    }, { mut v =>
+        match ctx.day_label.clone() {
+            .Some(label) => draw_day_separator(mut v, "${key}-day", label, pal.clone(), s),
+            .None => (),
+        }
+        let row_bg: Option<ui.Color> = if ctx.selecting && ctx.checked {
+            Option.Some(zap_opacity(pal.accent, 0.12))
+        } else {
+            Option.None
+        }
+        let row_st = v.style(ui.Style {
+            bg: row_bg
+            radius: ZAP_RADIUS_MD * s
+        })
+        v.row("${key}-row", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            justify: if from_me { .End } else { .Start }
+            style: row_st
+        }, { mut v =>
+            if ctx.selecting {
+                draw_selection_check(
+                    mut v,
+                    "${key}-check",
+                    ctx.checked,
+                    selection_ids.clone(),
+                    pal.clone(),
+                    s,
+                )
+            }
+            // Pila: dos tarjetas de atras y la de adelante.
+            let back1_st = v.style(ui.Style {
+                bg: .Some(zap_opacity(bubble_bg, ZAP_PILE_BACK1_OPACITY))
+                border: .Some(zap_pile_back1_border_color())
+                border_w: 1.0
+                radius: ZAP_RADIUS_LG * s
+            })
+            let back2_st = v.style(ui.Style {
+                bg: .Some(zap_opacity(bubble_bg, ZAP_PILE_BACK2_OPACITY))
+                border: .Some(zap_pile_back2_border_color())
+                border_w: 1.0
+                radius: ZAP_RADIUS_LG * s
+            })
+            let front_st = v.style(ui.Style {
+                bg: .Some(bubble_bg)
+                border: .Some(zap_bright_color())
+                border_w: 1.0
+                radius: ZAP_RADIUS_LG * s
+                clip_children: true
+            })
+            v.stack("${key}-stack", ui.Box {
+                w: .Fixed { pt: pile_width }
+                h: .Fixed { pt: pile_h }
+            }, { mut v =>
+                if ctx.selecting {
+                    v.on_click(wf.app.zaps.ZapMsg.ToggleSelection {
+                        ids: selection_ids.clone()
+                    })
+                } else {
+                    v.on_click(wf.app.zaps.ZapMsg.OpenViewer {
+                        chat_id: chat_id.clone()
+                        message_ids: view_ids.clone()
+                        start: 0u64
+                    })
+                }
+                // Tarjeta de atras 1 (la mas ancha).
+                v.col("${key}-back1-wrap", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    pad: ui.Insets {
+                        left: ZAP_PILE_BACK1_INSET * s
+                        top: 0.0
+                        right: ZAP_PILE_BACK1_INSET * s
+                        bottom: 0.0
+                    }
+                }, { mut v =>
+                    v.rect("${key}-back1", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        style: back1_st
+                    })
+                })
+                // Tarjeta de atras 2.
+                v.col("${key}-back2-wrap", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    pad: ui.Insets {
+                        left: ZAP_PILE_BACK2_INSET * s
+                        top: ZAP_PILE_BACK2_TOP * s
+                        right: ZAP_PILE_BACK2_INSET * s
+                        bottom: 0.0
+                    }
+                }, { mut v =>
+                    v.rect("${key}-back2", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        style: back2_st
+                    })
+                })
+                // Tarjeta de adelante.
+                v.col("${key}-front-wrap", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    pad: ui.Insets {
+                        left: 0.0
+                        top: ZAP_PILE_PEEK * s
+                        right: 0.0
+                        bottom: 0.0
+                    }
+                }, { mut v =>
+                    v.col("${key}-front", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        pad: ui.Insets.all(ZAP_PILE_PADDING * s)
+                        gap: ZAP_PILE_GAP * s
+                        style: front_st
+                    }, { mut v =>
+                        // Cabecera.
+                        let title_st = v.style(wf.app.theme.semi_style(12.0 * s, zap_bright_color()))
+                        let count_st = v.style(wf.app.theme.semi_style(ZAP_PILE_COUNT_SIZE * s, zap_viewer_text_color()))
+                        let count_bg = v.style(ui.Style {
+                            bg: .Some(zap_green_color())
+                            radius: 999.0
+                        })
+                        let remaining_st = v.style(medium_style(12.0 * s, pal.bubble_out_fg))
+                        v.row("${key}-header", ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: ZAP_PILE_HEADER * s }
+                            align: .Center
+                            justify: .SpaceBetween
+                            gap: 8.0 * s
+                        }, { mut v =>
+                            v.row("${key}-header-left", ui.Box {
+                                w: .Hug
+                                h: .Hug
+                                align: .Center
+                                gap: 6.0 * s
+                            }, { mut v =>
+                                draw_zap_badge(mut v, "${key}-badge", true, ZAP_BADGE_SIZE * s)
+                                v.text("title", catalog.t("Zap"), title_st)
+                                v.row("${key}-count-pill", ui.Box {
+                                    w: .Hug
+                                    h: .Hug
+                                    align: .Center
+                                    pad: ui.Insets.xy(6.0 * s, 0.0)
+                                    style: count_bg
+                                }, { mut v =>
+                                    v.text("count", "${count}", count_st)
+                                })
+                            })
+                            v.text(
+                                "remaining",
+                                wf.app.uix.ellipsize_chars(remaining_label.clone(), 16u64),
+                                remaining_st,
+                            )
+                        })
+                        // Vista previa: ultima foto o video del grupo.
+                        let preview_st = v.style(ui.Style {
+                            bg: .Some(if preview_video {
+                                zap_video_bg_color()
+                            } else {
+                                pal.bg_elevated
+                            })
+                            radius: ZAP_RADIUS_MD * s
+                            clip_children: true
+                        })
+                        v.stack("${key}-preview", ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: preview_h }
+                            style: preview_st
+                        }, { mut v =>
+                            if !preview_video && !preview_path.is_empty() && !preview_id.is_none() {
+                                v.image(
+                                    "img",
+                                    ui.Size { w: preview_w, h: preview_h },
+                                    preview_id,
+                                )
+                            } else if preview_video {
+                                v.row("${key}-preview-play", ui.Box {
+                                    w: .Fill
+                                    h: .Fill
+                                    align: .Center
+                                    justify: .Center
+                                }, { mut v =>
+                                    wf.app.uix.icon_view(
+                                        mut v,
+                                        "ic",
+                                        ZAP_PILE_PLACEHOLDER_ICON * s,
+                                        .Video,
+                                        zap_pile_video_icon_color(),
+                                        1.7,
+                                    )
+                                })
+                            } else {
+                                v.row("${key}-preview-empty", ui.Box {
+                                    w: .Fill
+                                    h: .Fill
+                                    align: .Center
+                                    justify: .Center
+                                }, { mut v =>
+                                    wf.app.uix.icon_view(
+                                        mut v,
+                                        "ic",
+                                        ZAP_PILE_PLACEHOLDER_ICON * s,
+                                        .Zap,
+                                        zap_pile_empty_icon_color(),
+                                        1.7,
+                                    )
+                                })
+                            }
+                        })
+                        // Pie: "{count} Zaps" y hora + tilde.
+                        let foot_st = v.style(wf.app.theme.text_style(ZAP_PILE_FOOTER_SIZE * s, pal.fg_muted))
+                        let meta_st = v.style(wf.app.theme.text_style(12.0 * s, pal.fg_muted))
+                        v.row("${key}-footer", ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: ZAP_PILE_FOOTER * s }
+                            align: .Center
+                            justify: .SpaceBetween
+                            gap: 8.0 * s
+                        }, { mut v =>
+                            v.text(
+                                "summary",
+                                wf.app.uix.ellipsize_chars(
+                                    zap_pile_count_label(count, catalog.clone()),
+                                    24u64,
+                                ),
+                                foot_st,
+                            )
+                            v.row("${key}-meta", ui.Box {
+                                w: .Hug
+                                h: .Hug
+                                align: .Center
+                                gap: 3.0 * s
+                            }, { mut v =>
+                                v.text("time", time_label.clone(), meta_st)
+                                match glyph {
+                                    .Some(g) => draw_status_tick(
+                                        mut v,
+                                        "${key}-tick",
+                                        g,
+                                        pal.clone(),
+                                        s,
+                                    ),
+                                    .None => (),
+                                }
+                            })
+                        })
+                    })
+                })
+            })
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Visor a pantalla completa
+// ---------------------------------------------------------------------------
+
+/// Dibuja el visor a pantalla completa de los Zaps.
+pub fn render_zap_viewer(
+    mut v: ui.View<wf.app.zaps.ZapMsg>,
+    state: wf.app.zaps.ZapState,
+    now_ms: i64,
+    viewport_w: f32,
+    viewport_h: f32,
+    playback: wf.app.video.VideoPlayback,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let viewer = match state.viewer.clone() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let item = match viewer.current() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let s = zap_scale(scale)
+    let index = viewer.index
+    let paused = viewer.paused
+    let item_count = viewer.items.len()
+    let expiry_label = wf.app.zaps.zap_viewer_expiry_label(item.expires_at_ms, now_ms, catalog.clone())
+    let sender_name = item.sender_name.clone()
+    let caption = item.caption.clone()
+    let path = item.path.clone()
+    let is_video = match item.video.clone() {
+        .Some(_) => true,
+        .None => false,
+    }
+    let avatar_image: ui.ImageId = if item.sender_avatar.is_empty() {
+        ui.ImageId.none()
+    } else {
+        match images.lookup(item.sender_avatar.clone()) {
+            .Some(id) => id,
+            .None => ui.ImageId.none(),
+        }
+    }
+    let media_size = zap_viewer_media_size(
+        item.width,
+        item.height,
+        viewport_w,
+        viewport_h,
+        s,
+    )
+    let fit_w = media_size.0
+    let fit_h = media_size.1
+    let white = zap_viewer_text_color()
+
+    let root_st = v.style(ui.Style {
+        bg: .Some(zap_backdrop_color())
+        color: .Some(white)
+        overlay: true
+        blocks_input: true
+    })
+    v.stack("zap-viewer-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: root_st
+    }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, wf.app.zaps.ZapMsg.CloseViewer)
+        v.col("zap-viewer-layout", ui.Box {
+            w: .Fill
+            h: .Fill
+        }, { mut v =>
+            // Cabecera: barra segmentada + remitente, vencimiento y botones.
+            v.col("zap-viewer-header", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: ZAP_VIEWER_HEADER_GAP * s
+                pad: ui.Insets {
+                    left: ZAP_VIEWER_HEADER_PAD_X * s
+                    top: ZAP_VIEWER_HEADER_PAD_TOP * s
+                    right: ZAP_VIEWER_HEADER_PAD_X * s
+                    bottom: ZAP_VIEWER_HEADER_PAD_BOTTOM * s
+                }
+            }, { mut v =>
+                // Barra de progreso segmentada: un tramo por Zap de la pila.
+                let track_st = v.style(ui.Style {
+                    bg: .Some(zap_progress_track_color())
+                    radius: 999.0
+                    clip_children: true
+                })
+                let done_st = v.style(ui.Style {
+                    bg: .Some(zap_progress_done_color())
+                    radius: 999.0
+                })
+                let active_st = v.style(ui.Style {
+                    bg: .Some(zap_progress_active_color())
+                    radius: 999.0
+                })
+                let seg_w = zap_progress_segment_width(viewport_w, item_count, s)
+                v.row("zap-progress", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: ZAP_PROGRESS_H * s }
+                    gap: ZAP_PROGRESS_GAP * s
+                }, { mut v =>
+                    for seg_index in 0..item_count {
+                        let seg_key = "zap-seg-${seg_index}"
+                        v.stack(seg_key, ui.Box {
+                            w: .Fixed { pt: seg_w }
+                            h: .Fill
+                            style: track_st
+                        }, { mut v =>
+                            let seg_state = zap_segment_state(seg_index, index)
+                            let fraction = zap_segment_progress(
+                                viewer.clone(),
+                                seg_index,
+                                now_ms,
+                                playback.clone(),
+                            )
+                            if fraction > 0.0 && !(seg_state == wf.app.zaps_render.ZapSegmentState.Pending) {
+                                let fill_w = seg_w * fraction
+                                let fill_st = if seg_state == wf.app.zaps_render.ZapSegmentState.Active {
+                                    active_st
+                                } else {
+                                    done_st
+                                }
+                                v.rect("fill", ui.Box {
+                                    w: .Fixed { pt: fill_w }
+                                    h: .Fill
+                                    style: fill_st
+                                })
+                            }
+                        })
+                    }
+                })
+                // Fila del remitente.
+                let name_st = v.style(wf.app.theme.semi_style(14.0 * s, white))
+                let expiry_st = v.style(wf.app.theme.text_style(12.0 * s, zap_viewer_subtext_color()))
+                v.row("zap-viewer-top", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    gap: ZAP_VIEWER_ROW_GAP * s
+                }, { mut v =>
+                    wf.app.helpers.avatar_element(
+                        mut v,
+                        "zap-viewer-avatar",
+                        sender_name.clone(),
+                        avatar_image,
+                        ZAP_AVATAR_SIZE * s,
+                        pal.clone(),
+                    )
+                    v.col("zap-viewer-sender", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: 2.0 * s
+                    }, { mut v =>
+                        v.text(
+                            "name",
+                            wf.app.uix.ellipsize_chars(sender_name.clone(), 32u64),
+                            name_st,
+                        )
+                        v.text(
+                            "expiry",
+                            wf.app.uix.ellipsize_chars(expiry_label.clone(), 32u64),
+                            expiry_st,
+                        )
+                    })
+                    draw_zap_badge(
+                        mut v,
+                        "zap-viewer-badge",
+                        true,
+                        ZAP_VIEWER_BADGE_SIZE * s,
+                    )
+                    let pause_icon: wf.app.icons.Icon = if paused { .Play } else { .Pause }
+                    draw_round_icon_button(
+                        mut v,
+                        "zap-viewer-pause",
+                        ZAP_HEADER_BUTTON_SIZE * s,
+                        pause_icon,
+                        ZAP_PAUSE_ICON_SIZE * s,
+                        zap_viewer_icon_color(),
+                        zap_viewer_hover_color(),
+                        wf.app.zaps.ZapMsg.TogglePause,
+                    )
+                    draw_round_icon_button(
+                        mut v,
+                        "zap-viewer-close",
+                        ZAP_HEADER_BUTTON_SIZE * s,
+                        .Close,
+                        ZAP_CLOSE_ICON_SIZE * s,
+                        zap_viewer_icon_color(),
+                        zap_viewer_hover_color(),
+                        wf.app.zaps.ZapMsg.CloseViewer,
+                    )
+                })
+            })
+            // Cuerpo: media centrada, leyenda y zonas de navegacion/pausa.
+            v.stack("zap-viewer-body", ui.Box {
+                w: .Fill
+                h: .Fill
+            }, { mut v =>
+                v.col("zap-viewer-content", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .Center
+                    justify: .Center
+                    gap: ZAP_VIEWER_BODY_GAP * s
+                    pad: ui.Insets.xy(ZAP_VIEWER_BODY_PAD_X * s, 0.0)
+                }, { mut v =>
+                    if is_video {
+                        match playback.frame {
+                            .Some(frame_id) => {
+                                if !frame_id.is_none() {
+                                    v.image(
+                                        "zap-viewer-video-frame",
+                                        ui.Size { w: fit_w, h: fit_h },
+                                        frame_id,
+                                    )
+                                } else {
+                                    render_zap_loading(
+                                        mut v,
+                                        "zap-viewer-video-loading",
+                                        zap_video_loading_label(playback.waiting, catalog.clone()),
+                                        zap_viewer_loading_color(),
+                                        s,
+                                    )
+                                }
+                            },
+                            .None => {
+                                match playback.error.clone() {
+                                    .Some(message) => {
+                                        let err_st = v.style(wf.app.theme.text_style(
+                                            14.0 * s,
+                                            zap_viewer_error_color(),
+                                        ))
+                                        v.row("zap-viewer-error", ui.Box {
+                                            w: .Hug
+                                            h: .Hug
+                                            align: .Center
+                                            justify: .Center
+                                            pad: ui.Insets.all(24.0 * s)
+                                        }, { mut v =>
+                                            v.text(
+                                                "msg",
+                                                wf.app.uix.ellipsize_chars(message.clone(), 64u64),
+                                                err_st,
+                                            )
+                                        })
+                                    },
+                                    .None => {
+                                        let loading_st = v.style(centered_text_style(
+                                            14.0 * s,
+                                            zap_viewer_loading_color(),
+                                            ui.FACE_REGULAR,
+                                        ))
+                                        v.col("zap-viewer-video-loading", ui.Box {
+                                            w: .Hug
+                                            h: .Hug
+                                            align: .Center
+                                            justify: .Center
+                                            gap: 12.0 * s
+                                        }, { mut v =>
+                                            wf.app.uix.icon_view(
+                                                mut v,
+                                                "ic",
+                                                54.0 * s,
+                                                .Video,
+                                                zap_viewer_video_icon_color(),
+                                                1.7,
+                                            )
+                                            v.text(
+                                                "label",
+                                                zap_video_loading_label(
+                                                    playback.waiting,
+                                                    catalog.clone(),
+                                                ),
+                                                loading_st,
+                                            )
+                                        })
+                                    },
+                                }
+                            },
+                        }
+                    } else if !path.is_empty() {
+                        let image_id: ui.ImageId = match images.lookup(path.clone()) {
+                            .Some(id) => id,
+                            .None => ui.ImageId.none(),
+                        }
+                        if !image_id.is_none() {
+                            v.image("zap-viewer-image", ui.Size { w: fit_w, h: fit_h }, image_id)
+                        } else {
+                            render_zap_loading(
+                                mut v,
+                                "zap-viewer-photo-loading",
+                                zap_media_loading_label(false, catalog.clone()),
+                                zap_viewer_loading_color(),
+                                s,
+                            )
+                        }
+                    } else {
+                        render_zap_loading(
+                            mut v,
+                            "zap-viewer-photo-loading",
+                            zap_media_loading_label(false, catalog.clone()),
+                            zap_viewer_loading_color(),
+                            s,
+                        )
+                    }
+                    if !caption.is_empty() {
+                        let cap_w = zap_viewer_caption_width(viewport_w, s)
+                        let cap_box_st = v.style(ui.Style {
+                            bg: .Some(zap_caption_box_color())
+                            radius: ZAP_RADIUS_MD * s
+                        })
+                        let cap_st = v.style(wf.app.theme.text_style(14.0 * s, white))
+                        let inner_w = std.f32.max(cap_w - ZAP_CAPTION_BOX_PAD_X * 2.0 * s, 1.0)
+                        v.col("zap-viewer-caption-box", ui.Box {
+                            w: .Fixed { pt: cap_w }
+                            h: .Hug
+                            pad: ui.Insets.xy(ZAP_CAPTION_BOX_PAD_X * s, ZAP_CAPTION_BOX_PAD_Y * s)
+                            style: cap_box_st
+                        }, { mut v =>
+                            v.text_box(
+                                "caption",
+                                caption.clone(),
+                                .Fixed { pt: inner_w },
+                                .Hug,
+                                cap_st,
+                            )
+                        })
+                    }
+                })
+                // Zona izquierda: Zap anterior.
+                let zone_w = zap_viewer_zone_width(viewport_w)
+                let toggle_w = zap_viewer_toggle_width(viewport_w)
+                v.row("zap-viewer-prev-layer", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    justify: .Start
+                }, { mut v =>
+                    v.row("zap-viewer-prev-zone", ui.Box {
+                        w: .Fixed { pt: zone_w }
+                        h: .Fill
+                    }, { mut v =>
+                        v.on_click(wf.app.zaps.ZapMsg.StepViewer { forward: false })
+                    })
+                })
+                // Zona derecha: Zap siguiente.
+                v.row("zap-viewer-next-layer", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    justify: .End
+                }, { mut v =>
+                    v.row("zap-viewer-next-zone", ui.Box {
+                        w: .Fixed { pt: zone_w }
+                        h: .Fill
+                    }, { mut v =>
+                        v.on_click(wf.app.zaps.ZapMsg.StepViewer { forward: true })
+                    })
+                })
+                // Zona central: pausa o reanuda; con el circulo de Play en pausa.
+                v.row("zap-viewer-toggle-layer", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    justify: .Center
+                }, { mut v =>
+                    v.row("zap-viewer-toggle-zone", ui.Box {
+                        w: .Fixed { pt: toggle_w }
+                        h: .Fill
+                        align: .Center
+                        justify: .Center
+                    }, { mut v =>
+                        v.on_click(wf.app.zaps.ZapMsg.TogglePause)
+                        if paused {
+                            let circle_st = v.style(ui.Style {
+                                bg: .Some(zap_viewer_pause_circle_color())
+                                radius: 999.0
+                            })
+                            v.row("zap-viewer-paused-overlay", ui.Box {
+                                w: .Fill
+                                h: .Fill
+                                align: .Center
+                                justify: .Center
+                            }, { mut v =>
+                                v.row("zap-viewer-pause-circle", ui.Box {
+                                    w: .Fixed { pt: ZAP_PAUSE_CIRCLE_SIZE * s }
+                                    h: .Fixed { pt: ZAP_PAUSE_CIRCLE_SIZE * s }
+                                    align: .Center
+                                    justify: .Center
+                                    style: circle_st
+                                }, { mut v =>
+                                    wf.app.uix.icon_view(
+                                        mut v,
+                                        "ic",
+                                        ZAP_PAUSE_PLAY_ICON_SIZE * s,
+                                        .Play,
+                                        white,
+                                        1.7,
+                                    )
+                                })
+                            })
+                        }
+                    })
+                })
+            })
+            // Pie: contador (desde el segundo Zap) y boton Repetir.
+            v.row("zap-viewer-footer", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .Center
+                gap: ZAP_VIEWER_FOOTER_GAP * s
+                pad: ui.Insets {
+                    left: 0.0
+                    top: ZAP_VIEWER_FOOTER_PAD_TOP * s
+                    right: 0.0
+                    bottom: ZAP_VIEWER_FOOTER_PAD_BOTTOM * s
+                }
+            }, { mut v =>
+                if index > 0u64 {
+                    let counter_st = v.style(wf.app.theme.text_style(
+                        ZAP_VIEWER_COUNTER_SIZE * s,
+                        zap_viewer_counter_color(),
+                    ))
+                    v.text(
+                        "counter",
+                        zap_counter_label(index, item_count),
+                        counter_st,
+                    )
+                }
+                let repeat_st = v.style(ui.Style {
+                    bg: .Some(zap_repeat_bg_color())
+                    hover_bg: .Some(zap_repeat_hover_color())
+                    pressed_bg: .Some(zap_repeat_hover_color())
+                    radius: 999.0
+                })
+                let repeat_txt = v.style(wf.app.theme.semi_style(12.0 * s, white))
+                v.row("zap-viewer-repeat", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    align: .Center
+                    gap: ZAP_REPEAT_GAP * s
+                    pad: ui.Insets.xy(ZAP_REPEAT_PAD_X * s, ZAP_REPEAT_PAD_Y * s)
+                    style: repeat_st
+                }, { mut v =>
+                    v.on_click(wf.app.zaps.ZapMsg.RepeatViewer)
+                    wf.app.uix.icon_view(
+                        mut v,
+                        "ic",
+                        ZAP_REPEAT_ICON_SIZE * s,
+                        .Play,
+                        white,
+                        1.7,
+                    )
+                    v.text("label", catalog.t("Repeat"), repeat_txt)
+                })
+            })
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Modal del compositor
+// ---------------------------------------------------------------------------
+
+/// Dibuja el modal para enviar un Zap con su vista previa y su aviso.
+pub fn render_zap_composer(
+    mut v: ui.View<wf.app.zaps.ZapMsg>,
+    state: wf.app.zaps.ZapState,
+    images: Map<str, ui.ImageId>,
+    pal: wf.app.theme.Palette,
+    scale: f32,
+    catalog: wf.i18n.Catalog,
+) {
+    let composer = match state.composer.clone() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let s = zap_scale(scale)
+    let path: Option<str> = composer.path.clone()
+    let kind: Option<wf.app.zaps.ZapMediaKind> = composer.kind.clone()
+    let duration_seconds: Option<u32> = composer.duration_seconds.clone()
+    let poster_path: Option<str> = composer.poster_path.clone()
+    let error: Option<str> = composer.error.clone()
+    let pending = composer.pending
+    let capturing = composer.capturing
+    let probing = composer.probing
+    let ready = composer.ready()
+    let has_media = match path.clone() {
+        .Some(_) => true,
+        .None => false,
+    }
+    let is_video = match kind.clone() {
+        .Some(value) => value == wf.app.zaps.ZapMediaKind.Video,
+        .None => false,
+    }
+    let viewport_w = v.width()
+    let card_w = zap_composer_card_width(viewport_w, s)
+    let preview_w = std.f32.max(card_w - ZAP_COMPOSER_PAD * 2.0 * s - 2.0, 1.0)
+    let preview_h = ZAP_COMPOSER_PREVIEW_H * s
+    let white = zap_viewer_text_color()
+
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_overlay)
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.bg_elevated)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: ZAP_RADIUS_LG * s
+        shadow_blur: 24.0 * s
+        shadow_dy: 8.0 * s
+        shadow_alpha: 0.25
+    })
+    v.stack("zap-composer-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: scrim_st
+    }, { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, wf.app.zaps.ZapMsg.CloseComposer)
+        v.rect("zap-composer-hit", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(wf.app.zaps.ZapMsg.CloseComposer)
+        v.decorative()
+        v.row("zap-composer-center", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+            pad: ui.Insets.all(16.0 * s)
+        }, { mut v =>
+            v.col("zap-composer-card", ui.Box {
+                w: .Fixed { pt: card_w }
+                h: .Hug
+                gap: ZAP_COMPOSER_GAP * s
+                pad: ui.Insets.all(ZAP_COMPOSER_PAD * s)
+                style: card_st
+            }, { mut v =>
+                // Fila de titulo: insignia + "Send a Zap" + cerrar.
+                let title_st = v.style(wf.app.theme.semi_style(16.0 * s, pal.fg))
+                v.row("zap-composer-title-row", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    justify: .SpaceBetween
+                    gap: 8.0 * s
+                }, { mut v =>
+                    v.row("zap-composer-title-left", ui.Box {
+                        w: .Hug
+                        h: .Hug
+                        align: .Center
+                        gap: 8.0 * s
+                    }, { mut v =>
+                        draw_zap_badge(
+                            mut v,
+                            "zap-composer-badge",
+                            true,
+                            ZAP_COMPOSER_BADGE_SIZE * s,
+                        )
+                        v.text("title", catalog.t("Send a Zap"), title_st)
+                    })
+                    if pending {
+                        draw_round_icon_button(
+                            mut v,
+                            "zap-composer-close",
+                            ZAP_HEADER_BUTTON_SIZE * s,
+                            .Close,
+                            ZAP_CLOSE_ICON_SIZE * s,
+                            pal.fg_subtle,
+                            pal.bg_hover,
+                            wf.app.zaps.ZapMsg.Noop,
+                        )
+                    } else {
+                        draw_round_icon_button(
+                            mut v,
+                            "zap-composer-close",
+                            ZAP_HEADER_BUTTON_SIZE * s,
+                            .Close,
+                            ZAP_CLOSE_ICON_SIZE * s,
+                            pal.fg_muted,
+                            pal.bg_hover,
+                            wf.app.zaps.ZapMsg.CloseComposer,
+                        )
+                    }
+                })
+                // Linea informativa de 24 horas.
+                let info_st = v.style(wf.app.theme.text_style(12.0 * s, pal.fg_muted))
+                v.row("zap-composer-info", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    gap: 8.0 * s
+                }, { mut v =>
+                    wf.app.uix.icon_view(
+                        mut v,
+                        "clock",
+                        ZAP_COMPOSER_CLOCK_ICON * s,
+                        .Clock,
+                        zap_green_color(),
+                        1.7,
+                    )
+                    v.text(
+                        "label",
+                        catalog.t("Zaps disappear after 24 hours."),
+                        info_st,
+                    )
+                })
+                // Caja de vista previa con su overlay de sondeo y quitar.
+                let preview_st = v.style(ui.Style {
+                    bg: .Some(if pal.is_dark {
+                        zap_video_bg_color()
+                    } else {
+                        pal.bg_elevated
+                    })
+                    border: .Some(pal.border)
+                    border_w: 1.0
+                    radius: ZAP_RADIUS_MD * s
+                    clip_children: true
+                })
+                v.stack("zap-composer-preview-box", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: preview_h }
+                    style: preview_st
+                }, { mut v =>
+                    match path.clone() {
+                        .Some(media_path) => {
+                            if is_video {
+                                let poster_id: ui.ImageId = match poster_path.clone() {
+                                    .Some(poster) => match images.lookup(poster.clone()) {
+                                        .Some(id) => id,
+                                        .None => ui.ImageId.none(),
+                                    },
+                                    .None => ui.ImageId.none(),
+                                }
+                                if !poster_id.is_none() {
+                                    v.image(
+                                        "img",
+                                        ui.Size { w: preview_w, h: preview_h },
+                                        poster_id,
+                                    )
+                                    let play_st = v.style(ui.Style {
+                                        bg: .Some(zap_composer_remove_bg_color())
+                                        radius: 999.0
+                                    })
+                                    v.row("zap-composer-poster-play-layer", ui.Box {
+                                        w: .Fill
+                                        h: .Fill
+                                        align: .Center
+                                        justify: .Center
+                                    }, { mut v =>
+                                        v.row("zap-composer-poster-play", ui.Box {
+                                            w: .Fixed { pt: ZAP_COMPOSER_PLAY * s }
+                                            h: .Fixed { pt: ZAP_COMPOSER_PLAY * s }
+                                            align: .Center
+                                            justify: .Center
+                                            style: play_st
+                                        }, { mut v =>
+                                            wf.app.uix.icon_view(
+                                                mut v,
+                                                "ic",
+                                                ZAP_COMPOSER_PLAY_ICON * s,
+                                                .Play,
+                                                white,
+                                                1.7,
+                                            )
+                                        })
+                                    })
+                                    match duration_seconds {
+                                        .Some(seconds) => {
+                                            let dur_bg = v.style(ui.Style {
+                                                bg: .Some(zap_composer_duration_bg_color())
+                                                radius: ZAP_RADIUS_MD * s
+                                            })
+                                            let dur_st = v.style(wf.app.theme.text_style(
+                                                12.0 * s,
+                                                white,
+                                            ))
+                                            v.row("zap-composer-duration-layer", ui.Box {
+                                                w: .Fill
+                                                h: .Fill
+                                                align: .End
+                                                justify: .End
+                                                pad: ui.Insets.all(8.0 * s)
+                                            }, { mut v =>
+                                                v.row("zap-composer-duration", ui.Box {
+                                                    w: .Hug
+                                                    h: .Hug
+                                                    align: .Center
+                                                    pad: ui.Insets.xy(8.0 * s, 2.0 * s)
+                                                    style: dur_bg
+                                                }, { mut v =>
+                                                    v.text("label", "${seconds}s", dur_st)
+                                                })
+                                            })
+                                        },
+                                        .None => (),
+                                    }
+                                } else {
+                                    let name_st = v.style(centered_text_style(
+                                        14.0 * s,
+                                        zap_composer_video_name_color(),
+                                        ui.FACE_REGULAR,
+                                    ))
+                                    v.col("zap-composer-video-only", ui.Box {
+                                        w: .Fill
+                                        h: .Fill
+                                        align: .Center
+                                        justify: .Center
+                                        gap: 8.0 * s
+                                    }, { mut v =>
+                                        wf.app.uix.icon_view(
+                                            mut v,
+                                            "ic",
+                                            ZAP_COMPOSER_VIDEO_ICON * s,
+                                            .Video,
+                                            zap_composer_video_icon_color(),
+                                            1.7,
+                                        )
+                                        let file_name = zap_file_name(media_path.clone())
+                                        let shown = if file_name.is_empty() {
+                                            catalog.t("Video")
+                                        } else {
+                                            wf.app.uix.ellipsize_chars(file_name.clone(), 36u64)
+                                        }
+                                        v.text("name", shown, name_st)
+                                        match duration_seconds {
+                                            .Some(seconds) => {
+                                                let dur_st = v.style(wf.app.theme.text_style(
+                                                    12.0 * s,
+                                                    zap_composer_duration_text_color(),
+                                                ))
+                                                v.text("duration", "${seconds}s", dur_st)
+                                            },
+                                            .None => (),
+                                        }
+                                    })
+                                }
+                            } else {
+                                let photo_id: ui.ImageId = match images.lookup(media_path.clone()) {
+                                    .Some(id) => id,
+                                    .None => ui.ImageId.none(),
+                                }
+                                if !photo_id.is_none() {
+                                    v.image(
+                                        "img",
+                                        ui.Size { w: preview_w, h: preview_h },
+                                        photo_id,
+                                    )
+                                } else {
+                                    render_zap_loading(
+                                        mut v,
+                                        "zap-composer-photo-loading",
+                                        zap_media_loading_label(false, catalog.clone()),
+                                        pal.fg_muted,
+                                        s,
+                                    )
+                                }
+                            }
+                        },
+                        .None => {
+                            render_zap_empty_preview(
+                                mut v,
+                                "zap-composer-empty",
+                                pal.clone(),
+                                s,
+                                catalog.clone(),
+                            )
+                        },
+                    }
+                    if probing {
+                        let probing_st = v.style(ui.Style {
+                            bg: .Some(zap_composer_probing_overlay_color())
+                        })
+                        let probing_txt = v.style(centered_text_style(
+                            12.0 * s,
+                            white,
+                            ui.FACE_REGULAR,
+                        ))
+                        v.row("zap-composer-probing", ui.Box {
+                            w: .Fill
+                            h: .Fill
+                            align: .Center
+                            justify: .Center
+                            style: probing_st
+                        }, { mut v =>
+                            v.text("label", catalog.t("Checking the video…"), probing_txt)
+                        })
+                    }
+                    if has_media && !pending {
+                        let remove_st = v.style(ui.Style {
+                            bg: .Some(zap_composer_remove_bg_color())
+                            hover_bg: .Some(zap_composer_remove_hover_color())
+                            pressed_bg: .Some(zap_composer_remove_hover_color())
+                            radius: 999.0
+                        })
+                        v.row("zap-composer-remove-layer", ui.Box {
+                            w: .Fill
+                            h: .Fill
+                            align: .Start
+                            justify: .End
+                            pad: ui.Insets.all(8.0 * s)
+                        }, { mut v =>
+                            v.row("zap-composer-remove", ui.Box {
+                                w: .Fixed { pt: ZAP_COMPOSER_REMOVE_SIZE * s }
+                                h: .Fixed { pt: ZAP_COMPOSER_REMOVE_SIZE * s }
+                                align: .Center
+                                justify: .Center
+                                style: remove_st
+                            }, { mut v =>
+                                v.on_click(wf.app.zaps.ZapMsg.ClearMedia)
+                                wf.app.uix.icon_view(
+                                    mut v,
+                                    "ic",
+                                    ZAP_COMPOSER_REMOVE_ICON * s,
+                                    .Close,
+                                    white,
+                                    1.7,
+                                )
+                            })
+                        })
+                    }
+                })
+                // Fila de botones: elegir, camara, aire y aviso de 12 segundos.
+                let hint_st = v.style(wf.app.theme.text_style(12.0 * s, pal.fg_muted))
+                v.row("zap-composer-choose-row", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    gap: 8.0 * s
+                }, { mut v =>
+                    draw_zap_button(
+                        mut v,
+                        "zap-choose",
+                        catalog.t("Choose photo or video"),
+                        Option.Some(.Image),
+                        false,
+                        false,
+                        pending || capturing,
+                        pal.clone(),
+                        s,
+                        wf.app.zaps.ZapMsg.ChooseMedia,
+                    )
+                    draw_zap_button(
+                        mut v,
+                        "zap-camera",
+                        zap_camera_label(capturing, catalog.clone()),
+                        Option.Some(.Video),
+                        false,
+                        false,
+                        pending || capturing || probing,
+                        pal.clone(),
+                        s,
+                        wf.app.zaps.ZapMsg.CaptureCamera,
+                    )
+                    v.spacer("zap-composer-choose-spacer", .Fill, .Hug)
+                    if is_video {
+                        v.text(
+                            "hint",
+                            catalog.t("Zap videos can be up to 12 seconds long."),
+                            hint_st,
+                        )
+                    }
+                })
+                // Campo de leyenda (deshabilitado mientras se envia).
+                let caption = state.caption.clone()
+                if pending {
+                    let disabled_st = v.style(ui.Style {
+                        bg: .Some(pal.bg_input)
+                        border: .Some(pal.border)
+                        border_w: 1.0
+                        radius: ZAP_RADIUS_MD * s
+                    })
+                    let disabled_txt = v.style(wf.app.theme.text_style(13.5 * s, pal.fg_subtle))
+                    v.row("zap-caption-disabled", ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: ZAP_COMPOSER_FIELD_H * s }
+                        align: .Center
+                        pad: ui.Insets.xy(10.0 * s, 0.0)
+                        style: disabled_st
+                    }, { mut v =>
+                        v.text(
+                            "value",
+                            wf.app.uix.ellipsize_chars(caption.clone(), 72u64),
+                            disabled_txt,
+                        )
+                    })
+                } else {
+                    let input_st = v.style(ui.Style {
+                        bg: .Some(pal.bg_input)
+                        border: .Some(pal.border)
+                        border_w: 1.0
+                        radius: ZAP_RADIUS_MD * s
+                        pad: ui.Insets.xy(10.0 * s, 6.0 * s)
+                        color: .Some(pal.fg)
+                        font: ui.Font.sized(13.5 * s, ui.FACE_REGULAR)
+                    })
+                    let spec = ui.FieldSpec {
+                        w: .Fill
+                        h: .Fixed { pt: ZAP_COMPOSER_FIELD_H * s }
+                        font: Option.Some(ui.Font.sized(13.5 * s, ui.FACE_REGULAR))
+                        style: input_st
+                    }
+                    v.field("zap-caption", "", caption.clone(), spec) { move value =>
+                        wf.app.zaps.ZapMsg.CaptionChanged { text: move value }
+                    }
+                }
+                // Aviso de error.
+                match error.clone() {
+                    .Some(message) => {
+                        let err_st = v.style(wf.app.theme.text_style(12.0 * s, pal.danger))
+                        v.text_box("zap-composer-error", message.clone(), .Fill, .Hug, err_st)
+                    },
+                    .None => (),
+                }
+                // Acciones: Cancelar y Enviar Zap.
+                v.row("zap-composer-actions", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    justify: .End
+                    gap: 8.0 * s
+                }, { mut v =>
+                    draw_zap_button(
+                        mut v,
+                        "zap-cancel",
+                        catalog.t("Cancel"),
+                        Option.None,
+                        false,
+                        true,
+                        pending,
+                        pal.clone(),
+                        s,
+                        wf.app.zaps.ZapMsg.CloseComposer,
+                    )
+                    draw_zap_button(
+                        mut v,
+                        "zap-send",
+                        zap_send_label(pending, catalog.clone()),
+                        Option.None,
+                        true,
+                        false,
+                        !ready,
+                        pal.clone(),
+                        s,
+                        wf.app.zaps.ZapMsg.SendZap,
+                    )
+                })
+            })
+        })
+    })
+}

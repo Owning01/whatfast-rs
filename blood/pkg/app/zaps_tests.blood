@@ -1,0 +1,2381 @@
+namespace wf.app.zaps_tests
+
+// Tests de wf.app.zaps y wf.app.zaps_render: constantes, expiracion y TTL,
+// etiquetas (en/es/zh), clasificacion de media y compositor, plan del visor,
+// estado del visor (progreso, pausa, paso, repetir, tick y cierre), update,
+// geometria/colores/progreso puros y smoke de render en ui.View.
+
+priv fn approx(a: f32, b: f32) -> bool {
+    let diff = a - b
+    if diff < 0.0 {
+        diff = -diff
+    }
+    diff < 0.001
+}
+
+priv fn cat() -> wf.i18n.Catalog {
+    wf.i18n.Catalog.fallback()
+}
+
+priv fn real_cat() -> wf.i18n.Catalog needs { std.sys.Fs } {
+    wf.i18n.load_from_dir("pkg/i18n/locales")
+}
+
+priv fn base_ms() -> i64 {
+    1_700_000_000_000i64
+}
+
+priv fn pal_dark() -> wf.app.theme.Palette {
+    wf.app.theme.palette_for_id("whatsapp-dark")
+}
+
+priv fn pal_light() -> wf.app.theme.Palette {
+    wf.app.theme.palette_for_id("whatsapp-light")
+}
+
+priv fn photo_message(
+    id: str,
+    chat_id: str,
+    sender_name: str,
+    from_me: bool,
+    caption: str,
+    path: str,
+    ts: i64,
+    is_zap: bool,
+    expires_at_ms: i64,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: chat_id.clone()
+        sender_id: "s1"
+        sender_name: sender_name.clone()
+        from_me: from_me
+        timestamp_ms: ts
+        status: wf.protocol.MessageStatus.Sent
+        is_zap: is_zap
+        expires_at_ms: expires_at_ms
+        content: Option.Some(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {
+            caption: caption.clone()
+            mime_type: "image/jpeg"
+            local_path: path.clone()
+            thumbnail_path: path.clone()
+            width: 800u32
+            height: 600u32
+        }))
+    }
+}
+
+priv fn video_message(
+    id: str,
+    chat_id: str,
+    sender_name: str,
+    from_me: bool,
+    caption: str,
+    path: str,
+    ts: i64,
+    is_zap: bool,
+    expires_at_ms: i64,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: chat_id.clone()
+        sender_id: "s1"
+        sender_name: sender_name.clone()
+        from_me: from_me
+        timestamp_ms: ts
+        status: wf.protocol.MessageStatus.Sent
+        is_zap: is_zap
+        expires_at_ms: expires_at_ms
+        content: Option.Some(wf.protocol.Message_Content.Attachment(wf.protocol.AttachmentContent {
+            kind: "video"
+            caption: caption.clone()
+            mime_type: "video/mp4"
+            file_name: "clip.mp4"
+            local_path: path.clone()
+            width: 720u32
+            height: 1280u32
+            duration_seconds: 8u32
+        }))
+    }
+}
+
+priv fn text_message(id: str, chat_id: str, ts: i64, is_zap: bool) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: chat_id.clone()
+        sender_id: "s1"
+        timestamp_ms: ts
+        status: wf.protocol.MessageStatus.Sent
+        is_zap: is_zap
+        content: Option.Some(wf.protocol.Message_Content.Text(wf.protocol.TextContent {
+            text: "hola"
+        }))
+    }
+}
+
+priv fn direct_chat(id: str, title: str, avatar: str) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone()
+        kind: wf.protocol.ChatKind.Direct
+        title: title.clone()
+        avatar_path: avatar.clone()
+    }
+}
+
+priv fn photo_item(
+    id: str,
+    path: str,
+    caption: str,
+    sender: str,
+    avatar: str,
+    ts: i64,
+    expires: i64,
+) -> wf.app.zaps.ZapViewerItem {
+    wf.app.zaps.ZapViewerItem {
+        message_id: id.clone()
+        path: path.clone()
+        caption: caption.clone()
+        sender_name: sender.clone()
+        sender_avatar: avatar.clone()
+        timestamp_ms: ts
+        expires_at_ms: expires
+        video: Option<wf.protocol.AttachmentContent>.None
+        width: 800u32
+        height: 600u32
+        from_me: false
+    }
+}
+
+priv fn video_item(id: str, path: str, ts: i64, expires: i64) -> wf.app.zaps.ZapViewerItem {
+    wf.app.zaps.ZapViewerItem {
+        message_id: id.clone()
+        path: path.clone()
+        caption: "clip".clone()
+        sender_name: "Ana".clone()
+        sender_avatar: "C:/a/avatar.jpg".clone()
+        timestamp_ms: ts
+        expires_at_ms: expires
+        video: Option<wf.protocol.AttachmentContent>.Some(wf.protocol.AttachmentContent {
+            kind: "video"
+            caption: "clip".clone()
+            mime_type: "video/mp4"
+            file_name: "clip.mp4".clone()
+            local_path: path.clone()
+            width: 720u32
+            height: 1280u32
+            duration_seconds: 8u32
+        })
+        width: 720u32
+        height: 1280u32
+        from_me: false
+    }
+}
+
+priv fn viewer_with(items: Vec<wf.app.zaps.ZapViewerItem>, index: u64, now: i64) -> wf.app.zaps.ZapViewerState {
+    wf.app.zaps.ZapViewerState.new("c1", items, index, now)
+}
+
+priv fn state_with_viewer(viewer: wf.app.zaps.ZapViewerState) -> wf.app.zaps.ZapState {
+    wf.app.zaps.ZapState {
+        viewer: Option.Some(viewer.clone())
+        viewer_generation: 1u64
+    }
+}
+
+priv fn viewer_of(state: wf.app.zaps.ZapState) -> wf.app.zaps.ZapViewerState {
+    match state.viewer.clone() {
+        .Some(value) => value,
+        .None => wf.app.zaps.ZapViewerState.new("", [], 0u64, 0i64),
+    }
+}
+
+priv fn composer_of(state: wf.app.zaps.ZapState) -> wf.app.zaps.ZapComposerState {
+    match state.composer.clone() {
+        .Some(value) => value,
+        .None => wf.app.zaps.ZapComposerState {},
+    }
+}
+
+priv fn opt_str_is(value: Option<str>, expected: str) -> bool {
+    match value {
+        .Some(text) => text == expected,
+        .None => false,
+    }
+}
+
+priv fn kind_is(value: Option<wf.app.zaps.ZapMediaKind>, expected: wf.app.zaps.ZapMediaKind) -> bool {
+    match value {
+        .Some(kind) => kind == expected,
+        .None => false,
+    }
+}
+
+priv fn default_playback() -> wf.app.video.VideoPlayback {
+    wf.app.video.VideoPlayback.default()
+}
+
+priv fn matching_playback(
+    chat_id: str,
+    message_id: str,
+    active: bool,
+    playing: bool,
+    position: f32,
+) -> wf.app.video.VideoPlayback {
+    let p = wf.app.video.VideoPlayback.default()
+    p.key = Option<(str, str)>.Some((chat_id.clone(), message_id.clone()))
+    p.active = active
+    p.playing = playing
+    p.position = position
+    p.duration = 8.0
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Constantes, reloj y expiracion
+// ---------------------------------------------------------------------------
+
+test "zaps: constants, expiry and active rules match the oracle" {
+    assert wf.app.zaps.ZAP_TTL_MS == 86_400_000i64
+    assert wf.app.zaps.ZAP_MAX_VIDEO_SECONDS == 12u32
+    assert wf.app.zaps.ZAP_PHOTO_MS == 6_000u64
+    assert wf.app.zaps.ZAP_TICK_MS == 100u64
+    assert wf.app.zaps.MAX_CAPTION_BYTES == 4_096u64
+    assert wf.app.zaps.ZAP_PROBE_TOLERANCE == 0.05
+
+    assert wf.app.zaps_render.ZAP_GREEN == 0x10b981u32
+    assert wf.app.zaps_render.ZAP_BRIGHT == 0x34d399u32
+    assert wf.app.zaps_render.ZAP_GLOW == 0x6ee7b7u32
+    assert wf.app.zaps_render.ZAP_BACKDROP == 0x050a08u32
+    assert wf.app.zaps_render.ZAP_HEADER_H == 22.0
+    assert wf.app.zaps_render.ZAP_FOOTER_H == 18.0
+    assert wf.app.zaps_render.ZAP_CAPTION_H == 18.0
+    assert wf.app.zaps_render.ZAP_PILE_WIDTH == 236.0
+    assert wf.app.zaps_render.ZAP_PILE_PEEK == 8.0
+    assert wf.app.zaps_render.ZAP_PILE_PADDING == 8.0
+    assert wf.app.zaps_render.ZAP_PILE_HEADER == 22.0
+    assert wf.app.zaps_render.ZAP_PILE_IMAGE == 152.0
+    assert wf.app.zaps_render.ZAP_PILE_FOOTER == 18.0
+    assert wf.app.zaps_render.ZAP_PILE_GAP == 4.0
+    assert wf.app.zaps_render.ZAP_PILE_HEIGHT == 224.0
+
+    let now = base_ms()
+    let zap_no_expiry = photo_message("m1", "c1", "Ana", false, "", "C:/a/1.jpg", now, true, 0i64)
+    assert wf.app.zaps.zap_expires_at_ms(zap_no_expiry.clone()) == now + 86_400_000i64
+    let zap_with_expiry = photo_message("m2", "c1", "Ana", false, "", "C:/a/2.jpg", now, true, now + 500i64)
+    assert wf.app.zaps.zap_expires_at_ms(zap_with_expiry.clone()) == now + 500i64
+    let plain = photo_message("m3", "c1", "Ana", false, "", "C:/a/3.jpg", now, false, 0i64)
+    assert wf.app.zaps.zap_expires_at_ms(plain.clone()) == 0i64
+    let plain_exp = photo_message("m4", "c1", "Ana", false, "", "C:/a/4.jpg", now, false, now + 100i64)
+    assert wf.app.zaps.zap_expires_at_ms(plain_exp) == now + 100i64
+
+    assert !wf.app.zaps.zap_expired_at(zap_no_expiry.clone(), now)
+    assert !wf.app.zaps.zap_expired_at(zap_no_expiry.clone(), now + 86_399_999i64)
+    assert wf.app.zaps.zap_expired_at(zap_no_expiry.clone(), now + 86_400_000i64)
+    assert wf.app.zaps.zap_expired_at(zap_no_expiry.clone(), now + 90_000_000i64)
+    assert !wf.app.zaps.zap_expired_at(plain.clone(), now + 999_999_999i64)
+
+    assert wf.app.zaps.zap_active_at(zap_no_expiry.clone(), now)
+    assert !wf.app.zaps.zap_active_at(zap_no_expiry.clone(), now + 86_400_000i64)
+    let revoked = photo_message("m5", "c1", "Ana", false, "", "C:/a/5.jpg", now, true, 0i64)
+    revoked.revoked = true
+    assert !wf.app.zaps.zap_active_at(revoked.clone(), now)
+    assert !wf.app.zaps.zap_active_at(plain.clone(), now)
+
+    assert wf.app.zaps.zap_is_active_visual(zap_no_expiry.clone(), now)
+    assert wf.app.zaps.zap_is_active_visual(
+        video_message("v1", "c1", "Ana", false, "", "C:/a/v.mp4", now, true, 0i64),
+        now,
+    )
+    assert !wf.app.zaps.zap_is_active_visual(
+        text_message("t1", "c1", now, true),
+        now,
+    )
+    let sticker = photo_message("s1", "c1", "Ana", false, "", "C:/a/s.webp", now, true, 0i64)
+    match sticker.content.clone() {
+        .Some(.Image(img)) => {
+            img.sticker = true
+            sticker.content = Option.Some(wf.protocol.Message_Content.Image(img))
+        },
+        _ => (),
+    }
+    assert !wf.app.zaps.zap_is_active_visual(sticker.clone(), now)
+    assert !wf.app.zaps.zap_is_active_visual(zap_no_expiry.clone(), now + 86_400_000i64)
+}
+
+// ---------------------------------------------------------------------------
+// Etiquetas e i18n
+// ---------------------------------------------------------------------------
+
+test "zaps: remaining, expiry and label helpers (en/es/zh)" {
+    let c = cat()
+    let now = base_ms()
+    assert wf.app.zaps.zap_remaining_label(now + 86_400_000i64, now, c.clone()) == "24h"
+    assert wf.app.zaps.zap_remaining_label(now + 3_600_000i64, now, c.clone()) == "1h"
+    assert wf.app.zaps.zap_remaining_label(now + 61i64 * 60_000i64, now, c.clone()) == "1h"
+    assert wf.app.zaps.zap_remaining_label(now + 30i64 * 60_000i64, now, c.clone()) == "30m"
+    assert wf.app.zaps.zap_remaining_label(now + 20_000i64, now, c.clone()) == "1m"
+    assert wf.app.zaps.zap_remaining_label(now, now, c.clone()) == c.t("Zap expired")
+    assert wf.app.zaps.zap_remaining_label(now - 5_000i64, now, c.clone()) == c.t("Zap expired")
+
+    assert wf.app.zaps.zap_viewer_expiry_label(now + 150i64 * 60_000i64, now, c.clone()) == "Expires in 2h 30m"
+    assert wf.app.zaps.zap_viewer_expiry_label(now + 60i64 * 60_000i64, now, c.clone()) == "Expires in 1h"
+    assert wf.app.zaps.zap_viewer_expiry_label(now + 5i64 * 60_000i64, now, c.clone()) == "Expires in 5m"
+    assert wf.app.zaps.zap_viewer_expiry_label(now + 10_000i64, now, c.clone()) == "Expires in 1m"
+    assert wf.app.zaps.zap_viewer_expiry_label(now, now, c.clone()) == c.t("Zap expired")
+
+    assert wf.app.zaps_render.zap_bubble_remaining_label(true, now + 60_000i64, now, c.clone()) == "1m"
+    assert wf.app.zaps_render.zap_bubble_remaining_label(false, now + 60_000i64, now, c.clone()) == c.t("Zap expired")
+    assert wf.app.zaps_render.zap_counter_label(0u64, 3u64) == ""
+    assert wf.app.zaps_render.zap_counter_label(1u64, 3u64) == "2 / 3"
+    assert wf.app.zaps_render.zap_pile_count_label(3u64, c.clone()) == "3 Zaps"
+    assert wf.app.zaps_render.zap_pile_count_label(1u64, c.clone()) == "1 Zaps"
+    assert wf.app.zaps_render.zap_media_loading_label(false, c.clone()) == c.t("Loading the photo…")
+    assert wf.app.zaps_render.zap_media_loading_label(true, c.clone()) == c.t("Loading the video…")
+    assert wf.app.zaps_render.zap_video_loading_label(true, c.clone()) == c.t("Downloading the video")
+    assert wf.app.zaps_render.zap_video_loading_label(false, c.clone()) == c.t("Loading the video…")
+    assert wf.app.zaps_render.zap_send_label(false, c.clone()) == c.t("Send Zap")
+    assert wf.app.zaps_render.zap_send_label(true, c.clone()) == c.t("Sending…")
+    assert wf.app.zaps_render.zap_camera_label(false, c.clone()) == c.t("Take photo")
+    assert wf.app.zaps_render.zap_camera_label(true, c.clone()) == c.t("Capturing…")
+    assert wf.app.zaps_render.zap_file_name("C:/a/b/clip.mp4") == "clip.mp4"
+    assert wf.app.zaps_render.zap_file_name("C:/a/clip") == "clip"
+    assert wf.app.zaps_render.zap_file_name("") == ""
+    assert wf.app.zaps_render.zap_file_name("C:/a/") == ""
+
+    // Diccionarios reales: es y zh conservan sus traducciones.
+    provide { std.sys.SystemFs } {
+        let es = real_cat()
+        wf.i18n.set_locale(mut es, wf.i18n.Locale.Es)
+        assert es.t("Zap expired") == "Zap vencido"
+        assert wf.app.zaps_render.zap_bubble_remaining_label(false, now, now, es.clone()) == "Zap vencido"
+        assert wf.app.zaps_render.zap_send_label(false, es.clone()) == "Enviar Zap"
+        assert wf.app.zaps.zap_media_kind("C:/a/foto.JPG") is .Some(.Photo)
+
+        let zh = real_cat()
+        wf.i18n.set_locale(mut zh, wf.i18n.Locale.Zh)
+        assert zh.t("Zap expired") != "Zap expired"
+        assert wf.app.zaps_render.zap_bubble_remaining_label(false, now, now, zh.clone()) == zh.t("Zap expired")
+        assert wf.app.zaps.zap_viewer_expiry_label(now, now, zh.clone()) == zh.t("Zap expired")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Media, compositor y update
+// ---------------------------------------------------------------------------
+
+test "zaps: media kind detection and probe acceptance" {
+    assert wf.app.zaps.zap_media_kind("C:/a/pic.jpg") is .Some(.Photo)
+    assert wf.app.zaps.zap_media_kind("C:/a/pic.JPEG") is .Some(.Photo)
+    assert wf.app.zaps.zap_media_kind("pic.png") is .Some(.Photo)
+    assert wf.app.zaps.zap_media_kind("pic.webp") is .Some(.Photo)
+    assert wf.app.zaps.zap_media_kind("pic.gif") is .Some(.Photo)
+    assert wf.app.zaps.zap_media_kind("pic.bmp") is .Some(.Photo)
+    assert wf.app.zaps.zap_media_kind("pic.avif") is .Some(.Photo)
+    assert wf.app.zaps.zap_media_kind("pic.heic") is .Some(.Photo)
+    assert wf.app.zaps.zap_media_kind("pic.heif") is .Some(.Photo)
+    assert wf.app.zaps.zap_media_kind("C:/a/clip.mp4") is .Some(.Video)
+    assert wf.app.zaps.zap_media_kind("clip.MOV") is .Some(.Video)
+    assert wf.app.zaps.zap_media_kind("clip.mkv") is .Some(.Video)
+    assert wf.app.zaps.zap_media_kind("clip.webm") is .Some(.Video)
+    assert wf.app.zaps.zap_media_kind("clip.avi") is .Some(.Video)
+    assert wf.app.zaps.zap_media_kind("clip.m4v") is .Some(.Video)
+    assert wf.app.zaps.zap_media_kind("clip.3gp") is .Some(.Video)
+    assert wf.app.zaps.zap_media_kind("clip.txt").is_none()
+    assert wf.app.zaps.zap_media_kind("clip").is_none()
+    assert wf.app.zaps.zap_media_kind("C:/dir.v1/photo").is_none()
+    assert wf.app.zaps.zap_media_kind("C:/a/.jpg").is_none()
+    assert wf.app.zaps.zap_media_kind("C:/a/pic.").is_none()
+
+    assert wf.app.zaps.probe_accepts(Option<f32>.Some(12.0))
+    assert wf.app.zaps.probe_accepts(Option<f32>.Some(12.04))
+    assert wf.app.zaps.probe_accepts(Option<f32>.Some(12.05))
+    assert !wf.app.zaps.probe_accepts(Option<f32>.Some(12.2))
+    assert !wf.app.zaps.probe_accepts(Option<f32>.None)
+    assert wf.app.zaps.ZapComposerState {}.ready() == false
+}
+
+test "zaps: composer open, media selection, capture and send flow" {
+    let c = cat()
+    let now = base_ms()
+
+    // Abrir sin chat o sin conexion deja el aviso.
+    let state = wf.app.zaps.ZapState {}
+    assert !wf.app.zaps.open_composer(
+        mut state,
+        Option<str>.None,
+        wf.protocol.ConnectionState.Connected,
+        c.clone(),
+    )
+    assert opt_str_is(state.toast_error.clone(), c.t("Choose a conversation before sending"))
+    assert state.composer.is_none()
+
+    let state2 = wf.app.zaps.ZapState {}
+    assert !wf.app.zaps.open_composer(
+        mut state2,
+        Option<str>.Some("c1"),
+        wf.protocol.ConnectionState.Offline,
+        c.clone(),
+    )
+    assert opt_str_is(state2.toast_error.clone(), c.t("Reconnect to WhatsApp before sending"))
+    assert state2.composer.is_none()
+
+    let state3 = wf.app.zaps.ZapState {}
+    state3.caption = "vieja".clone()
+    state3.toast_error = Option<str>.Some("error".clone())
+    assert wf.app.zaps.open_composer(
+        mut state3,
+        Option<str>.Some("c1"),
+        wf.protocol.ConnectionState.Connected,
+        c.clone(),
+    )
+    assert state3.caption == ""
+    assert state3.toast_error.is_none()
+    assert state3.composer.is_some()
+    assert composer_of(state3.clone()).chat_id == "c1"
+
+    // Archivo invalido: aviso, sin path.
+    assert !wf.app.zaps.set_media_path(mut state3, "C:/a/nota.txt", c.clone())
+    let comp_bad = composer_of(state3.clone())
+    assert comp_bad.path.is_none()
+    assert opt_str_is(comp_bad.error.clone(), c.t("The file is not a photo or a video."))
+
+    // Foto: lista, sin sondeo.
+    assert !wf.app.zaps.set_media_path(mut state3, "C:/a/foto.jpg", c.clone())
+    let comp_photo = composer_of(state3.clone())
+    assert comp_photo.path == Option<str>.Some("C:/a/foto.jpg")
+    assert kind_is(comp_photo.kind.clone(), wf.app.zaps.ZapMediaKind.Photo)
+    assert !comp_photo.probing
+    assert comp_photo.error.is_none()
+    assert comp_photo.ready()
+
+    // Video: queda a la espera del sondeo con serial nuevo.
+    assert wf.app.zaps.set_media_path(mut state3, "C:/a/clip.mp4", c.clone())
+    let comp_video = composer_of(state3.clone())
+    assert comp_video.probing
+    assert comp_video.probe_serial == 2u64
+    assert !comp_video.ready()
+
+    // Un resultado viejo no pisa al nuevo.
+    assert !wf.app.zaps.finish_probe(
+        mut state3,
+        1u64,
+        Option<f32>.Some(7.0),
+        Option<str>.Some("C:/poster.jpg".clone()),
+        c.clone(),
+    )
+    assert composer_of(state3.clone()).probing
+
+    // Resultado vigente: duracion redondeada hacia arriba y poster.
+    assert wf.app.zaps.finish_probe(
+        mut state3,
+        2u64,
+        Option<f32>.Some(8.2),
+        Option<str>.Some("C:/poster.jpg".clone()),
+        c.clone(),
+    )
+    let comp_ok = composer_of(state3.clone())
+    assert !comp_ok.probing
+    assert comp_ok.duration_seconds == Option<u32>.Some(9u32)
+    assert comp_ok.poster_path == Option<str>.Some("C:/poster.jpg")
+    assert comp_ok.ready()
+
+    // Duracion minima 1 s.
+    assert wf.app.zaps.set_media_path(mut state3, "C:/a/corto.mp4", c.clone())
+    let serial_corto = composer_of(state3.clone()).probe_serial
+    assert wf.app.zaps.finish_probe(
+        mut state3,
+        serial_corto,
+        Option<f32>.Some(0.2),
+        Option<str>.None,
+        c.clone(),
+    )
+    assert composer_of(state3.clone()).duration_seconds == Option<u32>.Some(1u32)
+
+    // Video demasiado largo: se limpia la media y queda el aviso.
+    assert wf.app.zaps.set_media_path(mut state3, "C:/a/largo.mp4", c.clone())
+    let serial_largo = composer_of(state3.clone()).probe_serial
+    assert wf.app.zaps.finish_probe(
+        mut state3,
+        serial_largo,
+        Option<f32>.Some(12.2),
+        Option<str>.Some("C:/poster2.jpg".clone()),
+        c.clone(),
+    )
+    let comp_largo = composer_of(state3.clone())
+    assert comp_largo.path.is_none()
+    assert comp_largo.kind.is_none()
+    assert comp_largo.duration_seconds.is_none()
+    assert comp_largo.poster_path.is_none()
+    assert opt_str_is(
+        comp_largo.error.clone(),
+        c.t("The video is too long for a Zap (maximum 12 seconds)."),
+    )
+
+    // Quitar media incrementa el serial y limpia todo.
+    let serial_antes = comp_largo.probe_serial
+    assert wf.app.zaps.clear_composer_media(mut state3)
+    let comp_clear = composer_of(state3.clone())
+    assert comp_clear.path.is_none()
+    assert comp_clear.kind.is_none()
+    assert comp_clear.duration_seconds.is_none()
+    assert comp_clear.poster_path.is_none()
+    assert comp_clear.error.is_none()
+    assert !comp_clear.probing
+    assert comp_clear.probe_serial == std.u64.wrapping_add(serial_antes, 1u64)
+
+    // Camara no disponible / captura fallida / captura ok.
+    assert !wf.app.zaps.begin_capture(mut state3, false, c.clone())
+    assert opt_str_is(
+        composer_of(state3.clone()).error.clone(),
+        c.t("The camera is not available. Choose a file instead."),
+    )
+    assert wf.app.zaps.begin_capture(mut state3, true, c.clone())
+    let comp_cap = composer_of(state3.clone())
+    assert comp_cap.capturing
+    assert comp_cap.error.is_none()
+    assert !comp_cap.ready()
+    // Segunda captura mientras captura: false.
+    assert !wf.app.zaps.begin_capture(mut state3, true, c.clone())
+    // Captura fallida.
+    let failed_capture = wf.app.zaps.finish_capture(mut state3, Option<str>.None, c.clone())
+    assert failed_capture.is_none()
+    let comp_fail = composer_of(state3.clone())
+    assert !comp_fail.capturing
+    assert opt_str_is(
+        comp_fail.error.clone(),
+        c.t("The camera could not take the photo. Choose a file instead."),
+    )
+
+    // Envio bloqueado por captura o sondeo.
+    assert wf.app.zaps.begin_capture(mut state3, true, c.clone())
+    assert wf.app.zaps.send_composer(
+        mut state3,
+        wf.protocol.ConnectionState.Connected,
+        c.clone(),
+    ).is_none()
+    let captured = wf.app.zaps.finish_capture(mut state3, Option<str>.Some("C:/cap.jpg".clone()), c.clone())
+    assert captured == Option<str>.Some("C:/cap.jpg")
+    assert !composer_of(state3.clone()).capturing
+    assert !wf.app.zaps.set_media_path(mut state3, "C:/cap.jpg", c.clone())
+    assert wf.app.zaps.send_composer(
+        mut state3,
+        wf.protocol.ConnectionState.Connected,
+        c.clone(),
+    ).is_some()
+    assert composer_of(state3.clone()).pending
+    assert !composer_of(state3.clone()).ready()
+
+    // Mientras pending no se cierra ni se reenvia.
+    assert !wf.app.zaps.close_composer(mut state3)
+    assert wf.app.zaps.send_composer(
+        mut state3,
+        wf.protocol.ConnectionState.Connected,
+        c.clone(),
+    ).is_none()
+
+    // Falla del RPC: vuelve a estar listo con aviso.
+    assert wf.app.zaps.fail_send(mut state3, false, c.clone())
+    let comp_fail_send = composer_of(state3.clone())
+    assert !comp_fail_send.pending
+    assert opt_str_is(comp_fail_send.error.clone(), c.t("The Zap could not be sent. Try again."))
+    assert wf.app.zaps.fail_send(mut state3, true, c.clone())
+    assert opt_str_is(
+        composer_of(state3.clone()).error.clone(),
+        c.t("Sending timed out. Try again."),
+    )
+
+    // Epigrafe demasiado largo: aviso con conteo y tope.
+    state3.caption = "".clone()
+    let k: u64 = 0u64
+    while k < 4_097u64 {
+        state3.caption.push("a")
+        k += 1u64
+    }
+    assert wf.app.zaps.send_composer(
+        mut state3,
+        wf.protocol.ConnectionState.Connected,
+        c.clone(),
+    ).is_none()
+    let comp_long = composer_of(state3.clone())
+    assert !comp_long.pending
+    assert opt_str_is(
+        comp_long.error.clone(),
+        c.t_args(
+            "Caption is too long ({count} of {max} bytes)",
+            [("count", "4097"), ("max", "4096")],
+        ),
+    )
+
+    // Sin conexion al enviar: aviso de reconexion.
+    state3.caption = "  hola  ".clone()
+    assert wf.app.zaps.send_composer(
+        mut state3,
+        wf.protocol.ConnectionState.Offline,
+        c.clone(),
+    ).is_none()
+    assert opt_str_is(
+        composer_of(state3.clone()).error.clone(),
+        c.t("Reconnect to WhatsApp before sending"),
+    )
+
+    // Envio valido: recorta la leyenda y devuelve el pedido.
+    let request = wf.app.zaps.send_composer(
+        mut state3,
+        wf.protocol.ConnectionState.Connected,
+        c.clone(),
+    )
+    match request {
+        .Some(req) => {
+            assert req.chat_id == "c1"
+            assert req.path == "C:/cap.jpg"
+            assert req.caption == "hola"
+            assert req.kind == wf.app.zaps.ZapMediaKind.Photo
+        },
+        .None => assert false,
+    }
+    assert composer_of(state3.clone()).pending
+    assert composer_of(state3.clone()).error.is_none()
+    assert opt_str_is(state3.toast_error.clone(), "") == false
+    assert state3.toast_error.is_none()
+
+    // Cerrar tras fallar y limpiar sin compositor.
+    assert wf.app.zaps.fail_send(mut state3, false, c.clone())
+    assert wf.app.zaps.close_composer(mut state3)
+    assert state3.composer.is_none()
+    assert !wf.app.zaps.clear_composer_media(mut state3)
+    assert !wf.app.zaps.close_composer(mut state3)
+    assert !wf.app.zaps.set_media_path(mut state3, "C:/a/foto.jpg", c.clone())
+
+    // finish_sent: mensaje al hilo, scroll si es el chat abierto y sonido.
+    let sent_msg = photo_message("m9", "c1", "Yo", true, "", "C:/a/9.jpg", now, true, 0i64)
+    let st_sent = wf.app.zaps.ZapState {
+        composer: Option.Some(wf.app.zaps.ZapComposerState { chat_id: "c1".clone() })
+        caption: "texto".clone()
+    }
+    let sent_actions = wf.app.zaps.finish_sent(
+        mut st_sent,
+        sent_msg.clone(),
+        Option<str>.Some("c1".clone()),
+    )
+    assert sent_actions.len() == 3u64
+    assert st_sent.flash_serial == 1u64
+    assert st_sent.composer.is_none()
+    assert st_sent.caption == ""
+    match sent_actions[0u64].clone() {
+        .UpsertMessage { message } => assert message.id == "m9",
+        _ => assert false,
+    }
+    match sent_actions[1u64].clone() {
+        .ScrollToBottom => (),
+        _ => assert false,
+    }
+    match sent_actions[2u64].clone() {
+        .PlaySentSound => (),
+        _ => assert false,
+    }
+    let st_other = wf.app.zaps.ZapState {}
+    let other_actions = wf.app.zaps.finish_sent(
+        mut st_other,
+        sent_msg.clone(),
+        Option<str>.Some("c2".clone()),
+    )
+    assert other_actions.len() == 2u64
+    match other_actions[1u64].clone() {
+        .PlaySentSound => (),
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Items, plan del visor y estado del visor
+// ---------------------------------------------------------------------------
+
+test "zaps: zap_item, image candidates and open plan filtering" {
+    let c = cat()
+    let now = base_ms()
+    let chat = direct_chat("c1", "Familia", "C:/avatars/chat.jpg")
+
+    let msg = photo_message("m1", "c1", "  Ana  ", false, "  hola  ", "C:/a/1.jpg", now, true, 0i64)
+    let item = wf.app.zaps.zap_item(
+        msg.clone(),
+        Option.Some(chat.clone()),
+        { path => path == "C:/a/1.jpg" },
+        c.clone(),
+    )
+    match item.clone() {
+        .Some(value) => {
+            assert value.message_id == "m1"
+            assert value.path == "C:/a/1.jpg"
+            assert value.caption == "hola"
+            assert value.sender_name == "Ana"
+            assert value.sender_avatar == "C:/avatars/chat.jpg"
+            assert value.timestamp_ms == now
+            assert value.expires_at_ms == now + 86_400_000i64
+            assert value.video.is_none()
+            assert value.width == 800u32
+            assert value.height == 600u32
+            assert !value.from_me
+        },
+        .None => assert false,
+    }
+
+    // from_me: "You" y avatar del mensaje.
+    let own = photo_message("m2", "c1", "Yo", true, "", "C:/a/2.jpg", now, true, 0i64)
+    own.sender_avatar_path = "C:/avatars/me.jpg".clone()
+    let own_item = wf.app.zaps.zap_item(
+        own.clone(),
+        Option.Some(chat.clone()),
+        { path => true },
+        c.clone(),
+    )
+    match own_item {
+        .Some(value) => {
+            assert value.sender_name == "You"
+            assert value.sender_avatar == "C:/avatars/me.jpg"
+            assert value.from_me
+        },
+        .None => assert false,
+    }
+
+    // Sin chat ni nombre: "Unknown contact" y avatar vacio.
+    let nameless = photo_message("m3", "c1", "", false, "", "C:/a/3.jpg", now, true, 0i64)
+    let no_chat = wf.app.zaps.zap_item(
+        nameless,
+        Option<wf.protocol.Chat>.None,
+        { path => false },
+        c.clone(),
+    )
+    match no_chat {
+        .Some(value) => {
+            assert value.sender_name == c.t("Unknown contact")
+            assert value.sender_avatar == ""
+            assert value.path == ""
+        },
+        .None => assert false,
+    }
+
+    // Filtros: no Zap, revocado, texto.
+    assert wf.app.zaps.zap_item(
+        photo_message("m4", "c1", "Ana", false, "", "C:/a/4.jpg", now, false, 0i64),
+        Option.Some(chat.clone()),
+        { path => true },
+        c.clone(),
+    ).is_none()
+    let revoked = photo_message("m5", "c1", "Ana", false, "", "C:/a/5.jpg", now, true, 0i64)
+    revoked.revoked = true
+    assert wf.app.zaps.zap_item(
+        revoked.clone(),
+        Option.Some(chat.clone()),
+        { path => true },
+        c.clone(),
+    ).is_none()
+    assert wf.app.zaps.zap_item(
+        text_message("t1", "c1", now, true),
+        Option.Some(chat.clone()),
+        { path => true },
+        c.clone(),
+    ).is_none()
+
+    // Sticker: zap_item lo acepta (el filtro visual lo excluye).
+    let sticker = photo_message("s1", "c1", "Ana", false, "", "C:/a/s.webp", now, true, 0i64)
+    match sticker.content.clone() {
+        .Some(.Image(img)) => {
+            img.sticker = true
+            sticker.content = Option.Some(wf.protocol.Message_Content.Image(img))
+        },
+        _ => (),
+    }
+    assert wf.app.zaps.zap_item(
+        sticker.clone(),
+        Option.Some(chat.clone()),
+        { path => path == "C:/a/s.webp" },
+        c.clone(),
+    ).is_some()
+
+    // Video: guarda el adjunto y la ruta si existe.
+    let vid = video_message("v1", "c1", "Ana", false, "  clip  ", "C:/a/v.mp4", now, true, 0i64)
+    match wf.app.zaps.zap_item(
+        vid.clone(),
+        Option.Some(chat.clone()),
+        { path => path == "C:/a/v.mp4" },
+        c.clone(),
+    ) {
+        .Some(value) => {
+            assert value.path == "C:/a/v.mp4"
+            assert value.caption == "clip"
+            assert value.video.is_some()
+            assert value.width == 720u32
+            assert value.height == 1280u32
+        },
+        .None => assert false,
+    }
+    match wf.app.zaps.zap_item(
+        vid.clone(),
+        Option.Some(chat.clone()),
+        { path => false },
+        c.clone(),
+    ) {
+        .Some(value) => {
+            assert value.path == ""
+            assert value.video.is_some()
+        },
+        .None => assert false,
+    }
+
+    // Candidatos de imagen: animada prefiere el archivo completo.
+    let anim = wf.protocol.ImageContent {
+        caption: ""
+        local_path: "C:/full.webp"
+        thumbnail_path: "C:/thumb.webp"
+        animated: true
+        width: 100u32
+        height: 100u32
+    }
+    assert wf.app.zaps.zap_image_path(anim.clone(), { path => path == "C:/full.webp" }) == "C:/full.webp"
+    assert wf.app.zaps.zap_image_path(anim.clone(), { path => path == "C:/thumb.webp" }) == "C:/thumb.webp"
+    let still = wf.protocol.ImageContent {
+        caption: ""
+        local_path: "C:/full.jpg"
+        thumbnail_path: "C:/thumb.jpg"
+        width: 100u32
+        height: 100u32
+    }
+    assert wf.app.zaps.zap_image_path(still.clone(), { path => true }) == "C:/thumb.jpg"
+    assert wf.app.zaps.zap_image_path(still.clone(), { path => path == "C:/full.jpg" }) == "C:/full.jpg"
+
+    // Plan del visor: saltea invalidos y ajusta la posicion inicial.
+    let m1 = photo_message("p1", "c1", "Ana", false, "", "C:/a/1.jpg", now, true, 0i64)
+    let m2 = text_message("t2", "c1", now, true)
+    let m3 = photo_message("p3", "c1", "Ana", false, "", "C:/a/3.jpg", now, true, 0i64)
+    let m4 = photo_message("p4", "c1", "Ana", false, "", "C:/a/4.jpg", now, true, 0i64)
+    let messages: Vec<wf.protocol.Message> = []
+    messages.push(m1.clone())
+    messages.push(m2.clone())
+    messages.push(m3.clone())
+    messages.push(m4.clone())
+    let ids: Vec<str> = ["p1", "t2", "p3", "p4"]
+    let plan = wf.app.zaps.plan_open_viewer(
+        "c1",
+        ids.clone(),
+        messages.clone(),
+        2u64,
+        now,
+        Option.Some(chat.clone()),
+        { path => path == "C:/a/1.jpg" || path == "C:/a/4.jpg" },
+        c.clone(),
+    )
+    match plan {
+        .Some(value) => {
+            assert value.viewer.items.len() == 3u64
+            assert value.viewer.index == 1u64
+            assert value.viewer.items[0u64].message_id == "p1"
+            assert value.viewer.items[1u64].message_id == "p3"
+            assert value.viewer.items[2u64].message_id == "p4"
+            assert value.load_photo_ids.len() == 1u64
+            assert value.load_photo_ids[0u64] == "p3"
+            assert value.viewer.chat_id == "c1"
+        },
+        .None => assert false,
+    }
+
+    // start fuera de rango se limita al ultimo elemento valido.
+    let plan_clamp = wf.app.zaps.plan_open_viewer(
+        "c1",
+        ["p1", "t2"],
+        messages.clone(),
+        10u64,
+        now,
+        Option<wf.protocol.Chat>.None,
+        { path => true },
+        c.clone(),
+    )
+    match plan_clamp {
+        .Some(value) => {
+            assert value.viewer.items.len() == 1u64
+            assert value.viewer.index == 0u64
+        },
+        .None => assert false,
+    }
+
+    // Todo invalido: None.
+    assert wf.app.zaps.plan_open_viewer(
+        "c1",
+        ["t2"],
+        messages,
+        0u64,
+        now,
+        Option<wf.protocol.Chat>.None,
+        { path => true },
+        c,
+    ).is_none()
+}
+
+test "zaps: viewer state progress, pause, resume, reset and clamp" {
+    let now = base_ms()
+    let items: Vec<wf.app.zaps.ZapViewerItem> = []
+    items.push(photo_item(
+        "p1",
+        "C:/a/1.jpg",
+        "hola",
+        "Ana",
+        "",
+        now,
+        now + 86_400_000i64,
+    ))
+    items.push(photo_item(
+        "p2",
+        "C:/a/2.jpg",
+        "",
+        "Ana",
+        "",
+        now,
+        now + 86_400_000i64,
+    ))
+    let viewer = viewer_with(items, 0u64, now)
+    assert !viewer.paused
+    assert viewer.started_at_ms == Option<i64>.Some(now)
+    assert viewer.elapsed_ms == 0u64
+    assert viewer.progress_anim_epoch == 1u64
+    assert viewer.transition_serial == 1u64
+    assert viewer.revealed
+    match viewer.current() {
+        .Some(item) => assert item.message_id == "p1",
+        .None => assert false,
+    }
+    assert approx(viewer.progress_fraction(now), 0.0)
+    assert approx(viewer.progress_fraction(now + 3_000i64), 0.5)
+    assert approx(viewer.progress_fraction(now + 6_000i64), 1.0)
+    assert viewer.total_elapsed_ms(now + 9_000i64) == 6_000u64
+
+    viewer.pause_at(now + 3_000i64)
+    assert viewer.paused
+    assert viewer.elapsed_ms == 3_000u64
+    assert viewer.started_at_ms.is_none()
+    assert viewer.total_elapsed_ms(now + 20_000i64) == 3_000u64
+    // Pausar de nuevo no acumula.
+    viewer.pause_at(now + 30_000i64)
+    assert viewer.total_elapsed_ms(now + 40_000i64) == 3_000u64
+
+    viewer.resume_at(now + 5_000i64)
+    assert !viewer.paused
+    assert viewer.started_at_ms == Option<i64>.Some(now + 5_000i64)
+    assert viewer.total_elapsed_ms(now + 7_000i64) == 5_000u64
+    assert viewer.total_elapsed_ms(now + 20_000i64) == 6_000u64
+    assert approx(viewer.progress_fraction(now + 8_000i64), 1.0)
+
+    let before_epoch = viewer.progress_anim_epoch
+    viewer.reset_progress(now + 9_000i64, false)
+    assert viewer.elapsed_ms == 0u64
+    assert !viewer.paused
+    assert viewer.started_at_ms == Option<i64>.Some(now + 9_000i64)
+    assert viewer.progress_anim_epoch == std.u64.wrapping_add(before_epoch, 1u64)
+    viewer.reset_progress(now + 9_000i64, true)
+    assert viewer.paused
+    assert viewer.started_at_ms.is_none()
+    assert viewer.elapsed_ms == 0u64
+}
+
+test "zaps: open viewer, step, repeat, pause and tick actions" {
+    let c = cat()
+    let now = base_ms()
+    let chat = direct_chat("c1", "Familia", "")
+
+    // open_viewer pide las fotos faltantes, detiene el video y arranca el reloj.
+    let m_photo = photo_message("p1", "c1", "Ana", false, "", "C:/a/1.jpg", now, true, 0i64)
+    let m_video = video_message("v2", "c1", "Ana", false, "", "C:/a/v.mp4", now, true, 0i64)
+    let messages: Vec<wf.protocol.Message> = []
+    messages.push(m_photo.clone())
+    messages.push(m_video.clone())
+    let ids: Vec<str> = ["p1", "v2"]
+
+    let state = wf.app.zaps.ZapState {}
+    let actions = wf.app.zaps.open_viewer(
+        mut state,
+        "c1",
+        ids.clone(),
+        messages.clone(),
+        0u64,
+        now,
+        Option.Some(chat.clone()),
+        { path => false },
+        c.clone(),
+    )
+    assert state.viewer.is_some()
+    assert state.viewer_generation == 1u64
+    assert actions.len() == 3u64
+    match actions[0u64].clone() {
+        .LoadImage { chat_id, message_id } => {
+            assert chat_id == "c1"
+            assert message_id == "p1"
+        },
+        _ => assert false,
+    }
+    match actions[1u64].clone() {
+        .StopVideo => (),
+        _ => assert false,
+    }
+    match actions[2u64].clone() {
+        .SpawnTick { serial } => assert serial == 1u64,
+        _ => assert false,
+    }
+    let opened = viewer_of(state.clone())
+    assert opened.index == 0u64
+    assert opened.transition_serial == 1u64
+    assert opened.video_key.is_none()
+
+    let state2 = wf.app.zaps.ZapState {}
+    let actions2 = wf.app.zaps.open_viewer(
+        mut state2,
+        "c1",
+        ids.clone(),
+        messages.clone(),
+        1u64,
+        now,
+        Option.Some(chat.clone()),
+        { path => path == "C:/a/1.jpg" || path == "C:/a/v.mp4" },
+        c.clone(),
+    )
+    assert state2.viewer.is_some()
+    let opened2 = viewer_of(state2.clone())
+    assert opened2.index == 1u64
+    match opened2.video_key.clone() {
+        .Some(key) => {
+            assert key.0 == "c1"
+            assert key.1 == "v2"
+        },
+        .None => assert false,
+    }
+    // Sin fotos faltantes: StopVideo, StartVideo, SpawnTick.
+    assert actions2.len() == 3u64
+    match actions2[1u64].clone() {
+        .StartVideo { chat_id, message_id } => {
+            assert chat_id == "c1"
+            assert message_id == "v2"
+        },
+        _ => assert false,
+    }
+
+    // Abrir de nuevo sube la generacion.
+    let again = wf.app.zaps.open_viewer(
+        mut state2,
+        "c1",
+        ids.clone(),
+        messages.clone(),
+        0u64,
+        now,
+        Option.None,
+        { path => true },
+        c.clone(),
+    )
+    assert state2.viewer_generation == 2u64
+    assert viewer_of(state2.clone()).transition_serial == 2u64
+    match again[again.len() - 1u64].clone() {
+        .SpawnTick { serial } => assert serial == 2u64,
+        _ => assert false,
+    }
+
+    // Sin zaps validos no cambia el estado.
+    let empty_state = wf.app.zaps.ZapState {}
+    let no_actions = wf.app.zaps.open_viewer(
+        mut empty_state,
+        "c1",
+        ["t1"],
+        [text_message("t1", "c1", now, true)],
+        0u64,
+        now,
+        Option.None,
+        { path => true },
+        c.clone(),
+    )
+    assert no_actions.is_empty()
+    assert empty_state.viewer.is_none()
+    assert empty_state.viewer_generation == 0u64
+
+    // Paso hacia adelante: video siguiente con StopVideo + StartVideo + SpawnTick.
+    let items: Vec<wf.app.zaps.ZapViewerItem> = []
+    items.push(photo_item("p1", "C:/a/1.jpg", "", "Ana", "", now, now + 86_400_000i64))
+    items.push(video_item("v2", "C:/a/v.mp4", now, now + 86_400_000i64))
+    let step_state = state_with_viewer(viewer_with(items.clone(), 0u64, now))
+    let step_actions = wf.app.zaps.step_zap_viewer(mut step_state, true, now + 500i64)
+    assert step_state.viewer_generation == 2u64
+    let stepped = viewer_of(step_state.clone())
+    assert stepped.index == 1u64
+    assert stepped.transition_forward
+    assert stepped.transition_serial == 2u64
+    assert stepped.revealed
+    assert stepped.elapsed_ms == 0u64
+    assert stepped.started_at_ms == Option<i64>.Some(now + 500i64)
+    match stepped.video_key.clone() {
+        .Some(key) => assert key.1 == "v2",
+        .None => assert false,
+    }
+    // p1 no estaba cargada en el estado armado a mano? El paso no carga
+    // fotos: solo StopVideo + StartVideo + SpawnTick.
+    assert step_actions.len() == 3u64
+    match step_actions[0u64].clone() {
+        .StopVideo => (),
+        _ => assert false,
+    }
+    match step_actions[1u64].clone() {
+        .StartVideo { message_id, .. } => assert message_id == "v2",
+        _ => assert false,
+    }
+    match step_actions[2u64].clone() {
+        .SpawnTick { serial } => assert serial == 2u64,
+        _ => assert false,
+    }
+
+    // Hacia adelante en el ultimo cierra el visor.
+    let last_state = state_with_viewer(viewer_with(items.clone(), 1u64, now))
+    let close_actions = wf.app.zaps.step_zap_viewer(mut last_state, true, now + 100i64)
+    assert last_state.viewer.is_none()
+    assert last_state.viewer_generation == 2u64
+    assert close_actions.len() == 1u64
+    match close_actions[0u64].clone() {
+        .StopVideo => (),
+        _ => assert false,
+    }
+
+    // Hacia atras en el primero reinicia el mismo.
+    let first_state = state_with_viewer(viewer_with(items.clone(), 0u64, now))
+    let back_actions = wf.app.zaps.step_zap_viewer(mut first_state, false, now + 2_000i64)
+    let back_viewer = viewer_of(first_state.clone())
+    assert back_viewer.index == 0u64
+    assert !back_viewer.transition_forward
+    assert back_viewer.elapsed_ms == 0u64
+    assert back_viewer.started_at_ms == Option<i64>.Some(now + 2_000i64)
+    assert back_viewer.video_key.is_none()
+    assert back_actions.len() == 2u64
+    match back_actions[0u64].clone() {
+        .StopVideo => (),
+        _ => assert false,
+    }
+    match back_actions[1u64].clone() {
+        .SpawnTick { serial } => assert serial == 2u64,
+        _ => assert false,
+    }
+
+    // Repetir un video: detiene y arranca el video, reinicia reloj y genera.
+    let repeat_state = state_with_viewer(viewer_with(items.clone(), 1u64, now))
+    let rep_actions = wf.app.zaps.repeat_viewer(mut repeat_state, now + 3_000i64)
+    let repeated = viewer_of(repeat_state.clone())
+    assert repeated.revealed
+    assert repeated.transition_serial == 2u64
+    assert repeated.elapsed_ms == 0u64
+    assert repeated.started_at_ms == Option<i64>.Some(now + 3_000i64)
+    match repeated.video_key.clone() {
+        .Some(key) => assert key.1 == "v2",
+        .None => assert false,
+    }
+    assert rep_actions.len() == 3u64
+    match rep_actions[0u64].clone() {
+        .StopVideo => (),
+        _ => assert false,
+    }
+    match rep_actions[1u64].clone() {
+        .StartVideo { .. } => (),
+        _ => assert false,
+    }
+    match rep_actions[2u64].clone() {
+        .SpawnTick { serial } => assert serial == 2u64,
+        _ => assert false,
+    }
+    let rep_photo_state = state_with_viewer(viewer_with(items.clone(), 0u64, now))
+    let rep_photo = wf.app.zaps.repeat_viewer(mut rep_photo_state, now + 1_000i64)
+    assert rep_photo.len() == 1u64
+    match rep_photo[0u64].clone() {
+        .SpawnTick { serial } => assert serial == 2u64,
+        _ => assert false,
+    }
+    let none_state = wf.app.zaps.ZapState {}
+    assert wf.app.zaps.repeat_viewer(mut none_state, now).is_empty()
+    assert none_state.viewer_generation == 0u64
+
+    // Pausa/reanuda con video: PauseVideo al pausar y ResumeVideo al volver.
+    let vid_items: Vec<wf.app.zaps.ZapViewerItem> = []
+    vid_items.push(video_item("v2", "C:/a/v.mp4", now, now + 86_400_000i64))
+    let pause_state = state_with_viewer(viewer_with(vid_items.clone(), 0u64, now))
+    // El visor manual no trae video_key; lo fija repeat para probar la rama.
+    let _ = wf.app.zaps.repeat_viewer(mut pause_state, now)
+    let playing = matching_playback("c1", "v2", true, true, 2.0)
+    let pause_actions = wf.app.zaps.toggle_viewer_pause(mut pause_state, now + 1_000i64, playing.clone())
+    assert viewer_of(pause_state.clone()).paused
+    assert viewer_of(pause_state.clone()).elapsed_ms == 1_000u64
+    assert pause_actions.len() == 1u64
+    match pause_actions[0u64].clone() {
+        .PauseVideo => (),
+        _ => assert false,
+    }
+    let paused_pb = matching_playback("c1", "v2", true, false, 2.0)
+    let resume_actions = wf.app.zaps.toggle_viewer_pause(mut pause_state, now + 2_000i64, paused_pb.clone())
+    assert !viewer_of(pause_state.clone()).paused
+    assert resume_actions.len() == 1u64
+    match resume_actions[0u64].clone() {
+        .ResumeVideo => (),
+        _ => assert false,
+    }
+    // Reproductor de otro mensaje: no manda accion.
+    let other_pb = matching_playback("c1", "otro", true, false, 2.0)
+    let no_action = wf.app.zaps.toggle_viewer_pause(mut pause_state, now + 3_000i64, other_pb)
+    assert no_action.is_empty()
+    // Foto: sin acciones de video.
+    let photo_pause_state = state_with_viewer(viewer_with(items.clone(), 0u64, now))
+    assert wf.app.zaps.toggle_viewer_pause(mut photo_pause_state, now + 500i64, default_playback()).is_empty()
+    assert viewer_of(photo_pause_state.clone()).paused
+    // Sin visor: no hace nada.
+    let no_viewer_state = wf.app.zaps.ZapState {}
+    assert wf.app.zaps.toggle_viewer_pause(mut no_viewer_state, now, default_playback()).is_empty()
+}
+
+test "zaps: viewer tick expiry, pause and video completion" {
+    let c = cat()
+    let now = base_ms()
+    let items: Vec<wf.app.zaps.ZapViewerItem> = []
+    items.push(photo_item("p1", "C:/a/1.jpg", "", "Ana", "", now, now + 86_400_000i64))
+    items.push(photo_item("p2", "C:/a/2.jpg", "", "Ana", "", now, now + 86_400_000i64))
+
+    // Foto: antes de 6 s sigue; a los 6 s avanza.
+    let state = state_with_viewer(viewer_with(items.clone(), 0u64, now))
+    let serial = viewer_of(state.clone()).transition_serial
+    let early = wf.app.zaps.viewer_tick(mut state, serial, now + 5_999i64, default_playback())
+    assert early.keep_running
+    assert early.actions.is_empty()
+    assert viewer_of(state.clone()).index == 0u64
+
+    // Serial viejo: se apaga.
+    let stale = wf.app.zaps.viewer_tick(mut state, serial + 9u64, now + 6_000i64, default_playback())
+    assert !stale.keep_running
+    assert stale.actions.is_empty()
+    assert viewer_of(state.clone()).index == 0u64
+
+    let done = wf.app.zaps.viewer_tick(mut state, serial, now + 6_000i64, default_playback())
+    assert !done.keep_running
+    assert !done.actions.is_empty()
+    assert viewer_of(state.clone()).index == 1u64
+
+    // En pausa el reloj no avanza.
+    let paused_state = state_with_viewer(viewer_with(items.clone(), 0u64, now))
+    let p_serial = viewer_of(paused_state.clone()).transition_serial
+    wf.app.zaps.toggle_viewer_pause(mut paused_state, now + 1_000i64, default_playback())
+    let paused_tick = wf.app.zaps.viewer_tick(
+        mut paused_state,
+        p_serial,
+        now + 60_000i64,
+        default_playback(),
+    )
+    assert paused_tick.keep_running
+    assert paused_tick.actions.is_empty()
+    assert viewer_of(paused_state.clone()).index == 0u64
+
+    // Ultimo elemento: el tick que termina cierra el visor.
+    let last_state = state_with_viewer(viewer_with(items.clone(), 1u64, now))
+    let l_serial = viewer_of(last_state.clone()).transition_serial
+    let last_tick = wf.app.zaps.viewer_tick(mut last_state, l_serial, now + 6_000i64, default_playback())
+    assert !last_tick.keep_running
+    assert last_state.viewer.is_none()
+    assert last_tick.actions.len() == 1u64
+    match last_tick.actions[0u64].clone() {
+        .StopVideo => (),
+        _ => assert false,
+    }
+
+    // Sin visor: no corre.
+    let no_viewer = wf.app.zaps.ZapState {}
+    let none_tick = wf.app.zaps.viewer_tick(mut no_viewer, 1u64, now, default_playback())
+    assert !none_tick.keep_running
+    assert none_tick.actions.is_empty()
+
+    // Video: solo termina con la sesion cerrada, sin error, sin espera y con
+    // posicion > 0.
+    let v_items: Vec<wf.app.zaps.ZapViewerItem> = []
+    v_items.push(video_item("v1", "C:/a/v.mp4", now, now + 86_400_000i64))
+    let v_state = state_with_viewer(viewer_with(v_items.clone(), 0u64, now))
+    let v_serial = viewer_of(v_state.clone()).transition_serial
+    let still_playing = matching_playback("c1", "v1", true, true, 3.0)
+    let t1 = wf.app.zaps.viewer_tick(mut v_state, v_serial, now + 10_000i64, still_playing)
+    assert t1.keep_running
+    assert t1.actions.is_empty()
+    assert v_state.viewer.is_some()
+
+    let finished = matching_playback("c1", "v1", false, false, 1.0)
+    let t2 = wf.app.zaps.viewer_tick(mut v_state, v_serial, now + 10_100i64, finished)
+    assert !t2.keep_running
+    assert v_state.viewer.is_none()
+    assert !t2.actions.is_empty()
+
+    let err_state = state_with_viewer(viewer_with(v_items.clone(), 0u64, now))
+    let e_serial = viewer_of(err_state.clone()).transition_serial
+    let with_error = matching_playback("c1", "v1", false, false, 1.0)
+    with_error.error = Option<str>.Some("boom".clone())
+    let t3 = wf.app.zaps.viewer_tick(mut err_state, e_serial, now + 10_000i64, with_error)
+    assert t3.keep_running
+    assert err_state.viewer.is_some()
+
+    let wait_state = state_with_viewer(viewer_with(v_items.clone(), 0u64, now))
+    let w_serial = viewer_of(wait_state.clone()).transition_serial
+    let waiting = matching_playback("c1", "v1", false, false, 1.0)
+    waiting.waiting = true
+    let t4 = wf.app.zaps.viewer_tick(mut wait_state, w_serial, now + 10_000i64, waiting)
+    assert t4.keep_running
+    assert wait_state.viewer.is_some()
+
+    let zero_state = state_with_viewer(viewer_with(v_items.clone(), 0u64, now))
+    let z_serial = viewer_of(zero_state.clone()).transition_serial
+    let zero = matching_playback("c1", "v1", false, false, 0.0)
+    let t5 = wf.app.zaps.viewer_tick(mut zero_state, z_serial, now + 10_000i64, zero)
+    assert t5.keep_running
+    assert zero_state.viewer.is_some()
+
+    let other_state = state_with_viewer(viewer_with(v_items.clone(), 0u64, now))
+    let o_serial = viewer_of(other_state.clone()).transition_serial
+    let other_key = matching_playback("c1", "otro", false, false, 1.0)
+    let t6 = wf.app.zaps.viewer_tick(mut other_state, o_serial, now + 10_000i64, other_key)
+    assert t6.keep_running
+    assert other_state.viewer.is_some()
+
+    // close_viewer con y sin visor.
+    let close_state = state_with_viewer(viewer_with(items, 0u64, now))
+    let close_actions = wf.app.zaps.close_viewer(mut close_state)
+    assert close_state.viewer.is_none()
+    assert close_state.viewer_generation == 2u64
+    assert close_actions.len() == 1u64
+    match close_actions[0u64].clone() {
+        .StopVideo => (),
+        _ => assert false,
+    }
+    let empty_close = wf.app.zaps.close_viewer(mut no_viewer)
+    assert empty_close.is_empty()
+    assert no_viewer.viewer_generation == 0u64
+    let _ = c
+}
+
+test "zaps: update messages drive state and actions" {
+    let c = cat()
+    let now = base_ms()
+    let chat = direct_chat("c1", "Familia", "")
+    let m1 = photo_message("p1", "c1", "Ana", false, "", "C:/a/1.jpg", now, true, 0i64)
+    let m2 = photo_message("p2", "c1", "Ana", false, "", "C:/a/2.jpg", now, true, 0i64)
+    let messages: Vec<wf.protocol.Message> = []
+    messages.push(m1.clone())
+    messages.push(m2.clone())
+    let ids: Vec<str> = ["p1", "p2"]
+    let state = wf.app.zaps.ZapState {}
+    let _ = wf.app.zaps.open_viewer(
+        mut state,
+        "c1",
+        ids.clone(),
+        messages.clone(),
+        0u64,
+        now,
+        Option.Some(chat.clone()),
+        { path => true },
+        c.clone(),
+    )
+    assert state.viewer.is_some()
+
+    let noop = wf.app.zaps.update(mut state, wf.app.zaps.ZapMsg.Noop, now, default_playback(), c.clone())
+    assert !noop.changed
+    assert noop.actions.is_empty()
+    assert !noop.keep_running
+
+    // Reenvios directos al host.
+    let open = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.OpenViewer {
+            chat_id: "c1".clone()
+            message_ids: ids.clone()
+            start: 1u64
+        },
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    assert !open.changed
+    assert open.actions.len() == 1u64
+    match open.actions[0u64].clone() {
+        .OpenViewer { chat_id, message_ids, start } => {
+            assert chat_id == "c1"
+            assert message_ids.len() == 2u64
+            assert start == 1u64
+        },
+        _ => assert false,
+    }
+
+    let menu = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.OpenMessageMenu { message_id: "p1".clone() },
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    assert menu.actions.len() == 1u64
+    match menu.actions[0u64].clone() {
+        .OpenMessageMenu { message_id } => assert message_id == "p1",
+        _ => assert false,
+    }
+
+    let sel = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.ToggleSelection { ids: ids.clone() },
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    assert sel.actions.len() == 1u64
+    match sel.actions[0u64].clone() {
+        .ToggleSelection { ids: got } => assert got.len() == 2u64,
+        _ => assert false,
+    }
+
+    let cap = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.CaptionChanged { text: "  hola  ".clone() },
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    assert cap.changed
+    assert state.caption == "  hola  "
+
+    let open_comp = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.OpenComposer,
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    assert open_comp.actions.len() == 1u64
+    match open_comp.actions[0u64].clone() {
+        .OpenComposer => (),
+        _ => assert false,
+    }
+    let choose = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.ChooseMedia,
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    match choose.actions[0u64].clone() {
+        .ChooseMedia => (),
+        _ => assert false,
+    }
+    let camera = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.CaptureCamera,
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    match camera.actions[0u64].clone() {
+        .CaptureCamera => (),
+        _ => assert false,
+    }
+    let send = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.SendZap,
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    match send.actions[0u64].clone() {
+        .SendZap => (),
+        _ => assert false,
+    }
+
+    // Paso y pausa desde el dibujo.
+    let step = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.StepViewer { forward: true },
+        now + 100i64,
+        default_playback(),
+        c.clone(),
+    )
+    assert step.changed
+    assert viewer_of(state.clone()).index == 1u64
+    assert step.actions.len() == 2u64
+
+    let toggle = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.TogglePause,
+        now + 200i64,
+        default_playback(),
+        c.clone(),
+    )
+    assert toggle.changed
+    assert viewer_of(state.clone()).paused
+
+    let repeat = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.RepeatViewer,
+        now + 300i64,
+        default_playback(),
+        c.clone(),
+    )
+    assert repeat.changed
+    assert !repeat.actions.is_empty()
+
+    // Tick con el serial vigente y con uno viejo.
+    let serial = viewer_of(state.clone()).transition_serial
+    let stale = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.Tick { serial: serial + 5u64 },
+        now + 400i64,
+        default_playback(),
+        c.clone(),
+    )
+    assert !stale.changed
+    assert !stale.keep_running
+    assert stale.actions.is_empty()
+
+    let closed = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.CloseViewer,
+        now + 800i64,
+        default_playback(),
+        c.clone(),
+    )
+    assert closed.changed
+    assert state.viewer.is_none()
+    assert closed.actions.len() == 1u64
+    let closed_again = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.CloseViewer,
+        now + 900i64,
+        default_playback(),
+        c.clone(),
+    )
+    assert !closed_again.changed
+    assert closed_again.actions.is_empty()
+
+    // Tick vigente sobre el ultimo Zap reabierto: avanza y cierra.
+    let reopened = wf.app.zaps.open_viewer(
+        mut state,
+        "c1",
+        ids.clone(),
+        messages.clone(),
+        1u64,
+        now + 1_000i64,
+        Option.Some(chat.clone()),
+        { path => true },
+        c.clone(),
+    )
+    assert reopened.len() == 2u64
+    assert viewer_of(state.clone()).index == 1u64
+    let serial2 = viewer_of(state.clone()).transition_serial
+    let fresh = wf.app.zaps.update(
+        mut state,
+        wf.app.zaps.ZapMsg.Tick { serial: serial2 },
+        now + 7_000i64,
+        default_playback(),
+        c.clone(),
+    )
+    assert !fresh.keep_running
+    assert fresh.changed
+    assert !fresh.actions.is_empty()
+    assert state.viewer.is_none()
+
+    // Compositor por update: captura -> sondeo -> envio -> fallo -> sent.
+    let comp_state = wf.app.zaps.ZapState {}
+    assert wf.app.zaps.open_composer(
+        mut comp_state,
+        Option<str>.Some("c1"),
+        wf.protocol.ConnectionState.Connected,
+        c.clone(),
+    )
+    assert wf.app.zaps.begin_capture(mut comp_state, true, c.clone())
+    let captured = wf.app.zaps.update(
+        mut comp_state,
+        wf.app.zaps.ZapMsg.CaptureFinished { path: Option<str>.Some("C:/cap.mp4".clone()) },
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    assert captured.changed
+    assert captured.actions.len() == 1u64
+    let probe_serial = composer_of(comp_state.clone()).probe_serial
+    assert probe_serial == 1u64
+    match captured.actions[0u64].clone() {
+        .ProbeVideo { path, serial } => {
+            assert path == "C:/cap.mp4"
+            assert serial == 1u64
+        },
+        _ => assert false,
+    }
+
+    let stale_probe = wf.app.zaps.update(
+        mut comp_state,
+        wf.app.zaps.ZapMsg.ProbeFinished {
+            serial: 0u64
+            seconds: Option<f32>.Some(5.0)
+            poster: Option<str>.None
+        },
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    assert !stale_probe.changed
+    assert composer_of(comp_state.clone()).probing
+
+    let good_probe = wf.app.zaps.update(
+        mut comp_state,
+        wf.app.zaps.ZapMsg.ProbeFinished {
+            serial: probe_serial
+            seconds: Option<f32>.Some(7.4)
+            poster: Option<str>.Some("C:/p.jpg".clone())
+        },
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    assert good_probe.changed
+    assert composer_of(comp_state.clone()).duration_seconds == Option<u32>.Some(8u32)
+    assert composer_of(comp_state.clone()).ready()
+
+    comp_state.caption = "hola".clone()
+    let request = wf.app.zaps.send_composer(
+        mut comp_state,
+        wf.protocol.ConnectionState.Connected,
+        c.clone(),
+    )
+    assert request.is_some()
+    assert composer_of(comp_state.clone()).pending
+
+    let failed = wf.app.zaps.update(
+        mut comp_state,
+        wf.app.zaps.ZapMsg.SendFailed { timed_out: false },
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    assert failed.changed
+    assert !composer_of(comp_state.clone()).pending
+    assert opt_str_is(
+        composer_of(comp_state.clone()).error.clone(),
+        c.t("The Zap could not be sent. Try again."),
+    )
+
+    // Captura fallida deja aviso y changed=true.
+    assert wf.app.zaps.begin_capture(mut comp_state, true, c.clone())
+    let failed_cap = wf.app.zaps.update(
+        mut comp_state,
+        wf.app.zaps.ZapMsg.CaptureFinished { path: Option<str>.None },
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    assert failed_cap.changed
+    assert opt_str_is(
+        composer_of(comp_state.clone()).error.clone(),
+        c.t("The camera could not take the photo. Choose a file instead."),
+    )
+
+    // Quitar media y cerrar desde update.
+    assert !wf.app.zaps.set_media_path(mut comp_state, "C:/a/pic.jpg", c.clone())
+    let cleared = wf.app.zaps.update(
+        mut comp_state,
+        wf.app.zaps.ZapMsg.ClearMedia,
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    assert cleared.changed
+    assert composer_of(comp_state.clone()).path.is_none()
+    let closed_comp = wf.app.zaps.update(
+        mut comp_state,
+        wf.app.zaps.ZapMsg.CloseComposer,
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    assert closed_comp.changed
+    assert comp_state.composer.is_none()
+    let closed_none = wf.app.zaps.update(
+        mut comp_state,
+        wf.app.zaps.ZapMsg.CloseComposer,
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    assert !closed_none.changed
+
+    // Sent: entrega el mensaje y cierra el modal.
+    let sent_state = wf.app.zaps.ZapState {
+        composer: Option.Some(wf.app.zaps.ZapComposerState { chat_id: "c1".clone() })
+        caption: "texto".clone()
+    }
+    let sent_msg = photo_message("p9", "c1", "Yo", true, "", "C:/a/9.jpg", now, true, 0i64)
+    let sent = wf.app.zaps.update(
+        mut sent_state,
+        wf.app.zaps.ZapMsg.Sent {
+            message: sent_msg.clone()
+            selected_chat_id: Option<str>.Some("c1".clone())
+        },
+        now,
+        default_playback(),
+        c.clone(),
+    )
+    assert sent.changed
+    assert sent.actions.len() == 3u64
+    assert sent_state.flash_serial == 1u64
+    assert sent_state.composer.is_none()
+    assert sent_state.caption == ""
+    match sent.actions[0u64].clone() {
+        .UpsertMessage { message } => assert message.id == "p9",
+        _ => false,
+    }
+    match sent.actions[1u64].clone() {
+        .ScrollToBottom => (),
+        _ => assert false,
+    }
+    match sent.actions[2u64].clone() {
+        .PlaySentSound => (),
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers puros de render: geometria, progreso y colores
+// ---------------------------------------------------------------------------
+
+test "zaps_render: geometry, fit, progress and counters" {
+    assert approx(wf.app.zaps_render.zap_pile_height(1.0), 224.0)
+    assert approx(wf.app.zaps_render.zap_pile_height(1.5), 336.0)
+    assert approx(wf.app.zaps_render.zap_pile_height(0.0), 224.0)
+    assert approx(wf.app.zaps_render.zap_pile_width(200.0, 1.0), 200.0)
+    assert approx(wf.app.zaps_render.zap_pile_width(400.0, 1.0), 236.0)
+    assert approx(wf.app.zaps_render.zap_pile_width(400.0, 1.5), 354.0)
+    assert approx(wf.app.zaps_render.zap_pile_width(200.0, 0.0), 200.0)
+
+    assert approx(wf.app.zaps_render.zap_bubble_text_width(420.0, 1.0), 396.0)
+    assert approx(wf.app.zaps_render.zap_bubble_text_width(90.0, 1.0), 80.0)
+    assert approx(wf.app.zaps_render.zap_bubble_text_width(420.0, 2.0), 372.0)
+
+    assert approx(wf.app.zaps_render.zap_bubble_vertical_padding(true, false, 1.0), 7.0)
+    assert approx(wf.app.zaps_render.zap_bubble_vertical_padding(false, false, 1.0), 5.0)
+    assert approx(wf.app.zaps_render.zap_bubble_vertical_padding(true, true, 1.0), 4.0)
+    assert approx(wf.app.zaps_render.zap_bubble_vertical_padding(false, true, 1.0), 3.0)
+    assert approx(wf.app.zaps_render.zap_bubble_vertical_padding(true, false, 2.0), 14.0)
+
+    let now = base_ms()
+    let photo = photo_message("p1", "c1", "Ana", false, "", "C:/a/1.jpg", now, true, 0i64)
+    let area = wf.app.zaps_render.zap_bubble_media_area(photo.clone(), 420.0, 1.0)
+    assert area.0 > 0.0 && area.1 > 0.0
+    assert area.0 <= 396.0 + 0.001
+    let vid = video_message("v1", "c1", "Ana", false, "", "C:/a/v.mp4", now, true, 0i64)
+    let varea = wf.app.zaps_render.zap_bubble_media_area(vid, 140.0, 1.0)
+    assert varea.0 > 0.0 && varea.1 > 0.0
+    assert varea.0 <= 116.0 + 0.001
+    let text_area = wf.app.zaps_render.zap_bubble_media_area(
+        text_message("t1", "c1", now, true),
+        420.0,
+        1.0,
+    )
+    assert approx(text_area.0, 0.0)
+    assert approx(text_area.1, 0.0)
+
+    let max_big = wf.app.zaps_render.zap_media_max_size(1000.0, 700.0, 1.0)
+    assert approx(max_big.0, 880.0)
+    assert approx(max_big.1, 470.0)
+    let max_small = wf.app.zaps_render.zap_media_max_size(250.0, 250.0, 1.0)
+    assert approx(max_small.0, 220.0)
+    assert approx(max_small.1, 220.0)
+
+    let fit = wf.app.zaps_render.zap_viewer_media_size(1000u32, 500u32, 1000.0, 700.0, 1.0)
+    assert approx(fit.0, 880.0)
+    assert approx(fit.1, 440.0)
+    let fit_tall = wf.app.zaps_render.zap_viewer_media_size(500u32, 1000u32, 1000.0, 700.0, 1.0)
+    assert approx(fit_tall.0, 235.0)
+    assert approx(fit_tall.1, 470.0)
+    let fit_zero = wf.app.zaps_render.zap_viewer_media_size(0u32, 0u32, 1000.0, 700.0, 1.0)
+    assert approx(fit_zero.0, 470.0)
+    assert approx(fit_zero.1, 470.0)
+
+    assert approx(wf.app.zaps_render.zap_progress_track_width(1000.0, 1.0), 968.0)
+    assert approx(wf.app.zaps_render.zap_progress_segment_width(1000.0, 3u64, 1.0), 320.0)
+    assert approx(wf.app.zaps_render.zap_progress_segment_width(1000.0, 0u64, 1.0), 0.0)
+    assert approx(wf.app.zaps_render.zap_viewer_zone_width(1000.0), 280.0)
+    assert approx(wf.app.zaps_render.zap_viewer_toggle_width(1000.0), 440.0)
+    assert approx(wf.app.zaps_render.zap_viewer_caption_width(1000.0, 1.0), 520.0)
+    assert approx(wf.app.zaps_render.zap_viewer_caption_width(400.0, 1.0), 352.0)
+    assert approx(wf.app.zaps_render.zap_composer_card_width(1000.0, 1.0), 470.0)
+    assert approx(wf.app.zaps_render.zap_composer_card_width(400.0, 1.0), 368.0)
+
+    assert wf.app.zaps_render.zap_counter_label(0u64, 5u64) == ""
+    assert wf.app.zaps_render.zap_counter_label(4u64, 5u64) == "5 / 5"
+
+    assert approx(wf.app.zaps_render.zap_video_progress(4.0, 8.0), 0.5)
+    assert approx(wf.app.zaps_render.zap_video_progress(-2.0, 8.0), 0.0)
+    assert approx(wf.app.zaps_render.zap_video_progress(20.0, 8.0), 1.0)
+    assert approx(wf.app.zaps_render.zap_video_progress(0.05, 0.0), 0.5)
+
+    assert wf.app.zaps_render.zap_segment_state(0u64, 1u64) == wf.app.zaps_render.ZapSegmentState.Done
+    assert wf.app.zaps_render.zap_segment_state(1u64, 1u64) == wf.app.zaps_render.ZapSegmentState.Active
+    assert wf.app.zaps_render.zap_segment_state(2u64, 1u64) == wf.app.zaps_render.ZapSegmentState.Pending
+
+    let items: Vec<wf.app.zaps.ZapViewerItem> = []
+    items.push(photo_item("p1", "C:/a/1.jpg", "", "Ana", "", now, now + 86_400_000i64))
+    items.push(video_item("v2", "C:/a/v.mp4", now, now + 86_400_000i64))
+    let viewer = viewer_with(items.clone(), 0u64, now)
+    assert approx(wf.app.zaps_render.zap_active_progress(viewer.clone(), now + 3_000i64, default_playback()), 0.5)
+    assert approx(
+        wf.app.zaps_render.zap_segment_progress(viewer.clone(), 0u64, now + 3_000i64, default_playback()),
+        0.5,
+    )
+    assert approx(
+        wf.app.zaps_render.zap_segment_progress(viewer.clone(), 1u64, now + 3_000i64, default_playback()),
+        0.0,
+    )
+    let vviewer = viewer_with(items.clone(), 1u64, now)
+    let pb = matching_playback("c1", "v2", true, true, 4.0)
+    assert approx(wf.app.zaps_render.zap_video_duration(items[1u64].clone(), pb.clone()), 8.0)
+    assert approx(wf.app.zaps_render.zap_active_progress(vviewer.clone(), now + 1_000i64, pb.clone()), 0.5)
+    assert approx(
+        wf.app.zaps_render.zap_segment_progress(vviewer.clone(), 0u64, now + 1_000i64, pb.clone()),
+        1.0,
+    )
+    assert approx(
+        wf.app.zaps_render.zap_segment_progress(vviewer.clone(), 1u64, now + 1_000i64, pb.clone()),
+        0.5,
+    )
+    let wrong_pb = matching_playback("c1", "otro", true, true, 4.0)
+    assert approx(wf.app.zaps_render.zap_active_progress(vviewer.clone(), now + 1_000i64, wrong_pb), 0.0)
+    let longer = matching_playback("c1", "v2", true, true, 8.0)
+    longer.duration = 16.0
+    assert approx(wf.app.zaps_render.zap_video_duration(items[1u64].clone(), longer.clone()), 16.0)
+    assert approx(wf.app.zaps_render.zap_video_progress(8.0, 16.0), 0.5)
+    let empty_video = photo_item("p1", "C:/a/1.jpg", "", "Ana", "", now, now);
+    assert approx(wf.app.zaps_render.zap_video_duration(empty_video, default_playback()), 0.1)
+
+    // Etiquetas de archivo y texto.
+    assert wf.app.zaps_render.zap_file_name("C:/x/y/clip.webm") == "clip.webm"
+    assert wf.app.zaps_render.zap_file_name("clip.mp4") == "clip.mp4"
+}
+
+test "zaps_render: colors and opacity match the oracle" {
+    assert wf.app.zaps_render.zap_green_color() == ui.Color.srgb(0x10u8, 0xb9u8, 0x81u8, 1.0)
+    assert wf.app.zaps_render.zap_bright_color() == ui.Color.srgb(0x34u8, 0xd3u8, 0x99u8, 1.0)
+    assert wf.app.zaps_render.zap_glow_color() == ui.Color.srgb(0x6eu8, 0xe7u8, 0xb7u8, 1.0)
+    assert wf.app.zaps_render.zap_backdrop_color() == wf.app.theme.zap_backdrop()
+    assert wf.app.zaps_render.zap_video_bg_color() == ui.Color.srgb(0x0bu8, 0x14u8, 0x12u8, 1.0)
+
+    assert wf.app.zaps_render.zap_badge_bg_color(true) == ui.Color.srgb(0x10u8, 0xb9u8, 0x81u8, 0x44u32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_badge_bg_color(false) == ui.Color.srgb(0x80u8, 0x80u8, 0x80u8, 0x22u32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_badge_border_color(true) == wf.app.zaps_render.zap_bright_color()
+    assert wf.app.zaps_render.zap_badge_border_color(false) == ui.Color.srgb(0x80u8, 0x80u8, 0x80u8, 0x66u32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_badge_icon_color(true) == wf.app.zaps_render.zap_bright_color()
+    assert wf.app.zaps_render.zap_badge_icon_color(false) == ui.Color.srgb(0x8au8, 0x8au8, 0x8au8, 1.0)
+    assert wf.app.zaps_render.zap_bubble_border_color(true) == wf.app.zaps_render.zap_bright_color()
+    assert wf.app.zaps_render.zap_bubble_border_color(false) == ui.Color.srgb(0x80u8, 0x80u8, 0x80u8, 0x55u32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_pile_back1_border_color() == ui.Color.srgb(0x34u8, 0xd3u8, 0x99u8, 0x33u32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_pile_back2_border_color() == ui.Color.srgb(0x34u8, 0xd3u8, 0x99u8, 0x55u32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_expired_overlay_color() == ui.Color.srgb(0u8, 0u8, 0u8, 0xb8u32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_expired_icon_color() == ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 0x99u32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_progress_track_color() == ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 0x33u32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_progress_done_color() == ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 0xddu32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_progress_active_color() == wf.app.zaps_render.zap_glow_color()
+    assert wf.app.zaps_render.zap_viewer_text_color() == ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 1.0)
+    assert wf.app.zaps_render.zap_viewer_subtext_color() == ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 0xaau32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_viewer_loading_color() == ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 0xbbu32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_viewer_error_color() == ui.Color.srgb(0xffu8, 0x8au8, 0x8au8, 1.0)
+    assert wf.app.zaps_render.zap_viewer_pause_circle_color() == ui.Color.srgb(0u8, 0u8, 0u8, 0x99u32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_repeat_bg_color() == ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 0x1au32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_repeat_hover_color() == ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 0x2eu32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_caption_box_color() == ui.Color.srgb(0u8, 0u8, 0u8, 0x88u32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_composer_probing_overlay_color() == ui.Color.srgb(0u8, 0u8, 0u8, 0x88u32.to_f32() / 255.0)
+    assert wf.app.zaps_render.zap_composer_duration_bg_color() == ui.Color.srgb(0u8, 0u8, 0u8, 0xb3u32.to_f32() / 255.0)
+
+    let base = ui.Color.srgb(100u8, 150u8, 200u8, 1.0)
+    assert wf.app.zaps_render.zap_opacity(base.clone(), 0.55) == ui.Color.srgb(100u8, 150u8, 200u8, 0.55)
+    assert wf.app.zaps_render.zap_opacity(base.clone(), 0.8) == ui.Color.srgb(100u8, 150u8, 200u8, 0.8)
+    assert wf.app.zaps_render.zap_opacity(ui.Color.srgb(10u8, 20u8, 30u8, 0.5), 0.5) == ui.Color.srgb(10u8, 20u8, 30u8, 0.25)
+}
+
+// ---------------------------------------------------------------------------
+// Smoke de render en ui.View
+// ---------------------------------------------------------------------------
+
+test "zaps_render: bubble and pile render smoke in dark/light" {
+    let c = cat()
+    let now = base_ms()
+    let dark = pal_dark()
+    let light = pal_light()
+    let images: Map<str, ui.ImageId> = Map.new()
+    images.insert("C:/a/1.jpg", ui.ImageId { raw: 7u32 })
+    images.insert("C:/a/2.jpg", ui.ImageId { raw: 8u32 })
+    let msg = photo_message("p1", "c1", "Ana", false, "  hola  ", "C:/a/1.jpg", now, true, 0i64)
+
+    // Burbuja activa con imagen resuelta, oscura.
+    let ctx = wf.app.zaps_render.ZapBubbleCtx {
+        pal: dark.clone()
+        catalog: c.clone()
+        now_ms: now + 1_000i64
+        tz_offset_min: 0i32
+        bubble_width: 420.0
+        starts_cluster: true
+    }
+    let v = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 900.0, 700.0)
+    wf.app.zaps_render.render_zap_message(
+        mut v,
+        "zb-dark",
+        msg.clone(),
+        ctx.clone(),
+        { path => path == "C:/a/1.jpg" },
+        images.clone(),
+    )
+    let active_nodes = v.node_count()
+    assert active_nodes > 10u64
+
+    // Clara, con leyenda y celebracion de seleccion.
+    let sel_ctx = wf.app.zaps_render.ZapBubbleCtx {
+        pal: light.clone()
+        catalog: c.clone()
+        now_ms: now + 2_000i64
+        bubble_width: 380.0
+        selecting: true
+        checked: true
+        starred: true
+        cluster_gap: true
+        day_label: Option<str>.Some("Hoy".clone())
+    }
+    let v_sel = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 900.0, 700.0)
+    wf.app.zaps_render.render_zap_message(
+        mut v_sel,
+        "zb-light",
+        msg.clone(),
+        sel_ctx,
+        { path => path == "C:/a/1.jpg" },
+        images.clone(),
+    )
+    assert v_sel.node_count() > active_nodes
+
+    // Vencida: overlay con rayo y "Zap expired".
+    let exp_ctx = wf.app.zaps_render.ZapBubbleCtx {
+        pal: dark.clone()
+        catalog: c.clone()
+        now_ms: now + 86_400_000i64
+        bubble_width: 420.0
+    }
+    let v_exp = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 900.0, 700.0)
+    wf.app.zaps_render.render_zap_message(
+        mut v_exp,
+        "zb-exp",
+        msg.clone(),
+        exp_ctx,
+        { path => path == "C:/a/1.jpg" },
+        images.clone(),
+    )
+    assert v_exp.node_count() > active_nodes
+
+    // Foto sin cargar: etiqueta "Loading the photo…".
+    let v_missing = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 900.0, 700.0)
+    wf.app.zaps_render.render_zap_message(
+        mut v_missing,
+        "zb-missing",
+        msg.clone(),
+        ctx.clone(),
+        { path => false },
+        images.clone(),
+    )
+    assert v_missing.node_count() > 10u64
+
+    // Video: caja con circulo de reproduccion.
+    let vid = video_message("v1", "c1", "Yo", true, "  clip  ", "C:/a/v.mp4", now, true, 0i64)
+    let v_vid = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 900.0, 700.0)
+    wf.app.zaps_render.render_zap_message(
+        mut v_vid,
+        "zb-video",
+        vid,
+        ctx.clone(),
+        { path => path == "C:/a/v.mp4" },
+        images.clone(),
+    )
+    assert v_vid.node_count() > 15u64
+
+    // Pila con fotos y video.
+    let m1 = photo_message("p1", "c1", "Ana", false, "uno", "C:/a/1.jpg", now, true, 0i64)
+    let m2 = photo_message("p2", "c1", "Ana", false, "dos", "C:/a/2.jpg", now, true, 0i64)
+    let m3 = video_message("v3", "c1", "Yo", true, "", "C:/a/v.mp4", now, true, 0i64)
+    let messages: Vec<wf.protocol.Message> = []
+    messages.push(m1.clone())
+    messages.push(m2.clone())
+    messages.push(m3.clone())
+    let indices: Vec<u64> = [0u64, 1u64, 2u64]
+    let v_pile = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 900.0, 700.0)
+    wf.app.zaps_render.render_zap_pile(
+        mut v_pile,
+        "zp-dark",
+        messages.clone(),
+        indices.clone(),
+        ctx.clone(),
+        { path => path == "C:/a/1.jpg" || path == "C:/a/2.jpg" },
+        images.clone(),
+    )
+    let pile_nodes = v_pile.node_count()
+    assert pile_nodes > 20u64
+
+    let pile_sel_ctx = wf.app.zaps_render.ZapBubbleCtx {
+        pal: light.clone()
+        catalog: c.clone()
+        now_ms: now + 1_000i64
+        bubble_width: 300.0
+        selecting: true
+        checked: true
+    }
+    let v_pile_sel = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 900.0, 700.0)
+    wf.app.zaps_render.render_zap_pile(
+        mut v_pile_sel,
+        "zp-light",
+        messages.clone(),
+        indices.clone(),
+        pile_sel_ctx,
+        { path => true },
+        images.clone(),
+    )
+    assert v_pile_sel.node_count() > pile_nodes
+
+    // Pila vacia: no dibuja nada.
+    let empty: Vec<u64> = []
+    let v_pile_empty = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 900.0, 700.0)
+    wf.app.zaps_render.render_zap_pile(
+        mut v_pile_empty,
+        "zp-empty",
+        messages.clone(),
+        empty,
+        ctx.clone(),
+        { path => true },
+        images.clone(),
+    )
+    assert v_pile_empty.node_count() == 0u64
+
+    // Pila con preview de video y sin imagen.
+    let only_video: Vec<u64> = [2u64]
+    let v_pile_vid = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 900.0, 700.0)
+    wf.app.zaps_render.render_zap_pile(
+        mut v_pile_vid,
+        "zp-video",
+        messages.clone(),
+        only_video,
+        ctx.clone(),
+        { path => true },
+        images.clone(),
+    )
+    assert v_pile_vid.node_count() > 15u64
+
+    // Carga y vacio directos.
+    let v_load = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 320.0, 240.0)
+    wf.app.zaps_render.render_zap_loading(
+        mut v_load,
+        "zl",
+        c.t("Loading the photo…"),
+        dark.fg_muted,
+        1.0,
+    )
+    assert v_load.node_count() > 1u64
+    let v_empty = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 470.0, 240.0)
+    wf.app.zaps_render.render_zap_empty_preview(
+        mut v_empty,
+        "ze",
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v_empty.node_count() > 2u64
+}
+
+test "zaps_render: viewer render smoke (photo/video, paused, error, light)" {
+    let c = cat()
+    let now = base_ms()
+    let dark = pal_dark()
+    let light = pal_light()
+    let images: Map<str, ui.ImageId> = Map.new()
+    images.insert("C:/a/1.jpg", ui.ImageId { raw: 5u32 })
+    images.insert("C:/a/avatar.jpg", ui.ImageId { raw: 6u32 })
+    images.insert("C:/a/frame.jpg", ui.ImageId { raw: 9u32 })
+
+    let items: Vec<wf.app.zaps.ZapViewerItem> = []
+    items.push(photo_item(
+        "p1",
+        "C:/a/1.jpg",
+        "hola",
+        "Ana",
+        "C:/a/avatar.jpg",
+        now,
+        now + 86_400_000i64,
+    ))
+    items.push(video_item(
+        "v2",
+        "C:/a/v.mp4",
+        now,
+        now + 86_400_000i64,
+    ))
+    let viewer = viewer_with(items.clone(), 0u64, now)
+    let state = wf.app.zaps.ZapState { viewer: Option.Some(viewer.clone()) }
+
+    // Foto activa en oscuro.
+    let v = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 1000.0, 700.0)
+    wf.app.zaps_render.render_zap_viewer(
+        mut v,
+        state.clone(),
+        now + 2_000i64,
+        1000.0,
+        700.0,
+        default_playback(),
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    let photo_nodes = v.node_count()
+    assert photo_nodes > 30u64
+
+    // Clara, con zoom de interfaz.
+    let v_light = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 1000.0, 700.0)
+    wf.app.zaps_render.render_zap_viewer(
+        mut v_light,
+        state.clone(),
+        now + 2_000i64,
+        1000.0,
+        700.0,
+        default_playback(),
+        images.clone(),
+        light.clone(),
+        1.25,
+        c.clone(),
+    )
+    assert v_light.node_count() > 30u64
+
+    // Pausado: aparece el circulo de Play y el contador en el segundo item.
+    let paused_viewer = viewer_with(items.clone(), 1u64, now)
+    paused_viewer.paused = true
+    paused_viewer.elapsed_ms = 2_000u64
+    paused_viewer.started_at_ms = Option<i64>.None
+    let v_paused = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 1000.0, 700.0)
+    wf.app.zaps_render.render_zap_viewer(
+        mut v_paused,
+        wf.app.zaps.ZapState { viewer: Option.Some(paused_viewer.clone()) },
+        now + 2_000i64,
+        1000.0,
+        700.0,
+        default_playback(),
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v_paused.node_count() > 30u64
+
+    // Video con cuadro disponible.
+    let mut_frame = default_playback()
+    mut_frame.key = Option<(str, str)>.Some(("c1".clone(), "v2".clone()))
+    mut_frame.frame = Option<ui.ImageId>.Some(ui.ImageId { raw: 9u32 })
+    let v_frame = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 1000.0, 700.0)
+    wf.app.zaps_render.render_zap_viewer(
+        mut v_frame,
+        wf.app.zaps.ZapState { viewer: Option.Some(paused_viewer.clone()) },
+        now + 2_000i64,
+        1000.0,
+        700.0,
+        mut_frame,
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v_frame.node_count() > 30u64
+
+    // Video esperando descarga.
+    let waiting = default_playback()
+    waiting.waiting = true
+    let v_wait = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 1000.0, 700.0)
+    wf.app.zaps_render.render_zap_viewer(
+        mut v_wait,
+        wf.app.zaps.ZapState { viewer: Option.Some(paused_viewer.clone()) },
+        now + 2_000i64,
+        1000.0,
+        700.0,
+        waiting,
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v_wait.node_count() > 30u64
+
+    // Video con error.
+    let failed = default_playback()
+    failed.error = Option<str>.Some("No se pudo abrir el video".clone())
+    let v_err = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 1000.0, 700.0)
+    wf.app.zaps_render.render_zap_viewer(
+        mut v_err,
+        wf.app.zaps.ZapState { viewer: Option.Some(paused_viewer.clone()) },
+        now + 2_000i64,
+        1000.0,
+        700.0,
+        failed,
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v_err.node_count() > 30u64
+
+    // Foto sin ImageId: etiqueta de carga.
+    let no_images: Map<str, ui.ImageId> = Map.new()
+    let v_noimg = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 1000.0, 700.0)
+    wf.app.zaps_render.render_zap_viewer(
+        mut v_noimg,
+        state.clone(),
+        now + 1_000i64,
+        1000.0,
+        700.0,
+        default_playback(),
+        no_images,
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v_noimg.node_count() > 30u64
+
+    // Sin visor: no dibuja nada.
+    let v_none = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 1000.0, 700.0)
+    wf.app.zaps_render.render_zap_viewer(
+        mut v_none,
+        wf.app.zaps.ZapState {},
+        now,
+        1000.0,
+        700.0,
+        default_playback(),
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v_none.node_count() == 0u64
+}
+
+test "zaps_render: composer render smoke (empty, photo, video, pending, error)" {
+    let c = cat()
+    let now = base_ms()
+    let dark = pal_dark()
+    let light = pal_light()
+    let images: Map<str, ui.ImageId> = Map.new()
+    images.insert("C:/a/1.jpg", ui.ImageId { raw: 11u32 })
+    images.insert("C:/poster.jpg", ui.ImageId { raw: 12u32 })
+
+    // Estado vacio.
+    let empty_state = wf.app.zaps.ZapState {
+        composer: Option.Some(wf.app.zaps.ZapComposerState { chat_id: "c1".clone() })
+    }
+    let v_empty = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 512.0, 700.0)
+    wf.app.zaps_render.render_zap_composer(
+        mut v_empty,
+        empty_state.clone(),
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    let empty_nodes = v_empty.node_count()
+    assert empty_nodes > 20u64
+
+    // Foto elegida con leyenda.
+    let photo_state = wf.app.zaps.ZapState {
+        composer: Option.Some(wf.app.zaps.ZapComposerState {
+            chat_id: "c1".clone()
+            path: Option<str>.Some("C:/a/1.jpg".clone())
+            kind: Option<wf.app.zaps.ZapMediaKind>.Some(wf.app.zaps.ZapMediaKind.Photo)
+        })
+        caption: "hola".clone()
+    }
+    let v_photo = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 512.0, 700.0)
+    wf.app.zaps_render.render_zap_composer(
+        mut v_photo,
+        photo_state.clone(),
+        images.clone(),
+        light.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v_photo.node_count() > empty_nodes
+
+    // Video con poster y duracion.
+    let video_state = wf.app.zaps.ZapState {
+        composer: Option.Some(wf.app.zaps.ZapComposerState {
+            chat_id: "c1".clone()
+            path: Option<str>.Some("C:/a/clip.mp4".clone())
+            kind: Option<wf.app.zaps.ZapMediaKind>.Some(wf.app.zaps.ZapMediaKind.Video)
+            duration_seconds: Option<u32>.Some(8u32)
+            poster_path: Option<str>.Some("C:/poster.jpg".clone())
+        })
+    }
+    let v_video = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 512.0, 700.0)
+    wf.app.zaps_render.render_zap_composer(
+        mut v_video,
+        video_state.clone(),
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    let video_nodes = v_video.node_count()
+    assert video_nodes > 20u64
+
+    // Video sin poster, sondeando, con aviso de error.
+    let probing_state = wf.app.zaps.ZapState {
+        composer: Option.Some(wf.app.zaps.ZapComposerState {
+            chat_id: "c1".clone()
+            path: Option<str>.Some("C:/a/clip.mp4".clone())
+            kind: Option<wf.app.zaps.ZapMediaKind>.Some(wf.app.zaps.ZapMediaKind.Video)
+            duration_seconds: Option<u32>.Some(8u32)
+            error: Option<str>.Some("El video es demasiado largo".clone())
+            probing: true
+        })
+    }
+    let v_probing = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 512.0, 700.0)
+    wf.app.zaps_render.render_zap_composer(
+        mut v_probing,
+        probing_state,
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v_probing.node_count() > 20u64
+
+    // Sondeo y leyenda mientras se envia (campo deshabilitado).
+    let pending_state = wf.app.zaps.ZapState {
+        composer: Option.Some(wf.app.zaps.ZapComposerState {
+            chat_id: "c1".clone()
+            path: Option<str>.Some("C:/a/1.jpg".clone())
+            kind: Option<wf.app.zaps.ZapMediaKind>.Some(wf.app.zaps.ZapMediaKind.Photo)
+            pending: true
+            capturing: true
+        })
+        caption: "texto".clone()
+    }
+    let v_pending = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 512.0, 700.0)
+    wf.app.zaps_render.render_zap_composer(
+        mut v_pending,
+        pending_state,
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v_pending.node_count() > 20u64
+
+    // Sin compositor: no dibuja nada.
+    let v_none = ui.View.new<wf.app.zaps.ZapMsg>(4096u64, 512.0, 700.0)
+    wf.app.zaps_render.render_zap_composer(
+        mut v_none,
+        wf.app.zaps.ZapState {},
+        images.clone(),
+        dark.clone(),
+        1.0,
+        c.clone(),
+    )
+    assert v_none.node_count() == 0u64
+    let _ = now
+    let _ = c
+}

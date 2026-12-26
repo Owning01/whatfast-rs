@@ -1,0 +1,1377 @@
+namespace wf.app.zaps
+
+// Los Zaps de WhatsApp: fotos y videos efimeros que duran 24 horas.
+//
+// Port 1:1 de crates/whatfast-ui/src/app/zaps.rs, del estado de Zaps de
+// crates/whatfast-ui/src/app/{mod,state,rpc_events}.rs y de las reglas puras
+// de crates/whatfast-ui/src/render/zaps.rs (zap_is_active_visual,
+// zap_caption_from) y render/mod.rs (agrupacion de pilas).
+//
+// El oraculo vivia dentro de Whatfast y usaba GPUI (Instant, Entity de input,
+// prompt de archivos, spawn de ffmpeg/ffprobe). Aca la logica es pura:
+// - El reloj monotono de GPUI (Instant) se reemplaza por now_ms: i64
+//   explicito, igual que en wf.app.statuses.
+// - Las fotos y videos que no estan en disco se consultan con la closure
+//   exists (como wf.app.album) o con las variantes *_fs que usan std.sys.Fs.
+// - El sondeo de video (ffprobe), la extraccion del poster, la captura con
+//   camara y el envio por RPC siguen en el host: estas funciones describen
+//   las transiciones de estado y devuelven ZapAction para lo externo.
+// - ZapState reune los campos de Zaps que el oraculo guardaba en Whatfast
+//   (zap_viewer, zap_composer, zap_caption_input, zap_flash_serial,
+//   zap_viewer_generation y store.toast_error de los avisos de Zaps).
+
+// ---------------------------------------------------------------------------
+// Constantes (1:1 con app/zaps.rs y app/mod.rs)
+// ---------------------------------------------------------------------------
+
+/// Lo que dura un Zap desde que se envia: 24 horas.
+pub const ZAP_TTL_MS: i64 = 86_400_000i64
+
+/// El video de un Zap dura hasta 12 segundos.
+pub const ZAP_MAX_VIDEO_SECONDS: u32 = 12u32
+
+/// Cuanto se queda una foto de un Zap antes de pasar a la siguiente.
+pub const ZAP_PHOTO_MS: u64 = 6_000u64
+
+/// Cada cuanto el reloj del visor revisa si el Zap actual termino.
+pub const ZAP_TICK_MS: u64 = 100u64
+
+/// Tope de bytes del epigrafe de un Zap (MAX_CAPTION_BYTES de app/mod.rs).
+pub const MAX_CAPTION_BYTES: u64 = 4_096u64
+
+/// Tolerancia en segundos al comparar la duracion de un video con el tope
+/// de 12 segundos (el oraculo usa 0.05).
+pub const ZAP_PROBE_TOLERANCE: f32 = 0.05
+
+// ---------------------------------------------------------------------------
+// Reloj y expiracion
+// ---------------------------------------------------------------------------
+
+/// El reloj del sistema en milisegundos desde la epoca.
+pub fn zap_now_ms() -> i64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 {
+        return 0i64
+    }
+    ns / 1_000_000i64
+}
+
+/// Cuando expira un Zap, con la fecha del mensaje como respaldo.
+pub fn zap_expires_at_ms(message: wf.protocol.Message) -> i64 {
+    if message.expires_at_ms > 0i64 {
+        message.expires_at_ms
+    } else if message.is_zap {
+        message.timestamp_ms + ZAP_TTL_MS
+    } else {
+        0i64
+    }
+}
+
+/// Si el Zap ya cumplio sus 24 horas.
+pub fn zap_expired_at(message: wf.protocol.Message, now_ms: i64) -> bool {
+    if !message.is_zap {
+        return false
+    }
+    let expires = zap_expires_at_ms(message)
+    expires > 0i64 && now_ms >= expires
+}
+
+/// Si el Zap sigue activo y se puede abrir.
+pub fn zap_active_at(message: wf.protocol.Message, now_ms: i64) -> bool {
+    message.is_zap && !message.revoked && !zap_expired_at(message.clone(), now_ms)
+}
+
+/// El tiempo que le queda a un Zap en horas o minutos, para la burbuja.
+pub fn zap_remaining_label(
+    expires_at_ms: i64,
+    now_ms: i64,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    let remaining = std.i64.saturating_sub(expires_at_ms, now_ms)
+    if remaining <= 0i64 {
+        return catalog.t("Zap expired")
+    }
+    let minutes = (remaining + 59_999i64) / 60_000i64
+    let hours = minutes / 60i64
+    if hours > 0i64 {
+        let hours_text = "${hours}"
+        return catalog.t_args("{hours}h", [("hours", hours_text)])
+    }
+    let at_least_one = if minutes < 1i64 { 1i64 } else { minutes }
+    let minutes_text = "${at_least_one}"
+    catalog.t_args("{minutes}m", [("minutes", minutes_text)])
+}
+
+/// El aviso del visor: cuanto le queda al Zap para vencer.
+pub fn zap_viewer_expiry_label(
+    expires_at_ms: i64,
+    now_ms: i64,
+    catalog: wf.i18n.Catalog,
+) -> str {
+    let remaining = std.i64.saturating_sub(expires_at_ms, now_ms)
+    if remaining <= 0i64 {
+        return catalog.t("Zap expired")
+    }
+    let minutes = (remaining + 59_999i64) / 60_000i64
+    let hours = minutes / 60i64
+    let rest = minutes % 60i64
+    let time = if hours > 0i64 {
+        let hours_text = "${hours}"
+        if rest > 0i64 {
+            let minutes_text = "${rest}"
+            catalog.t_args("{hours}h {minutes}m", [
+                ("hours", hours_text),
+                ("minutes", minutes_text),
+            ])
+        } else {
+            catalog.t_args("{hours}h", [("hours", hours_text)])
+        }
+    } else {
+        let at_least_one = if minutes < 1i64 { 1i64 } else { minutes }
+        let minutes_text = "${at_least_one}"
+        catalog.t_args("{minutes}m", [("minutes", minutes_text)])
+    }
+    catalog.t_args("Expires in {time}", [("time", time)])
+}
+
+/// Si el mensaje es un Zap activo con una foto o un video que se puede abrir
+/// (port de render/zaps.rs: zap_is_active_visual).
+pub fn zap_is_active_visual(message: wf.protocol.Message, now_ms: i64) -> bool {
+    if !zap_active_at(message.clone(), now_ms) {
+        return false
+    }
+    match message.content {
+        .Some(.Image(image)) => !image.sticker,
+        .Some(.Attachment(attachment)) => wf.app.attachments.is_video(attachment),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Un Zap en el visor
+// ---------------------------------------------------------------------------
+
+/// Un Zap tal como lo abre el visor a pantalla completa.
+pub struct ZapViewerItem {
+    pub message_id: str = ""
+    /// La foto ya en el disco; vacia cuando todavia no se descargo.
+    pub path: str = ""
+    pub caption: str = ""
+    pub sender_name: str = ""
+    pub sender_avatar: str = ""
+    pub timestamp_ms: i64 = 0i64
+    pub expires_at_ms: i64 = 0i64
+    /// El video del Zap, cuando es un video en vez de una foto.
+    pub video: Option<wf.protocol.AttachmentContent> = Option<wf.protocol.AttachmentContent>.None
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub from_me: bool = false
+}
+
+/// El estado del visor a pantalla completa de los Zaps.
+pub struct ZapViewerState {
+    pub chat_id: str = ""
+    pub items: Vec<ZapViewerItem> = []
+    pub index: u64 = 0u64
+    pub paused: bool = false
+    /// Milisegundos acumulados del Zap actual antes del tramo en curso.
+    pub elapsed_ms: u64 = 0u64
+    /// Cuando arranco el tramo en curso (None en pausa).
+    pub started_at_ms: Option<i64> = Option<i64>.None
+    /// Se incrementa al abrir o navegar para que la barra arranque de cero.
+    pub progress_anim_epoch: u64 = 0u64
+    /// Identifica la generacion del visor: los relojes viejos se apagan solos.
+    pub transition_serial: u64 = 0u64
+    pub transition_forward: bool = true
+    /// El rayo entra con su chispa al abrir cada Zap.
+    pub revealed: bool = false
+    /// La clave del video del Zap actual, cuando es un video.
+    pub video_key: Option<(str, str)> = Option<(str, str)>.None
+}
+
+pub fn ZapViewerState.new(
+    chat_id: str,
+    items: Vec<ZapViewerItem>,
+    index: u64,
+    now_ms: i64,
+) -> ZapViewerState {
+    ZapViewerState {
+        chat_id: chat_id.clone()
+        items: items.clone()
+        index: index
+        paused: false
+        elapsed_ms: 0u64
+        started_at_ms: Option<i64>.Some(now_ms)
+        progress_anim_epoch: 1u64
+        transition_serial: 1u64
+        transition_forward: true
+        revealed: true
+        video_key: Option<(str, str)>.None
+    }
+}
+
+/// El Zap que esta en pantalla, si el indice esta dentro de la pila.
+pub fn ZapViewerState.current(state: ZapViewerState) -> Option<ZapViewerItem> {
+    state.items.get_cloned(state.index)
+}
+
+/// Arranca de cero el reloj del Zap actual.
+pub fn ZapViewerState.reset_progress(mut state: ZapViewerState, now_ms: i64, paused: bool) {
+    state.paused = paused
+    state.elapsed_ms = 0u64
+    state.started_at_ms = if paused { Option<i64>.None } else { Option<i64>.Some(now_ms) }
+    state.progress_anim_epoch = std.u64.wrapping_add(state.progress_anim_epoch, 1u64)
+}
+
+/// Congela el avance en pausa (hasta ZAP_PHOTO_MS).
+pub fn ZapViewerState.pause_at(mut state: ZapViewerState, now_ms: i64) {
+    match state.started_at_ms {
+        .Some(started) => {
+            let delta = if now_ms > started { (now_ms - started).to_u64() } else { 0u64 }
+            let sum = std.u64.saturating_add(state.elapsed_ms, delta)
+            state.elapsed_ms = if sum > ZAP_PHOTO_MS { ZAP_PHOTO_MS } else { sum }
+            state.started_at_ms = Option<i64>.None
+        },
+        .None => (),
+    }
+    state.paused = true
+}
+
+/// Reanuda el reloj desde elapsed_ms.
+pub fn ZapViewerState.resume_at(mut state: ZapViewerState, now_ms: i64) {
+    state.paused = false
+    match state.started_at_ms {
+        .None => {
+            state.started_at_ms = Option<i64>.Some(now_ms)
+            state.progress_anim_epoch = std.u64.wrapping_add(state.progress_anim_epoch, 1u64)
+        },
+        .Some(_) => (),
+    }
+}
+
+/// Milisegundos transcurridos del Zap actual, limitados a ZAP_PHOTO_MS.
+pub fn ZapViewerState.total_elapsed_ms(state: ZapViewerState, now_ms: i64) -> u64 {
+    let running = match state.started_at_ms {
+        .Some(started) => if now_ms > started { (now_ms - started).to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    let sum = std.u64.saturating_add(state.elapsed_ms, running)
+    if sum > ZAP_PHOTO_MS { ZAP_PHOTO_MS } else { sum }
+}
+
+/// Fraccion [0.0, 1.0] del avance de la foto del Zap actual.
+pub fn ZapViewerState.progress_fraction(state: ZapViewerState, now_ms: i64) -> f32 {
+    let fraction = state.total_elapsed_ms(now_ms).to_f32() / ZAP_PHOTO_MS.to_f32()
+    std.f32.clamp(fraction, 0.0, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// Compositor de un Zap
+// ---------------------------------------------------------------------------
+
+/// Si el archivo del Zap es una foto o un video corto.
+@derive(Copy, Eq)
+pub enum ZapMediaKind {
+    Photo
+    Video
+}
+
+/// El estado del compositor de un Zap: la foto o el video elegido y el aviso.
+pub struct ZapComposerState {
+    pub chat_id: str = ""
+    pub path: Option<str> = Option<str>.None
+    pub kind: Option<ZapMediaKind> = Option<ZapMediaKind>.None
+    pub duration_seconds: Option<u32> = Option<u32>.None
+    /// La miniatura del video elegido, extraida con ffmpeg para el modal.
+    pub poster_path: Option<str> = Option<str>.None
+    pub error: Option<str> = Option<str>.None
+    pub pending: bool = false
+    pub capturing: bool = false
+    pub probing: bool = false
+    /// Generacion del sondeo del video: un resultado viejo no pisa al nuevo.
+    pub probe_serial: u64 = 0u64
+}
+
+/// Si el compositor ya tiene todo para mandar el Zap.
+pub fn ZapComposerState.ready(state: ZapComposerState) -> bool {
+    match state.path {
+        .Some(_) => (),
+        .None => return false,
+    }
+    match state.kind {
+        .Some(_) => (),
+        .None => return false,
+    }
+    !state.pending && !state.capturing && !state.probing
+}
+
+/// La extension de un nombre de archivo en minusculas (regla de
+/// Path::extension: un nombre que solo empieza con punto no tiene extension).
+priv fn path_extension(path: str) -> Option<str> {
+    let bytes: [u8] = path
+    if bytes.len == 0u64 {
+        return Option<str>.None
+    }
+    let name_start = 0u64
+    let i = 0u64
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == '/' || b == '\\' {
+            name_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if name_start >= bytes.len {
+        return Option<str>.None
+    }
+    let dot: Option<u64> = Option<u64>.None
+    let j = name_start
+    while j < bytes.len {
+        if bytes[j] == '.' {
+            dot = Option<u64>.Some(j)
+        }
+        j += 1u64
+    }
+    match dot {
+        .None => Option<str>.None,
+        .Some(at) => {
+            if at == name_start || at + 1u64 >= bytes.len {
+                return Option<str>.None
+            }
+            let tail = path[at + 1u64..bytes.len].clone()
+            Option<str>.Some(std.text.ascii_lower_str(tail))
+        },
+    }
+}
+
+/// Clasifica el archivo elegido para un Zap: foto o video.
+pub fn zap_media_kind(path: str) -> Option<ZapMediaKind> {
+    let ext = match path_extension(path) {
+        .Some(value) => value,
+        .None => return Option<ZapMediaKind>.None,
+    }
+    let photo = ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp"
+        || ext == "gif" || ext == "bmp" || ext == "avif" || ext == "heic" || ext == "heif"
+    if photo {
+        return Option<ZapMediaKind>.Some(ZapMediaKind.Photo)
+    }
+    let video = ext == "mp4" || ext == "mov" || ext == "mkv" || ext == "webm"
+        || ext == "avi" || ext == "m4v" || ext == "3gp"
+    if video {
+        return Option<ZapMediaKind>.Some(ZapMediaKind.Video)
+    }
+    Option<ZapMediaKind>.None
+}
+
+/// Si la duracion sondeada entra en el tope de 12 segundos (0.05 de margen).
+pub fn probe_accepts(seconds: Option<f32>) -> bool {
+    match seconds {
+        .Some(value) => value <= ZAP_MAX_VIDEO_SECONDS.to_f32() + ZAP_PROBE_TOLERANCE,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rutas e items del visor (zap_item de app/zaps.rs)
+// ---------------------------------------------------------------------------
+
+/// Si un archivo esta en disco (para las variantes *_fs).
+fn zap_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// La primera candidata existente de la foto de un Zap: la miniatura para
+/// fotos, el archivo completo para stickers animados.
+pub fn zap_image_path(image: wf.protocol.ImageContent, exists: |str| -> bool) -> str {
+    let row_path = wf.app.album.image_row_path(image.clone())
+    let viewer_path = wf.app.album.image_viewer_path(image.clone())
+    let candidates = wf.app.helpers.image_source_candidates(image.clone(), row_path, viewer_path)
+    let out = 0u64
+    while out < 2u64 {
+        let candidate = candidates[out].clone()
+        if !candidate.is_empty() && exists(candidate.clone()) {
+            return candidate
+        }
+        out += 1u64
+    }
+    ""
+}
+
+/// Igual que zap_image_path consultando el disco.
+pub fn zap_image_path_fs(image: wf.protocol.ImageContent) -> str needs { std.sys.Fs } {
+    let row_path = wf.app.album.image_row_path(image.clone())
+    let viewer_path = wf.app.album.image_viewer_path(image.clone())
+    let candidates = wf.app.helpers.image_source_candidates(image.clone(), row_path, viewer_path)
+    for i in 0..2u64 {
+        let candidate = candidates[i].clone()
+        if !candidate.is_empty() && zap_file_exists(candidate.clone()) {
+            return candidate
+        }
+    }
+    ""
+}
+
+/// La ruta local del video del Zap si esta en disco; vacia si no.
+pub fn zap_video_path(
+    attachment: wf.protocol.AttachmentContent,
+    exists: |str| -> bool,
+) -> str {
+    let local = attachment.local_path.clone()
+    if !local.is_empty() && exists(local.clone()) {
+        return local
+    }
+    ""
+}
+
+/// Igual que zap_video_path consultando el disco.
+pub fn zap_video_path_fs(attachment: wf.protocol.AttachmentContent) -> str needs { std.sys.Fs } {
+    let local = attachment.local_path.clone()
+    if !local.is_empty() && zap_file_exists(local.clone()) {
+        return local
+    }
+    ""
+}
+
+/// Traduce un mensaje de Zap al elemento que dibuja el visor.
+pub fn zap_item(
+    message: wf.protocol.Message,
+    chat: Option<wf.protocol.Chat>,
+    exists: |str| -> bool,
+    catalog: wf.i18n.Catalog,
+) -> Option<ZapViewerItem> {
+    if !message.is_zap || message.revoked {
+        return Option<ZapViewerItem>.None
+    }
+    let content = match message.content.clone() {
+        .Some(value) => value,
+        .None => return Option<ZapViewerItem>.None,
+    }
+    let path = ""
+    let caption = ""
+    let video: Option<wf.protocol.AttachmentContent> = Option<wf.protocol.AttachmentContent>.None
+    let width = 0u32
+    let height = 0u32
+    match content {
+        .Image(image) => {
+            path = zap_image_path(image.clone(), exists)
+            caption = image.caption.trim().clone()
+            width = image.width
+            height = image.height
+        },
+        .Attachment(attachment) => {
+            if !wf.app.attachments.is_video(attachment.clone()) {
+                return Option<ZapViewerItem>.None
+            }
+            path = zap_video_path(attachment.clone(), exists)
+            caption = attachment.caption.trim().clone()
+            video = Option<wf.protocol.AttachmentContent>.Some(attachment.clone())
+            width = attachment.width
+            height = attachment.height
+        },
+        _ => return Option<ZapViewerItem>.None,
+    }
+    let sender_name = if message.from_me {
+        catalog.t("You")
+    } else if !message.sender_name.trim().is_empty() {
+        message.sender_name.trim().clone()
+    } else {
+        match chat.clone() {
+            .Some(value) => value.title.clone(),
+            .None => catalog.t("Unknown contact"),
+        }
+    }
+    let sender_avatar = if message.from_me || !message.sender_avatar_path.is_empty() {
+        message.sender_avatar_path.clone()
+    } else {
+        match chat.clone() {
+            .Some(value) => value.avatar_path.clone(),
+            .None => "",
+        }
+    }
+    Option<ZapViewerItem>.Some(ZapViewerItem {
+        message_id: message.id.clone()
+        path: path.clone()
+        caption: caption.clone()
+        sender_name: sender_name
+        sender_avatar: sender_avatar
+        timestamp_ms: message.timestamp_ms
+        expires_at_ms: zap_expires_at_ms(message.clone())
+        video: video
+        width: width
+        height: height
+        from_me: message.from_me
+    })
+}
+
+/// Lo que deja abrir el visor de Zaps de una pila.
+pub struct ZapOpenPlan {
+    /// El visor listo para instalar (sin la generacion).
+    pub viewer: ZapViewerState
+    /// Los ids de las fotos que todavia no estan en disco y hay que pedir.
+    pub load_photo_ids: Vec<str> = []
+}
+
+/// Arma el visor de Zaps para la lista de mensajes de la pila: saltea los
+/// que no son Zaps validos (ajustando la posicion inicial) y pide las fotos
+/// que faltan.
+pub fn plan_open_viewer(
+    chat_id: str,
+    message_ids: Vec<str>,
+    messages: Vec<wf.protocol.Message>,
+    start: u64,
+    now_ms: i64,
+    chat: Option<wf.protocol.Chat>,
+    exists: |str| -> bool,
+    catalog: wf.i18n.Catalog,
+) -> Option<ZapOpenPlan> {
+    let items: Vec<ZapViewerItem> = []
+    let target = start
+    for position in 0..message_ids.len() {
+        let message_id = message_ids[position].clone()
+        let item = match wf.app.shell.find_message(messages.clone(), message_id) {
+            .Some(message) => zap_item(message, chat.clone(), exists, catalog.clone()),
+            .None => Option<ZapViewerItem>.None,
+        }
+        match item {
+            .Some(value) => items.push(value),
+            .None => {
+                if position < start {
+                    target = std.u64.saturating_sub(target, 1u64)
+                }
+            },
+        }
+    }
+    if items.is_empty() {
+        return Option<ZapOpenPlan>.None
+    }
+    let last_index = items.len() - 1u64
+    let index = if target < last_index { target } else { last_index }
+    let load_photo_ids: Vec<str> = []
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if item.video is .None && item.path.is_empty() {
+            load_photo_ids.push(item.message_id.clone())
+        }
+    }
+    Option<ZapOpenPlan>.Some(ZapOpenPlan {
+        viewer: ZapViewerState.new(chat_id, items, index, now_ms)
+        load_photo_ids: load_photo_ids
+    })
+}
+
+/// Igual que plan_open_viewer consultando el disco.
+pub fn plan_open_viewer_fs(
+    chat_id: str,
+    message_ids: Vec<str>,
+    messages: Vec<wf.protocol.Message>,
+    start: u64,
+    now_ms: i64,
+    chat: Option<wf.protocol.Chat>,
+    catalog: wf.i18n.Catalog,
+) -> Option<ZapOpenPlan> needs { std.sys.Fs } {
+    plan_open_viewer(
+        chat_id,
+        message_ids,
+        messages,
+        start,
+        now_ms,
+        chat,
+        { path => zap_file_exists(path) },
+        catalog,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Estado y mensajes de los Zaps
+// ---------------------------------------------------------------------------
+
+/// Las acciones externas que dispara la logica de Zaps.
+pub enum ZapAction {
+    OpenViewer { chat_id: str, message_ids: Vec<str>, start: u64 }
+    OpenMessageMenu { message_id: str }
+    ToggleSelection { ids: Vec<str> }
+    LoadImage { chat_id: str, message_id: str }
+    StartVideo { chat_id: str, message_id: str }
+    StopVideo
+    ResumeVideo
+    PauseVideo
+    SpawnTick { serial: u64 }
+    ProbeVideo { path: str, serial: u64 }
+    OpenComposer
+    ChooseMedia
+    CaptureCamera
+    SendZap
+    UpsertMessage { message: wf.protocol.Message }
+    ScrollToBottom
+    PlaySentSound
+}
+
+/// Los eventos que emite el dibujo de los Zaps.
+pub enum ZapMsg {
+    Noop
+    OpenViewer { chat_id: str, message_ids: Vec<str>, start: u64 }
+    OpenMessageMenu { message_id: str }
+    ToggleSelection { ids: Vec<str> }
+    CloseViewer
+    StepViewer { forward: bool }
+    TogglePause
+    RepeatViewer
+    Tick { serial: u64 }
+    CloseComposer
+    ClearMedia
+    ProbeFinished { serial: u64, seconds: Option<f32>, poster: Option<str> }
+    CaptureFinished { path: Option<str> }
+    CaptionChanged { text: str }
+    OpenComposer
+    ChooseMedia
+    CaptureCamera
+    SendZap
+    SendFailed { timed_out: bool }
+    Sent { message: wf.protocol.Message, selected_chat_id: Option<str> }
+}
+
+/// El resultado de update: si hubo cambio de estado y que debe hacer el host.
+pub struct ZapUpdate {
+    pub changed: bool = false
+    /// Solo lo llena Tick: si el reloj del visor sigue vivo.
+    pub keep_running: bool = false
+    pub actions: Vec<ZapAction> = []
+}
+
+/// El estado de los Zaps de la ventana.
+pub struct ZapState {
+    pub viewer: Option<ZapViewerState> = Option<ZapViewerState>.None
+    pub composer: Option<ZapComposerState> = Option<ZapComposerState>.None
+    pub caption: str = ""
+    pub toast_error: Option<str> = Option<str>.None
+    pub flash_serial: u64 = 0u64
+    pub viewer_generation: u64 = 0u64
+}
+
+/// El pedido de envio que el host manda por RPC (request_send_zap_image o
+/// request_send_zap_video).
+pub struct ZapSendRequest {
+    pub chat_id: str = ""
+    pub path: str = ""
+    pub caption: str = ""
+    pub kind: ZapMediaKind = .Photo
+}
+
+/// El resultado de un tick del visor.
+pub struct ZapTick {
+    pub keep_running: bool = false
+    pub actions: Vec<ZapAction> = []
+}
+
+fn bump_generation(value: u64) -> u64 {
+    let next = std.u64.wrapping_add(value, 1u64)
+    if next < 1u64 { 1u64 } else { next }
+}
+
+fn item_has_video(item: ZapViewerItem) -> bool {
+    match item.video {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// La clave del video del Zap actual, si el Zap actual es un video.
+fn current_video_key(viewer: ZapViewerState) -> Option<(str, str)> {
+    match viewer.current() {
+        .Some(item) => {
+            if item_has_video(item.clone()) {
+                Option<(str, str)>.Some((viewer.chat_id.clone(), item.message_id.clone()))
+            } else {
+                Option<(str, str)>.None
+            }
+        },
+        .None => Option<(str, str)>.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Abrir, cerrar, navegar y reloj del visor
+// ---------------------------------------------------------------------------
+
+/// Abre el visor de Zaps para la lista de mensajes de la pila.
+///
+/// start es la posicion del Zap tocado dentro de la pila.
+pub fn open_viewer(
+    mut state: ZapState,
+    chat_id: str,
+    message_ids: Vec<str>,
+    messages: Vec<wf.protocol.Message>,
+    start: u64,
+    now_ms: i64,
+    chat: Option<wf.protocol.Chat>,
+    exists: |str| -> bool,
+    catalog: wf.i18n.Catalog,
+) -> Vec<ZapAction> {
+    let actions: Vec<ZapAction> = []
+    let plan = match plan_open_viewer(
+        chat_id.clone(),
+        message_ids.clone(),
+        messages,
+        start,
+        now_ms,
+        chat,
+        exists,
+        catalog,
+    ) {
+        .Some(value) => value,
+        .None => return actions,
+    }
+    for i in 0..plan.load_photo_ids.len() {
+        actions.push(ZapAction.LoadImage {
+            chat_id: chat_id.clone()
+            message_id: plan.load_photo_ids[i].clone()
+        })
+    }
+    actions.push(ZapAction.StopVideo)
+    state.viewer_generation = bump_generation(state.viewer_generation)
+    let serial = state.viewer_generation
+    let viewer = plan.viewer.clone()
+    viewer.transition_serial = serial
+    match current_video_key(viewer.clone()) {
+        .Some(key) => {
+            viewer.video_key = Option<(str, str)>.Some(key.clone())
+            actions.push(ZapAction.StartVideo {
+                chat_id: key.0.clone()
+                message_id: key.1.clone()
+            })
+        },
+        .None => {
+            viewer.video_key = Option<(str, str)>.None
+        },
+    }
+    state.viewer = Option<ZapViewerState>.Some(viewer)
+    actions.push(ZapAction.SpawnTick { serial: serial })
+    actions
+}
+
+/// Cierra el visor y detiene el video o el reloj.
+pub fn close_viewer(mut state: ZapState) -> Vec<ZapAction> {
+    let actions: Vec<ZapAction> = []
+    match state.viewer {
+        .None => (),
+        .Some(_) => {
+            actions.push(ZapAction.StopVideo)
+            state.viewer = Option<ZapViewerState>.None
+            state.viewer_generation = bump_generation(state.viewer_generation)
+        },
+    }
+    actions
+}
+
+/// Un paso del reloj del visor: avanza cuando el Zap actual termino.
+pub fn viewer_tick(
+    mut state: ZapState,
+    serial: u64,
+    now_ms: i64,
+    playback: wf.app.video.VideoPlayback,
+) -> ZapTick {
+    let out = ZapTick {}
+    let viewer = match state.viewer.clone() {
+        .Some(value) => value,
+        .None => return out,
+    }
+    if viewer.transition_serial != serial {
+        return out
+    }
+    if viewer.paused {
+        out.keep_running = true
+        return out
+    }
+    let item = match viewer.current() {
+        .Some(value) => value,
+        .None => return out,
+    }
+    if item_has_video(item.clone()) {
+        let key = (viewer.chat_id.clone(), item.message_id.clone())
+        let no_error = match playback.error {
+            .None => true,
+            .Some(_) => false,
+        }
+        let finished = playback.is_for(key.clone())
+            && no_error
+            && !playback.active
+            && !playback.playing
+            && !playback.waiting
+            && playback.position > 0.0
+        if finished {
+            out.actions = step_zap_viewer(mut state, true, now_ms)
+            return out
+        }
+        out.keep_running = true
+        return out
+    }
+    if viewer.total_elapsed_ms(now_ms) >= ZAP_PHOTO_MS {
+        out.actions = step_zap_viewer(mut state, true, now_ms)
+        return out
+    }
+    out.keep_running = true
+    out
+}
+
+/// Pasa al Zap siguiente o al anterior en la pila del visor.
+///
+/// Al final de la pila hacia adelante cierra el visor; hacia atras en el
+/// primer Zap vuelve a empezar el mismo.
+pub fn step_zap_viewer(mut state: ZapState, forward: bool, now_ms: i64) -> Vec<ZapAction> {
+    let actions: Vec<ZapAction> = []
+    let viewer = match state.viewer.clone() {
+        .Some(value) => value,
+        .None => return actions,
+    }
+    let target = 0u64
+    if forward {
+        if viewer.index + 1u64 >= viewer.items.len() {
+            return close_viewer(mut state)
+        }
+        target = viewer.index + 1u64
+    } else if viewer.index == 0u64 {
+        target = 0u64
+    } else {
+        target = viewer.index - 1u64
+    }
+    actions.push(ZapAction.StopVideo)
+    state.viewer_generation = bump_generation(state.viewer_generation)
+    let serial = state.viewer_generation
+    viewer.index = target
+    viewer.transition_forward = forward
+    viewer.transition_serial = serial
+    viewer.revealed = true
+    viewer.video_key = Option<(str, str)>.None
+    viewer.reset_progress(now_ms, false)
+    match current_video_key(viewer.clone()) {
+        .Some(key) => {
+            viewer.video_key = Option<(str, str)>.Some(key.clone())
+            actions.push(ZapAction.StartVideo {
+                chat_id: key.0.clone()
+                message_id: key.1.clone()
+            })
+        },
+        .None => (),
+    }
+    state.viewer = Option<ZapViewerState>.Some(viewer)
+    actions.push(ZapAction.SpawnTick { serial: serial })
+    actions
+}
+
+/// Pausa o reanuda el Zap actual (y su video si lo tiene).
+pub fn toggle_viewer_pause(
+    mut state: ZapState,
+    now_ms: i64,
+    playback: wf.app.video.VideoPlayback,
+) -> Vec<ZapAction> {
+    let actions: Vec<ZapAction> = []
+    let viewer = match state.viewer.clone() {
+        .Some(value) => value,
+        .None => return actions,
+    }
+    let was_video = match viewer.current() {
+        .Some(item) => item_has_video(item),
+        .None => false,
+    };
+    if viewer.paused {
+        viewer.resume_at(now_ms)
+        if was_video {
+            match viewer.video_key.clone() {
+                .Some(key) => {
+                    if playback.is_for(key.clone()) && playback.active && !playback.playing {
+                        actions.push(ZapAction.ResumeVideo)
+                    }
+                },
+                .None => (),
+            }
+        }
+    } else {
+        viewer.pause_at(now_ms)
+        if was_video {
+            match viewer.video_key.clone() {
+                .Some(key) => {
+                    if playback.is_for(key.clone()) && playback.is_running() {
+                        actions.push(ZapAction.PauseVideo)
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    state.viewer = Option<ZapViewerState>.Some(viewer)
+    actions
+}
+
+/// Vuelve a empezar el Zap actual: el boton "Repetir".
+pub fn repeat_viewer(mut state: ZapState, now_ms: i64) -> Vec<ZapAction> {
+    let actions: Vec<ZapAction> = []
+    let viewer = match state.viewer.clone() {
+        .Some(value) => value,
+        .None => return actions,
+    }
+    state.viewer_generation = bump_generation(state.viewer_generation)
+    let serial = state.viewer_generation
+    viewer.revealed = true
+    viewer.transition_serial = serial
+    viewer.reset_progress(now_ms, false)
+    let is_video = match viewer.current() {
+        .Some(item) => item_has_video(item),
+        .None => false,
+    };
+    if is_video {
+        actions.push(ZapAction.StopVideo)
+        match current_video_key(viewer.clone()) {
+            .Some(key) => {
+                viewer.video_key = Option<(str, str)>.Some(key.clone())
+                actions.push(ZapAction.StartVideo {
+                    chat_id: key.0.clone()
+                    message_id: key.1.clone()
+                })
+            },
+            .None => (),
+        }
+    }
+    state.viewer = Option<ZapViewerState>.Some(viewer)
+    actions.push(ZapAction.SpawnTick { serial: serial })
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Compositor: abrir, cerrar, elegir archivo, sondear, capturar y enviar
+// ---------------------------------------------------------------------------
+
+/// Abre el modal para enviar un Zap en la conversacion abierta.
+pub fn open_composer(
+    mut state: ZapState,
+    selected_chat_id: Option<str>,
+    connection: wf.protocol.ConnectionState,
+    catalog: wf.i18n.Catalog,
+) -> bool {
+    let chat_id = match selected_chat_id {
+        .Some(value) => value,
+        .None => {
+            state.toast_error = Option<str>.Some(
+                catalog.t("Choose a conversation before sending"),
+            )
+            return false
+        },
+    };
+    if !(connection is .Connected) {
+        state.toast_error = Option<str>.Some(
+            catalog.t("Reconnect to WhatsApp before sending"),
+        )
+        return false
+    }
+    state.caption = ""
+    state.composer = Option<ZapComposerState>.Some(ZapComposerState {
+        chat_id: chat_id.clone()
+    })
+    state.toast_error = Option<str>.None
+    true
+}
+
+/// Cierra el modal del Zap cuando no hay un envio en curso.
+pub fn close_composer(mut state: ZapState) -> bool {
+    match state.composer.clone() {
+        .None => false,
+        .Some(value) => {
+            if value.pending {
+                return false
+            }
+            state.composer = Option<ZapComposerState>.None
+            true
+        },
+    }
+}
+
+/// Saca el archivo elegido del modal (boton de quitar).
+pub fn clear_composer_media(mut state: ZapState) -> bool {
+    match state.composer.clone() {
+        .None => false,
+        .Some(value) => {
+            value.path = Option<str>.None
+            value.kind = Option<ZapMediaKind>.None
+            value.duration_seconds = Option<u32>.None
+            value.poster_path = Option<str>.None
+            value.error = Option<str>.None
+            value.probing = false
+            value.probe_serial = std.u64.wrapping_add(value.probe_serial, 1u64)
+            state.composer = Option<ZapComposerState>.Some(value)
+            true
+        },
+    }
+}
+
+/// El archivo elegido entra al modal: una foto lista o un video a revisar.
+///
+/// Devuelve true cuando el archivo es un video y el host tiene que sondear
+/// su duracion (probe_video_seconds) con el probe_serial actual.
+pub fn set_media_path(
+    mut state: ZapState,
+    path: str,
+    catalog: wf.i18n.Catalog,
+) -> bool {
+    let kind = match zap_media_kind(path.clone()) {
+        .Some(value) => value,
+        .None => {
+            match state.composer.clone() {
+                .Some(value) => {
+                    value.error = Option<str>.Some(
+                        catalog.t("The file is not a photo or a video."),
+                    )
+                    state.composer = Option<ZapComposerState>.Some(value)
+                },
+                .None => (),
+            }
+            return false
+        },
+    }
+    match state.composer.clone() {
+        .None => false,
+        .Some(value) => {
+            value.path = Option<str>.Some(path.clone())
+            value.kind = Option<ZapMediaKind>.Some(kind)
+            value.duration_seconds = Option<u32>.None
+            value.poster_path = Option<str>.None
+            value.error = Option<str>.None
+            value.probe_serial = std.u64.wrapping_add(value.probe_serial, 1u64)
+            value.probing = match kind {
+                .Video => true,
+                .Photo => false,
+            }
+            state.composer = Option<ZapComposerState>.Some(value)
+            match kind {
+                .Video => true,
+                .Photo => false,
+            }
+        },
+    }
+}
+
+/// Llega el resultado del sondeo del video (duracion y poster).
+///
+/// Devuelve true si el resultado correspondia a la generacion vigente.
+pub fn finish_probe(
+    mut state: ZapState,
+    serial: u64,
+    seconds: Option<f32>,
+    poster: Option<str>,
+    catalog: wf.i18n.Catalog,
+) -> bool {
+    match state.composer.clone() {
+        .None => false,
+        .Some(value) => {
+            if value.probe_serial != serial {
+                return false
+            }
+            value.probing = false
+            value.poster_path = poster.clone()
+            match seconds {
+                .Some(raw) => {
+                    if raw > ZAP_MAX_VIDEO_SECONDS.to_f32() + ZAP_PROBE_TOLERANCE {
+                        value.error = Option<str>.Some(
+                            catalog.t(
+                                "The video is too long for a Zap (maximum 12 seconds).",
+                            ),
+                        )
+                        value.path = Option<str>.None
+                        value.kind = Option<ZapMediaKind>.None
+                        value.duration_seconds = Option<u32>.None
+                        value.poster_path = Option<str>.None
+                    } else {
+                        let whole = std.f32.ceil(raw)
+                        let rounded = if whole < 1.0 { 1u32 } else { whole.to_u32() }
+                        value.duration_seconds = Option<u32>.Some(rounded)
+                    }
+                },
+                .None => (),
+            }
+            state.composer = Option<ZapComposerState>.Some(value)
+            true
+        },
+    }
+}
+
+/// Arranca la captura con camara si hay ffmpeg y dispositivo.
+pub fn begin_capture(
+    mut state: ZapState,
+    camera_available: bool,
+    catalog: wf.i18n.Catalog,
+) -> bool {
+    if !camera_available {
+        match state.composer.clone() {
+            .Some(value) => {
+                value.error = Option<str>.Some(
+                    catalog.t("The camera is not available. Choose a file instead."),
+                )
+                state.composer = Option<ZapComposerState>.Some(value)
+            },
+            .None => (),
+        }
+        return false
+    }
+    match state.composer.clone() {
+        .None => false,
+        .Some(value) => {
+            if value.capturing {
+                return false
+            }
+            value.capturing = true
+            value.error = Option<str>.None
+            state.composer = Option<ZapComposerState>.Some(value)
+            true
+        },
+    }
+}
+
+/// Termina la captura con camara: devuelve la ruta si salio bien para que el
+/// host la pase a set_media_path; si fallo deja el aviso en el modal.
+pub fn finish_capture(
+    mut state: ZapState,
+    path: Option<str>,
+    catalog: wf.i18n.Catalog,
+) -> Option<str> {
+    match state.composer.clone() {
+        .None => Option<str>.None,
+        .Some(value) => {
+            value.capturing = false
+            match path {
+                .Some(found) => {
+                    state.composer = Option<ZapComposerState>.Some(value)
+                    Option<str>.Some(found.clone())
+                },
+                .None => {
+                    value.error = Option<str>.Some(
+                        catalog.t(
+                            "The camera could not take the photo. Choose a file instead.",
+                        ),
+                    )
+                    state.composer = Option<ZapComposerState>.Some(value)
+                    Option<str>.None
+                },
+            }
+        },
+    }
+}
+
+/// Prepara el envio del Zap del modal: valida epigrafe y conexion, marca
+/// pending y devuelve el pedido que el host manda por RPC.
+pub fn send_composer(
+    mut state: ZapState,
+    connection: wf.protocol.ConnectionState,
+    catalog: wf.i18n.Catalog,
+) -> Option<ZapSendRequest> {
+    let composer = match state.composer.clone() {
+        .Some(value) => value,
+        .None => return Option<ZapSendRequest>.None,
+    }
+    if composer.pending || composer.capturing || composer.probing {
+        return Option<ZapSendRequest>.None
+    }
+    let path = match composer.path.clone() {
+        .Some(value) => value,
+        .None => return Option<ZapSendRequest>.None,
+    }
+    let kind = match composer.kind.clone() {
+        .Some(value) => value,
+        .None => return Option<ZapSendRequest>.None,
+    }
+    let chat_id = composer.chat_id.clone()
+    let caption = state.caption.trim().clone()
+    if caption.len() > MAX_CAPTION_BYTES {
+        let count_text = "${caption.len()}"
+        let max_text = "${MAX_CAPTION_BYTES}"
+        composer.error = Option<str>.Some(catalog.t_args(
+            "Caption is too long ({count} of {max} bytes)",
+            [("count", count_text), ("max", max_text)],
+        ))
+        state.composer = Option<ZapComposerState>.Some(composer)
+        return Option<ZapSendRequest>.None
+    }
+    if !(connection is .Connected) {
+        composer.error = Option<str>.Some(
+            catalog.t("Reconnect to WhatsApp before sending"),
+        )
+        state.composer = Option<ZapComposerState>.Some(composer)
+        return Option<ZapSendRequest>.None
+    }
+    state.toast_error = Option<str>.None
+    composer.pending = true
+    composer.error = Option<str>.None
+    state.composer = Option<ZapComposerState>.Some(composer)
+    Option<ZapSendRequest>.Some(ZapSendRequest {
+        chat_id: chat_id
+        path: path
+        caption: caption
+        kind: kind
+    })
+}
+
+/// El RPC de envio fallo o se agoto el tiempo: el modal queda listo para
+/// reintentar con el aviso correspondiente.
+pub fn fail_send(
+    mut state: ZapState,
+    timed_out: bool,
+    catalog: wf.i18n.Catalog,
+) -> bool {
+    match state.composer.clone() {
+        .None => false,
+        .Some(value) => {
+            value.pending = false
+            value.error = Option<str>.Some(if timed_out {
+                catalog.t("Sending timed out. Try again.")
+            } else {
+                catalog.t("The Zap could not be sent. Try again.")
+            })
+            state.composer = Option<ZapComposerState>.Some(value)
+            true
+        },
+    }
+}
+
+/// Un Zap enviado llega al hilo: se cierra el modal y suena el envio.
+pub fn finish_sent(
+    mut state: ZapState,
+    message: wf.protocol.Message,
+    selected_chat_id: Option<str>,
+) -> Vec<ZapAction> {
+    let actions: Vec<ZapAction> = []
+    let selected = match selected_chat_id {
+        .Some(id) => id == message.chat_id,
+        .None => false,
+    }
+    actions.push(ZapAction.UpsertMessage { message: message.clone() })
+    if selected {
+        actions.push(ZapAction.ScrollToBottom)
+    }
+    actions.push(ZapAction.PlaySentSound)
+    state.flash_serial = std.u64.wrapping_add(state.flash_serial, 1u64)
+    state.composer = Option<ZapComposerState>.None
+    state.caption = ""
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// update: pasa un evento del dibujo al estado y devuelve las acciones
+// ---------------------------------------------------------------------------
+
+/// Aplica un mensaje del dibujo de Zaps al estado (los eventos de visor y
+/// compositor que no necesitan datos del store) y devuelve lo que el host
+/// tiene que ejecutar.
+pub fn update(
+    mut state: ZapState,
+    move msg: ZapMsg,
+    now_ms: i64,
+    playback: wf.app.video.VideoPlayback,
+    catalog: wf.i18n.Catalog,
+) -> ZapUpdate {
+    let out = ZapUpdate {}
+    match move msg {
+        .Noop => (),
+        .OpenViewer { chat_id, message_ids, start } => {
+            out.actions.push(ZapAction.OpenViewer {
+                chat_id: chat_id.clone()
+                message_ids: message_ids.clone()
+                start: start
+            })
+        },
+        .OpenMessageMenu { message_id } => {
+            out.actions.push(ZapAction.OpenMessageMenu { message_id: message_id.clone() })
+        },
+        .ToggleSelection { ids } => {
+            out.actions.push(ZapAction.ToggleSelection { ids: ids.clone() })
+        },
+        .CloseViewer => {
+            out.actions = close_viewer(mut state)
+            out.changed = out.actions.len() > 0u64
+        },
+        .StepViewer { forward } => {
+            out.actions = step_zap_viewer(mut state, forward, now_ms)
+            out.changed = out.actions.len() > 0u64
+        },
+        .TogglePause => {
+            let open = match state.viewer {
+                .Some(_) => true,
+                .None => false,
+            }
+            out.actions = toggle_viewer_pause(mut state, now_ms, playback)
+            out.changed = open
+        },
+        .RepeatViewer => {
+            out.actions = repeat_viewer(mut state, now_ms)
+            out.changed = out.actions.len() > 0u64
+        },
+        .Tick { serial } => {
+            let ticked = viewer_tick(mut state, serial, now_ms, playback)
+            out.keep_running = ticked.keep_running
+            out.actions = ticked.actions
+            out.changed = out.actions.len() > 0u64
+        },
+        .CloseComposer => {
+            out.changed = close_composer(mut state)
+        },
+        .ClearMedia => {
+            out.changed = clear_composer_media(mut state)
+        },
+        .ProbeFinished { serial, seconds, poster } => {
+            out.changed = finish_probe(mut state, serial, seconds, poster, catalog)
+        },
+        .CaptureFinished { path } => {
+            let caught = finish_capture(mut state, path, catalog)
+            match caught {
+                .Some(found) => {
+                    out.changed = true
+                    let wants_probe = set_media_path(mut state, found.clone(), catalog.clone())
+                    if wants_probe {
+                        let serial = match state.composer.clone() {
+                            .Some(value) => value.probe_serial,
+                            .None => 0u64,
+                        }
+                        out.actions.push(ZapAction.ProbeVideo {
+                            path: found.clone()
+                            serial: serial
+                        })
+                    }
+                },
+                .None => {
+                    let had = match state.composer {
+                        .Some(_) => true,
+                        .None => false,
+                    }
+                    out.changed = had
+                },
+            }
+        },
+        .CaptionChanged { text } => {
+            state.caption = text.clone()
+            out.changed = true
+        },
+        .OpenComposer => {
+            out.actions.push(ZapAction.OpenComposer)
+        },
+        .ChooseMedia => {
+            out.actions.push(ZapAction.ChooseMedia)
+        },
+        .CaptureCamera => {
+            out.actions.push(ZapAction.CaptureCamera)
+        },
+        .SendZap => {
+            out.actions.push(ZapAction.SendZap)
+        },
+        .SendFailed { timed_out } => {
+            out.changed = fail_send(mut state, timed_out, catalog)
+        },
+        .Sent { message, selected_chat_id } => {
+            out.actions = finish_sent(mut state, message, selected_chat_id)
+            out.changed = true
+        },
+    }
+    out
+}

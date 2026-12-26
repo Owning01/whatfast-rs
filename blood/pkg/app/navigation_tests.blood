@@ -1,0 +1,3268 @@
+// Tests de wf.app.navigation: helpers de telefonos y participantes, apertura
+// de chats y borradores, busqueda local y del chat, enlaces externos, tabs,
+// navegacion del riel, info y media, menus y acciones optimistas, leido,
+// seleccion/borrado/pin/estrella/traduccion, menu y acciones de mensajes,
+// foco, reenvio/compartir, respuestas y errores del RPC, estados y canales.
+
+namespace wf.app.navigation_tests
+
+priv const BASE_MS: i64 = 1_700_000_000_000i64
+
+priv fn cat() -> wf.i18n.Catalog {
+    wf.i18n.Catalog.new()
+}
+
+priv fn chat_direct(id: str, title: str, phone: str, ts: i64, unread: u32) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone()
+        kind: .Direct
+        title: title.clone()
+        phone_number: phone.clone()
+        last_message_timestamp_ms: ts
+        unread_count: unread
+    }
+}
+
+priv fn chat_group(id: str, title: str, ts: i64, unread: u32) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone()
+        kind: .Group
+        title: title.clone()
+        last_message_timestamp_ms: ts
+        unread_count: unread
+    }
+}
+
+priv const PHONE_JID: str = "5493816041868@s.whatsapp.net"
+
+priv fn phone_store() -> wf.model.Store {
+    let store = wf.model.Store.new()
+    store.set_connection_state(wf.protocol.ConnectionState.Connected)
+    store.upsert_chat(wf.protocol.Chat {
+        id: PHONE_JID
+        kind: .Direct
+        title: "Telefono"
+        transport_jid: PHONE_JID
+        phone_number: "5493816041868"
+        last_message_timestamp_ms: BASE_MS + 250_000i64
+        unread_count: 2u32
+    })
+    store
+}
+
+priv fn seed_store() -> wf.model.Store {
+    let store = wf.model.Store.new()
+    store.set_connection_state(wf.protocol.ConnectionState.Connected)
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c1"
+        kind: .Direct
+        title: "Ana"
+        avatar_path: "old.png"
+        transport_jid: PHONE_JID
+        phone_number: "5493816041868"
+        last_message_timestamp_ms: BASE_MS + 200_000i64
+        unread_count: 2u32
+    })
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c2"
+        kind: .Group
+        title: "Equipo"
+        last_message_timestamp_ms: BASE_MS + 300_000i64
+        unread_count: 1u32
+    })
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c3"
+        kind: .Direct
+        title: "Viejo"
+        archived: true
+        last_message_timestamp_ms: BASE_MS + 400_000i64
+        unread_count: 0u32
+    })
+    store
+}
+
+priv fn text_msg(chat_id: str, id: str, from_me: bool, ts: i64, body: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: chat_id.clone()
+        from_me: from_me
+        timestamp_ms: ts
+        content: .Some(.Text(wf.protocol.TextContent { text: body.clone() }))
+    }
+}
+
+priv fn image_msg(chat_id: str, id: str, from_me: bool, ts: i64, path: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: chat_id.clone()
+        from_me: from_me
+        timestamp_ms: ts
+        content: .Some(.Image(wf.protocol.ImageContent {
+            local_path: path.clone()
+        }))
+    }
+}
+
+priv fn revoked_msg(chat_id: str, id: str, ts: i64) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: chat_id.clone()
+        timestamp_ms: ts
+        revoked: true
+        content: .Some(.Text(wf.protocol.TextContent { text: "borrado".clone() }))
+    }
+}
+
+priv fn pending_tag(p: wf.app.rpc.PendingRequest) -> str {
+    match p {
+        .Chats { .. } => "Chats"
+        .Messages { prepend, .. } => if prepend { "MessagesPrepend" } else { "Messages" }
+        .Search { .. } => "Search"
+        .OpenContact => "OpenContact"
+        .MessagesAround { .. } => "MessagesAround"
+        .OpenMessageWindow { .. } => "OpenMessageWindow"
+        .MessagesAfter { .. } => "MessagesAfter"
+        .ChatInfo { .. } => "ChatInfo"
+        .ChatMedia { .. } => "ChatMedia"
+        .MentionDirectory { .. } => "MentionDirectory"
+        .SetTyping => "SetTyping"
+        .MarkRead { .. } => "MarkRead"
+        .RepairRecentReactions { .. } => "RepairRecentReactions"
+        .HistoryCoverage { .. } => "HistoryCoverage"
+        .PinnedMessages { .. } => "PinnedMessages"
+        .SetChatPin { .. } => "SetChatPin"
+        .SetChatArchive { .. } => "SetChatArchive"
+        .SetChatMute { .. } => "SetChatMute"
+        .SetChatBlock { .. } => "SetChatBlock"
+        .ClearChat { .. } => "ClearChat"
+        .DeleteChat { .. } => "DeleteChat"
+        .DeleteMessage { .. } => "DeleteMessage"
+        .SetMessagePin { .. } => "SetMessagePin"
+        .Statuses => "Statuses"
+        .Newsletters => "Newsletters"
+        .NewsletterMessages { .. } => "NewsletterMessages"
+        .SubscribeNewsletter => "SubscribeNewsletter"
+        .UnsubscribeNewsletter { .. } => "UnsubscribeNewsletter"
+        .JoinGroup { .. } => "JoinGroup"
+        .ForwardMessage { .. } => "ForwardMessage"
+        .SendText { .. } => "SendText"
+        .SendContact { .. } => "SendContact"
+        .StorageUsage => "StorageUsage"
+        _ => "Other"
+    }
+}
+
+priv fn action_tag(action: wf.app.navigation.NavigationAction) -> str {
+    match action {
+        .Request { pending, .. } => "Request:${pending_tag(pending)}"
+        .SetComposerText { .. } => "SetComposerText"
+        .ClearComposer => "ClearComposer"
+        .RefreshComposerPlaceholder => "RefreshComposerPlaceholder"
+        .FocusPlace { .. } => "FocusPlace"
+        .SetSearchInput { .. } => "SetSearchInput"
+        .SetChatSearchInput { .. } => "SetChatSearchInput"
+        .ScrollSearchTo { .. } => "ScrollSearchTo"
+        .ScrollMessagesTo { .. } => "ScrollMessagesTo"
+        .ScrollMessagesToBottom { .. } => "ScrollMessagesToBottom"
+        .PageMessages { .. } => "PageMessages"
+        .StopSmoothScroll { .. } => "StopSmoothScroll"
+        .ResetChatInfoScroll => "ResetChatInfoScroll"
+        .SyncShell => "SyncShell"
+        .ReloadAgentDrafts => "ReloadAgentDrafts"
+        .ReloadAgents => "ReloadAgents"
+        .ReloadProfiles => "ReloadProfiles"
+        .OpenAutomations => "OpenAutomations"
+        .SaveFavorites { .. } => "SaveFavorites"
+        .SaveStarred { .. } => "SaveStarred"
+        .ClipboardText { .. } => "ClipboardText"
+        .CopyImage { .. } => "CopyImage"
+        .SaveMessageImage { .. } => "SaveMessageImage"
+        .SaveImageAlbum { .. } => "SaveImageAlbum"
+        .Translate { .. } => "Translate"
+        .PlayDeletedSound => "PlayDeletedSound"
+        .PlaySentSound => "PlaySentSound"
+        .StopVideo => "StopVideo"
+        .DiscardVoiceRecording => "DiscardVoiceRecording"
+        .InvalidateMessageHeights => "InvalidateMessageHeights"
+        .QueueChatAudios { .. } => "QueueChatAudios"
+        .QueueBotPictures { .. } => "QueueBotPictures"
+        .PumpImageQueue => "PumpImageQueue"
+    }
+}
+
+priv fn action_count(actions: Vec<wf.app.navigation.NavigationAction>, tag: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..actions.len() {
+        if action_tag(actions[i].clone()) == tag {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+priv fn has_action(actions: Vec<wf.app.navigation.NavigationAction>, tag: str) -> bool {
+    action_count(actions.clone(), tag) > 0u64
+}
+
+priv fn has_pending(state: wf.app.navigation.NavigationState, tag: str) -> bool {
+    for i in 0..state.pending.len() {
+        if pending_tag(state.pending[i].clone()) == tag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn update(
+    mut state: wf.app.navigation.NavigationState,
+    mut store: wf.model.Store,
+    msg: wf.app.navigation.NavigationMsg,
+) -> Vec<wf.app.navigation.NavigationAction> {
+    wf.app.navigation.update(mut state, mut store, msg, cat())
+}
+
+priv fn ok_response(result: wf.protocol.RpcResponse_Result) -> wf.protocol.RpcResponse {
+    wf.protocol.RpcResponse { result: Option<wf.protocol.RpcResponse_Result>.Some(result.clone()) }
+}
+
+priv fn rpc_err(code: str, message: str, retryable: bool) -> wf.protocol.RpcError {
+    wf.protocol.RpcError {
+        code: code.clone()
+        message: message.clone()
+        retryable: retryable
+    }
+}
+
+test "navigation: phone, participant and helper functions" {
+    assert wf.app.navigation.phone_of_chat("5493816041868@s.whatsapp.net") == Option<str>.Some("5493816041868")
+    assert wf.app.navigation.phone_of_chat("5493816041868:12@s.whatsapp.net") == Option<str>.Some("5493816041868")
+    assert wf.app.navigation.phone_of_chat("123@c.us") == Option<str>.Some("123")
+    assert wf.app.navigation.phone_of_chat("123@g.us") == Option<str>.None
+    assert wf.app.navigation.phone_of_chat("") == Option<str>.None
+    assert wf.app.navigation.digits_only_text("+54 9 381-604-1868") == "5493816041868"
+    assert wf.app.navigation.digits_only_text("abc") == ""
+    assert wf.app.navigation.participant_digits("5493816041868:5@s.whatsapp.net") == "54938160418685"
+    assert wf.app.navigation.participant_contact_jid("12345@lid", "5493816041868") == "5493816041868@s.whatsapp.net"
+    assert wf.app.navigation.participant_contact_jid("12345@lid", "12345") == "12345@lid"
+    assert wf.app.navigation.participant_contact_jid("5493816041868@s.whatsapp.net", "") == "5493816041868@s.whatsapp.net"
+
+    let store = seed_store()
+    // chat_of_phone mira el id del chat, no el telefono suelto.
+    assert wf.app.navigation.chat_of_phone(store.clone(), "5493816041868") == Option<str>.None
+    let phone_store = phone_store()
+    assert wf.app.navigation.chat_of_phone(phone_store.clone(), "5493816041868") == Option<str>.Some(PHONE_JID)
+    assert wf.app.navigation.chat_of_phone(phone_store.clone(), "999") == Option<str>.None
+
+    let find = wf.app.navigation.direct_chat_for_participant(store.clone(), "5493816041868@s.whatsapp.net", "")
+    assert find == Option<str>.Some("c1")
+    let by_phone = wf.app.navigation.direct_chat_for_participant(store.clone(), "777@lid", "549 381 604 1868")
+    assert by_phone == Option<str>.Some("c1")
+    assert wf.app.navigation.direct_chat_for_participant(store.clone(), "no", "0") == Option<str>.None
+
+    let draft1 = wf.app.navigation.ChatDraft.new()
+    assert draft1.is_empty()
+    assert wf.app.navigation.message_is_image(text_msg("c1", "m1", false, 1, "hola")) == false
+    assert wf.app.navigation.message_is_image(image_msg("c1", "m2", false, 1, "/a.png")) == true
+    assert wf.app.navigation.message_has_copyable_image(image_msg("c1", "m3", false, 1, "/a.png")) == true
+    assert wf.app.navigation.message_has_copyable_image(image_msg("c1", "m4", false, 1, "")) == false
+}
+
+test "navigation: open_chat loads draft, marks read and emits requests" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    let draft = wf.app.navigation.ChatDraft {
+        text: "borrador"
+        reply_to_message_id: Option<str>.Some("m1")
+    }
+    state.chat_drafts.insert("c1", draft)
+
+    let actions = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenChat { chat_id: "c1" })
+    assert store.selected_chat_id == Option<str>.Some("c1")
+    assert state.recent_chat_ids.len() == 1u64
+    assert state.recent_chat_ids[0u64] == "c1"
+    assert state.replying_to_message_id == Option<str>.Some("m1")
+    assert state.message_generation == 1u64
+    assert state.chat_filter == wf.model.ChatFilter.All
+    assert has_action(actions.clone(), "SetComposerText")
+    assert has_action(actions.clone(), "RefreshComposerPlaceholder")
+    assert has_action(actions.clone(), "SyncShell")
+    assert has_action(actions.clone(), "InvalidateMessageHeights")
+    assert has_action(actions.clone(), "ReloadAgentDrafts")
+    assert has_action(actions.clone(), "StopSmoothScroll")
+    assert action_count(actions.clone(), "Request:OpenMessageWindow") == 1u64
+    assert action_count(actions.clone(), "Request:HistoryCoverage") == 1u64
+    assert action_count(actions.clone(), "Request:PinnedMessages") == 1u64
+    assert action_count(actions.clone(), "Request:MarkRead") == 1u64
+    assert action_count(actions.clone(), "Request:MentionDirectory") == 1u64
+    assert action_count(actions.clone(), "Request:RepairRecentReactions") == 1u64
+    let chat = store.chat_by_id("c1")
+    match chat {
+        .Some(value) => {
+            assert value.unread_count == 0u32
+        },
+        .None => assert false,
+    }
+    let text_ok = false
+    for i in 0..actions.len() {
+        match actions[i].clone() {
+            .SetComposerText { chat_id, text, focus } => {
+                assert chat_id == "c1"
+                assert text == "borrador"
+                assert focus
+                text_ok = true
+            },
+            _ => ()
+        }
+    }
+    assert text_ok
+
+    // Un chat inexistente no hace nada.
+    let actions2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenChat { chat_id: "zz" })
+    assert actions2.is_empty()
+}
+
+test "navigation: open_chat_with switching clears tray and typing" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    store.select_chat("c2")
+    state.typing_signal = Option<str>.Some("c2")
+    state.pending_images_count = 2u64
+    state.pending_files_count = 1u64
+    state.drop_flash = Option<str>.Some("drop")
+    state.private_reply = Option<wf.app.navigation.PrivateReply>.Some(wf.app.navigation.PrivateReply {
+        group_chat_id: "c2"
+        message_id: "m1"
+        author: "Ana"
+        preview: "hola"
+    })
+    state.recording_active = true
+    state.recording_finishing = false
+
+    let actions = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenChat { chat_id: "c1" })
+    assert state.pending_images_count == 0u64
+    assert state.pending_files_count == 0u64
+    assert state.drop_flash.is_none()
+    assert state.private_reply.is_none()
+    assert state.recording_active == false
+    assert state.typing_signal.is_none()
+    assert has_action(actions.clone(), "StopVideo")
+    assert has_action(actions.clone(), "DiscardVoiceRecording")
+    assert action_count(actions.clone(), "Request:SetTyping") == 1u64
+
+    // Reabrir el mismo chat no descarta la bandeja.
+    state.pending_images_count = 3u64
+    state.typing_signal = Option<str>.Some("c1")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenChat { chat_id: "c1" })
+    assert state.pending_images_count == 3u64
+    assert state.typing_signal.is_none()
+}
+
+test "navigation: drafts, link draft and leave conversation" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    wf.app.navigation.apply_link_draft(mut state, "c1", "texto link")
+    assert state.drafts_dirty
+    let d1 = wf.app.navigation.get_draft(state, "c1")
+    assert d1.text == "texto link"
+    // Un borrador existente no se pisa.
+    wf.app.navigation.apply_link_draft(mut state, "c1", "otro")
+    let d2 = wf.app.navigation.get_draft(state, "c1")
+    assert d2.text == "texto link"
+    // Texto vacio no crea borrador.
+    wf.app.navigation.apply_link_draft(mut state, "c2", "")
+    assert state.chat_drafts.lookup_str("c2").is_none()
+
+    store.select_chat("c1")
+    wf.app.navigation.update_active_draft_reply(mut state, store.clone(), Option<str>.Some("m9"))
+    let d3 = wf.app.navigation.get_draft(state, "c1")
+    assert d3.reply_to_message_id == Option<str>.Some("m9")
+    assert d3.text == "texto link"
+    wf.app.navigation.cancel_reply(mut state, store.clone())
+    assert state.replying_to_message_id.is_none()
+    let d4 = wf.app.navigation.get_draft(state, "c1")
+    assert d4.reply_to_message_id.is_none()
+    assert d4.text == "texto link"
+    assert state.chat_drafts.lookup_str("c1").is_some()
+    // Solo responder cuenta como borrador; al soltarlo vacio se descarta.
+    store.select_chat("c2")
+    wf.app.navigation.update_active_draft_reply(mut state, store.clone(), Option<str>.Some("m9"))
+    let d5 = wf.app.navigation.get_draft(state, "c2")
+    assert d5.reply_to_message_id == Option<str>.Some("m9")
+    assert state.chat_drafts.lookup_str("c2").is_some()
+    wf.app.navigation.update_active_draft_reply(mut state, store.clone(), Option<str>.None)
+    assert state.chat_drafts.lookup_str("c2").is_none()
+    store.select_chat("c1")
+
+    state.image_viewer_open = true
+    state.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(wf.app.chat_info.ChatInfoState.new("c1"))
+    let actions = update(mut state, mut store, wf.app.navigation.NavigationMsg.LeaveConversation)
+    assert store.selected_chat_id.is_none()
+    assert state.image_viewer_open == false
+    assert state.chat_info.is_none()
+    assert has_action(actions.clone(), "ReloadAgentDrafts")
+    assert has_action(actions.clone(), "FocusPlace")
+    let actions2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.LeaveConversation)
+    assert actions2.is_empty()
+}
+
+test "navigation: chat search matches, cycles and closes" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(text_msg("c1", "m1", false, BASE_MS + 1i64, "Hola mundo"))
+    msgs.push(text_msg("c1", "m2", true, BASE_MS + 2i64, "chau"))
+    msgs.push(text_msg("c1", "m3", false, BASE_MS + 3i64, "otra HOLA"))
+    store.set_messages("c1", msgs)
+    store.select_chat("c1")
+
+    let actions = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetChatSearchQuery { query: "hola" })
+    assert state.chat_search_query == "hola"
+    assert state.chat_search_matches.len() == 2u64
+    assert state.chat_search_matches[0u64] == "m1"
+    assert state.chat_search_matches[1u64] == "m3"
+    assert state.chat_search_current == 1u64
+    assert state.search_target_message_id == Option<str>.Some("m1")
+    assert has_action(actions.clone(), "ScrollMessagesTo")
+
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ChatSearchNext)
+    assert state.chat_search_current == 2u64
+    assert state.search_target_message_id == Option<str>.Some("m3")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ChatSearchNext)
+    assert state.chat_search_current == 1u64
+    assert state.search_target_message_id == Option<str>.Some("m1")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ChatSearchPrev)
+    assert state.chat_search_current == 2u64
+    assert state.search_target_message_id == Option<str>.Some("m3")
+
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetChatSearchQuery { query: "xyz" })
+    assert state.chat_search_matches.is_empty()
+    assert state.chat_search_current == 0u64
+    assert state.search_target_message_id.is_none()
+
+    let close_actions = update(mut state, mut store, wf.app.navigation.NavigationMsg.CloseChatSearch)
+    assert state.chat_search_query == ""
+    assert state.chat_search_matches.is_empty()
+    assert has_action(close_actions, "SetChatSearchInput")
+
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetChatSearchQuery { query: "hola" })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetChatSearchQuery { query: "   " })
+    assert state.chat_search_matches.is_empty()
+    assert state.search_target_message_id.is_none()
+}
+
+test "navigation: local search debounce, results, selection and errors" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = 1_000i64
+
+    let actions = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetSearchQuery { query: "ab" })
+    assert state.search_generation == 1u64
+    assert state.search_due_ms == Option<i64>.Some(1_150i64)
+    assert state.search_highlighted == 0u64
+    assert state.search_error.is_none()
+    assert has_action(actions.clone(), "StopSmoothScroll")
+    assert has_action(actions.clone(), "ScrollSearchTo")
+
+    let early = update(mut state, mut store, wf.app.navigation.NavigationMsg.RunSearchDebounce)
+    assert !has_pending(state.clone(), "Search")
+    assert !has_action(early, "Request:Search")
+
+    state.now_ms = 1_150i64
+    let due = update(mut state, mut store, wf.app.navigation.NavigationMsg.RunSearchDebounce)
+    assert state.search_due_ms.is_none()
+    assert has_action(due.clone(), "Request:Search")
+    assert has_pending(state.clone(), "Search")
+    let again = update(mut state, mut store, wf.app.navigation.NavigationMsg.RunSearchDebounce)
+    assert action_count(again, "Request:Search") == 0u64
+
+    // Consulta de un caracter no agenda debounce.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetSearchQuery { query: "a" })
+    assert state.search_due_ms.is_none()
+    assert state.search_generation == 2u64
+
+    // La respuesta de una generacion vieja se ignora.
+    let old_results = wf.protocol.SearchLocalResponse {
+        contacts: [wf.protocol.ContactSearchResult { contact_jid: "j1", display_name: "Juan" }]
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.Search { query: "ab", generation: 1u64 }
+        response: ok_response(.SearchLocal(old_results.clone()))
+    })
+    assert state.search_results.len() == 0u64
+
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetSearchQuery { query: "hola" })
+    state.now_ms = state.now_ms + 200i64
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RunSearchDebounce)
+    let gen = state.search_generation
+    let results = wf.protocol.SearchLocalResponse {
+        contacts: [wf.protocol.ContactSearchResult { contact_jid: "j1", display_name: "Juan" }]
+        groups: [chat_group("g1", "Grupo", BASE_MS, 0u32)]
+        messages: [wf.protocol.MessageSearchResult {
+            chat_id: "c1"
+            message_id: "m1"
+            chat: Option<wf.protocol.Chat>.Some(chat_direct("c1", "Ana", "5493816041868", BASE_MS, 0u32))
+            snippet: "hola"
+        }]
+    }
+    let resp_actions = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.Search { query: "hola", generation: gen }
+        response: ok_response(.SearchLocal(results.clone()))
+    })
+    assert state.search_results.len() == 3u64
+    assert state.search_error.is_none()
+    assert has_action(resp_actions.clone(), "ScrollSearchTo")
+    assert !has_pending(state.clone(), "Search")
+
+    // Navegacion de resultados: 3 resultados.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.MoveSearchSelection { reverse: false })
+    assert state.search_highlighted == 1u64
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.MoveSearchSelection { reverse: true })
+    assert state.search_highlighted == 0u64
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.MoveSearchSelection { reverse: true })
+    assert state.search_highlighted == 2u64
+
+    // Error de busqueda de la generacion actual.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetSearchQuery { query: "zz" })
+    state.now_ms = state.now_ms + 200i64
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RunSearchDebounce)
+    let cur_gen = state.search_generation
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.Search { query: "zz", generation: cur_gen }
+        error: rpc_err("search_failed", "nope", true)
+    })
+    assert state.search_error == Option<str>.Some(wf.app.navigation.TEXT_SEARCH_FAILED)
+    assert !has_pending(state.clone(), "Search")
+
+    // Limpiar busqueda.
+    let clear_actions = update(mut state, mut store, wf.app.navigation.NavigationMsg.ClearSearch)
+    assert state.search_query == ""
+    assert state.search_results.len() == 0u64
+    assert state.search_error.is_none()
+    assert state.search_due_ms.is_none()
+    assert has_action(clear_actions.clone(), "SetSearchInput")
+    assert has_action(clear_actions, "StopSmoothScroll")
+}
+
+test "navigation: activate search results opens contact, group or message" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.screen = wf.app.navigation.Screen.Chats
+    state.now_ms = BASE_MS
+    state.search_results = wf.app.navigation.SearchResults {
+        contacts: [wf.protocol.ContactSearchResult { contact_jid: "j1", display_name: "Juan" }]
+        groups: [chat_group("g1", "Grupo", BASE_MS + 1i64, 0u32)]
+        messages: [wf.protocol.MessageSearchResult {
+            chat_id: "c1"
+            message_id: "m1"
+            chat: Option<wf.protocol.Chat>.None
+            snippet: "hola"
+        }]
+    }
+    state.search_query = "hola"
+
+    // Contacto: pide OpenContact.
+    state.search_highlighted = 0u64
+    let a1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.ActivateSearchResult)
+    assert has_action(a1, "Request:OpenContact")
+
+    // Grupo: lo guarda, limpia la busqueda y lo abre.
+    state.search_highlighted = 1u64
+    let a2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.ActivateSearchResult)
+    assert store.chat_by_id("g1").is_some()
+    assert state.search_query == ""
+    assert has_action(a2.clone(), "SetSearchInput")
+    assert has_action(a2, "Request:OpenMessageWindow")
+    assert store.selected_chat_id == Option<str>.Some("g1")
+
+    // Mensaje: selecciona, pide ventana alrededor y marca el objetivo.
+    state.search_query = "hola"
+    state.search_results = wf.app.navigation.SearchResults {
+        messages: [wf.protocol.MessageSearchResult {
+            chat_id: "c1"
+            message_id: "m1"
+            chat: Option<wf.protocol.Chat>.Some(chat_direct("c1", "Ana", "5493816041868", BASE_MS, 0u32))
+            snippet: "hola"
+        }]
+    }
+    state.search_highlighted = 0u64
+    let gen_before = state.message_generation
+    let a3 = update(mut state, mut store, wf.app.navigation.NavigationMsg.ActivateSearchResult)
+    assert store.selected_chat_id == Option<str>.Some("c1")
+    assert state.message_generation == gen_before + 1u64
+    assert state.search_target_message_id == Option<str>.Some("m1")
+    assert has_action(a3, "Request:MessagesAround")
+    state.search_results = wf.app.navigation.SearchResults.new()
+    let a4 = update(mut state, mut store, wf.app.navigation.NavigationMsg.ActivateSearchResult)
+    assert a4.is_empty()
+}
+
+test "navigation: focus search with and without selected chat" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.screen = wf.app.navigation.Screen.Chats
+    // Sin chat seleccionado enfoca la busqueda de la columna.
+    let a1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.FocusSearch)
+    assert state.search_input_focused
+    assert state.sidebar_view == wf.app.navrail.SidebarView.Chats
+    assert has_action(a1, "FocusPlace")
+
+    // Con chat seleccionado abre la busqueda del chat.
+    state.search_input_focused = false
+    store.select_chat("c1")
+    let a2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.FocusSearch)
+    assert state.chat_search_open
+    assert !state.search_input_focused
+    assert has_action(a2, "FocusPlace")
+
+    // Fuera de la pantalla de chats no hace nada.
+    state.chat_search_open = false
+    state.screen = wf.app.navigation.Screen.Starting
+    let a3 = update(mut state, mut store, wf.app.navigation.NavigationMsg.FocusSearch)
+    assert !state.chat_search_open
+    assert a3.is_empty()
+}
+
+test "navigation: pending links open existing phone chat and retry OpenContact" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = phone_store()
+    state.now_ms = BASE_MS
+    let a1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenPhoneChat { phone: "5493816041868" })
+    assert store.selected_chat_id == Option<str>.Some(PHONE_JID)
+    assert state.pending_link.is_none()
+    assert has_action(a1, "Request:MarkRead")
+
+    // Numero desconocido: pide OpenContact y espacia los reintentos.
+    let state2 = wf.app.navigation.NavigationState.new()
+    let store2 = seed_store()
+    state2.now_ms = BASE_MS
+    let a2 = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.OpenPhoneChat { phone: "999" })
+    assert has_action(a2.clone(), "Request:OpenContact")
+    assert state2.pending_link.is_some()
+    assert state2.pending_link_at == Option<i64>.Some(BASE_MS)
+    assert has_pending(state2.clone(), "OpenContact")
+
+    state2.now_ms = BASE_MS + 1_000i64
+    let a3 = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.LinkTick {
+        incoming_raw: Option<str>.None
+        locked: false
+    })
+    assert !has_action(a3, "Request:OpenContact")
+
+    state2.now_ms = BASE_MS + 11_000i64
+    let a4 = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.LinkTick {
+        incoming_raw: Option<str>.None
+        locked: false
+    })
+    assert has_action(a4, "Request:OpenContact")
+    assert state2.pending_link.is_some()
+
+    // Bloqueado o desconectado espera.
+    let store3 = seed_store()
+    state2.locked = true
+    let a5 = update(mut state2, mut store3, wf.app.navigation.NavigationMsg.LinkTick {
+        incoming_raw: Option<str>.None
+        locked: true
+    })
+    assert !has_action(a5, "Request:OpenContact")
+    assert state2.pending_link.is_some()
+}
+
+test "navigation: incoming links parse chat, share, group, channel and resolve" {
+    // Chat existente: abre y deja el texto en el borrador.
+    let state = wf.app.navigation.NavigationState.new()
+    let store = phone_store()
+    state.now_ms = 0i64
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.LinkTick {
+        incoming_raw: Option<str>.Some("https://wa.me/5493816041868?text=Hola")
+        locked: false
+    })
+    assert state.pending_link.is_none()
+    assert store.selected_chat_id == Option<str>.Some(PHONE_JID)
+    let d = wf.app.navigation.get_draft(state, PHONE_JID)
+    assert d.text == "Hola"
+
+    // Compartir: abre el selector con el texto.
+    let state2 = wf.app.navigation.NavigationState.new()
+    let store2 = seed_store()
+    let a2 = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.LinkTick {
+        incoming_raw: Option<str>.Some("whatsapp://send?text=Hola")
+        locked: false
+    })
+    assert state2.pending_link.is_none()
+    assert !has_action(a2, "Request:OpenContact")
+    let picker = state2.forward_picker
+    assert picker.is_some()
+    match picker {
+        .Some(value) => {
+            match value.share_text {
+                .Some(text) => assert text == "Hola",
+                .None => assert false
+            }
+            assert value.chats.len() >= 2u64
+        },
+        .None => assert false
+    }
+
+    // Invitacion a grupo: pide JoinGroup.
+    let state3 = wf.app.navigation.NavigationState.new()
+    let store3 = seed_store()
+    let a3 = update(mut state3, mut store3, wf.app.navigation.NavigationMsg.LinkTick {
+        incoming_raw: Option<str>.Some("https://chat.whatsapp.com/ABCDEFGHIJ")
+        locked: false
+    })
+    assert state3.pending_link.is_none()
+    assert has_action(a3.clone(), "Request:JoinGroup")
+    assert has_pending(state3.clone(), "JoinGroup")
+
+    // Canal: suscribe el boletin.
+    let state4 = wf.app.navigation.NavigationState.new()
+    let store4 = seed_store()
+    let a4 = update(mut state4, mut store4, wf.app.navigation.NavigationMsg.LinkTick {
+        incoming_raw: Option<str>.Some("https://whatsapp.com/channel/ABC123")
+        locked: false
+    })
+    assert has_action(a4, "Request:SubscribeNewsletter")
+    assert has_pending(state4.clone(), "SubscribeNewsletter")
+
+    // Resolve: avisa que todavia no se puede abrir.
+    let state5 = wf.app.navigation.NavigationState.new()
+    let store5 = seed_store()
+    let _ = update(mut state5, mut store5, wf.app.navigation.NavigationMsg.LinkTick {
+        incoming_raw: Option<str>.Some("https://wa.me/message/XYZ")
+        locked: false
+    })
+    assert state5.pending_link.is_none()
+    assert state5.toast_error == Option<str>.Some(wf.app.navigation.TEXT_LINK_UNSUPPORTED)
+}
+
+test "navigation: OpenContact response completes link draft and private reply" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    state.pending_link = Option<wf.platform.deeplink.Link>.Some(wf.platform.deeplink.Link {
+        kind: wf.platform.deeplink.LinkKind.Chat
+        phone: "5493816041868"
+        text: "desde web"
+        code: ""
+    })
+    state.pending_private_reply = Option<wf.app.navigation.PrivateReply>.Some(wf.app.navigation.PrivateReply {
+        group_chat_id: "c2"
+        message_id: "m1"
+        author: "Ana"
+        preview: "hola"
+    })
+    state.pending.push(wf.app.rpc.PendingRequest.OpenContact)
+    let chat = chat_direct(PHONE_JID, "Ana", "5493816041868", BASE_MS, 2u32)
+    let a = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.OpenContact
+        response: ok_response(.OpenContact(wf.protocol.OpenContactResponse { chat: Option<wf.protocol.Chat>.Some(chat.clone()) }))
+    })
+    assert state.pending_link.is_none()
+    assert state.pending_private_reply.is_none()
+    assert state.private_reply.is_some()
+    assert has_action(a, "Request:OpenMessageWindow")
+    let d = wf.app.navigation.get_draft(state, PHONE_JID)
+    assert d.text == "desde web"
+    assert store.selected_chat_id == Option<str>.Some(PHONE_JID)
+
+    // Error: se descarta la respuesta privada pendiente y avisa.
+    let state2 = wf.app.navigation.NavigationState.new()
+    let store2 = seed_store()
+    state2.pending_private_reply = Option<wf.app.navigation.PrivateReply>.Some(wf.app.navigation.PrivateReply {
+        group_chat_id: "c2"
+        message_id: "m1"
+        author: "Ana"
+        preview: "hola"
+    })
+    state2.pending.push(wf.app.rpc.PendingRequest.OpenContact)
+    let _ = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.OpenContact
+        error: rpc_err("not_found", "nope", false)
+    })
+    assert state2.pending_private_reply.is_none()
+    assert state2.toast_error == Option<str>.Some(wf.app.navigation.TEXT_SOMETHING_WRONG)
+}
+
+test "navigation: participant card actions" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.screen = wf.app.navigation.Screen.Chats
+    state.now_ms = BASE_MS
+
+    // MessageParticipant con chat directo conocido.
+    state.participant_menu = Option<wf.app.navigation.ParticipantMenu>.Some(wf.app.navigation.ParticipantMenu {
+        participant_id: "5493816041868@s.whatsapp.net"
+        phone_number: ""
+    })
+    let a1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.MessageParticipant)
+    assert state.participant_menu.is_none()
+    assert store.selected_chat_id == Option<str>.Some("c1")
+    assert has_action(a1, "Request:OpenMessageWindow")
+
+    // Sin coincidencia en chats: pide OpenContact.
+    store.selected_chat_id = Option<str>.None
+    state.participant_menu = Option<wf.app.navigation.ParticipantMenu>.Some(wf.app.navigation.ParticipantMenu {
+        participant_id: "777@lid"
+        phone_number: ""
+    })
+    let a2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.MessageParticipant)
+    assert state.participant_menu.is_none()
+    assert has_action(a2, "Request:OpenContact")
+
+    // Jid vacio: avisa.
+    state.participant_menu = Option<wf.app.navigation.ParticipantMenu>.Some(wf.app.navigation.ParticipantMenu {
+        participant_id: ""
+        phone_number: ""
+    })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.MessageParticipant)
+    assert state.participant_menu.is_none()
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_MEMBER_NOT_IN_CHATS)
+
+    // ReplyPrivately con chat directo existente.
+    state.toast_error = Option<str>.None
+    state.participant_menu = Option<wf.app.navigation.ParticipantMenu>.Some(wf.app.navigation.ParticipantMenu {
+        chat_id: "c2"
+        participant_id: "5493816041868@s.whatsapp.net"
+        phone_number: ""
+        name: "Ana"
+        message_id: "m1"
+        preview: "hola"
+    })
+    let a3 = update(mut state, mut store, wf.app.navigation.NavigationMsg.ReplyPrivately)
+    assert state.participant_menu.is_none()
+    assert store.selected_chat_id == Option<str>.Some("c1")
+    assert has_action(a3, "Request:OpenMessageWindow")
+    let private_reply = state.private_reply
+    assert private_reply.is_some()
+    match private_reply {
+        .Some(value) => {
+            assert value.group_chat_id == "c2"
+            assert value.message_id == "m1"
+            assert value.author == "Ana"
+            assert value.preview == "hola"
+        },
+        .None => assert false
+    }
+
+    // ReplyPrivately sin chat directo: guarda la respuesta y pide OpenContact.
+    store.selected_chat_id = Option<str>.None
+    state.private_reply = Option<wf.app.navigation.PrivateReply>.None
+    state.participant_menu = Option<wf.app.navigation.ParticipantMenu>.Some(wf.app.navigation.ParticipantMenu {
+        chat_id: "c2"
+        participant_id: "777@lid"
+        phone_number: "777"
+        name: "Otra"
+        message_id: "m2"
+        preview: "hola"
+    })
+    let a4 = update(mut state, mut store, wf.app.navigation.NavigationMsg.ReplyPrivately)
+    assert has_action(a4, "Request:OpenContact")
+    assert state.private_reply.is_none()
+    assert state.pending_private_reply.is_some()
+    assert state.participant_menu.is_none()
+
+    // Copiar numero: clipboard + aviso.
+    state.participant_menu = Option<wf.app.navigation.ParticipantMenu>.Some(wf.app.navigation.ParticipantMenu {
+        participant_id: "5493816041868@s.whatsapp.net"
+        phone_number: "5493816041868"
+    })
+    state.toast_info = Option<str>.None
+    let a5 = update(mut state, mut store, wf.app.navigation.NavigationMsg.CopyParticipantNumber)
+    assert state.participant_menu.is_none()
+    assert has_action(a5.clone(), "ClipboardText")
+    assert state.toast_info == Option<str>.Some(wf.app.navigation.TEXT_NUMBER_COPIED)
+    for i in 0..a5.len() {
+        match a5[i].clone() {
+            .ClipboardText { text } => assert !text.is_empty(),
+            _ => ()
+        }
+    }
+}
+
+test "navigation: chat context menu and optimistic actions roll back on error" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = 1_000i64
+
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenChatContextMenu {
+        chat_id: "c1"
+        x: 10.0
+        y: 20.0
+    })
+    assert state.chat_context_menu.is_some()
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CloseChatContextMenu)
+    assert state.chat_context_menu.is_none()
+
+    // Pin optimista y rollback.
+    let a1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetChatPinned { chat_id: "c1", pinned: true })
+    assert has_action(a1, "Request:SetChatPin")
+    match store.chat_by_id("c1") {
+        .Some(chat) => { assert chat.pinned },
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.SetChatPin { chat_id: "c1", previous_pinned: false }
+        error: rpc_err("failed", "nope", true)
+    })
+    match store.chat_by_id("c1") {
+        .Some(chat) => { assert !chat.pinned },
+        .None => assert false
+    }
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_PIN_FAILED)
+
+    // Archive y rollback.
+    let a2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetChatArchived { chat_id: "c1", archived: true })
+    assert has_action(a2, "Request:SetChatArchive")
+    match store.chat_by_id("c1") {
+        .Some(chat) => { assert chat.archived },
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.SetChatArchive { chat_id: "c1", previous_archived: false }
+        error: rpc_err("failed", "nope", false)
+    })
+    match store.chat_by_id("c1") {
+        .Some(chat) => { assert !chat.archived },
+        .None => assert false
+    }
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_ARCHIVE_FAILED)
+
+    // Mute con duracion y silencio indefinido.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetChatMuted {
+        chat_id: "c1"
+        muted: true
+        duration_ms: Option<i64>.Some(5_000i64)
+    })
+    match store.chat_by_id("c1") {
+        .Some(chat) => {
+            assert chat.muted
+            assert chat.mute_until_ms == 6_000i64
+        },
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.SetChatMute {
+            chat_id: "c1"
+            previous_muted: false
+            previous_mute_until_ms: 0i64
+        }
+        error: rpc_err("failed", "nope", false)
+    })
+    match store.chat_by_id("c1") {
+        .Some(chat) => {
+            assert !chat.muted
+            assert chat.mute_until_ms == 0i64
+        },
+        .None => assert false
+    }
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_MUTE_FAILED)
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetChatMuted {
+        chat_id: "c1"
+        muted: true
+        duration_ms: Option<i64>.None
+    })
+    match store.chat_by_id("c1") {
+        .Some(chat) => assert chat.mute_until_ms == wf.app.sidebar.MUTE_UNTIL_INDEFINITE,
+        .None => assert false
+    }
+
+    // Block y rollback.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetChatBlocked { chat_id: "c1", blocked: true })
+    match store.chat_by_id("c1") {
+        .Some(chat) => assert chat.blocked,
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.SetChatBlock { chat_id: "c1", previous_blocked: false }
+        error: rpc_err("failed", "nope", false)
+    })
+    match store.chat_by_id("c1") {
+        .Some(chat) => assert !chat.blocked,
+        .None => assert false
+    }
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_BLOCK_FAILED)
+
+    // Respuesta exitosa de SetChatPin aplica el chat devuelto.
+    let chat_pinned = wf.protocol.Chat {
+        id: "c1"
+        kind: .Direct
+        title: "Ana"
+        pinned: true
+        last_message_timestamp_ms: BASE_MS + 200_000i64
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.SetChatPin { chat_id: "c1", previous_pinned: false }
+        response: ok_response(.SetChatPin(wf.protocol.SetChatPinResponse { chat: Option<wf.protocol.Chat>.Some(chat_pinned) }))
+    })
+    match store.chat_by_id("c1") {
+        .Some(chat) => assert chat.pinned,
+        .None => assert false
+    }
+}
+
+test "navigation: chat menu actions, clear and delete confirmations" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    state.screen = wf.app.navigation.Screen.Chats
+
+    // Sound abre el menu de sonido en la posicion del menu anterior.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenChatMenu { chat_id: "c1", x: 12.0, y: 34.0 })
+    assert state.chat_menu.is_some()
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RunChatMenuAction {
+        action: wf.app.sidebar.ChatMenuAction.Sound
+        chat_id: "c1"
+    })
+    assert state.chat_menu.is_none()
+    let sound = state.chat_sound_menu
+    assert sound.is_some()
+    match sound {
+        .Some(value) => {
+            assert value.chat_id == "c1"
+            assert value.position_x == 12.0
+            assert value.position_y == 34.0
+        },
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CloseChatSoundMenu)
+    assert state.chat_sound_menu.is_none()
+
+    // Favorite alterna y guarda.
+    let af = update(mut state, mut store, wf.app.navigation.NavigationMsg.RunChatMenuAction {
+        action: wf.app.sidebar.ChatMenuAction.Favorite
+        chat_id: "c1"
+    })
+    assert has_action(af, "SaveFavorites")
+    assert state.favorites.contains_str("c1")
+    let af2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleFavorite { chat_id: "c1" })
+    assert has_action(af2, "SaveFavorites")
+    assert !state.favorites.contains_str("c1")
+
+    // Mute / Block desde el menu.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RunChatMenuAction {
+        action: wf.app.sidebar.ChatMenuAction.Mute
+        chat_id: "c1"
+    })
+    match store.chat_by_id("c1") {
+        .Some(chat) => assert chat.muted,
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RunChatMenuAction {
+        action: wf.app.sidebar.ChatMenuAction.Block
+        chat_id: "c1"
+    })
+    match store.chat_by_id("c1") {
+        .Some(chat) => assert chat.blocked,
+        .None => assert false
+    }
+
+    // Clear abre confirmacion y ConfirmChatAction pide ClearChat.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RunChatMenuAction {
+        action: wf.app.sidebar.ChatMenuAction.Clear
+        chat_id: "c1"
+    })
+    let confirm = state.confirm_chat_action
+    assert confirm.is_some()
+    match confirm {
+        .Some(value) => {
+            assert value.chat_id == "c1"
+            assert value.title == "Ana"
+            assert !value.delete
+        },
+        .None => assert false
+    }
+    let ac = update(mut state, mut store, wf.app.navigation.NavigationMsg.ConfirmChatAction)
+    assert state.confirm_chat_action.is_none()
+    assert has_action(ac, "Request:ClearChat")
+
+    // Delete con chat sin titulo usa "Conversation".
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c4"
+        kind: .Direct
+        title: ""
+        last_message_timestamp_ms: BASE_MS
+    })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.PromptDeleteChat { chat_id: "c4" })
+    match state.confirm_chat_action.clone() {
+        .Some(value) => {
+            assert value.title == wf.app.navigation.TEXT_CONVERSATION
+            assert value.delete
+        },
+        .None => assert false
+    }
+    let ad = update(mut state, mut store, wf.app.navigation.NavigationMsg.ConfirmChatAction)
+    assert has_action(ad, "Request:DeleteChat")
+
+    // Accion de menu Info y Search.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RunChatMenuAction {
+        action: wf.app.sidebar.ChatMenuAction.Info
+        chat_id: "c1"
+    })
+    assert state.chat_info.is_some()
+    state.chat_info = Option<wf.app.chat_info.ChatInfoState>.None
+    store.select_chat("c1")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RunChatMenuAction {
+        action: wf.app.sidebar.ChatMenuAction.Search
+        chat_id: "c1"
+    })
+    assert state.chat_search_open
+
+    // RunChatContextAction comparte el camino de las acciones optimistas.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RunChatContextAction {
+        action: wf.app.sidebar.ChatContextAction.Archive
+        chat_id: "c1"
+    })
+    match store.chat_by_id("c1") {
+        .Some(chat) => assert chat.archived,
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RunChatContextAction {
+        action: wf.app.sidebar.ChatContextAction.MarkUnread
+        chat_id: "c1"
+    })
+    match store.chat_by_id("c1") {
+        .Some(chat) => assert chat.unread_count > 0u32,
+        .None => assert false
+    }
+}
+
+test "navigation: chat selection and mark all read" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.chat_list_menu = true
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StartChatSelection)
+    assert !state.chat_list_menu
+    assert state.selection.is_some()
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleChatSelection { chat_id: "c1" })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleChatSelection { chat_id: "c2" })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleChatSelection { chat_id: "c2" })
+    let am = update(mut state, mut store, wf.app.navigation.NavigationMsg.SelectionMarkRead)
+    assert state.selection.is_none()
+    assert action_count(am, "Request:MarkRead") == 1u64
+
+    // SelectionPin emite SetChatPin por cada seleccionado y limpia.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StartChatSelection)
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleChatSelection { chat_id: "c1" })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleChatSelection { chat_id: "c2" })
+    let ap = update(mut state, mut store, wf.app.navigation.NavigationMsg.SelectionPin)
+    assert action_count(ap, "Request:SetChatPin") == 2u64
+    assert state.selection.is_none()
+
+    // SelectionArchive y SelectionMute.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StartChatSelection)
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleChatSelection { chat_id: "c1" })
+    let aa = update(mut state, mut store, wf.app.navigation.NavigationMsg.SelectionArchive)
+    assert action_count(aa, "Request:SetChatArchive") == 1u64
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StartChatSelection)
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleChatSelection { chat_id: "c2" })
+    let au = update(mut state, mut store, wf.app.navigation.NavigationMsg.SelectionMute)
+    assert action_count(au, "Request:SetChatMute") == 1u64
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CancelChatSelection)
+
+    // Marcar todos leidos: solo los no leidos y no estados.
+    let state2 = wf.app.navigation.NavigationState.new()
+    let store2 = seed_store()
+    state2.chat_list_menu = true
+    let aall = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.MarkAllChatsRead)
+    assert !state2.chat_list_menu
+    assert action_count(aall, "Request:MarkRead") == 2u64
+    let aall2 = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.MarkAllChatsRead)
+    assert action_count(aall2, "Request:MarkRead") == 0u64
+    assert state2.toast_info == Option<str>.Some(wf.app.navigation.TEXT_ALL_CHATS_READ)
+}
+
+test "navigation: chat info and media tabs with responses and errors" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.sidebar_view = wf.app.navrail.SidebarView.States
+    state.now_ms = BASE_MS
+    let actions = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenChatInfo { chat_id: "c1" })
+    assert state.sidebar_view == wf.app.navrail.SidebarView.Chats
+    assert has_action(actions.clone(), "StopSmoothScroll")
+    assert has_action(actions.clone(), "ResetChatInfoScroll")
+    assert has_action(actions.clone(), "Request:ChatInfo")
+    assert has_action(actions.clone(), "Request:ChatMedia")
+    assert has_pending(state.clone(), "ChatInfo")
+    assert has_pending(state.clone(), "ChatMedia")
+    let info_state = state.chat_info
+    assert info_state.is_some()
+    match info_state {
+        .Some(value) => {
+            assert value.chat_id == "c1"
+            assert value.loading
+            assert value.media_loading
+            assert value.media_tab == "media"
+        },
+        .None => assert false
+    }
+
+    // Respuesta de GetChatInfo: actualiza el chat y el directorio de menciones.
+    let info = wf.protocol.GetChatInfoResponse {
+        chat: Option<wf.protocol.Chat>.Some(chat_direct("c1", "Ana 2", "5493816041868", BASE_MS + 200_000i64, 0u32))
+        participant_count: 2u32
+        participants: []
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.ChatInfo { chat_id: "c1" }
+        response: ok_response(.GetChatInfo(info.clone()))
+    })
+    match state.chat_info.clone() {
+        .Some(value) => {
+            assert !value.loading
+            assert value.error.is_none()
+            assert value.info.is_some()
+        },
+        .None => assert false
+    }
+    assert state.mention_directories.lookup_str("c1").is_some()
+    match store.chat_by_id("c1") {
+        .Some(chat) => assert chat.title == "Ana 2",
+        .None => assert false
+    }
+    assert !has_pending(state.clone(), "ChatInfo")
+
+    // Respuesta de ListChatMedia de la pestana activa.
+    let media = wf.protocol.ListChatMediaResponse {
+        messages: [image_msg("c1", "img1", false, BASE_MS, "/tmp/img1.jpg")]
+        media_count: 3u32
+        doc_count: 2u32
+        link_count: 1u32
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.ChatMedia { chat_id: "c1", category: "media" }
+        response: ok_response(.ListChatMedia(media.clone()))
+    })
+    match state.chat_info.clone() {
+        .Some(value) => {
+            assert !value.media_loading
+            assert value.media_items.len() == 1u64
+            assert value.media_counts == Option<(u32, u32, u32)>.Some((3u32, 2u32, 1u32))
+        },
+        .None => assert false
+    }
+
+    // Cambiar de pestana limpia la lista y pide la categoria.
+    let tab_actions = update(mut state, mut store, wf.app.navigation.NavigationMsg.SelectChatInfoMediaTab { category: "docs" })
+    assert has_action(tab_actions, "Request:ChatMedia")
+    match state.chat_info.clone() {
+        .Some(value) => {
+            assert value.media_tab == "docs"
+            assert value.media_loading
+            assert value.media_items.is_empty()
+            assert value.media_counts.is_some()
+        },
+        .None => assert false
+    }
+    // Respuesta de otra pestana actualiza contadores pero no la lista.
+    let other_media = wf.protocol.ListChatMediaResponse {
+        messages: [text_msg("c1", "doc1", false, BASE_MS, "doc")]
+        media_count: 9u32
+        doc_count: 8u32
+        link_count: 7u32
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.ChatMedia { chat_id: "c1", category: "links" }
+        response: ok_response(.ListChatMedia(other_media.clone()))
+    })
+    match state.chat_info.clone() {
+        .Some(value) => {
+            assert value.media_tab == "docs"
+            assert value.media_loading
+            assert value.media_items.is_empty()
+            assert value.media_counts == Option<(u32, u32, u32)>.Some((9u32, 8u32, 7u32))
+        },
+        .None => assert false
+    }
+    let docs_media = wf.protocol.ListChatMediaResponse {
+        messages: [
+            text_msg("c1", "doc1", false, BASE_MS + 1i64, "doc1")
+            text_msg("c1", "doc2", false, BASE_MS + 2i64, "doc2")
+        ]
+        media_count: 9u32
+        doc_count: 8u32
+        link_count: 7u32
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.ChatMedia { chat_id: "c1", category: "docs" }
+        response: ok_response(.ListChatMedia(docs_media.clone()))
+    })
+    match state.chat_info.clone() {
+        .Some(value) => {
+            assert !value.media_loading
+            assert value.media_items.len() == 2u64
+        },
+        .None => assert false
+    }
+
+    // Error de ChatMedia: apaga el spinner y avisa.
+    state.toast_error = Option<str>.None
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.ChatMedia { chat_id: "c1", category: "docs" }
+        error: rpc_err("failed", "nope", false)
+    })
+    match state.chat_info.clone() {
+        .Some(value) => assert !value.media_loading,
+        .None => assert false
+    }
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_SOMETHING_WRONG)
+
+    // Error de ChatInfo: guarda el error en el panel y no muestra toast.
+    state.toast_error = Option<str>.None
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.ChatInfo { chat_id: "c1" }
+        error: rpc_err("failed", "nope", true)
+    })
+    match state.chat_info.clone() {
+        .Some(value) => {
+            assert !value.loading
+            assert value.error == Option<str>.Some(wf.app.navigation.TEXT_CHAT_INFO_ERROR)
+        },
+        .None => assert false
+    }
+    assert state.toast_error.is_none()
+
+    // Error de ChatInfo de otro chat no toca el panel actual.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.ChatInfo { chat_id: "c2" }
+        error: rpc_err("failed", "nope", true)
+    })
+    match state.chat_info.clone() {
+        .Some(value) => assert value.chat_id == "c1",
+        .None => assert false
+    }
+
+    // MentionDirectory: exito y error limpian el pendiente.
+    state.mention_directory_pending.insert("c3")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.MentionDirectory { chat_id: "c3" }
+        response: ok_response(.GetChatInfo(wf.protocol.GetChatInfoResponse { participants: [] }))
+    })
+    assert !state.mention_directory_pending.contains_str("c3")
+    assert state.mention_directories.lookup_str("c3").is_some()
+    state.mention_directory_pending.insert("c2")
+    state.toast_error = Option<str>.None
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.MentionDirectory { chat_id: "c2" }
+        error: rpc_err("failed", "nope", true)
+    })
+    assert !state.mention_directory_pending.contains_str("c2")
+    assert state.toast_error.is_none()
+}
+
+test "navigation: tab strip sync and tab actions" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    state.recent_chat_ids = ["c1", "c2", "c3"]
+    let entries = wf.app.navigation.sync_tab_entries(state.clone(), store.clone())
+    assert entries.len() == 3u64
+    assert entries[0u64].chat_id == "c1"
+    assert entries[1u64].chat_id == "c2"
+    assert entries[1u64].group
+    state.recent_chat_ids = ["c1", "zz", "c2"]
+    let entries2 = wf.app.navigation.sync_tab_entries(state.clone(), store.clone())
+    assert entries2.len() == 2u64
+    state.recent_chat_ids = ["c1", "c2", "c3"]
+
+    store.select_chat("c1")
+    let strip = wf.app.tabs.TabStrip.new("pane-a", 1.0)
+    wf.app.navigation.sync_tab_strip(mut strip, state.clone(), store.clone(), 0u64)
+    assert strip.tabs.len() == 3u64
+    assert strip.active_chat_id == "c1"
+
+    // Select: abre sin mover el historial reciente.
+    let a1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.Tab {
+        action: wf.app.tabs.TabAction.Select { chat_id: "c2" }
+    })
+    assert store.selected_chat_id == Option<str>.Some("c2")
+    assert state.recent_chat_ids.len() == 3u64
+    assert state.recent_chat_ids[0u64] == "c1"
+    assert has_action(a1, "SyncShell")
+
+    // Close de la pestana activa con vecina.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.Tab {
+        action: wf.app.tabs.TabAction.Close {
+            chat_id: "c2"
+            title: "Equipo"
+            next_chat_id: Option<str>.Some("c1")
+            message: ""
+        }
+    })
+    assert state.recent_chat_ids.len() == 2u64
+    assert state.recent_chat_ids[0u64] == "c1"
+    assert store.selected_chat_id == Option<str>.Some("c1")
+
+    // Close de una pestana que no esta seleccionada.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.Tab {
+        action: wf.app.tabs.TabAction.Close {
+            chat_id: "c3"
+            title: "Viejo"
+            next_chat_id: Option<str>.None
+            message: ""
+        }
+    })
+    assert state.recent_chat_ids.len() == 1u64
+    assert store.selected_chat_id == Option<str>.Some("c1")
+
+    // Close de la ultima pestana activa: vuelve a la lista.
+    let ac = update(mut state, mut store, wf.app.navigation.NavigationMsg.Tab {
+        action: wf.app.tabs.TabAction.Close {
+            chat_id: "c1"
+            title: "Ana"
+            next_chat_id: Option<str>.None
+            message: ""
+        }
+    })
+    assert state.recent_chat_ids.is_empty()
+    assert store.selected_chat_id.is_none()
+    assert has_action(ac.clone(), "ReloadAgentDrafts")
+    assert has_action(ac, "FocusPlace")
+
+    // Reorder mueve la pestana al indice pedido.
+    state.recent_chat_ids = ["c1", "c2", "c3"]
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.Tab {
+        action: wf.app.tabs.TabAction.Reorder {
+            chat_id: "c3"
+            title: "Viejo"
+            index: 0u64
+            direction: wf.core.tab_keyboard.TabDirection.Left
+            message: ""
+        }
+    })
+    assert state.recent_chat_ids[0u64] == "c3"
+    assert state.recent_chat_ids[1u64] == "c1"
+    assert state.recent_chat_ids[2u64] == "c2"
+
+    // Add enfoca la busqueda de la columna; sin chat seleccionado.
+    state.screen = wf.app.navigation.Screen.Chats
+    state.search_input_focused = false
+    let add = update(mut state, mut store, wf.app.navigation.NavigationMsg.Tab {
+        action: wf.app.tabs.TabAction.Add
+    })
+    assert state.search_input_focused
+    assert has_action(add, "FocusPlace")
+
+    // Gestiones no manejadas solo sincronizan el shell.
+    let un = update(mut state, mut store, wf.app.navigation.NavigationMsg.Tab {
+        action: wf.app.tabs.TabAction.Unhandled
+    })
+    assert action_count(un.clone(), "SyncShell") == 1u64
+    assert un.len() == 1u64
+}
+
+test "navigation: nav rail actions, compact mode and settings" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    state.screen = wf.app.navigation.Screen.Chats
+    state.viewport_width = 1024.0
+    store.select_chat("c1")
+
+    // Chats en frente: el primer clic esconde la columna, el segundo la trae.
+    let n1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.Nav { action: wf.app.navrail.NavAction.Chats })
+    assert state.sidebar_hidden
+    assert state.sidebar_view == wf.app.navrail.SidebarView.Chats
+    assert state.chat_filter == wf.model.ChatFilter.All
+    assert has_action(n1, "SyncShell")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.Nav { action: wf.app.navrail.NavAction.Chats })
+    assert !state.sidebar_hidden
+
+    // States: cambia la vista, pide estados y el segundo clic esconde.
+    let s1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.Nav { action: wf.app.navrail.NavAction.States })
+    assert state.sidebar_view == wf.app.navrail.SidebarView.States
+    assert !state.sidebar_hidden
+    assert has_action(s1, "Request:Statuses")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.Nav { action: wf.app.navrail.NavAction.States })
+    assert state.sidebar_hidden
+    state.sidebar_hidden = false
+
+    // Channels pide boletines.
+    let ch = update(mut state, mut store, wf.app.navigation.NavigationMsg.Nav { action: wf.app.navrail.NavAction.Channels })
+    assert state.sidebar_view == wf.app.navrail.SidebarView.Channels
+    assert has_action(ch, "Request:Newsletters")
+
+    // Agents: recarga agentes y abre automatizaciones.
+    let ag = update(mut state, mut store, wf.app.navigation.NavigationMsg.Nav { action: wf.app.navrail.NavAction.Agents })
+    assert state.sidebar_view == wf.app.navrail.SidebarView.Agents
+    assert has_action(ag.clone(), "ReloadAgents")
+    assert has_action(ag, "OpenAutomations")
+
+    // Archived: filtra archivados.
+    let ar = update(mut state, mut store, wf.app.navigation.NavigationMsg.Nav { action: wf.app.navrail.NavAction.Archived })
+    assert state.sidebar_view == wf.app.navrail.SidebarView.Archived
+    assert state.chat_filter == wf.model.ChatFilter.Archived
+    assert has_action(ar, "SyncShell")
+
+    // Search: vuelve a chats y enfoca la busqueda del chat seleccionado.
+    state.chat_search_open = false
+    let sr = update(mut state, mut store, wf.app.navigation.NavigationMsg.Nav { action: wf.app.navrail.NavAction.Search })
+    assert !state.sidebar_hidden
+    assert state.sidebar_view == wf.app.navrail.SidebarView.Chats
+    assert state.chat_search_open
+    assert has_action(sr, "FocusPlace")
+
+    // Settings abre el panel, pide uso de disco y recarga perfiles.
+    state.settings_open = Option<str>.None
+    state.profile_error = Option<str>.Some("viejo")
+    let st = update(mut state, mut store, wf.app.navigation.NavigationMsg.Nav { action: wf.app.navrail.NavAction.Privacy })
+    assert state.sidebar_view == wf.app.navrail.SidebarView.Settings
+    assert state.settings_open == Option<str>.Some("Accounts")
+    assert state.profile_error.is_none()
+    assert has_action(st.clone(), "Request:StorageUsage")
+    assert has_action(st.clone(), "ReloadProfiles")
+    assert has_action(st, "SyncShell")
+
+    // ToggleSettings con el panel abierto vuelve a chats; si no, abre settings.
+    let ts = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleSettings)
+    assert state.sidebar_view == wf.app.navrail.SidebarView.Chats
+    assert action_count(ts, "SyncShell") == 1u64
+    let ts2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleSettings)
+    assert has_action(ts2, "Request:StorageUsage")
+    assert state.sidebar_view == wf.app.navrail.SidebarView.Settings
+
+    // Ventana angosta: salir de la conversacion al pedir una vista del riel.
+    let state2 = wf.app.navigation.NavigationState.new()
+    let store2 = seed_store()
+    state2.viewport_width = 700.0
+    state2.ui_scale = 1.0
+    state2.split_view = false
+    state2.screen = wf.app.navigation.Screen.Chats
+    store2.select_chat("c1")
+    let compact_actions = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.Nav { action: wf.app.navrail.NavAction.Chats })
+    assert store2.selected_chat_id.is_none()
+    assert has_action(compact_actions.clone(), "ReloadAgentDrafts")
+    assert !state2.sidebar_hidden
+    assert state2.sidebar_view == wf.app.navrail.SidebarView.Chats
+
+    // En compacto, Settings no cierra la conversacion.
+    let state3 = wf.app.navigation.NavigationState.new()
+    let store3 = seed_store()
+    state3.viewport_width = 700.0
+    state3.screen = wf.app.navigation.Screen.Chats
+    store3.select_chat("c1")
+    let _ = update(mut state3, mut store3, wf.app.navigation.NavigationMsg.Nav { action: wf.app.navrail.NavAction.Settings })
+    assert store3.selected_chat_id == Option<str>.Some("c1")
+    assert state3.sidebar_view == wf.app.navrail.SidebarView.Settings
+}
+
+test "navigation: load_chats dedupe, replace page, cursor and errors" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    let a1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.LoadChats { cursor: "" })
+    assert has_action(a1.clone(), "Request:Chats")
+    assert has_pending(state.clone(), "Chats")
+    let a2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.LoadChats { cursor: "" })
+    assert action_count(a2, "Request:Chats") == 0u64
+
+    let page1 = wf.protocol.ListChatsResponse {
+        chats: [
+            wf.protocol.Chat {
+                id: "c4"
+                kind: .Direct
+                title: "Nuevo"
+                last_message_timestamp_ms: BASE_MS + 900_000i64
+            }
+            wf.protocol.Chat {
+                id: "c1"
+                kind: .Direct
+                title: "Ana 2"
+                phone_number: "5493816041868"
+                last_message_timestamp_ms: BASE_MS + 200_000i64
+                unread_count: 2u32
+            }
+        ]
+        total_count: 10u64
+        next_cursor: "cur1"
+    }
+    let r1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.Chats { cursor: "" }
+        response: ok_response(.ListChats(page1.clone()))
+    })
+    assert !has_pending(state.clone(), "Chats")
+    assert store.chat_by_id("c4").is_some()
+    match store.chat_by_id("c1") {
+        .Some(chat) => {
+            assert chat.title == "Ana 2"
+            assert chat.avatar_path == "old.png"
+        },
+        .None => assert false
+    }
+    assert state.total_chats == 10u64
+    assert state.next_chat_cursor == "cur1"
+    assert !state.loaded_later_chat_page
+    assert state.screen == wf.app.navigation.Screen.Chats
+    assert state.sync_ready
+    assert has_action(r1, "Request:RepairRecentReactions")
+
+    // Segunda pagina: marca loaded_later y avanza el cursor.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.LoadChats { cursor: "cur1" })
+    let page2 = wf.protocol.ListChatsResponse {
+        chats: []
+        total_count: 12u64
+        next_cursor: "cur2"
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.Chats { cursor: "cur1" }
+        response: ok_response(.ListChats(page2.clone()))
+    })
+    assert state.loaded_later_chat_page
+    assert state.next_chat_cursor == "cur2"
+    assert state.total_chats == 12u64
+
+    // Una pagina inicial que llega tarde no pisa el cursor mas nuevo.
+    let page3 = wf.protocol.ListChatsResponse {
+        chats: []
+        total_count: 12u64
+        next_cursor: "curX"
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.Chats { cursor: "" }
+        response: ok_response(.ListChats(page3.clone()))
+    })
+    assert state.next_chat_cursor == "cur2"
+
+    // Cuenta sin chats ni cuenta lista: sigue en arranque.
+    let state2 = wf.app.navigation.NavigationState.new()
+    let store2 = seed_store()
+    let _ = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.Chats { cursor: "" }
+        response: ok_response(.ListChats(wf.protocol.ListChatsResponse {}))
+    })
+    assert state2.screen == wf.app.navigation.Screen.Starting
+    assert !state2.sync_ready
+    assert state2.next_chat_cursor == ""
+
+    // Con la cuenta lista, una lista vacia pasa a chats.
+    state2.account_ready = true
+    let _ = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.Chats { cursor: "" }
+        response: ok_response(.ListChats(wf.protocol.ListChatsResponse { chats: [], next_cursor: "n" }))
+    })
+    assert state2.screen == wf.app.navigation.Screen.Chats
+    assert state2.next_chat_cursor == "n"
+
+    // Error de Chats: toast generico.
+    state2.toast_error = Option<str>.None
+    let _ = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.Chats { cursor: "n" }
+        error: rpc_err("failed", "nope", true)
+    })
+    assert state2.toast_error == Option<str>.Some(wf.app.navigation.TEXT_SOMETHING_WRONG)
+}
+
+test "navigation: older and newer message pagination" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    store.select_chat("c1")
+    state.message_generation = 2u64
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(text_msg("c1", "m1", false, BASE_MS + 10i64, "uno"))
+    msgs.push(text_msg("c1", "m2", false, BASE_MS + 20i64, "dos"))
+    store.set_messages("c1", msgs)
+
+    let a1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.LoadOlderMessages)
+    assert action_count(a1, "Request:MessagesPrepend") == 1u64
+    assert has_pending(state.clone(), "MessagesPrepend")
+    match state.pending_prepend_anchor.clone() {
+        .Some(anchor) => assert anchor.message_id == "m1",
+        .None => assert false
+    }
+    let a2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.LoadOlderMessages)
+    assert action_count(a2, "Request:MessagesPrepend") == 0u64
+
+    let older_page = wf.protocol.ListMessagesResponse {
+        messages: [text_msg("c1", "m0", false, BASE_MS + 5i64, "cero")]
+        has_more: true
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.Messages { chat_id: "c1", prepend: true, generation: 2u64 }
+        response: ok_response(.ListMessages(older_page.clone()))
+    })
+    assert state.has_older_messages
+    let loaded = store.messages_for("c1")
+    assert loaded.len() == 3u64
+    assert loaded[0u64].id == "m0"
+
+    // Error de pagina anterior: suelta el ancla y avisa.
+    state.pending_prepend_anchor = Option<wf.app.navigation.PendingPrependAnchor>.Some(wf.app.navigation.PendingPrependAnchor {
+        message_id: "m0"
+        offset_y: 12.0
+    })
+    state.toast_error = Option<str>.None
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.Messages { chat_id: "c1", prepend: true, generation: 2u64 }
+        error: rpc_err("failed", "nope", true)
+    })
+    assert state.pending_prepend_anchor.is_none()
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_SOMETHING_WRONG)
+
+    // Respuesta no-prepend: upsert, scroll al fondo y precargas.
+    let fresh_page = wf.protocol.ListMessagesResponse {
+        messages: [text_msg("c1", "m3", false, BASE_MS + 30i64, "tres")]
+        has_more: false
+    }
+    let r2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.Messages { chat_id: "c1", prepend: false, generation: 2u64 }
+        response: ok_response(.ListMessages(fresh_page.clone()))
+    })
+    assert store.messages_for("c1").len() == 4u64
+    assert !state.has_older_messages
+    assert state.scroll_to_bottom_generation == Option<u64>.Some(2u64)
+    assert action_count(r2.clone(), "QueueChatAudios") == 1u64
+    assert action_count(r2.clone(), "QueueBotPictures") == 1u64
+    assert action_count(r2, "PumpImageQueue") == 1u64
+
+    // Cargar mas nuevos.
+    state.has_newer_messages = true
+    state.newer_activity = true
+    state.messages_scrolled_up = false
+    state.scroll_to_bottom_generation = Option<u64>.None
+    let n1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.LoadNewerMessages)
+    assert action_count(n1, "Request:MessagesAfter") == 1u64
+    assert !state.newer_activity
+    assert has_pending(state.clone(), "MessagesAfter")
+    let n2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.LoadNewerMessages)
+    assert action_count(n2, "Request:MessagesAfter") == 0u64
+
+    let newer_page = wf.protocol.ListMessagesAfterResponse {
+        messages: [text_msg("c1", "m4", false, BASE_MS + 40i64, "cuatro")]
+        has_more: false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.MessagesAfter { chat_id: "c1", generation: 2u64 }
+        response: ok_response(.ListMessagesAfter(newer_page.clone()))
+    })
+    assert store.messages_for("c1").len() == 5u64
+    assert !state.has_newer_messages
+    assert state.scroll_to_bottom_generation == Option<u64>.Some(2u64)
+
+    // Desplazado hacia arriba: no fuerza scroll al fondo.
+    state.has_newer_messages = true
+    state.messages_scrolled_up = true
+    state.scroll_to_bottom_generation = Option<u64>.None
+    let newer_page2 = wf.protocol.ListMessagesAfterResponse {
+        messages: [text_msg("c1", "m5", false, BASE_MS + 50i64, "cinco")]
+        has_more: true
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.MessagesAfter { chat_id: "c1", generation: 2u64 }
+        response: ok_response(.ListMessagesAfter(newer_page2.clone()))
+    })
+    assert state.has_newer_messages
+    assert state.scroll_to_bottom_generation.is_none()
+    assert store.message_by_id("c1", "m5").is_some()
+
+    // Guardas y error de MessagesAfter.
+    let state2 = wf.app.navigation.NavigationState.new()
+    let store2 = seed_store()
+    store2.select_chat("c1")
+    store2.set_messages("c1", [text_msg("c1", "m1", false, BASE_MS + 10i64, "uno")])
+    state2.message_generation = 2u64
+    let g0 = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.LoadNewerMessages)
+    assert g0.is_empty()
+    state2.has_newer_messages = true
+    let g1 = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.LoadNewerMessages)
+    assert action_count(g1, "Request:MessagesAfter") == 1u64
+    state2.toast_error = Option<str>.None
+    let _ = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.MessagesAfter { chat_id: "c1", generation: 2u64 }
+        error: rpc_err("failed", "nope", true)
+    })
+    assert state2.newer_load_failed
+    assert state2.toast_error == Option<str>.Some(wf.app.navigation.TEXT_SOMETHING_WRONG)
+    let g2 = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.LoadNewerMessages)
+    assert action_count(g2, "Request:MessagesAfter") == 0u64
+
+    // JumpToBottom: refresca si hay novedad, si no baja y marca leido.
+    let state3 = wf.app.navigation.NavigationState.new()
+    let store3 = seed_store()
+    store3.select_chat("c1")
+    state3.message_generation = 2u64
+    store3.set_messages("c1", [text_msg("c1", "m1", false, BASE_MS + 10i64, "uno")])
+    let j1 = update(mut state3, mut store3, wf.app.navigation.NavigationMsg.JumpToBottom)
+    assert has_action(j1.clone(), "ScrollMessagesToBottom")
+    assert has_action(j1, "Request:MarkRead")
+    state3.has_newer_messages = true
+    let j2 = update(mut state3, mut store3, wf.app.navigation.NavigationMsg.JumpToBottom)
+    assert has_action(j2.clone(), "Request:OpenMessageWindow")
+    assert action_count(j2, "ScrollMessagesToBottom") == 0u64
+    assert state3.message_generation == 3u64
+
+    // PageMessages: flechas de scroll.
+    let down = update(mut state3, mut store3, wf.app.navigation.NavigationMsg.PageMessages { down: true })
+    let up = update(mut state3, mut store3, wf.app.navigation.NavigationMsg.PageMessages { down: false })
+    let down_ok = false
+    let up_ok = false
+    for i in 0..down.len() {
+        match down[i].clone() {
+            .PageMessages { delta_y } => {
+                assert delta_y == -350.0
+                down_ok = true
+            },
+            _ => ()
+        }
+    }
+    for i in 0..up.len() {
+        match up[i].clone() {
+            .PageMessages { delta_y } => {
+                assert delta_y == 350.0
+                up_ok = true
+            },
+            _ => ()
+        }
+    }
+    assert down_ok
+    assert up_ok
+
+    // Chats adyacentes respetan la lista visible.
+    let state4 = wf.app.navigation.NavigationState.new()
+    let store4 = seed_store()
+    let visible = wf.app.navigation.visible_chat_ids(state4.clone(), store4.clone())
+    assert visible.len() == 2u64
+    let visible_first = visible[0u64].clone()
+    let visible_second = visible[1u64].clone()
+    let _ = update(mut state4, mut store4, wf.app.navigation.NavigationMsg.SelectAdjacentChat { next: true })
+    assert store4.selected_chat_id == Option<str>.Some(visible_first.clone())
+    let _ = update(mut state4, mut store4, wf.app.navigation.NavigationMsg.SelectAdjacentChat { next: true })
+    assert store4.selected_chat_id == Option<str>.Some(visible_second.clone())
+    let _ = update(mut state4, mut store4, wf.app.navigation.NavigationMsg.SelectAdjacentChat { next: true })
+    assert store4.selected_chat_id == Option<str>.Some(visible_second.clone())
+    let _ = update(mut state4, mut store4, wf.app.navigation.NavigationMsg.SelectAdjacentChat { next: false })
+    assert store4.selected_chat_id == Option<str>.Some(visible_first.clone())
+    let _ = update(mut state4, mut store4, wf.app.navigation.NavigationMsg.SelectAdjacentChat { next: false })
+    assert store4.selected_chat_id == Option<str>.Some(visible_first.clone())
+
+    // scroll_to_message centra el mensaje en su fila.
+    let state5 = wf.app.navigation.NavigationState.new()
+    let store5 = seed_store()
+    store5.select_chat("c1")
+    let list: Vec<wf.protocol.Message> = []
+    list.push(text_msg("c1", "m1", false, BASE_MS + 10i64, "uno"))
+    list.push(text_msg("c1", "m2", false, BASE_MS + 20i64, "dos"))
+    store5.set_messages("c1", list)
+    let sc = update(mut state5, mut store5, wf.app.navigation.NavigationMsg.ScrollToMessage { message_id: "m2" })
+    let centered = false
+    for i in 0..sc.len() {
+        match sc[i].clone() {
+            .ScrollMessagesTo { index, center } => {
+                assert index == 1u64
+                assert center
+                centered = true
+            },
+            _ => ()
+        }
+    }
+    assert centered
+    let sc2 = update(mut state5, mut store5, wf.app.navigation.NavigationMsg.ScrollToMessage { message_id: "nope" })
+    assert sc2.is_empty()
+}
+
+test "navigation: window, around and after responses" {
+    // OpenMessageWindow: reemplaza la ventana y navega al primer no leido.
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    store.upsert_chat(chat_direct("c1", "Ana", "5493816041868", BASE_MS + 200_000i64, 5u32))
+    store.select_chat("c1")
+    state.message_generation = 3u64
+    state.now_ms = BASE_MS
+    let page = wf.protocol.OpenMessageWindowResponse {
+        messages: [
+            text_msg("c1", "m1", false, BASE_MS + 10i64, "uno")
+            text_msg("c1", "m2", true, BASE_MS + 20i64, "dos")
+        ]
+        has_older: true
+        has_newer: true
+        first_unread_message_id: "m1"
+    }
+    let actions = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.OpenMessageWindow { chat_id: "c1", generation: 3u64 }
+        response: ok_response(.OpenMessageWindow(page.clone()))
+    })
+    assert store.messages_for("c1").len() == 2u64
+    assert state.has_older_messages
+    assert state.has_newer_messages
+    assert !state.newer_activity
+    assert state.pending_top_scroll_id == Option<str>.Some("m1")
+    assert state.scroll_to_bottom_generation.is_none()
+    assert has_action(actions.clone(), "QueueBotPictures")
+    assert has_action(actions.clone(), "PumpImageQueue")
+    assert has_action(actions.clone(), "Request:MarkRead")
+    match store.chat_by_id("c1") {
+        .Some(chat) => assert chat.unread_count == 0u32,
+        .None => assert false
+    }
+
+    // Sin no leidos: baja al fondo y no manda recibo si no hay entrantes.
+    let state2 = wf.app.navigation.NavigationState.new()
+    let store2 = seed_store()
+    store2.select_chat("c1")
+    state2.message_generation = 1u64
+    let page2 = wf.protocol.OpenMessageWindowResponse {
+        messages: [text_msg("c1", "m2", true, BASE_MS + 20i64, "dos")]
+        has_older: false
+        has_newer: false
+        first_unread_message_id: ""
+    }
+    let a2 = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.OpenMessageWindow { chat_id: "c1", generation: 1u64 }
+        response: ok_response(.OpenMessageWindow(page2.clone()))
+    })
+    assert state2.scroll_to_bottom_generation == Option<u64>.Some(1u64)
+    assert state2.pending_top_scroll_id.is_none()
+    assert action_count(a2, "Request:MarkRead") == 0u64
+
+    // Generacion vieja: se ignora.
+    let state3 = wf.app.navigation.NavigationState.new()
+    let store3 = seed_store()
+    store3.select_chat("c1")
+    state3.message_generation = 5u64
+    let a3 = update(mut state3, mut store3, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.OpenMessageWindow { chat_id: "c1", generation: 4u64 }
+        response: ok_response(.OpenMessageWindow(page.clone()))
+    })
+    assert store3.messages_for("c1").is_empty()
+    assert a3.is_empty()
+
+    // MessagesAround: ventana centrada en el mensaje y objetivo temporal.
+    let state4 = wf.app.navigation.NavigationState.new()
+    let store4 = seed_store()
+    store4.select_chat("c1")
+    state4.message_generation = 2u64
+    state4.now_ms = BASE_MS
+    store4.set_messages("c1", [text_msg("c1", "old", false, BASE_MS, "viejo")])
+    let around = wf.protocol.ListMessagesAroundResponse {
+        messages: [
+            text_msg("c1", "m1", false, BASE_MS + 10i64, "uno")
+            text_msg("c1", "m2", false, BASE_MS + 20i64, "dos")
+        ]
+        has_older: true
+        has_newer: true
+        anchor_message_id: "m1"
+    }
+    let _ = update(mut state4, mut store4, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.MessagesAround { chat_id: "c1", message_id: "m1", generation: 2u64 }
+        response: ok_response(.ListMessagesAround(around.clone()))
+    })
+    assert store4.messages_for("c1").len() == 2u64
+    assert state4.has_older_messages
+    assert state4.has_newer_messages
+    assert !state4.newer_activity
+    assert state4.pending_search_scroll_id == Option<str>.Some("m1")
+    assert state4.search_target_message_id == Option<str>.Some("m1")
+    assert state4.search_target_expires_at == Option<i64>.Some(BASE_MS + 3_000i64)
+
+    // Ancla distinta: no pisa el store.
+    store4.set_messages("c1", [text_msg("c1", "keep", false, BASE_MS, "keep")])
+    let bad_around = wf.protocol.ListMessagesAroundResponse {
+        messages: [text_msg("c1", "z", false, BASE_MS, "z")]
+        anchor_message_id: "otro"
+    }
+    let _ = update(mut state4, mut store4, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.MessagesAround { chat_id: "c1", message_id: "m1", generation: 2u64 }
+        response: ok_response(.ListMessagesAround(bad_around.clone()))
+    })
+    assert store4.messages_for("c1").len() == 1u64
+    assert store4.messages_for("c1")[0u64].id == "keep"
+
+    // Error de MessagesAround: recarga la conversacion y avisa.
+    let state5 = wf.app.navigation.NavigationState.new()
+    let store5 = seed_store()
+    store5.select_chat("c1")
+    state5.message_generation = 2u64
+    store5.set_messages("c1", [text_msg("c1", "m1", false, BASE_MS, "uno")])
+    state5.search_target_message_id = Option<str>.Some("m1")
+    state5.search_target_expires_at = Option<i64>.Some(BASE_MS + 3_000i64)
+    state5.pending_search_scroll_id = Option<str>.Some("m1")
+    let e1 = update(mut state5, mut store5, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.MessagesAround { chat_id: "c1", message_id: "m1", generation: 2u64 }
+        error: rpc_err("not_found", "nope", false)
+    })
+    assert state5.message_generation == 3u64
+    assert has_action(e1, "Request:OpenMessageWindow")
+    assert state5.search_target_message_id.is_none()
+    assert state5.pending_search_scroll_id.is_none()
+    assert state5.search_target_expires_at.is_none()
+    assert state5.toast_error == Option<str>.Some(wf.app.navigation.TEXT_MESSAGE_NOT_FOUND)
+}
+
+test "navigation: mark read dedupe, retry and errors" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    store.select_chat("c1")
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(text_msg("c1", "m1", false, BASE_MS + 10i64, "uno"))
+    msgs.push(text_msg("c1", "m2", true, BASE_MS + 20i64, "dos"))
+    store.set_messages("c1", msgs)
+
+    let a1: Vec<wf.app.navigation.NavigationAction> = []
+    wf.app.navigation.mark_read(mut state, mut store, mut a1)
+    assert state.last_mark_read_id == Option<str>.Some("m1")
+    assert action_count(a1, "Request:MarkRead") == 1u64
+    assert has_pending(state.clone(), "MarkRead")
+    match store.chat_by_id("c1") {
+        .Some(chat) => assert chat.unread_count == 0u32,
+        .None => assert false
+    }
+    // Con un recibo en vuelo no se manda otro.
+    let a2: Vec<wf.app.navigation.NavigationAction> = []
+    wf.app.navigation.mark_read(mut state, mut store, mut a2)
+    assert a2.is_empty()
+    // Sin pendientes, el mismo ultimo mensaje y sin no leidos no repite.
+    state.pending = []
+    let a3: Vec<wf.app.navigation.NavigationAction> = []
+    wf.app.navigation.mark_read(mut state, mut store, mut a3)
+    assert a3.is_empty()
+    // Un entrante nuevo vuelve a confirmar.
+    store.upsert_message(text_msg("c1", "m3", false, BASE_MS + 30i64, "tres"))
+    let a4: Vec<wf.app.navigation.NavigationAction> = []
+    wf.app.navigation.mark_read(mut state, mut store, mut a4)
+    assert state.last_mark_read_id == Option<str>.Some("m3")
+    assert action_count(a4, "Request:MarkRead") == 1u64
+
+    // Error reintentable en el chat abierto: arma reintento y limpia last.
+    let state2 = wf.app.navigation.NavigationState.new()
+    let store2 = seed_store()
+    state2.now_ms = BASE_MS
+    store2.select_chat("c1")
+    store2.set_messages("c1", [text_msg("c1", "m1", false, BASE_MS + 10i64, "uno")])
+    let na: Vec<wf.app.navigation.NavigationAction> = []
+    wf.app.navigation.mark_read(mut state2, mut store2, mut na)
+    assert has_pending(state2.clone(), "MarkRead")
+    let _ = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.MarkRead { chat_id: "c1", previous_unread: 2u32 }
+        error: rpc_err("timeout", "nope", true)
+    })
+    assert state2.last_mark_read_id.is_none()
+    assert state2.mark_read_retry_at == Option<i64>.Some(BASE_MS + 10_000i64)
+    assert state2.toast_error == Option<str>.Some(wf.app.navigation.TEXT_SOMETHING_WRONG)
+    let before = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.RetryMarkRead)
+    assert action_count(before, "Request:MarkRead") == 0u64
+    assert state2.mark_read_retry_at.is_some()
+    state2.now_ms = BASE_MS + 10_000i64
+    let after = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.RetryMarkRead)
+    assert action_count(after, "Request:MarkRead") == 1u64
+    assert state2.mark_read_retry_at.is_none()
+    assert has_pending(state2.clone(), "MarkRead")
+
+    // Error de un chat que ya no esta abierto: restaura el contador.
+    let state3 = wf.app.navigation.NavigationState.new()
+    let store3 = seed_store()
+    store3.select_chat("c2")
+    let _ = store3.mark_chat_read("c1")
+    state3.pending.push(wf.app.rpc.PendingRequest.MarkRead { chat_id: "c1", previous_unread: 3u32 })
+    let _ = update(mut state3, mut store3, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.MarkRead { chat_id: "c1", previous_unread: 3u32 }
+        error: rpc_err("failed", "nope", false)
+    })
+    match store3.chat_by_id("c1") {
+        .Some(chat) => assert chat.unread_count == 3u32,
+        .None => assert false
+    }
+    assert state3.last_mark_read_id.is_none()
+
+    // Marcar leido / no leido desde la lista.
+    let state4 = wf.app.navigation.NavigationState.new()
+    let store4 = seed_store()
+    let mr = update(mut state4, mut store4, wf.app.navigation.NavigationMsg.MarkChatRead { chat_id: "c1" })
+    assert has_action(mr, "Request:MarkRead")
+    match store4.chat_by_id("c1") {
+        .Some(chat) => assert chat.unread_count == 0u32,
+        .None => assert false
+    }
+    let _ = update(mut state4, mut store4, wf.app.navigation.NavigationMsg.MarkChatUnread { chat_id: "c1" })
+    match store4.chat_by_id("c1") {
+        .Some(chat) => assert chat.unread_count > 0u32,
+        .None => assert false
+    }
+}
+
+test "navigation: selection copy, image copy and forward selection" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    store.select_chat("c1")
+    let list: Vec<wf.protocol.Message> = []
+    list.push(text_msg("c1", "m1", false, BASE_MS + 10i64, "hola"))
+    list.push(image_msg("c1", "m2", false, BASE_MS + 20i64, "/tmp/foto.png"))
+    list.push(text_msg("c1", "m3", true, BASE_MS + 30i64, "mio"))
+    list.push(revoked_msg("c1", "m4", BASE_MS + 40i64))
+    list.push(text_msg("c1", "m5", false, BASE_MS + 50i64, ""))
+    list.push(wf.protocol.Message {
+        id: "m6"
+        chat_id: "c1"
+        timestamp_ms: BASE_MS + 60i64
+    })
+    store.set_messages("c1", list)
+
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StartMessageSelection { message_id: "m1" })
+    match state.message_selection.clone() {
+        .Some(sel) => {
+            assert sel.chat_id == "c1"
+            assert sel.ids.contains_str("m1")
+        },
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleMessageSelection { message_id: "m2" })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleMessageSelection { message_id: "m1" })
+    match state.message_selection.clone() {
+        .Some(sel) => {
+            assert !sel.ids.contains_str("m1")
+            assert sel.ids.contains_str("m2")
+        },
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CancelMessageSelection)
+    assert state.message_selection.is_none()
+
+    // Copiar un texto.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StartMessageSelection { message_id: "m1" })
+    let c1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.CopySelectedMessages)
+    assert state.message_selection.is_none()
+    assert state.toast_info == Option<str>.Some(wf.app.navigation.TEXT_SELECTION_COPIED)
+    let copied = false
+    for i in 0..c1.len() {
+        match c1[i].clone() {
+            .ClipboardText { text } => {
+                assert text == "hola"
+                copied = true
+            },
+            _ => ()
+        }
+    }
+    assert copied
+
+    // Copiar una imagen desde la seleccion y limpiar al terminar.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StartMessageSelection { message_id: "m2" })
+    let c2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.CopySelectedMessages)
+    assert has_action(c2, "CopyImage")
+    assert state.copy_image_clears_selection
+    assert state.message_selection.is_some()
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CopyImageResult {
+        chat_id: "c1"
+        message_id: "m2"
+        ok: true
+        error: ""
+    })
+    assert state.toast_info == Option<str>.Some(wf.app.navigation.TEXT_PHOTO_COPIED)
+    assert state.message_selection.is_none()
+    assert !state.copy_image_clears_selection
+
+    // Error al copiar la imagen conserva la seleccion y avisa.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StartMessageSelection { message_id: "m2" })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CopySelectedMessages)
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CopyImageResult {
+        chat_id: "c1"
+        message_id: "m2"
+        ok: false
+        error: "boom"
+    })
+    assert state.message_selection.is_some()
+    assert state.toast_error.is_some()
+    match state.toast_error {
+        .Some(text) => assert text.contains("boom"),
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CopyImageResult {
+        chat_id: "c1"
+        message_id: "m2"
+        ok: false
+        error: ""
+    })
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_PHOTO_COPY_FAILED)
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CancelMessageSelection)
+
+    // Varios textos se unen con salto de linea.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StartMessageSelection { message_id: "m1" })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleMessageSelection { message_id: "m3" })
+    let c3 = update(mut state, mut store, wf.app.navigation.NavigationMsg.CopySelectedMessages)
+    let joined_ok = false
+    for i in 0..c3.len() {
+        match c3[i].clone() {
+            .ClipboardText { text } => {
+                assert text == "hola\nmio"
+                joined_ok = true
+            },
+            _ => ()
+        }
+    }
+    assert joined_ok
+    assert state.message_selection.is_none()
+
+    // Solo un texto vacio: no hay nada para copiar y la seleccion queda.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StartMessageSelection { message_id: "m5" })
+    let c4 = update(mut state, mut store, wf.app.navigation.NavigationMsg.CopySelectedMessages)
+    assert action_count(c4, "ClipboardText") == 0u64
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_SELECTION_NO_TEXT)
+    assert state.message_selection.is_some()
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CancelMessageSelection)
+
+    // Reenvio de seleccion: excluye revocados y abre el selector.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StartMessageSelection { message_id: "m1" })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleMessageSelection { message_id: "m2" })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ToggleMessageSelection { message_id: "m4" })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ForwardSelectedMessages)
+    let picker = state.forward_picker
+    assert picker.is_some()
+    match picker {
+        .Some(value) => {
+            assert value.source_chat_id == "c1"
+            assert value.message_ids.len() == 2u64
+            assert value.message_ids[0u64] == "m1"
+            assert value.message_ids[1u64] == "m2"
+        },
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnForwardAction {
+        action: wf.app.message_actions.ForwardAction.Cancel
+    })
+    assert state.forward_picker.is_none()
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CancelMessageSelection)
+
+    // Sin contenido: no se puede reenviar.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StartMessageSelection { message_id: "m6" })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.ForwardSelectedMessages)
+    assert state.forward_picker.is_none()
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_SELECTION_CANNOT_FORWARD)
+}
+
+test "navigation: delete message optimistic, success and rollback" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    store.select_chat("c1")
+    let list: Vec<wf.protocol.Message> = []
+    list.push(text_msg("c1", "m1", false, BASE_MS + 10i64, "uno"))
+    list.push(image_msg("c1", "m2", false, BASE_MS + 20i64, "/tmp/f.png"))
+    list.push(text_msg("c1", "m3", true, BASE_MS + 30i64, "mio"))
+    store.set_messages("c1", list)
+
+    // Para todos solo vale en mensajes propios.
+    let bad = update(mut state, mut store, wf.app.navigation.NavigationMsg.DeleteMessage {
+        message_id: "m1"
+        delete_for_everyone: true
+    })
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_ONLY_OWN_DELETE)
+    assert action_count(bad, "PlayDeletedSound") == 0u64
+    assert store.message_by_id("c1", "m1").is_some()
+
+    // Borrado optimista propio y respuesta con la lapida.
+    let a1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.DeleteMessage {
+        message_id: "m3"
+        delete_for_everyone: true
+    })
+    assert has_action(a1, "PlayDeletedSound")
+    assert store.message_by_id("c1", "m3").is_none()
+    assert state.pending_message_deletes.lookup_str(wf.app.navigation.pair_key("c1", "m3")).is_some()
+    assert has_pending(state.clone(), "DeleteMessage")
+    let tombstone = revoked_msg("c1", "m3", BASE_MS + 35i64)
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.DeleteMessage { chat_id: "c1", message_id: "m3" }
+        response: ok_response(.DeleteMessage(wf.protocol.DeleteMessageResponse { message: Option<wf.protocol.Message>.Some(tombstone) }))
+    })
+    assert state.pending_message_deletes.lookup_str(wf.app.navigation.pair_key("c1", "m3")).is_none()
+    assert store.message_by_id("c1", "m3").is_none()
+    assert !has_pending(state.clone(), "DeleteMessage")
+
+    // Error: restaura el mensaje anterior y avisa.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.DeleteMessage {
+        message_id: "m1"
+        delete_for_everyone: false
+    })
+    assert store.message_by_id("c1", "m1").is_none()
+    state.toast_error = Option<str>.None
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.DeleteMessage { chat_id: "c1", message_id: "m1" }
+        error: rpc_err("failed", "nope", false)
+    })
+    assert store.message_by_id("c1", "m1").is_some()
+    assert state.pending_message_deletes.lookup_str(wf.app.navigation.pair_key("c1", "m1")).is_none()
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_MESSAGE_DELETE_FAILED)
+
+    // Borrar varios limpia la seleccion multiple.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StartMessageSelection { message_id: "m1" })
+    let ids: Vec<str> = []
+    ids.push("m1".clone())
+    ids.push("m2".clone())
+    let am = update(mut state, mut store, wf.app.navigation.NavigationMsg.DeleteMessages {
+        message_ids: ids.clone()
+        delete_for_everyone: false
+    })
+    assert action_count(am, "Request:DeleteMessage") == 2u64
+    assert state.message_selection.is_none()
+    assert store.message_by_id("c1", "m1").is_none()
+    assert store.message_by_id("c1", "m2").is_none()
+}
+
+test "navigation: pins, stars, favorites and translation" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    state.language = "es"
+    store.select_chat("c1")
+    let list: Vec<wf.protocol.Message> = []
+    list.push(text_msg("c1", "m1", false, BASE_MS + 10i64, "hola"))
+    list.push(text_msg("c1", "m2", false, BASE_MS + 20i64, "chau"))
+    store.set_messages("c1", list)
+
+    // Pin: la generacion mas nueva gana y pide recargar los fijados.
+    let p1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetMessagePin { message_id: "m1", pinned: true })
+    assert has_action(p1, "Request:SetMessagePin")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetMessagePin { message_id: "m1", pinned: false })
+    let stale = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.SetMessagePin { chat_id: "c1", message_id: "m1", generation: 1u64 }
+        response: ok_response(.SetMessagePin(wf.protocol.SetMessagePinResponse {}))
+    })
+    assert action_count(stale, "Request:PinnedMessages") == 0u64
+    let current = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.SetMessagePin { chat_id: "c1", message_id: "m1", generation: 2u64 }
+        response: ok_response(.SetMessagePin(wf.protocol.SetMessagePinResponse {}))
+    })
+    assert action_count(current, "Request:PinnedMessages") == 1u64
+    let pins: Vec<wf.protocol.PinnedMessage> = []
+    pins.push(wf.protocol.PinnedMessage {
+        message_id: "m1"
+        pinned_at_ms: BASE_MS
+        available: true
+    })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.PinnedMessages { chat_id: "c1" }
+        response: ok_response(.ListPinnedMessages(wf.protocol.ListPinnedMessagesResponse { pins: pins.clone() }))
+    })
+    assert wf.app.navigation.message_is_pinned(state.clone(), "c1", "m1")
+    assert !wf.app.navigation.message_is_pinned(state.clone(), "c1", "m2")
+
+    // Estrellas: alterna y guarda siempre.
+    let s1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetMessageStar {
+        chat_id: "c1"
+        message_id: "m1"
+        wanted: true
+    })
+    assert has_action(s1, "SaveStarred")
+    assert wf.app.navigation.message_is_starred(state.clone(), "c1", "m1")
+    let s2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetMessageStar {
+        chat_id: "c1"
+        message_id: "m1"
+        wanted: true
+    })
+    assert has_action(s2, "SaveStarred")
+    assert wf.app.navigation.message_is_starred(state.clone(), "c1", "m1")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetMessageStar {
+        chat_id: "c1"
+        message_id: "m1"
+        wanted: false
+    })
+    assert !wf.app.navigation.message_is_starred(state.clone(), "c1", "m1")
+
+    // Errores al guardar favoritos y estrellas.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.FavoritesSaveFailed { error: "boom" })
+    assert state.toast_error.is_some()
+    match state.toast_error {
+        .Some(text) => assert text.contains("boom"),
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StarredSaveFailed { error: "boom" })
+    assert state.toast_error.is_some()
+    match state.toast_error {
+        .Some(text) => {
+            assert text.contains("boom")
+            assert text.contains(wf.app.navigation.TEXT_STAR_SAVE_FAILED)
+        },
+        .None => assert false
+    }
+
+    // Traduccion: cache, carga y error.
+    let t1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.TranslateMessage {
+        message_id: "m1"
+        text: "hola"
+    })
+    assert has_action(t1, "Translate")
+    assert state.toast_info == Option<str>.Some(wf.app.navigation.TEXT_TRANSLATING)
+    let key = wf.app.navigation.translation_key("m1", "es")
+    assert key == "es:m1"
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.TranslationLoaded {
+        message_id: "m1"
+        text: "hola!"
+    })
+    assert state.translation_cache.lookup_str(key.clone()) == Option<str>.Some("hola!")
+    assert state.toast_info == Option<str>.Some("hola!")
+    let t2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.TranslateMessage {
+        message_id: "m1"
+        text: "hola"
+    })
+    assert action_count(t2, "Translate") == 0u64
+    assert state.toast_info == Option<str>.Some("hola!")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.TranslationFailed { error: "fallo" })
+    assert state.toast_error == Option<str>.Some("fallo")
+}
+
+test "navigation: clear and delete chat responses" {
+    // ClearChat limpia mensajes, pines y capas del chat abierto.
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    store.select_chat("c1")
+    let list: Vec<wf.protocol.Message> = []
+    list.push(text_msg("c1", "m1", false, BASE_MS + 10i64, "uno"))
+    list.push(text_msg("c1", "m2", false, BASE_MS + 20i64, "dos"))
+    store.set_messages("c1", list)
+    let pins: Vec<wf.protocol.PinnedMessage> = []
+    pins.push(wf.protocol.PinnedMessage { message_id: "m1", available: true })
+    state.pinned_messages.insert("c1", pins.clone())
+    state.image_viewer_open = true
+    state.replying_to_message_id = Option<str>.Some("m1")
+    let ids: Set<str> = Set.new()
+    ids.insert("m1".clone())
+    state.message_selection = Option<wf.app.navigation.MessageSelection>.Some(wf.app.navigation.MessageSelection {
+        chat_id: "c1"
+        ids: ids.clone()
+    })
+    let cleared_chat = chat_direct("c1", "Ana clear", "5493816041868", BASE_MS, 0u32)
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.ClearChat { chat_id: "c1" }
+        response: ok_response(.ClearChat(wf.protocol.ClearChatResponse { chat: Option<wf.protocol.Chat>.Some(cleared_chat) }))
+    })
+    assert store.messages_for("c1").is_empty()
+    assert state.pinned_messages.lookup_str("c1").is_none()
+    assert !state.image_viewer_open
+    assert state.replying_to_message_id.is_none()
+    assert state.message_selection.is_none()
+    match store.chat_by_id("c1") {
+        .Some(chat) => assert chat.title == "Ana clear",
+        .None => assert false
+    }
+
+    // Error de ClearChat: avisa y no toca los mensajes.
+    store.set_messages("c1", list.clone())
+    state.toast_error = Option<str>.None
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.ClearChat { chat_id: "c1" }
+        error: rpc_err("failed", "nope", false)
+    })
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_CLEAR_FAILED)
+    assert store.messages_for("c1").len() == 2u64
+
+    // DeleteChat del chat abierto: pasa a la pestana siguiente.
+    let state2 = wf.app.navigation.NavigationState.new()
+    let store2 = seed_store()
+    store2.select_chat("c1")
+    store2.set_messages("c1", [text_msg("c1", "m1", false, BASE_MS + 10i64, "uno")])
+    state2.recent_chat_ids = ["c1", "c2"]
+    state2.chat_drafts.insert("c1", wf.app.navigation.ChatDraft { text: "borrador" })
+    state2.drafts_dirty = false
+    let favs: Set<str> = Set.new()
+    favs.insert("c1".clone())
+    state2.favorites = favs
+    let starred: Map<str, Set<str>> = Map.new()
+    let star_ids: Set<str> = Set.new()
+    star_ids.insert("m1".clone())
+    starred.insert("c1", star_ids.clone())
+    state2.starred = starred
+    state2.pinned_messages.insert("c1", pins.clone())
+    state2.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(wf.app.chat_info.ChatInfoState.new("c1"))
+    state2.image_viewer_open = true
+    state2.replying_to_message_id = Option<str>.Some("m1")
+    let sel_ids: Set<str> = Set.new()
+    sel_ids.insert("m1".clone())
+    state2.message_selection = Option<wf.app.navigation.MessageSelection>.Some(wf.app.navigation.MessageSelection {
+        chat_id: "c1"
+        ids: sel_ids.clone()
+    })
+    let del_actions = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.DeleteChat { chat_id: "c1" }
+        response: ok_response(.DeleteChat(wf.protocol.DeleteChatResponse { chat_id: "c1" }))
+    })
+    assert store2.chat_by_id("c1").is_none()
+    assert store2.selected_chat_id == Option<str>.Some("c2")
+    assert state2.recent_chat_ids.len() == 1u64
+    assert state2.recent_chat_ids[0u64] == "c2"
+    assert state2.chat_drafts.lookup_str("c1").is_none()
+    assert state2.drafts_dirty
+    assert state2.pinned_messages.lookup_str("c1").is_none()
+    assert state2.chat_info.is_none()
+    assert !state2.image_viewer_open
+    assert state2.replying_to_message_id.is_none()
+    assert state2.message_selection.is_none()
+    assert has_action(del_actions.clone(), "SaveFavorites")
+    assert has_action(del_actions.clone(), "SaveStarred")
+    assert has_action(del_actions.clone(), "SyncShell")
+    assert has_action(del_actions, "Request:OpenMessageWindow")
+
+    // DeleteChat de la ultima pestana: limpia el compositor.
+    let state3 = wf.app.navigation.NavigationState.new()
+    let store3 = seed_store()
+    store3.select_chat("c1")
+    state3.recent_chat_ids = ["c1"]
+    let last_actions = update(mut state3, mut store3, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.DeleteChat { chat_id: "c1" }
+        response: ok_response(.DeleteChat(wf.protocol.DeleteChatResponse {}))
+    })
+    assert store3.chat_by_id("c1").is_none()
+    assert store3.selected_chat_id.is_none()
+    assert state3.recent_chat_ids.is_empty()
+    assert has_action(last_actions, "ClearComposer")
+
+    // Error de DeleteChat: avisa y deja el chat.
+    let state4 = wf.app.navigation.NavigationState.new()
+    let store4 = seed_store()
+    store4.select_chat("c1")
+    state4.toast_error = Option<str>.None
+    let _ = update(mut state4, mut store4, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.DeleteChat { chat_id: "c1" }
+        error: rpc_err("failed", "nope", false)
+    })
+    assert store4.chat_by_id("c1").is_some()
+    assert state4.toast_error == Option<str>.Some(wf.app.navigation.TEXT_DELETE_FAILED)
+}
+
+test "navigation: message menu, item actions and focused action" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS + 60i64
+    store.select_chat("c1")
+    state.message_generation = 1u64
+    let list: Vec<wf.protocol.Message> = []
+    list.push(text_msg("c1", "m1", false, BASE_MS + 10i64, "hola"))
+    list.push(text_msg("c1", "m2", false, BASE_MS + 20i64, "chau"))
+    list.push(text_msg("c1", "m3", true, BASE_MS + 30i64, "mio"))
+    list.push(image_msg("c1", "m4", false, BASE_MS + 40i64, "/tmp/a.jpg"))
+    store.set_messages("c1", list)
+
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m1", x: 50.0, y: 60.0 })
+    let menu = state.message_menu
+    assert menu.is_some()
+    match menu {
+        .Some(value) => {
+            assert value.chat_id == "c1"
+            assert value.message_id == "m1"
+            assert value.position_x == 50.0
+            assert value.position_y == 60.0
+            assert value.text == "hola"
+            assert !value.from_me
+        },
+        .None => assert false
+    }
+    // Un mensaje inexistente no abre menu.
+    let state_empty = wf.app.navigation.NavigationState.new()
+    let store_empty = seed_store()
+    store_empty.select_chat("c1")
+    let _ = update(mut state_empty, mut store_empty, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "zz", x: 1.0, y: 2.0 })
+    assert state_empty.message_menu.is_none()
+
+    // Responder.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.Reply
+    })
+    assert state.message_menu.is_none()
+    assert state.replying_to_message_id == Option<str>.Some("m1")
+    assert state.scroll_to_bottom_generation == Option<u64>.Some(1u64)
+    let d1 = wf.app.navigation.get_draft(state, "c1")
+    assert d1.reply_to_message_id == Option<str>.Some("m1")
+    wf.app.navigation.cancel_reply(mut state, store.clone())
+
+    // Editar texto propio.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m3", x: 1.0, y: 2.0 })
+    let edit_actions = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.Edit
+    })
+    assert state.message_menu.is_none()
+    assert state.replying_to_message_id.is_none()
+    assert has_action(edit_actions, "SetComposerText")
+    let d2 = wf.app.navigation.get_draft(state, "c1")
+    assert d2.text == "mio"
+    assert d2.editing_message_id == Option<str>.Some("m3")
+
+    // Reenviar / seleccionar / borrar / copiar.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m1", x: 1.0, y: 2.0 })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.Forward
+    })
+    assert state.forward_picker.is_some()
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnForwardAction {
+        action: wf.app.message_actions.ForwardAction.Cancel
+    })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m1", x: 1.0, y: 2.0 })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.SelectMessages
+    })
+    assert state.message_selection.is_some()
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CancelMessageSelection)
+
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m1", x: 1.0, y: 2.0 })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.Delete
+    })
+    match state.confirm_delete_message.clone() {
+        .Some(value) => {
+            assert value.message_ids.len() == 1u64
+            assert !value.delete_for_everyone
+        },
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m3", x: 1.0, y: 2.0 })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.DeleteForEveryone
+    })
+    match state.confirm_delete_message.clone() {
+        .Some(value) => assert value.delete_for_everyone,
+        .None => assert false
+    }
+    state.confirm_delete_message = Option<wf.app.overlays.ConfirmDeleteMessageState>.None
+
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m1", x: 1.0, y: 2.0 })
+    let copy_actions = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.Copy
+    })
+    assert has_action(copy_actions, "ClipboardText")
+
+    // Descargar imagen, guardar como y album.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m4", x: 1.0, y: 2.0 })
+    let dl = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.Download
+    })
+    assert has_action(dl, "SaveMessageImage")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m4", x: 1.0, y: 2.0 })
+    let sa = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.SaveAs
+    })
+    assert has_action(sa, "SaveMessageImage")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m4", x: 1.0, y: 2.0 })
+    let da = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.DownloadGroup
+    })
+    assert has_action(da, "SaveImageAlbum")
+
+    // Pin / Unpin y Star / Unstar y Translate.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m1", x: 1.0, y: 2.0 })
+    let pa = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.Pin
+    })
+    assert has_action(pa, "Request:SetMessagePin")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m1", x: 1.0, y: 2.0 })
+    let ua = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.Unpin
+    })
+    assert has_action(ua, "Request:SetMessagePin")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m1", x: 1.0, y: 2.0 })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.Star
+    })
+    assert wf.app.navigation.message_is_starred(state.clone(), "c1", "m1")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m1", x: 1.0, y: 2.0 })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.Unstar
+    })
+    assert !wf.app.navigation.message_is_starred(state.clone(), "c1", "m1")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m1", x: 1.0, y: 2.0 })
+    let tr = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.Translate
+    })
+    assert has_action(tr, "Translate")
+
+    // Menu del mensaje enfocado en el centro de la ventana.
+    state.focused_message_id = Option<str>.Some("m1")
+    state.viewport_width = 1000.0
+    state.viewport_height = 800.0
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMenuForFocusedMessage)
+    match state.message_menu.clone() {
+        .Some(value) => {
+            assert value.position_x == 500.0
+            assert value.position_y == 400.0
+            assert value.highlighted.is_some()
+        },
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenMessageMenu { message_id: "m1", x: 1.0, y: 2.0 })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnMessageAction {
+        action: wf.app.message_actions.MessageAction.Star
+    })
+    assert wf.app.navigation.message_is_starred(state.clone(), "c1", "m1")
+    // Trigger sobre el enfocado alterna segun el estado actual.
+    let ta: Vec<wf.app.navigation.NavigationAction> = []
+    let ok1 = wf.app.navigation.trigger_focused_message_action(
+        mut state,
+        mut store,
+        wf.app.message_actions.MessageAction.Star,
+        mut ta,
+    )
+    assert ok1
+    assert !wf.app.navigation.message_is_starred(state.clone(), "c1", "m1")
+    let tb: Vec<wf.app.navigation.NavigationAction> = []
+    let ok2 = wf.app.navigation.trigger_focused_message_action(
+        mut state,
+        mut store,
+        wf.app.message_actions.MessageAction.Star,
+        mut tb,
+    )
+    assert ok2
+    assert wf.app.navigation.message_is_starred(state.clone(), "c1", "m1")
+
+    // Paso del mensaje enfocado.
+    state.focused_message_id = Option<str>.Some("m1")
+    let st1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.StepFocusedMessage { forward: true })
+    assert state.focused_message_id == Option<str>.Some("m2")
+    assert has_action(st1, "ScrollMessagesTo")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StepFocusedMessage { forward: true })
+    assert state.focused_message_id == Option<str>.Some("m3")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StepFocusedMessage { forward: false })
+    assert state.focused_message_id == Option<str>.Some("m2")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StepFocusedMessage { forward: false })
+    assert state.focused_message_id == Option<str>.Some("m1")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StepFocusedMessage { forward: false })
+    assert state.focused_message_id == Option<str>.Some("m1")
+    state.focused_message_id = Option<str>.None
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.StepFocusedMessage { forward: true })
+    assert state.focused_message_id == Option<str>.Some("m4")
+
+    // Sin foco no hay trigger.
+    state.focused_message_id = Option<str>.None
+    let tc: Vec<wf.app.navigation.NavigationAction> = []
+    assert !wf.app.navigation.trigger_focused_message_action(
+        mut state,
+        mut store,
+        wf.app.message_actions.MessageAction.Copy,
+        mut tc,
+    )
+}
+
+test "navigation: pane focus cycle and escape priority chain" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    store.select_chat("c1")
+    let list: Vec<wf.protocol.Message> = []
+    list.push(text_msg("c1", "m1", false, BASE_MS + 10i64, "uno"))
+    list.push(text_msg("c1", "m2", false, BASE_MS + 20i64, "dos"))
+    store.set_messages("c1", list)
+
+    let f1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.CyclePaneFocus { reverse: false })
+    assert state.active_focus_zone == wf.app.navigation.FocusZone.ChatList
+    assert has_action(f1, "FocusPlace")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CyclePaneFocus { reverse: false })
+    assert state.active_focus_zone == wf.app.navigation.FocusZone.MessageList
+    assert state.focused_message_id == Option<str>.Some("m2")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CyclePaneFocus { reverse: false })
+    assert state.active_focus_zone == wf.app.navigation.FocusZone.Composer
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CyclePaneFocus { reverse: false })
+    assert state.active_focus_zone == wf.app.navigation.FocusZone.NavRail
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CyclePaneFocus { reverse: true })
+    assert state.active_focus_zone == wf.app.navigation.FocusZone.Composer
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CyclePaneFocus { reverse: true })
+    assert state.active_focus_zone == wf.app.navigation.FocusZone.MessageList
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CyclePaneFocus { reverse: true })
+    assert state.active_focus_zone == wf.app.navigation.FocusZone.ChatList
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.CyclePaneFocus { reverse: true })
+    assert state.active_focus_zone == wf.app.navigation.FocusZone.NavRail
+
+    // Sin chat abierto se salta mensajes y compositor.
+    let state0 = wf.app.navigation.NavigationState.new()
+    let store0 = seed_store()
+    let _ = update(mut state0, mut store0, wf.app.navigation.NavigationMsg.CyclePaneFocus { reverse: false })
+    assert state0.active_focus_zone == wf.app.navigation.FocusZone.ChatList
+    let _ = update(mut state0, mut store0, wf.app.navigation.NavigationMsg.CyclePaneFocus { reverse: false })
+    assert state0.active_focus_zone == wf.app.navigation.FocusZone.NavRail
+
+    // Cadena completa de Escape.
+    let s = wf.app.navigation.NavigationState.new()
+    let st = seed_store()
+    st.select_chat("c1")
+    st.set_messages("c1", list.clone())
+    s.avatar_viewer_open = true
+    s.show_shortcuts_help = true
+    s.command_palette_open = true
+    s.confirm_delete_status = Option<str>.Some("status1")
+    s.confirm_delete_message = Option<wf.app.overlays.ConfirmDeleteMessageState>.Some(
+        wf.app.overlays.ConfirmDeleteMessageState.single("m1", false)
+    )
+    s.confirm_chat_action = Option<wf.app.overlays.ConfirmChatActionState>.Some(wf.app.overlays.ConfirmChatActionState {
+        chat_id: "c1"
+        title: "Ana"
+    })
+    let ids: Set<str> = Set.new()
+    ids.insert("m1".clone())
+    s.message_selection = Option<wf.app.navigation.MessageSelection>.Some(wf.app.navigation.MessageSelection {
+        chat_id: "c1"
+        ids: ids.clone()
+    })
+    s.video_fullscreen = true
+    s.media_editor_open = true
+    s.image_viewer_open = true
+    s.image_context_menu_open = true
+    s.viewer_info_open = true
+    s.viewer_reactions_open = true
+    s.emoji_target = Option<str>.Some("m1")
+    s.sticker_tray_open = true
+    s.mention_picker_open = true
+    s.reaction_details = Option<str>.Some("m1")
+    s.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(wf.app.chat_info.ChatInfoState.new("c1"))
+    s.member_panel_open = true
+    s.quick_ask_open = true
+    s.chat_search_open = true
+    s.chat_search_query = "hola"
+    s.replying_to_message_id = Option<str>.Some("m1")
+    s.search_query = "abc"
+    s.sidebar_view = wf.app.navrail.SidebarView.Settings
+    s.search_input_focused = false
+
+    let step = 0u64
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert !s.avatar_viewer_open
+    assert s.show_shortcuts_help
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert !s.show_shortcuts_help
+    assert s.command_palette_open
+    let cp = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert !s.command_palette_open
+    assert has_action(cp, "FocusPlace")
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert s.confirm_delete_status.is_none()
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert s.confirm_delete_message.is_none()
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert s.confirm_chat_action.is_none()
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert s.message_selection.is_none()
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert !s.video_fullscreen
+    let me = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert !s.media_editor_open
+    assert has_action(me, "SyncShell")
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert !s.image_context_menu_open
+    assert s.image_viewer_open
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert !s.viewer_info_open
+    assert s.image_viewer_open
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert !s.viewer_reactions_open
+    assert s.image_viewer_open
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert !s.image_viewer_open
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert s.emoji_target.is_none()
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert !s.sticker_tray_open
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert !s.mention_picker_open
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert s.reaction_details.is_none()
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert s.chat_info.is_none()
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert !s.member_panel_open
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert !s.quick_ask_open
+    let cs = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert !s.chat_search_open
+    assert s.chat_search_query == ""
+    assert has_action(cs, "SetChatSearchInput")
+    let _ = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert s.replying_to_message_id.is_none()
+    let cl = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert s.search_query == ""
+    assert has_action(cl, "SetSearchInput")
+    let sb = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert s.sidebar_view == wf.app.navrail.SidebarView.Chats
+    assert has_action(sb, "SyncShell")
+    let fin = update(mut s, mut st, wf.app.navigation.NavigationMsg.HandleEscape)
+    assert has_action(fin, "FocusPlace")
+    step = step + 1u64
+    assert step == 1u64
+}
+
+test "navigation: forward and share pickers, actions and send responses" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+    state.ui_scale = 1.25
+
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenForwardPicker {
+        chat_id: "c1"
+        message_id: "m1"
+    })
+    match state.forward_picker.clone() {
+        .Some(picker) => {
+            assert picker.source_chat_id == "c1"
+            assert picker.message_ids.len() == 1u64
+            assert picker.message_ids[0u64] == "m1"
+            assert !picker.share_contact
+            assert picker.share_text.is_none()
+            assert picker.chats.len() == 2u64
+        },
+        .None => assert false
+    }
+    let fa = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnForwardAction {
+        action: wf.app.message_actions.ForwardAction.Forward(["c2"])
+    })
+    assert action_count(fa, "Request:ForwardMessage") == 1u64
+    assert has_pending(state.clone(), "ForwardMessage")
+    assert state.forward_picker.is_none()
+    assert state.message_selection.is_none()
+
+    // Varios mensajes y varios destinos.
+    let many: Vec<str> = []
+    many.push("m1".clone())
+    many.push("m2".clone())
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenForwardMany {
+        chat_id: "c1"
+        message_ids: many.clone()
+    })
+    match state.forward_picker.clone() {
+        .Some(picker) => assert picker.message_ids.len() == 2u64,
+        .None => assert false
+    }
+    let targets: Vec<str> = []
+    targets.push("c1".clone())
+    targets.push("c2".clone())
+    let fa2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnForwardAction {
+        action: wf.app.message_actions.ForwardAction.Forward(targets.clone())
+    })
+    assert action_count(fa2, "Request:ForwardMessage") == 4u64
+
+    // Compartir texto desde afuera.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenSharePicker { text: "hola mundo" })
+    match state.forward_picker.clone() {
+        .Some(picker) => {
+            match picker.share_text {
+                .Some(text) => assert text == "hola mundo",
+                .None => assert false
+            }
+            assert picker.message_ids.is_empty()
+        },
+        .None => assert false
+    }
+    let sa = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnForwardAction {
+        action: wf.app.message_actions.ForwardAction.Forward(targets.clone())
+    })
+    assert action_count(sa, "Request:SendText") == 2u64
+    assert has_pending(state.clone(), "SendText")
+
+    // Compartir contacto: solo directos.
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.OpenShareContactPicker)
+    match state.forward_picker.clone() {
+        .Some(picker) => {
+            assert picker.share_contact
+            assert picker.chats.len() == 1u64
+            assert picker.chats[0u64].id == "c1"
+        },
+        .None => assert false
+    }
+    store.select_chat("c2")
+    let contact_targets: Vec<str> = []
+    contact_targets.push("c1".clone())
+    let ca = update(mut state, mut store, wf.app.navigation.NavigationMsg.OnForwardAction {
+        action: wf.app.message_actions.ForwardAction.Forward(contact_targets.clone())
+    })
+    assert action_count(ca, "Request:SendContact") == 1u64
+    assert state.forward_picker.is_none()
+
+    // ShareContactToChat directo y validaciones.
+    let a_direct = update(mut state, mut store, wf.app.navigation.NavigationMsg.ShareContactToChat { contact_chat_id: "c1" })
+    assert action_count(a_direct, "Request:SendContact") == 1u64
+    store.upsert_chat(wf.protocol.Chat {
+        id: "c5"
+        kind: .Direct
+        title: "Sin telefono"
+        last_message_timestamp_ms: BASE_MS
+    })
+    let a_nophone = update(mut state, mut store, wf.app.navigation.NavigationMsg.ShareContactToChat { contact_chat_id: "c5" })
+    assert action_count(a_nophone, "Request:SendContact") == 0u64
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_CONTACT_NO_PHONE)
+
+    // Sin conexion: no reenvia ni comparte.
+    let state2 = wf.app.navigation.NavigationState.new()
+    let store2 = wf.model.Store.new()
+    store2.upsert_chat(chat_direct("c1", "Ana", "5493816041868", BASE_MS, 0u32))
+    let a_off = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.ForwardMessage {
+        source_chat_id: "c1"
+        message_id: "m1"
+        target_chat_id: "c1"
+    })
+    assert action_count(a_off, "Request:ForwardMessage") == 0u64
+    assert state2.toast_error == Option<str>.Some(wf.app.navigation.TEXT_RECONNECT_BEFORE_SEND)
+    store2.select_chat("c1")
+    state2.toast_error = Option<str>.None
+    let a_share_off = update(mut state2, mut store2, wf.app.navigation.NavigationMsg.ShareContactToChat { contact_chat_id: "c1" })
+    assert action_count(a_share_off, "Request:SendContact") == 0u64
+    assert state2.toast_error == Option<str>.Some(wf.app.navigation.TEXT_RECONNECT_BEFORE_SEND)
+
+    // Respuestas de envio: upsert, scroll al chat abierto y sonido.
+    let state3 = wf.app.navigation.NavigationState.new()
+    let store3 = seed_store()
+    store3.select_chat("c1")
+    state3.message_generation = 4u64
+    state3.scroll_to_bottom_generation = Option<u64>.None
+    let sent_actions = update(mut state3, mut store3, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.SendText {
+            chat_id: "c1"
+            draft_text: "hola"
+            reply_to_message_id: Option<str>.None
+            mentions: []
+            draft_id: Option<i64>.None
+        }
+        response: ok_response(.SendText(wf.protocol.SendTextResponse {
+            message: Option<wf.protocol.Message>.Some(text_msg("c1", "tm1", true, BASE_MS + 50i64, "hola"))
+        }))
+    })
+    assert store3.message_by_id("c1", "tm1").is_some()
+    assert state3.scroll_to_bottom_generation == Option<u64>.Some(4u64)
+    assert has_action(sent_actions, "PlaySentSound")
+
+    state3.scroll_to_bottom_generation = Option<u64>.None
+    let contact_actions = update(mut state3, mut store3, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.SendContact { chat_id: "c1", display_name: "Ana" }
+        response: ok_response(.SendContact(wf.protocol.SendContactResponse {
+            message: Option<wf.protocol.Message>.Some(text_msg("c1", "sc1", true, BASE_MS + 60i64, "contacto"))
+        }))
+    })
+    assert store3.message_by_id("c1", "sc1").is_some()
+    assert state3.scroll_to_bottom_generation == Option<u64>.Some(4u64)
+    assert has_action(contact_actions, "PlaySentSound")
+
+    // Reenvio a otro chat: no mueve el scroll del chat abierto.
+    state3.scroll_to_bottom_generation = Option<u64>.None
+    let fwd_actions = update(mut state3, mut store3, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.ForwardMessage {
+            source_chat_id: "c1"
+            message_id: "m1"
+            target_chat_id: "c2"
+        }
+        response: ok_response(.ForwardMessage(wf.protocol.ForwardMessageResponse {
+            message: Option<wf.protocol.Message>.Some(text_msg("c2", "fm1", true, BASE_MS + 70i64, "reenviado"))
+        }))
+    })
+    assert store3.message_by_id("c2", "fm1").is_some()
+    assert state3.scroll_to_bottom_generation.is_none()
+    assert has_action(fwd_actions, "PlaySentSound")
+}
+
+test "navigation: statuses, newsletters and join group responses" {
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    state.now_ms = BASE_MS
+
+    let a1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.LoadStatuses)
+    assert has_action(a1, "Request:Statuses")
+    assert has_pending(state.clone(), "Statuses")
+    let groups: Vec<wf.protocol.StatusGroup> = []
+    groups.push(wf.protocol.StatusGroup { sender_id: "s1", sender_name: "Ana" })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.Statuses
+        response: ok_response(.ListStatuses(wf.protocol.ListStatusesResponse { chat_id: "", groups: groups.clone() }))
+    })
+    assert store.statuses.len() == 1u64
+    assert !has_pending(state.clone(), "Statuses")
+
+    let n1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.LoadNewsletters)
+    assert has_action(n1, "Request:Newsletters")
+    assert state.newsletters_loading
+    assert has_pending(state.clone(), "Newsletters")
+    let list: Vec<wf.protocol.Newsletter> = []
+    list.push(wf.protocol.Newsletter { jid: "n1@newsletter", name: "Canal" })
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.Newsletters
+        response: ok_response(.ListNewsletters(wf.protocol.ListNewslettersResponse { newsletters: list.clone() }))
+    })
+    assert !state.newsletters_loading
+    assert store.newsletters.len() == 1u64
+
+    // Suscribir: vacio no hace nada; una key agrega, selecciona y pide mensajes.
+    let empty = update(mut state, mut store, wf.app.navigation.NavigationMsg.SubscribeNewsletter { invite_key: "   " })
+    assert empty.is_empty()
+    let sub = update(mut state, mut store, wf.app.navigation.NavigationMsg.SubscribeNewsletter { invite_key: "invite1" })
+    assert has_action(sub, "Request:SubscribeNewsletter")
+    assert has_pending(state.clone(), "SubscribeNewsletter")
+    let nl2 = wf.protocol.Newsletter { jid: "n2@newsletter", name: "Nuevo" }
+    let sub_resp = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.SubscribeNewsletter
+        response: ok_response(.SubscribeNewsletter(wf.protocol.SubscribeNewsletterResponse { newsletter: Option<wf.protocol.Newsletter>.Some(nl2) }))
+    })
+    assert store.newsletters.len() == 2u64
+    assert state.selected_newsletter == Option<str>.Some("n2@newsletter")
+    assert has_action(sub_resp, "Request:NewsletterMessages")
+    assert has_pending(state.clone(), "NewsletterMessages")
+    match state.newsletter_messages.lookup_str("n2@newsletter") {
+        .Some(items) => assert items.is_empty(),
+        .None => assert false
+    }
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.NewsletterMessages { jid: "n2@newsletter" }
+        response: ok_response(.ListNewsletterMessages(wf.protocol.ListNewsletterMessagesResponse {
+            messages: [text_msg("n2@newsletter", "nm1", false, BASE_MS, "post")]
+        }))
+    })
+    match state.newsletter_messages.lookup_str("n2@newsletter") {
+        .Some(items) => assert items.len() == 1u64,
+        .None => assert false
+    }
+
+    // Seleccionar otro boletin pide 25 mensajes.
+    let sel = update(mut state, mut store, wf.app.navigation.NavigationMsg.SelectNewsletter { jid: "n1@newsletter" })
+    assert state.selected_newsletter == Option<str>.Some("n1@newsletter")
+    let limit_ok = false
+    for i in 0..sel.len() {
+        match sel[i].clone() {
+            .Request { pending, request } => {
+                let _ = pending
+                match request {
+                    .ListNewsletterMessages(req) => {
+                        assert req.limit == 25i32
+                        limit_ok = true
+                    },
+                    _ => ()
+                }
+            },
+            _ => ()
+        }
+    }
+    assert limit_ok
+    match state.newsletter_messages.lookup_str("n1@newsletter") {
+        .Some(items) => assert items.is_empty(),
+        .None => assert false
+    }
+
+    // Baja: quita el boletin y limpia si estaba seleccionado.
+    state.selected_newsletter = Option<str>.Some("n2@newsletter")
+    state.newsletter_messages.insert("n2@newsletter", [text_msg("n2@newsletter", "nm1", false, BASE_MS, "post")])
+    let un = update(mut state, mut store, wf.app.navigation.NavigationMsg.UnsubscribeNewsletter { jid: "n2@newsletter" })
+    assert has_action(un, "Request:UnsubscribeNewsletter")
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.UnsubscribeNewsletter { jid: "n2@newsletter" }
+        response: ok_response(.UnsubscribeNewsletter(wf.protocol.UnsubscribeNewsletterResponse {}))
+    })
+    assert store.newsletters.len() == 1u64
+    assert state.selected_newsletter.is_none()
+    match state.newsletter_messages.lookup_str("n2@newsletter") {
+        .Some(items) => assert items.is_empty(),
+        .None => assert false
+    }
+
+    // Error de lista de boletines: apaga loading y avisa.
+    state.newsletters_loading = true
+    state.toast_error = Option<str>.None
+    let _ = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.Newsletters
+        error: rpc_err("failed", "nope", true)
+    })
+    assert !state.newsletters_loading
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_SOMETHING_WRONG)
+
+    // JoinGroup: agrega el chat, abre y avisa aprobacion pendiente.
+    let joined = chat_group("g9", "Grupo 9", BASE_MS + 900_000i64, 0u32)
+    let jg = update(mut state, mut store, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.JoinGroup { invite_code: "ABCDEFGHIJ" }
+        response: ok_response(.JoinGroup(wf.protocol.JoinGroupResponse {
+            chat: Option<wf.protocol.Chat>.Some(joined)
+            pending_approval: true
+        }))
+    })
+    assert store.chat_by_id("g9").is_some()
+    assert store.selected_chat_id == Option<str>.Some("g9")
+    assert state.toast_error == Option<str>.Some(wf.app.navigation.TEXT_JOIN_PENDING_APPROVAL)
+    assert has_action(jg, "Request:OpenMessageWindow")
+}
+
+test "navigation: chat filter, rpc send failures, empty responses and misc" {
+    // Filtro de chats: resetea seleccion y capas, incrementa la generacion.
+    let state = wf.app.navigation.NavigationState.new()
+    let store = seed_store()
+    store.select_chat("c1")
+    state.message_generation = 3u64
+    state.emoji_target = Option<str>.Some("m1")
+    state.reaction_details = Option<str>.Some("m1")
+    state.image_viewer_open = true
+    state.replying_to_message_id = Option<str>.Some("m1")
+    state.chat_switcher = Option<wf.app.sidebar.ChatSwitcher>.Some(wf.app.sidebar.ChatSwitcher {
+        chat_ids: ["c1"]
+        highlighted: 0u64
+    })
+    state.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(wf.app.chat_info.ChatInfoState.new("c1"))
+    let f1 = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetChatFilter {
+        filter: wf.model.ChatFilter.Archived
+    })
+    assert state.chat_filter == wf.model.ChatFilter.Archived
+    assert store.selected_chat_id.is_none()
+    assert state.message_generation == 4u64
+    assert state.emoji_target.is_none()
+    assert state.reaction_details.is_none()
+    assert !state.image_viewer_open
+    assert state.replying_to_message_id.is_none()
+    assert state.chat_switcher.is_none()
+    assert state.chat_info.is_none()
+    assert has_action(f1, "FocusPlace")
+    let f2 = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetChatFilter {
+        filter: wf.model.ChatFilter.Archived
+    })
+    assert f2.is_empty()
+    // Con la busqueda enfocada no se mueve el foco.
+    state.search_input_focused = true
+    let f3 = update(mut state, mut store, wf.app.navigation.NavigationMsg.SetChatFilter {
+        filter: wf.model.ChatFilter.All
+    })
+    assert state.chat_filter == wf.model.ChatFilter.All
+    assert !has_action(f3, "FocusPlace")
+
+    // RpcSendFailed: pantalla fatal y limpia el pendiente.
+    let s1 = wf.app.navigation.NavigationState.new()
+    let st1 = seed_store()
+    s1.screen = wf.app.navigation.Screen.Chats
+    s1.pending.push(wf.app.rpc.PendingRequest.ChatInfo { chat_id: "c1" })
+    let _ = update(mut s1, mut st1, wf.app.navigation.NavigationMsg.RpcSendFailed {
+        pending: wf.app.rpc.PendingRequest.ChatInfo { chat_id: "c1" }
+    })
+    assert s1.screen == wf.app.navigation.Screen.Fatal
+    assert s1.fatal_error == Option<str>.Some(cat().t(wf.app.navigation.TEXT_LOST_BACKEND))
+    assert s1.pending.is_empty()
+
+    // Sobre sin result: toast de respuesta vacia y rama de error.
+    let s2 = wf.app.navigation.NavigationState.new()
+    let st2 = seed_store()
+    s2.pending.push(wf.app.rpc.PendingRequest.SetTyping)
+    s2.toast_error = Option<str>.None
+    let _ = update(mut s2, mut st2, wf.app.navigation.NavigationMsg.RpcResponse {
+        pending: wf.app.rpc.PendingRequest.SetTyping
+        response: wf.protocol.RpcResponse { result: Option<wf.protocol.RpcResponse_Result>.None }
+    })
+    assert s2.toast_error == Option<str>.Some(cat().t(wf.app.navigation.TEXT_EMPTY_RESPONSE))
+    assert s2.pending.is_empty()
+
+    // Error de Hello: fatal con el mensaje del arranque.
+    let s3 = wf.app.navigation.NavigationState.new()
+    let st3 = seed_store()
+    s3.pending.push(wf.app.rpc.PendingRequest.Hello)
+    let _ = update(mut s3, mut st3, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.Hello
+        error: rpc_err("failed", "nope", false)
+    })
+    assert s3.screen == wf.app.navigation.Screen.Fatal
+    assert s3.fatal_error == Option<str>.Some("Whatfast could not start. Restart Whatfast.")
+    assert s3.toast_error.is_none()
+
+    // Error de SetTyping: silencioso y sin pendiente.
+    let s4 = wf.app.navigation.NavigationState.new()
+    let st4 = seed_store()
+    s4.pending.push(wf.app.rpc.PendingRequest.SetTyping)
+    s4.toast_error = Option<str>.None
+    let _ = update(mut s4, mut st4, wf.app.navigation.NavigationMsg.RpcError {
+        pending: wf.app.rpc.PendingRequest.SetTyping
+        error: rpc_err("failed", "nope", true)
+    })
+    assert s4.toast_error.is_none()
+    assert s4.pending.is_empty()
+
+    // Vencimiento del objetivo de busqueda.
+    let s5 = wf.app.navigation.NavigationState.new()
+    let st5 = seed_store()
+    s5.search_target_message_id = Option<str>.Some("m1")
+    s5.search_target_expires_at = Option<i64>.Some(BASE_MS + 3_000i64)
+    let _ = update(mut s5, mut st5, wf.app.navigation.NavigationMsg.ExpireSearchTarget { message_id: "m2" })
+    assert s5.search_target_message_id == Option<str>.Some("m1")
+    let _ = update(mut s5, mut st5, wf.app.navigation.NavigationMsg.ExpireSearchTarget { message_id: "m1" })
+    assert s5.search_target_message_id.is_none()
+    assert s5.search_target_expires_at.is_none()
+}
+

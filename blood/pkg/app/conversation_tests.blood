@@ -1,0 +1,2607 @@
+namespace wf.app.conversation_tests
+
+// Tests de wf.app.conversation: geometria, dias y clusters, citas y estados,
+// menciones, vista previa de links, atajos '/', busqueda en chat, buscador
+// local, seleccion multiple, grabacion, banners, wallpaper, update y smoke
+// render en ui.View claro/oscuro.
+
+priv fn approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.01
+}
+
+priv fn group_chat(id: str, title: str) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone()
+        kind: wf.protocol.ChatKind.Group
+        title: title.clone()
+        unread_count: 0u32
+    }
+}
+
+priv fn direct_chat(id: str, title: str) -> wf.protocol.Chat {
+    wf.protocol.Chat {
+        id: id.clone()
+        kind: wf.protocol.ChatKind.Direct
+        title: title.clone()
+        unread_count: 0u32
+    }
+}
+
+priv fn text_msg(
+    id: str,
+    chat_id: str,
+    sender_id: str,
+    timestamp_ms: i64,
+    text: str,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: chat_id.clone()
+        sender_id: sender_id.clone()
+        timestamp_ms: timestamp_ms
+        content: Option.Some(wf.protocol.Message_Content.Text(wf.protocol.TextContent {
+            text: text.clone()
+        }))
+    }
+}
+
+priv fn own_text_msg(id: str, chat_id: str, timestamp_ms: i64, text: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: chat_id.clone()
+        from_me: true
+        timestamp_ms: timestamp_ms
+        content: Option.Some(wf.protocol.Message_Content.Text(wf.protocol.TextContent {
+            text: text.clone()
+        }))
+    }
+}
+
+priv fn image_msg(
+    id: str,
+    chat_id: str,
+    sender_id: str,
+    timestamp_ms: i64,
+    local_path: str,
+    thumb_path: str,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: chat_id.clone()
+        sender_id: sender_id.clone()
+        timestamp_ms: timestamp_ms
+        content: Option.Some(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {
+            local_path: local_path.clone()
+            thumbnail_path: thumb_path.clone()
+        }))
+    }
+}
+
+priv fn attachment_msg(
+    id: str,
+    chat_id: str,
+    sender_id: str,
+    timestamp_ms: i64,
+    kind: str,
+    voice_note: bool,
+) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: id.clone()
+        chat_id: chat_id.clone()
+        sender_id: sender_id.clone()
+        timestamp_ms: timestamp_ms
+        content: Option.Some(wf.protocol.Message_Content.Attachment(wf.protocol.AttachmentContent {
+            kind: kind.clone()
+            caption: "   ".clone()
+            voice_note: voice_note
+        }))
+    }
+}
+
+priv fn participant(
+    id: str,
+    display_name: str,
+    phone_number: str,
+    is_me: bool,
+) -> wf.protocol.ChatParticipant {
+    wf.protocol.ChatParticipant {
+        participant_id: id.clone()
+        display_name: display_name.clone()
+        phone_number: phone_number.clone()
+        is_me: is_me
+    }
+}
+
+priv fn base_store() -> wf.model.Store {
+    let store = wf.model.Store.new()
+    store.set_connection_state(wf.protocol.ConnectionState.Connected)
+    store
+}
+
+test "conversation: constants and geometry match the oracle" {
+    assert wf.app.conversation.DAY_SEPARATOR_HEIGHT == 22.0
+    assert wf.app.conversation.DAY_SEPARATOR_GAP == 8.0
+    assert wf.app.conversation.CLUSTER_SEPARATOR_GAP == 10.0
+    assert wf.app.conversation.SEARCH_HEADER_HEIGHT == 42.0
+    assert wf.app.conversation.SEARCH_RESULT_HEIGHT == 76.0
+    assert wf.app.conversation.SEARCH_CONTACT_HEIGHT == 68.0
+    assert wf.app.conversation.SEARCH_AVATAR_SIZE == 49.0
+    assert wf.app.conversation.WALLPAPER_OPACITY == 0.055
+    assert wf.app.conversation.WALLPAPER_STEP_X == 120.0
+    assert wf.app.conversation.WALLPAPER_STEP_Y == 104.0
+    assert wf.app.conversation.WALLPAPER_GLYPH_SIZE == 54.0
+    assert wf.app.conversation.TEXT_MAX_WIDTH == 512.0
+    assert wf.app.conversation.COMPOSER_LINK_DEBOUNCE_MS == 800i64
+    assert wf.app.conversation.MAX_MENTION_ROWS == 8u64
+    assert wf.app.conversation.HEADER_HEIGHT == 64.0
+    assert wf.app.conversation.PINNED_BAR_HEIGHT == 44.0
+    assert wf.app.conversation.SELECTION_BAR_HEIGHT == 52.0
+    assert wf.app.conversation.COMPOSER_MIN_HEIGHT == 56.0
+    assert wf.app.conversation.COMPOSER_PILL_MIN_HEIGHT == 48.0
+    assert wf.app.conversation.SEND_BUTTON_SIZE == 42.0
+    assert wf.app.conversation.RECORDING_PILL_WIDTH == 420.0
+    assert wf.app.conversation.RECORDING_PILL_HEIGHT == 48.0
+    assert wf.app.conversation.RECORDING_WAVE_MIN_WIDTH == 60.0
+    assert wf.app.conversation.RECORDING_WAVE_HEIGHT == 26.0
+    assert wf.app.conversation.RECORDING_LEVEL_DEFAULT == 0.08
+    assert wf.app.conversation.MAX_QUICK_TEMPLATES == 6u64
+
+    assert wf.app.conversation.conversation_width(1000.0, 56.0, 400.0, 0.0) == 544.0
+    assert wf.app.conversation.conversation_width(1000.0, 56.0, 400.0, 280.0) == 264.0
+    assert wf.app.conversation.conversation_width(100.0, 56.0, 400.0, 0.0) == 0.0
+
+    // 1000 disponible: max(968, 160)=968; unscaled=clamp(968,160,536)=536.
+    assert wf.app.conversation.conversation_bubble_width(1000.0, 1.0) == 536.0
+    assert wf.app.conversation.conversation_bubble_width(300.0, 1.0) == 268.0
+    assert wf.app.conversation.conversation_bubble_width(100.0, 1.0) == 160.0
+    assert wf.app.conversation.conversation_bubble_width(1000.0, 2.0) == 936.0
+
+    assert wf.app.conversation.conversation_wrap_width(536.0, 1.0) == 512.0
+    assert wf.app.conversation.conversation_wrap_width(160.0, 1.0) == 136.0
+    assert wf.app.conversation.conversation_wrap_width(50.0, 1.0) == 80.0
+    assert wf.app.conversation.conversation_wrap_width(80.0, 0.0) == 80.0
+
+    assert wf.app.conversation.day_separator_total_height(1.0) == 38.0
+    assert wf.app.conversation.day_separator_total_height(2.0) == 76.0
+    assert wf.app.conversation.cluster_extra_gap(0u64, true, false, 1.0) == 0.0
+    assert wf.app.conversation.cluster_extra_gap(1u64, true, false, 1.0) == 10.0
+    assert wf.app.conversation.cluster_extra_gap(1u64, true, true, 1.0) == 0.0
+    assert wf.app.conversation.cluster_extra_gap(1u64, false, false, 1.0) == 0.0
+
+    assert wf.app.conversation.search_result_row_height(
+        wf.app.conversation.SearchResultRow.Header { title: "x" }
+    ) == 42.0
+    assert wf.app.conversation.search_result_row_height(
+        wf.app.conversation.SearchResultRow.Contact { result_index: 0u64, source_index: 0u64 }
+    ) == 68.0
+    assert wf.app.conversation.search_result_row_height(
+        wf.app.conversation.SearchResultRow.Group { result_index: 1u64, source_index: 0u64 }
+    ) == 76.0
+    assert wf.app.conversation.search_result_row_height(
+        wf.app.conversation.SearchResultRow.Message { result_index: 2u64, source_index: 0u64 }
+    ) == 76.0
+}
+
+test "conversation: days, clusters, sticky pill and day labels" {
+    let cat = wf.i18n.Catalog.fallback()
+    let ts = 1_700_000_000_000i64
+    let day = 86_400_000i64
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(text_msg("m1", "c1", "s1", ts, "uno"))
+    msgs.push(text_msg("m2", "c1", "s1", ts + 60_000i64, "dos"))
+    msgs.push(text_msg("m3", "c1", "s1", ts + 120_001i64, "tres"))
+    msgs.push(text_msg("m4", "c1", "s2", ts + day, "otro dia"))
+    msgs.push(text_msg("m5", "c1", "s1", ts + day + 1000i64, "sigue"))
+
+    // day_key conserva el mes base cero del oraculo (noviembre = 10).
+    assert wf.app.conversation.message_day_key(ts, 0i32) == "2023-10-14"
+    assert wf.app.conversation.message_day_key(ts + day, 0i32) != "2023-10-14"
+
+    assert wf.app.conversation.starts_a_day(msgs.clone(), 0u64, 0i32)
+    assert !wf.app.conversation.starts_a_day(msgs.clone(), 1u64, 0i32)
+    assert !wf.app.conversation.starts_a_day(msgs.clone(), 2u64, 0i32)
+    assert wf.app.conversation.starts_a_day(msgs.clone(), 3u64, 0i32)
+    assert !wf.app.conversation.starts_a_day(msgs.clone(), 4u64, 0i32)
+
+    assert wf.app.conversation.starts_cluster(msgs.clone(), 0u64, 0i32)
+    assert !wf.app.conversation.starts_cluster(msgs.clone(), 1u64, 0i32)
+    assert wf.app.conversation.starts_cluster(msgs.clone(), 2u64, 0i32)
+    assert wf.app.conversation.starts_cluster(msgs.clone(), 3u64, 0i32)
+    assert wf.app.conversation.starts_cluster(msgs.clone(), 4u64, 0i32)
+
+    assert wf.app.conversation.message_day_label(ts, ts, 0i32, cat.clone()) == "Today"
+    assert wf.app.conversation.message_day_label(ts - day, ts, 0i32, cat.clone()) == "Yesterday"
+    assert wf.app.conversation.message_day_label(ts + day, ts, 0i32, cat.clone()) != "Today"
+
+    // Paste de fecha fija: no arranca dia y esta desplazado arriba.
+    assert wf.app.conversation.sticky_date_label_for(
+        msgs.clone(),
+        1u64,
+        true,
+        ts,
+        0i32,
+        cat.clone(),
+    ) == Option.Some("Today".clone())
+    // Indice 0 abre dia: el separador real ya muestra la fecha.
+    assert wf.app.conversation.sticky_date_label_for(
+        msgs.clone(),
+        0u64,
+        true,
+        ts,
+        0i32,
+        cat.clone(),
+    ) == Option.None
+    // No desplazado: nada.
+    assert wf.app.conversation.sticky_date_label_for(
+        msgs.clone(),
+        1u64,
+        false,
+        ts,
+        0i32,
+        cat.clone(),
+    ) == Option.None
+    // Fuera de rango o en un dia nuevo.
+    assert wf.app.conversation.sticky_date_label_for(
+        msgs.clone(),
+        99u64,
+        true,
+        ts,
+        0i32,
+        cat.clone(),
+    ) == Option.None
+    assert wf.app.conversation.sticky_date_label_for(
+        msgs.clone(),
+        3u64,
+        true,
+        ts,
+        0i32,
+        cat.clone(),
+    ) == Option.None
+
+    assert wf.app.conversation.effective_sticky_date(true, Option.Some("Today".clone())) == Option.None
+    assert wf.app.conversation.effective_sticky_date(false, Option.Some("Today".clone())) == Option.Some("Today".clone())
+    assert wf.app.conversation.effective_sticky_date(false, Option.None) == Option.None
+
+    let state = wf.app.conversation.ConversationState.new()
+    state.sticky_date_label = Option.Some("Today".clone())
+    assert wf.app.conversation.sticky_pill_label(state.clone()) == Option.Some("Today".clone())
+    state.has_older_messages = true
+    assert wf.app.conversation.sticky_pill_label(state.clone()) == Option.None
+    // Un mensaje sin timestamp no abre dia.
+    let no_ts: Vec<wf.protocol.Message> = []
+    no_ts.push(text_msg("x", "c1", "s1", 0i64, "sin hora"))
+    assert !wf.app.conversation.starts_a_day(no_ts.clone(), 0u64, 0i32)
+}
+
+test "conversation: authors, status preview, reply context and bubble reply info" {
+    let cat = wf.i18n.Catalog.fallback()
+    let store = base_store()
+    store.upsert_chat(group_chat("g1", "Familia"))
+    store.upsert_chat(direct_chat("d1", "Cliente Directo"))
+    store.selected_chat_id = Option.Some("g1".clone())
+    let chat = group_chat("g1", "Familia")
+
+    let own = own_text_msg("m1", "g1", 1_000i64, "hola")
+    assert wf.app.conversation.quoted_author_name(
+        store.clone(),
+        chat.clone(),
+        own.clone(),
+        cat.clone(),
+    ) == "You"
+
+    let named = wf.protocol.Message {
+        id: "m2".clone()
+        chat_id: "g1".clone()
+        sender_name: "  Ana  ".clone()
+        sender_phone_number: "+52 55 1234".clone()
+        sender_id: "ana@lid".clone()
+    }
+    assert wf.app.conversation.quoted_author_name(
+        store.clone(),
+        chat.clone(),
+        named.clone(),
+        cat.clone(),
+    ) == "Ana"
+
+    let phone_only = wf.protocol.Message {
+        id: "m3".clone()
+        chat_id: "g1".clone()
+        sender_phone_number: "+52551234".clone()
+        sender_id: "x@lid".clone()
+    }
+    assert wf.app.conversation.quoted_author_name(
+        store.clone(),
+        chat.clone(),
+        phone_only.clone(),
+        cat.clone(),
+    ) == wf.core.phone.format("+52551234")
+
+    // Chat directo del mensaje: usa su titulo cuando conoce el chat.
+    let direct_target = wf.protocol.Message {
+        id: "m4".clone()
+        chat_id: "d1".clone()
+        sender_id: "x@lid".clone()
+    }
+    assert wf.app.conversation.quoted_author_name(
+        store.clone(),
+        chat.clone(),
+        direct_target.clone(),
+        cat.clone(),
+    ) == "Cliente Directo"
+
+    let unknown = wf.protocol.Message {
+        id: "m5".clone()
+        chat_id: "g1".clone()
+    }
+    assert wf.app.conversation.quoted_author_name(
+        store.clone(),
+        chat.clone(),
+        unknown.clone(),
+        cat.clone(),
+    ) == cat.t("Unknown contact")
+
+    // Estados: texto, imagen, video, audio/nota de voz/documento.
+    let text_status = text_msg("st1", "status@broadcast", "s1", 5_000i64, "Buen dia")
+    assert wf.app.conversation.status_preview(text_status.clone(), cat.clone()) == "Buen dia"
+    let image_status = wf.protocol.Message {
+        id: "st2".clone()
+        chat_id: "status@broadcast".clone()
+        content: Option.Some(wf.protocol.Message_Content.Image(wf.protocol.ImageContent {}))
+    }
+    assert wf.app.conversation.status_preview(image_status.clone(), cat.clone()) == "Photo"
+    let video_status = attachment_msg("st3", "status@broadcast", "s1", 5_000i64, "video", false)
+    assert wf.app.conversation.status_preview(video_status.clone(), cat.clone()) == "Video"
+    let voice_status = attachment_msg("st4", "status@broadcast", "s1", 5_000i64, "audio", true)
+    assert wf.app.conversation.status_preview(voice_status.clone(), cat.clone()) == "Voice message"
+    let audio_status = attachment_msg("st5", "status@broadcast", "s1", 5_000i64, "audio", false)
+    assert wf.app.conversation.status_preview(audio_status.clone(), cat.clone()) == "Audio"
+    let doc_status = attachment_msg("st6", "status@broadcast", "s1", 5_000i64, "document", false)
+    assert wf.app.conversation.status_preview(doc_status.clone(), cat.clone()) == "Document"
+
+    // Guardar el estado en los statuses del store.
+    let groups: Vec<wf.protocol.StatusGroup> = []
+    let status_msgs: Vec<wf.protocol.Message> = []
+    status_msgs.push(text_status.clone())
+    groups.push(wf.protocol.StatusGroup {
+        sender_id: "s1".clone()
+        sender_name: "Ana".clone()
+        messages: status_msgs.clone()
+    })
+    store.statuses = groups
+
+    // Respuesta privada tiene prioridad.
+    let state = wf.app.conversation.ConversationState.new()
+    state.private_reply = Option.Some(wf.app.conversation.PrivateReply {
+        group_chat_id: "g1".clone()
+        message_id: "m1".clone()
+        author: "Ana".clone()
+        preview: "hola".clone()
+    })
+    let ctx = wf.app.conversation.reply_context(state.clone(), store.clone(), chat.clone(), cat.clone())
+    match ctx.clone() {
+        Option.Some(value) => {
+            assert value.sender == "Ana"
+            assert value.preview == "hola"
+        }
+        Option.None => assert false
+    }
+
+    // Respuesta a un estado del perfil.
+    let state2 = wf.app.conversation.ConversationState.new()
+    state2.replying_to_message_id = Option.Some("st1".clone())
+    let ctx2 = wf.app.conversation.reply_context(state2.clone(), store.clone(), chat.clone(), cat.clone())
+    match ctx2.clone() {
+        Option.Some(value) => {
+            assert value.sender == cat.t("Status")
+            assert value.preview == "Buen dia"
+        }
+        Option.None => assert false
+    }
+
+    // Respuesta a un mensaje del chat.
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(wf.protocol.Message {
+        id: "r1".clone()
+        chat_id: "g1".clone()
+        sender_name: "Luis".clone()
+        timestamp_ms: 1_000i64
+        content: Option.Some(wf.protocol.Message_Content.Text(wf.protocol.TextContent {
+            text: "mensaje original".clone()
+        }))
+    })
+    store.set_messages("g1", msgs.clone())
+    let state3 = wf.app.conversation.ConversationState.new()
+    state3.replying_to_message_id = Option.Some("r1".clone())
+    let ctx3 = wf.app.conversation.reply_context(state3.clone(), store.clone(), chat.clone(), cat.clone())
+    match ctx3.clone() {
+        Option.Some(value) => {
+            assert value.sender == "Luis"
+            assert value.preview == "mensaje original"
+        }
+        Option.None => assert false
+    }
+
+    // Respuesta a un mensaje que ya no esta.
+    let state4 = wf.app.conversation.ConversationState.new()
+    state4.replying_to_message_id = Option.Some("missing".clone())
+    let ctx4 = wf.app.conversation.reply_context(state4.clone(), store.clone(), chat.clone(), cat.clone())
+    match ctx4.clone() {
+        Option.Some(value) => {
+            assert value.sender == cat.t("Original message")
+            assert value.preview == cat.t("Message unavailable")
+        }
+        Option.None => assert false
+    }
+    let state5 = wf.app.conversation.ConversationState.new()
+    assert wf.app.conversation.reply_context(state5.clone(), store.clone(), chat.clone(), cat.clone()) is Option.None
+
+    // answers_a_status y bubble_reply_info.
+    let status_reply = own_text_msg("sr1", "g1", 2_000i64, "x")
+    assert !wf.app.conversation.answers_a_status(status_reply.clone())
+    status_reply.reply_to_message_id = "st1".clone()
+    status_reply.reply_to_chat_id = "status@broadcast".clone()
+    assert wf.app.conversation.answers_a_status(status_reply.clone())
+
+    let mention_reply = own_text_msg("sr2", "g1", 2_000i64, "x")
+    mention_reply.status_mention = true
+    let info_m = wf.app.conversation.bubble_reply_info(mention_reply.clone(), store.clone(), chat.clone(), cat.clone())
+    match info_m.author.clone() {
+        Option.Some(name) => assert name == cat.t("Your status")
+        Option.None => assert false
+    }
+    assert info_m.status_reply && info_m.status_mention
+    assert info_m.preview == Option.Some("".clone())
+
+    let normal_reply = wf.protocol.Message {
+        id: "nr1".clone()
+        chat_id: "g1".clone()
+        reply_to_message_id: "r1".clone()
+    }
+    let info_n = wf.app.conversation.bubble_reply_info(normal_reply.clone(), store.clone(), chat.clone(), cat.clone())
+    assert info_n.author == Option.Some("Luis".clone())
+    assert info_n.preview == Option.Some("mensaje original".clone())
+    assert !info_n.status_reply && !info_n.status_mention
+
+    let missing_reply = wf.protocol.Message {
+        id: "nr2".clone()
+        chat_id: "g1".clone()
+        reply_to_message_id: "nope".clone()
+    }
+    let info_x = wf.app.conversation.bubble_reply_info(missing_reply.clone(), store.clone(), chat.clone(), cat.clone())
+    assert info_x.author == Option.Some(cat.t("Original message"))
+    assert info_x.preview == Option.Some(cat.t("Message unavailable"))
+
+    let no_reply = wf.protocol.Message { id: "nr3".clone(), chat_id: "g1".clone() }
+    let info_empty = wf.app.conversation.bubble_reply_info(no_reply.clone(), store.clone(), chat.clone(), cat.clone())
+    assert info_empty.author is Option.None
+    assert info_empty.preview is Option.None
+}
+
+test "conversation: header subtitle and identity line" {
+    let cat = wf.i18n.Catalog.fallback()
+    let store = base_store()
+    store.upsert_chat(group_chat("g1", "Familia"))
+    store.upsert_chat(direct_chat("d1", "Cliente"))
+    let g = group_chat("g1", "Familia")
+    let d = direct_chat("d1", "Cliente")
+
+    let parts: Vec<wf.protocol.ChatParticipant> = []
+    parts.push(participant("a@lid", "  Ana  ", "", false))
+    parts.push(participant("b@lid", "", "+52 55 9999", false))
+    parts.push(participant("c@lid", "", "", false))
+    assert wf.app.conversation.contact_subtitle(g.clone(), parts.clone(), cat.clone())
+        == "Ana, ${wf.core.phone.format("+52 55 9999")}, c"
+    assert wf.app.conversation.contact_subtitle(g.clone(), [], cat.clone()) == cat.t("Tap for group info")
+    assert wf.app.conversation.contact_subtitle(d.clone(), [], cat.clone()) == cat.t("Tap for contact info")
+
+    let state = wf.app.conversation.ConversationState.new()
+    state.group_participants = parts.clone()
+    let typing = Option.Some("Ana esta escribiendo...".clone())
+    assert wf.app.conversation.header_identity_line(
+        state.clone(),
+        store.clone(),
+        g.clone(),
+        typing.clone(),
+        cat.clone(),
+    ) == "Ana esta escribiendo..."
+    assert wf.app.conversation.header_identity_line(
+        state.clone(),
+        store.clone(),
+        d.clone(),
+        Option.None,
+        cat.clone(),
+    ) == cat.t("Tap for contact info")
+
+    // Sin conexion manda el detalle de conexion.
+    store.set_connection_state(wf.protocol.ConnectionState.Offline)
+    state.connection_detail = "Sin red local".clone()
+    assert wf.app.conversation.header_identity_line(
+        state.clone(),
+        store.clone(),
+        g.clone(),
+        Option.None,
+        cat.clone(),
+    ) == "Sin red local"
+    state.connection_detail = ""
+    let offline_line = wf.app.conversation.header_identity_line(
+        state.clone(),
+        store.clone(),
+        g.clone(),
+        Option.None,
+        cat.clone(),
+    )
+    assert !offline_line.is_empty()
+    assert offline_line == wf.app.helpers.connection_label(
+        wf.protocol.ConnectionState.Offline,
+        cat.clone(),
+    )
+}
+
+test "conversation: pinned bar labels and previews" {
+    let cat = wf.i18n.Catalog.fallback()
+    let empty: Vec<wf.protocol.PinnedMessage> = []
+    assert wf.app.conversation.pinned_bar_info(empty.clone(), cat.clone()) is Option.None
+
+    let pins: Vec<wf.protocol.PinnedMessage> = []
+    pins.push(wf.protocol.PinnedMessage {
+        message_id: "m1".clone()
+        message: Option.Some(own_text_msg("m1", "c1", 1_000i64, "mi mensaje"))
+    })
+    match wf.app.conversation.pinned_bar_info(pins.clone(), cat.clone()) {
+        Option.Some(info) => {
+            assert info.target == "m1"
+            assert info.label == "You pinned a message"
+            assert info.preview == "mi mensaje"
+        }
+        Option.None => assert false
+    }
+
+    let pins_other: Vec<wf.protocol.PinnedMessage> = []
+    let other_msg = wf.protocol.Message {
+        id: "m2".clone()
+        chat_id: "c1".clone()
+        sender_name: "  Ana  ".clone()
+        content: Option.Some(wf.protocol.Message_Content.Text(wf.protocol.TextContent {
+            text: "hola".clone()
+        }))
+    }
+    pins_other.push(wf.protocol.PinnedMessage {
+        message_id: "m2".clone()
+        message: Option.Some(other_msg.clone())
+    })
+    match wf.app.conversation.pinned_bar_info(pins_other.clone(), cat.clone()) {
+        Option.Some(info) => {
+            assert info.label == "Ana pinned a message"
+            assert info.preview == "hola"
+        }
+        Option.None => assert false
+    }
+
+    let pins_no_name: Vec<wf.protocol.PinnedMessage> = []
+    pins_no_name.push(wf.protocol.PinnedMessage {
+        message_id: "m3".clone()
+        message: Option.Some(text_msg("m3", "c1", "s1", 1_000i64, "x"))
+    })
+    match wf.app.conversation.pinned_bar_info(pins_no_name.clone(), cat.clone()) {
+        Option.Some(info) => assert info.label == "Pinned message"
+        Option.None => assert false
+    }
+
+    let pins_missing: Vec<wf.protocol.PinnedMessage> = []
+    pins_missing.push(wf.protocol.PinnedMessage { message_id: "m4".clone() })
+    match wf.app.conversation.pinned_bar_info(pins_missing.clone(), cat.clone()) {
+        Option.Some(info) => {
+            assert info.label == "Pinned message"
+            assert info.preview == ""
+        }
+        Option.None => assert false
+    }
+
+    pins_missing.push(wf.protocol.PinnedMessage { message_id: "m5".clone() })
+    match wf.app.conversation.pinned_bar_info(pins_missing.clone(), cat.clone()) {
+        Option.Some(info) => {
+            assert info.target == "m4"
+            assert info.label == "2 pinned messages"
+        }
+        Option.None => assert false
+    }
+}
+
+test "conversation: mentions picker, filter, phone display and apply" {
+    let state = wf.app.conversation.ConversationState.new()
+    assert wf.app.conversation.mention_query("hola @an".clone(), 8u64)
+        == Option.Some((5u64, "an".clone()))
+    assert wf.app.conversation.mention_query("hola @an ".clone(), 9u64) is Option.None
+    assert wf.app.conversation.mention_query("@".clone(), 1u64)
+        == Option.Some((0u64, "".clone()))
+    assert wf.app.conversation.mention_query("sin arroba".clone(), 10u64) is Option.None
+    assert wf.app.conversation.mention_query("hola @an".clone(), 99u64)
+        == Option.Some((5u64, "an".clone()))
+
+    assert wf.app.conversation.strip_leading_plus("++52 55".clone()) == "52 55"
+    assert wf.app.conversation.strip_leading_plus("  +123  ".clone()) == "123"
+    assert wf.app.conversation.strip_leading_plus("abc".clone()) == "abc"
+
+    // refresh_mention_picker solo en grupos.
+    state.text = "hola @ana".clone()
+    state.cursor = 9u64
+    wf.app.conversation.refresh_mention_picker(mut state, "g1".clone(), false)
+    assert state.mention_picker is Option.None
+    wf.app.conversation.refresh_mention_picker(mut state, "g1".clone(), true)
+    match state.mention_picker.clone() {
+        Option.Some(picker) => {
+            assert picker.chat_id == "g1"
+            assert picker.token_start == 5u64
+            assert picker.query == "ana"
+            assert picker.highlighted == 0u64
+        }
+        Option.None => assert false
+    }
+    state.mention_picker = Option.Some(wf.app.conversation.MentionPicker {
+        chat_id: "g1".clone()
+        token_start: 5u64
+        query: "ana".clone()
+        highlighted: 2u64
+    })
+    wf.app.conversation.refresh_mention_picker(mut state, "g1".clone(), true)
+    match state.mention_picker.clone() {
+        Option.Some(picker) => assert picker.highlighted == 2u64
+        Option.None => assert false
+    }
+    state.text = "hola".clone()
+    state.cursor = 4u64
+    wf.app.conversation.refresh_mention_picker(mut state, "g1".clone(), true)
+    assert state.mention_picker is Option.None
+
+    let parts: Vec<wf.protocol.ChatParticipant> = []
+    parts.push(participant("me@lid", "Yo", "+1 000", true))
+    parts.push(participant("ana@lid", "Ana Lopez", "+52 55 1234", false))
+    parts.push(participant("bob@lid", "Bob", "+1 555 0000", false))
+    let picker_any = wf.app.conversation.MentionPicker { chat_id: "g1".clone() }
+    let all = wf.app.conversation.mention_matches(parts.clone(), picker_any.clone())
+    assert all.len() == 2u64
+    assert all[0u64].participant_id == "ana@lid"
+    assert all[1u64].participant_id == "bob@lid"
+
+    let picker_a = wf.app.conversation.MentionPicker { chat_id: "g1".clone(), query: "a".clone() }
+    let only_ana = wf.app.conversation.mention_matches(parts.clone(), picker_a.clone())
+    assert only_ana.len() == 1u64
+    assert only_ana[0u64].display_name == "Ana Lopez"
+
+    let picker_555 = wf.app.conversation.MentionPicker { chat_id: "g1".clone(), query: "+555".clone() }
+    let by_phone = wf.app.conversation.mention_matches(parts.clone(), picker_555.clone())
+    assert by_phone.len() == 1u64
+    assert by_phone[0u64].participant_id == "bob@lid"
+
+    let picker_closed = wf.app.conversation.MentionPicker {}
+    assert wf.app.conversation.mention_matches(parts.clone(), picker_closed).is_empty()
+
+    // Tope de 8 filas.
+    let many: Vec<wf.protocol.ChatParticipant> = []
+    for i in 0..12u64 {
+        many.push(participant("p${i}@lid", "Persona ${i}", "", false))
+    }
+    assert wf.app.conversation.mention_matches(many.clone(), picker_any).len() == 8u64
+
+    let ana = parts[1u64].clone()
+    assert wf.app.conversation.mention_phone_display(ana.clone())
+        == wf.core.phone.format("+52 55 1234")
+    let with_lid = participant("x@lid", "X", "+52 55 1234@s.whatsapp.net", false)
+    assert wf.app.conversation.mention_phone_display(with_lid.clone())
+        == wf.core.phone.format("+52 55 1234")
+    assert wf.app.conversation.mention_phone_display(participant("e@lid", "E", "", false)) == ""
+
+    // apply_mention reemplaza el token y registra el jid una sola vez.
+    let apply_state = wf.app.conversation.ConversationState.new()
+    apply_state.group_participants = parts.clone()
+    apply_state.text = "Hola @an".clone()
+    apply_state.cursor = 8u64
+    apply_state.mention_picker = Option.Some(wf.app.conversation.MentionPicker {
+        chat_id: "g1".clone()
+        token_start: 5u64
+        query: "an".clone()
+    })
+    assert wf.app.conversation.apply_mention(mut apply_state, 0u64)
+    assert apply_state.text == "Hola @Ana Lopez "
+    assert apply_state.cursor == 16u64
+    assert apply_state.mention_picker is Option.None
+    assert apply_state.mentions.len() == 1u64
+    assert apply_state.mentions[0u64].jid == "ana@lid"
+    assert apply_state.mentions[0u64].display_name == "Ana Lopez"
+
+    // Elegir dos veces al mismo participante no duplica la MentionEntry.
+    apply_state.text = "Hola @ana otra vez".clone()
+    apply_state.cursor = 9u64
+    apply_state.mention_picker = Option.Some(wf.app.conversation.MentionPicker {
+        chat_id: "g1".clone()
+        token_start: 5u64
+        query: "ana".clone()
+    })
+    assert wf.app.conversation.apply_mention(mut apply_state, 0u64)
+    assert apply_state.mentions.len() == 1u64
+    assert apply_state.text == "Hola @Ana Lopez otra vez"
+
+    // Token cambiado: no aplica y limpia el picker.
+    apply_state.mention_picker = Option.Some(wf.app.conversation.MentionPicker {
+        chat_id: "g1".clone()
+        token_start: 0u64
+        query: "ana".clone()
+    })
+    assert !wf.app.conversation.apply_mention(mut apply_state, 0u64)
+    assert apply_state.mention_picker is Option.None
+
+    // Indice fuera de rango.
+    apply_state.mention_picker = Option.Some(wf.app.conversation.MentionPicker {
+        chat_id: "g1".clone()
+        token_start: 5u64
+        query: "ana".clone()
+    })
+    assert !wf.app.conversation.apply_mention(mut apply_state, 9u64)
+}
+
+test "conversation: link preview debounce, apply and dismiss" {
+    let text = "mirá https://example.com/a".clone()
+    let preview = wf.app.conversation.ComposerLinkPreview {}
+    assert !preview.visible()
+    wf.app.conversation.refresh_composer_link(mut preview, text.clone(), 1_000i64)
+    assert preview.url == ""
+    assert preview.pending_url == "https://example.com/a"
+    assert preview.pending_since_ms == Option.Some(1_000i64)
+    assert !preview.visible()
+
+    // Antes del debounce no pide nada.
+    assert wf.app.conversation.poll_composer_link(mut preview, 1_799i64) is Option.None
+    // A los 800 ms pide la URL y queda cargando.
+    assert wf.app.conversation.poll_composer_link(mut preview, 1_800i64)
+        == Option.Some("https://example.com/a".clone())
+    assert preview.loading
+    assert preview.url == "https://example.com/a"
+    assert preview.pending_url == ""
+    assert preview.pending_since_ms is Option.None
+    assert !preview.visible()
+
+    // Respuesta de otro link: se ignora.
+    assert !wf.app.conversation.apply_link_preview(
+        mut preview,
+        "https://otro.example".clone(),
+        "Otro".clone(),
+        "desc".clone(),
+    )
+    assert !preview.visible()
+    assert wf.app.conversation.apply_link_preview(
+        mut preview,
+        "https://example.com/a".clone(),
+        "Titulo".clone(),
+        "Descripcion".clone(),
+    )
+    assert !preview.loading
+    assert preview.title == "Titulo"
+    assert preview.description == "Descripcion"
+    assert preview.visible()
+
+    // Mismo link en el borrador: no rearma debounce.
+    wf.app.conversation.refresh_composer_link(mut preview, text.clone(), 2_000i64)
+    assert preview.pending_url == ""
+    assert preview.pending_since_ms is Option.None
+    assert preview.visible()
+
+    // Otro link: rearma el debounce; vacio o descartado limpia.
+    wf.app.conversation.refresh_composer_link(
+        mut preview,
+        "otro https://example.com/b".clone(),
+        2_100i64,
+    )
+    assert preview.pending_url == "https://example.com/b"
+    assert preview.pending_since_ms == Option.Some(2_100i64)
+    wf.app.conversation.refresh_composer_link(mut preview, "sin links".clone(), 2_200i64)
+    assert preview.url == ""
+    assert preview.title == ""
+    assert preview.description == ""
+    assert !preview.loading
+    assert preview.pending_url == ""
+
+    // Descarte: el mismo link no vuelve a pedirse; otro si.
+    let dismissed = wf.app.conversation.ComposerLinkPreview {}
+    wf.app.conversation.refresh_composer_link(mut dismissed, text.clone(), 3_000i64)
+    dismissed.url = "https://example.com/a".clone()
+    wf.app.conversation.dismiss_composer_link(mut dismissed)
+    assert dismissed.dismissed_url == "https://example.com/a"
+    assert dismissed.url == ""
+    assert dismissed.pending_url == ""
+    wf.app.conversation.refresh_composer_link(mut dismissed, text.clone(), 3_100i64)
+    assert dismissed.pending_url == ""
+    wf.app.conversation.refresh_composer_link(
+        mut dismissed,
+        "nuevo https://example.com/c".clone(),
+        3_200i64,
+    )
+    assert dismissed.pending_url == "https://example.com/c"
+
+    // Aplicar titulo/descripcion vacios limpia la tarjeta.
+    let blank = wf.app.conversation.ComposerLinkPreview {}
+    blank.url = "https://example.com/x".clone()
+    blank.title = "Viejo".clone()
+    blank.description = "Vieja".clone()
+    assert wf.app.conversation.apply_link_preview(
+        mut blank,
+        "https://example.com/x".clone(),
+        "  ".clone(),
+        "  ".clone(),
+    )
+    assert blank.title == ""
+    assert blank.description == ""
+    assert !blank.visible()
+
+    let visible_empty: wf.app.conversation.ComposerLinkPreview = wf.app.conversation.ComposerLinkPreview {}
+    assert !visible_empty.visible()
+    visible_empty.url = "https://a".clone()
+    visible_empty.title = "T".clone()
+    assert visible_empty.visible()
+    visible_empty.title = ""
+    visible_empty.description = "D".clone()
+    assert visible_empty.visible()
+    // pending_url igual a url no pide de nuevo.
+    let same = wf.app.conversation.ComposerLinkPreview {}
+    same.url = "https://a".clone()
+    same.pending_url = "https://a".clone()
+    assert wf.app.conversation.poll_composer_link(mut same, 99_999i64) is Option.None
+}
+
+test "conversation: quick templates slash rules" {
+    let cat = wf.i18n.Catalog.fallback()
+    let settings = wf.model.Settings.default()
+    let defaults = wf.app.conversation.quick_template_items(settings.clone(), cat.clone())
+    assert defaults.len() == 3u64
+    assert defaults[0u64].name == "ok"
+    assert defaults[0u64].body == cat.t("Perfect, thank you very much.")
+    assert defaults[1u64].name == "luego"
+    assert defaults[1u64].body == cat.t("I am busy right now, I will answer you later.")
+    assert defaults[2u64].name == "camino"
+    assert defaults[2u64].body == cat.t("On my way, I will be there in a few minutes.")
+
+    assert wf.app.conversation.slash_query("/".clone()) == Option.Some("".clone())
+    assert wf.app.conversation.slash_query("/OK".clone()) == Option.Some("ok".clone())
+    assert wf.app.conversation.slash_query("/ mi plantilla ".clone())
+        == Option.Some("mi plantilla".clone())
+    assert wf.app.conversation.slash_query("hola /".clone()) is Option.None
+    assert wf.app.conversation.slash_query("  /".clone()) is Option.None
+
+    let all = wf.app.conversation.filter_quick_templates(defaults.clone(), "".clone())
+    assert all.len() == 3u64
+    let templates = wf.app.conversation.filter_quick_templates(defaults.clone(), "templates".clone())
+    assert templates.len() == 3u64
+    let tem = wf.app.conversation.filter_quick_templates(defaults.clone(), "tem".clone())
+    assert tem.len() == 3u64
+    let ca = wf.app.conversation.filter_quick_templates(defaults.clone(), "ca".clone())
+    assert ca.len() == 1u64 && ca[0u64].name == "camino"
+    assert wf.app.conversation.filter_quick_templates(defaults.clone(), "zz".clone()).is_empty()
+
+    // Tope de 6.
+    let many: Vec<wf.app.conversation.QuickTemplateItem> = []
+    for i in 0..9u64 {
+        many.push(wf.app.conversation.QuickTemplateItem {
+            name: "t${i}".clone()
+            body: "b${i}".clone()
+        })
+    }
+    assert wf.app.conversation.filter_quick_templates(many.clone(), "".clone()).len() == 6u64
+
+    // Plantillas propias del perfil.
+    let custom_settings = wf.model.Settings.default()
+    custom_settings.quick_templates.push(wf.model.QuickTemplate {
+        name: "hola".clone()
+        body: "Hola!".clone()
+    })
+    let custom = wf.app.conversation.quick_template_items(custom_settings.clone(), cat.clone())
+    assert custom.len() == 1u64 && custom[0u64].body == "Hola!"
+    let for_text = wf.app.conversation.quick_templates_for_text(
+        custom_settings.clone(),
+        "/hol".clone(),
+        cat.clone(),
+    )
+    match for_text.clone() {
+        Option.Some(items) => assert items.len() == 1u64 && items[0u64].name == "hola"
+        Option.None => assert false
+    }
+    assert wf.app.conversation.quick_templates_for_text(
+        custom_settings.clone(),
+        "hola".clone(),
+        cat.clone(),
+    ) is Option.None
+}
+
+test "conversation: chat search matches, cycling, close and counter" {
+    let cat = wf.i18n.Catalog.fallback()
+    let store = base_store()
+    store.upsert_chat(group_chat("g1", "Familia"))
+    store.selected_chat_id = Option.Some("g1".clone())
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(text_msg("m1", "g1", "s1", 1_000i64, "Hola mundo"))
+    msgs.push(text_msg("m2", "g1", "s1", 2_000i64, "chau MUNDO"))
+    msgs.push(text_msg("m3", "g1", "s1", 3_000i64, "otra cosa"))
+    store.set_messages("g1", msgs.clone())
+
+    assert wf.app.conversation.chat_search_matches(msgs.clone(), "mundo".clone())
+        .len() == 2u64
+    let found = wf.app.conversation.chat_search_matches(msgs.clone(), "mundo".clone())
+    assert found[0u64] == "m1" && found[1u64] == "m2"
+    assert wf.app.conversation.chat_search_matches(msgs.clone(), "   ".clone()).is_empty()
+    assert wf.app.conversation.chat_search_matches(msgs.clone(), "zzz".clone()).is_empty()
+
+    let state = wf.app.conversation.ConversationState.new()
+    wf.app.conversation.set_chat_search_query(mut state, store.clone(), "mundo".clone())
+    assert state.chat_search_query == "mundo"
+    assert state.chat_search_matches.len() == 2u64
+    assert state.chat_search_current == 1u64
+    assert state.search_target_message_id == Option.Some("m1".clone())
+    assert wf.app.conversation.chat_search_counter(state.clone(), cat.clone()) == "1 / 2"
+
+    assert wf.app.conversation.chat_search_next(mut state) == Option.Some("m2".clone())
+    assert state.chat_search_current == 2u64
+    assert wf.app.conversation.chat_search_counter(state.clone(), cat.clone()) == "2 / 2"
+    // Cicla al principio.
+    assert wf.app.conversation.chat_search_next(mut state) == Option.Some("m1".clone())
+    assert state.chat_search_current == 1u64
+    // Prev cicla al final.
+    assert wf.app.conversation.chat_search_prev(mut state) == Option.Some("m2".clone())
+    assert state.chat_search_current == 2u64
+    assert wf.app.conversation.chat_search_prev(mut state) == Option.Some("m1".clone())
+
+    wf.app.conversation.close_chat_search(mut state)
+    assert !state.chat_search_open
+    assert state.chat_search_query == ""
+    assert state.chat_search_matches.is_empty()
+    assert state.chat_search_current == 0u64
+    assert state.search_target_message_id is Option.None
+    assert wf.app.conversation.chat_search_counter(state.clone(), cat.clone()) == ""
+    assert wf.app.conversation.chat_search_next(mut state) is Option.None
+    assert wf.app.conversation.chat_search_prev(mut state) is Option.None
+
+    // Sin coincidencias con texto: "No matches"; con consulta vacia: "".
+    let empty_state = wf.app.conversation.ConversationState.new()
+    empty_state.chat_search_query = "nada".clone()
+    assert wf.app.conversation.chat_search_counter(empty_state.clone(), cat.clone()) == cat.t("No matches")
+    empty_state.chat_search_query = "  ".clone()
+    assert wf.app.conversation.chat_search_counter(empty_state.clone(), cat.clone()) == ""
+}
+
+test "conversation: search rows, targets, row index, status and hints" {
+    let cat = wf.i18n.Catalog.fallback()
+    let results = wf.app.conversation.SearchResults {
+        contacts: [
+            wf.protocol.ContactSearchResult {
+                contact_jid: "a@s.whatsapp.net".clone()
+                display_name: "Ana".clone()
+            },
+            wf.protocol.ContactSearchResult {
+                contact_jid: "b@s.whatsapp.net".clone()
+                display_name: "Bob".clone()
+            }
+        ]
+        groups: [
+            wf.protocol.Chat { id: "g1".clone(), kind: wf.protocol.ChatKind.Group, title: "Familia".clone() }
+        ]
+        messages: [
+            wf.protocol.MessageSearchResult {
+                chat_id: "g1".clone()
+                message_id: "m1".clone()
+                chat_title: "Familia".clone()
+                snippet: "hola".clone()
+            },
+            wf.protocol.MessageSearchResult {
+                chat_id: "c1".clone()
+                message_id: "m2".clone()
+                chat_title: "Cliente".clone()
+                snippet: "chau".clone()
+            }
+        ]
+    }
+    assert wf.app.conversation.SearchResults.len(results.clone()) == 5u64
+
+    let rows = wf.app.conversation.SearchResults.rows(results.clone(), cat.clone())
+    assert rows.len() == 8u64
+    match rows[0u64].clone() {
+        .Header { title } => assert title == cat.t("Contacts"),
+        _ => assert false
+    }
+    match rows[1u64].clone() {
+        .Contact { result_index, source_index } => {
+            assert result_index == 0u64 && source_index == 0u64
+        }
+        _ => assert false
+    }
+    match rows[2u64].clone() {
+        .Contact { result_index, source_index } => {
+            assert result_index == 1u64 && source_index == 1u64
+        }
+        _ => assert false
+    }
+    match rows[3u64].clone() {
+        .Header { title } => assert title == cat.t("Chats"),
+        _ => assert false
+    }
+    match rows[4u64].clone() {
+        .Group { result_index, source_index } => {
+            assert result_index == 2u64 && source_index == 0u64
+        }
+        _ => assert false
+    }
+    match rows[5u64].clone() {
+        .Header { title } => assert title == cat.t("Messages"),
+        _ => assert false
+    }
+    match rows[6u64].clone() {
+        .Message { result_index, source_index } => {
+            assert result_index == 3u64 && source_index == 0u64
+        }
+        _ => assert false
+    }
+    match rows[7u64].clone() {
+        .Message { result_index, source_index } => {
+            assert result_index == 4u64 && source_index == 1u64
+        }
+        _ => assert false
+    }
+    assert wf.app.conversation.search_rows_total_height(results.clone(), cat.clone()) == 490.0
+
+    assert wf.app.conversation.SearchResults.row_index_for_result(results.clone(), 0u64)
+        == Option.Some(1u64)
+    assert wf.app.conversation.SearchResults.row_index_for_result(results.clone(), 1u64)
+        == Option.Some(2u64)
+    assert wf.app.conversation.SearchResults.row_index_for_result(results.clone(), 2u64)
+        == Option.Some(4u64)
+    assert wf.app.conversation.SearchResults.row_index_for_result(results.clone(), 3u64)
+        == Option.Some(6u64)
+    assert wf.app.conversation.SearchResults.row_index_for_result(results.clone(), 4u64)
+        == Option.Some(7u64)
+    assert wf.app.conversation.SearchResults.row_index_for_result(results.clone(), 5u64)
+        == Option.None
+
+    match wf.app.conversation.SearchResults.target(results.clone(), 0u64) {
+        Option.Some(target) => match target {
+            .Contact { contact_jid } => assert contact_jid == "a@s.whatsapp.net",
+            _ => assert false
+        },
+        Option.None => assert false
+    }
+    match wf.app.conversation.SearchResults.target(results.clone(), 2u64) {
+        Option.Some(target) => match target {
+            .Group { chat } => assert chat.id == "g1",
+            _ => assert false
+        },
+        Option.None => assert false
+    }
+    match wf.app.conversation.SearchResults.target(results.clone(), 3u64) {
+        Option.Some(target) => match target {
+            .Message { chat, chat_id, message_id } => {
+                assert chat_id == "g1" && message_id == "m1"
+                assert chat is Option.None
+            }
+            _ => assert false
+        },
+        Option.None => assert false
+    }
+    assert wf.app.conversation.SearchResults.target(results.clone(), 5u64) is Option.None
+
+    // Estados: pendiente, error, vacio corto/largo y resultados.
+    let empty_results = wf.app.conversation.SearchResults.new()
+    match wf.app.conversation.search_empty_status(
+        empty_results.clone(),
+        true,
+        Option.None,
+        0u64,
+        cat.clone(),
+    ) {
+        Option.Some(status) => {
+            assert status.text == cat.t("Searching local data.")
+            assert !status.is_error
+        }
+        Option.None => assert false
+    }
+    match wf.app.conversation.search_empty_status(
+        empty_results.clone(),
+        false,
+        Option.Some("Fallo de red".clone()),
+        0u64,
+        cat.clone(),
+    ) {
+        Option.Some(status) => {
+            assert status.text == "Fallo de red"
+            assert status.is_error
+        }
+        Option.None => assert false
+    }
+    match wf.app.conversation.search_empty_status(
+        empty_results.clone(),
+        false,
+        Option.None,
+        2u64,
+        cat.clone(),
+    ) {
+        Option.Some(status) => {
+            assert status.text == cat.t("No contacts or chats found")
+            assert !status.is_error
+        }
+        Option.None => assert false
+    }
+    match wf.app.conversation.search_empty_status(
+        empty_results.clone(),
+        false,
+        Option.None,
+        3u64,
+        cat.clone(),
+    ) {
+        Option.Some(status) => assert status.text == cat.t("No local results"),
+        Option.None => assert false
+    }
+    assert wf.app.conversation.search_empty_status(
+        results.clone(),
+        false,
+        Option.None,
+        5u64,
+        cat.clone(),
+    ) is Option.None
+
+    assert wf.app.conversation.search_footer_hint(2u64, cat.clone())
+        == Option.Some(cat.t("Type 3 characters to include messages"))
+    assert wf.app.conversation.search_footer_hint(3u64, cat.clone()) is Option.None
+    assert wf.app.conversation.search_query_len("  hola  ".clone()) == 4u64
+}
+
+test "conversation: search match ranges and highlighted segments" {
+    let ranges = wf.app.conversation.search_match_ranges(
+        "Hola mundo mundo".clone(),
+        "MUNDO".clone(),
+    )
+    assert ranges.len() == 2u64
+    assert ranges[0u64].0 == 5u64 && ranges[0u64].1 == 10u64
+    assert ranges[1u64].0 == 11u64 && ranges[1u64].1 == 16u64
+
+    // Sin coincidencia literal: fragmento comun mas largo con minimo
+    // query.len().clamp(2, 3).
+    assert wf.app.conversation.search_match_ranges("zzabzz".clone(), "abx".clone()).is_empty()
+    let long_fragment = wf.app.conversation.search_match_ranges(
+        "zzabcdefzz".clone(),
+        "xbcdex".clone(),
+    )
+    assert long_fragment.len() == 1u64
+    assert long_fragment[0u64].0 == 3u64 && long_fragment[0u64].1 == 7u64
+    assert wf.app.conversation.search_match_ranges("abcdef".clone(), "xbcx".clone()).is_empty()
+    assert wf.app.conversation.search_match_ranges("".clone(), "x".clone()).is_empty()
+    assert wf.app.conversation.search_match_ranges("texto".clone(), "  ".clone()).is_empty()
+
+    // Ocurrencias sin solaparse.
+    let repeated = wf.app.conversation.search_match_ranges("aaaa".clone(), "aa".clone())
+    assert repeated.len() == 2u64
+    assert repeated[0u64].0 == 0u64 && repeated[0u64].1 == 2u64
+    assert repeated[1u64].0 == 2u64 && repeated[1u64].1 == 4u64
+
+    // Bytes UTF-8: "áé mundo" tiene 5 bytes antes de "mundo".
+    let unicode = wf.app.conversation.search_match_ranges("áé mundo".clone(), "mundo".clone())
+    assert unicode.len() == 1u64
+    assert unicode[0u64].0 == 5u64 && unicode[0u64].1 == 10u64
+
+    let segs = wf.app.conversation.search_highlight_segments(
+        "Hola mundo".clone(),
+        "mundo".clone(),
+    )
+    assert segs.len() == 2u64
+    assert segs[0u64].text == "Hola " && !segs[0u64].highlighted
+    assert segs[1u64].text == "mundo" && segs[1u64].highlighted
+
+    let at_start = wf.app.conversation.search_highlight_segments(
+        "mundo hola".clone(),
+        "mundo".clone(),
+    )
+    assert at_start.len() == 2u64
+    assert at_start[0u64].text == "mundo" && at_start[0u64].highlighted
+    assert at_start[1u64].text == " hola" && !at_start[1u64].highlighted
+
+    let none = wf.app.conversation.search_highlight_segments(
+        "abcdef".clone(),
+        "xbcx".clone(),
+    )
+    assert none.len() == 1u64
+    assert none[0u64].text == "abcdef" && !none[0u64].highlighted
+    assert wf.app.conversation.search_highlight_segments("".clone(), "x".clone()).is_empty()
+}
+
+test "conversation: message selection rules and copy/forward checks" {
+    let store = base_store()
+    store.upsert_chat(group_chat("g1", "Familia"))
+    store.upsert_chat(direct_chat("d1", "Cliente"))
+    store.selected_chat_id = Option.Some("g1".clone())
+    let msgs: Vec<wf.protocol.Message> = []
+    msgs.push(text_msg("m1", "g1", "s1", 1_000i64, "uno"))
+    msgs.push(text_msg("m2", "g1", "s1", 2_000i64, "dos"))
+    msgs.push(text_msg("m3", "g1", "s1", 3_000i64, "tres"))
+    store.set_messages("g1", msgs.clone())
+
+    let state = wf.app.conversation.ConversationState.new()
+    assert !wf.app.conversation.selection_bar_visible(state.clone())
+    assert wf.app.conversation.start_message_selection(mut state, store.clone(), "m1".clone())
+    assert wf.app.conversation.selection_bar_visible(state.clone())
+    match state.message_selection.clone() {
+        Option.Some(sel) => {
+            assert sel.chat_id == "g1" && sel.ids.len() == 1u64 && sel.ids[0u64] == "m1"
+        }
+        Option.None => assert false
+    }
+    // Mismo chat suma otro id.
+    assert wf.app.conversation.start_message_selection(mut state, store.clone(), "m2".clone())
+    match state.message_selection.clone() {
+        Option.Some(sel) => assert sel.ids.len() == 2u64 && sel.ids[1u64] == "m2",
+        Option.None => assert false
+    }
+    // Repetir no duplica.
+    assert wf.app.conversation.start_message_selection(mut state, store.clone(), "m1".clone())
+    match state.message_selection.clone() {
+        Option.Some(sel) => assert sel.ids.len() == 2u64,
+        Option.None => assert false
+    }
+    // Chat desconocido o mensaje inexistente: false.
+    assert !wf.app.conversation.start_message_selection(mut state, store.clone(), "nope".clone())
+
+    // Toggle agrega y quita.
+    wf.app.conversation.toggle_message_selection(mut state, "m3".clone())
+    match state.message_selection.clone() {
+        Option.Some(sel) => assert sel.ids.len() == 3u64,
+        Option.None => assert false
+    }
+    wf.app.conversation.toggle_message_selection(mut state, "m2".clone())
+    match state.message_selection.clone() {
+        Option.Some(sel) => {
+            assert sel.ids.len() == 2u64
+            assert !wf.app.conversation.MessageSelection.contains(sel.clone(), "m2".clone())
+        }
+        Option.None => assert false
+    }
+
+    // Orden del hilo, sin importar el orden de insercion.
+    let sel = wf.app.conversation.MessageSelection {
+        chat_id: "g1".clone()
+        ids: ["m3".clone(), "m1".clone()]
+    }
+    let ordered = wf.app.conversation.selected_message_ids(sel.clone(), msgs.clone())
+    assert ordered.len() == 2u64
+    assert ordered[0u64] == "m1" && ordered[1u64] == "m3"
+
+    // Copiable: texto no vacio; imagen con alguna ruta; borrado no.
+    assert wf.app.conversation.selection_has_copyable(sel.clone(), msgs.clone())
+    let revoked = wf.protocol.Message {
+        id: "r1".clone()
+        chat_id: "g1".clone()
+        revoked: true
+        content: Option.Some(wf.protocol.Message_Content.Text(wf.protocol.TextContent {
+            text: "borrado".clone()
+        }))
+    }
+    let revoked_sel = wf.app.conversation.MessageSelection {
+        chat_id: "g1".clone()
+        ids: ["r1".clone()]
+    }
+    let all_msgs: Vec<wf.protocol.Message> = []
+    all_msgs.push(revoked.clone())
+    assert !wf.app.conversation.selection_has_copyable(revoked_sel.clone(), all_msgs.clone())
+
+    let img_empty = image_msg("i0", "g1", "s1", 5_000i64, "", "")
+    let img_local = image_msg("i1", "g1", "s1", 6_000i64, "foto.jpg", "")
+    let img_thumb = image_msg("i2", "g1", "s1", 7_000i64, "", "thumb.jpg")
+    let img_sel_empty = wf.app.conversation.MessageSelection { chat_id: "g1".clone(), ids: ["i0".clone()] }
+    let img_sel_one = wf.app.conversation.MessageSelection { chat_id: "g1".clone(), ids: ["i1".clone()] }
+    let img_sel_two = wf.app.conversation.MessageSelection { chat_id: "g1".clone(), ids: ["i2".clone()] }
+    let img_msgs: Vec<wf.protocol.Message> = []
+    img_msgs.push(img_empty.clone())
+    assert !wf.app.conversation.selection_has_copyable(img_sel_empty.clone(), img_msgs.clone())
+    img_msgs.push(img_local.clone())
+    assert wf.app.conversation.selection_has_copyable(img_sel_one.clone(), img_msgs.clone())
+    img_msgs.push(img_thumb.clone())
+    assert wf.app.conversation.selection_has_copyable(img_sel_two.clone(), img_msgs.clone())
+
+    // Reenviable: con contenido y no borrado.
+    assert wf.app.conversation.selection_has_forwardable(sel.clone(), msgs.clone())
+    assert !wf.app.conversation.selection_has_forwardable(revoked_sel.clone(), all_msgs.clone())
+    let empty_msg = wf.protocol.Message { id: "e1".clone(), chat_id: "g1".clone() }
+    let empty_sel = wf.app.conversation.MessageSelection { chat_id: "g1".clone(), ids: ["e1".clone()] }
+    let empty_msgs: Vec<wf.protocol.Message> = []
+    empty_msgs.push(empty_msg.clone())
+    assert !wf.app.conversation.selection_has_forwardable(empty_sel.clone(), empty_msgs.clone())
+
+    // Cancelar limpia.
+    wf.app.conversation.cancel_message_selection(mut state)
+    assert state.message_selection is Option.None
+    assert !wf.app.conversation.selection_bar_visible(state.clone())
+
+    // Cambiar de chat reemplaza la seleccion por el mensaje del nuevo chat.
+    store.upsert_chat(group_chat("g2", "Otro"))
+    store.selected_chat_id = Option.Some("g2".clone())
+    let msgs2: Vec<wf.protocol.Message> = []
+    msgs2.push(text_msg("x1", "g2", "s1", 1_000i64, "x"))
+    store.set_messages("g2", msgs2.clone())
+    let state2 = wf.app.conversation.ConversationState.new()
+    state2.message_selection = Option.Some(wf.app.conversation.MessageSelection {
+        chat_id: "g1".clone()
+        ids: ["m1".clone()]
+    })
+    assert wf.app.conversation.start_message_selection(mut state2, store.clone(), "x1".clone())
+    match state2.message_selection.clone() {
+        Option.Some(sel2) => {
+            assert sel2.chat_id == "g2"
+            assert sel2.ids.len() == 1u64 && sel2.ids[0u64] == "x1"
+        }
+        Option.None => assert false
+    }
+    // Sin chat seleccionado no arranca.
+    store.selected_chat_id = Option.None
+    let state3 = wf.app.conversation.ConversationState.new()
+    assert !wf.app.conversation.start_message_selection(mut state3, store.clone(), "x1".clone())
+}
+
+test "conversation: recording pill geometry, wave levels and labels" {
+    let cat = wf.i18n.Catalog.fallback()
+    assert wf.app.conversation.recording_pill_width(1.0) == 420.0
+    assert wf.app.conversation.recording_pill_height(1.0) == 48.0
+    assert wf.app.conversation.recording_pill_width(2.0) == 840.0
+    assert wf.app.conversation.recording_pill_height(2.0) == 96.0
+
+    let rec = wf.app.conversation.RecordingState { elapsed_seconds: 65.0 }
+    assert wf.app.conversation.recording_timer_label(rec.clone()) == "1:05"
+    rec.elapsed_seconds = -3.0
+    assert wf.app.conversation.recording_timer_label(rec.clone()) == "0:00"
+
+    // Altura de barra: 4 + nivel*20 con piso 0.08.
+    assert approx(wf.app.conversation.recording_bar_height(0.0, 1.0), 5.6)
+    assert approx(wf.app.conversation.recording_bar_height(0.5, 1.0), 14.0)
+    assert approx(wf.app.conversation.recording_bar_height(1.0, 1.0), 24.0)
+    assert approx(wf.app.conversation.recording_bar_height(2.0, 2.0), 48.0)
+
+    let levels: Vec<f32> = [0.2, 0.4, 0.6]
+    let padded = wf.app.conversation.recording_wave_levels(levels.clone(), 32u64)
+    assert padded.len() == 32u64
+    assert padded[0u64] == 0.2 && padded[2u64] == 0.6
+    assert padded[3u64] == 0.08 && padded[31u64] == 0.08
+
+    let many: Vec<f32> = []
+    for i in 0..40u64 {
+        many.push(i.to_f32() / 40.0)
+    }
+    let tail = wf.app.conversation.recording_wave_levels(many.clone(), 32u64)
+    assert tail.len() == 32u64
+    assert tail[0u64] == many[8u64]
+    assert tail[31u64] == many[39u64]
+    assert wf.app.conversation.recording_wave_level(many.clone(), 0u64, 32u64) == many[8u64]
+    assert wf.app.conversation.recording_wave_level(levels.clone(), 3u64, 32u64) == 0.08
+    assert wf.app.conversation.recording_sending_label(cat.clone()) == cat.t("Sending voice note.")
+}
+
+test "conversation: composer content, banners and wallpaper" {
+    let cat = wf.i18n.Catalog.fallback()
+    let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+    let light = wf.app.theme.palette_for_id("whatsapp-light")
+
+    assert wf.app.conversation.composer_has_content("hola".clone(), 0u64, 0u64)
+    assert !wf.app.conversation.composer_has_content("   ".clone(), 0u64, 0u64)
+    assert wf.app.conversation.composer_has_content("".clone(), 1u64, 0u64)
+    assert wf.app.conversation.composer_has_content("".clone(), 0u64, 1u64)
+
+    assert wf.app.conversation.connection_lost(wf.protocol.ConnectionState.Offline)
+    assert wf.app.conversation.connection_lost(wf.protocol.ConnectionState.Reconnecting)
+    assert wf.app.conversation.connection_lost(wf.protocol.ConnectionState.Failed)
+    assert !wf.app.conversation.connection_lost(wf.protocol.ConnectionState.Connected)
+    assert !wf.app.conversation.connection_lost(wf.protocol.ConnectionState.Connecting)
+    assert !wf.app.conversation.connection_lost(wf.protocol.ConnectionState.Unspecified)
+    assert wf.app.conversation.offline_outbox_label(3u64, cat.clone()) == "Queued offline: 3"
+    assert wf.app.conversation.offline_banner_text(cat.clone())
+        == cat.t("Offline - messages will be available after reconnection")
+
+    let settings = wf.model.Settings.default()
+    assert wf.app.conversation.wallpaper_mode(settings.clone(), false) is wf.app.conversation.WallpaperMode.Pattern
+    assert wf.app.conversation.wallpaper_mode(settings.clone(), true) is wf.app.conversation.WallpaperMode.Off
+    assert wf.app.conversation.wallpaper_visible(settings.clone())
+
+    settings.chat_background = wf.model.ChatBackground.None
+    assert wf.app.conversation.wallpaper_mode(settings.clone(), false) is wf.app.conversation.WallpaperMode.Off
+    assert !wf.app.conversation.wallpaper_visible(settings.clone())
+
+    settings.chat_background = wf.model.ChatBackground.Color
+    assert wf.app.conversation.wallpaper_mode(settings.clone(), false) is wf.app.conversation.WallpaperMode.Colored
+    settings.chat_background_color = "#123456".clone()
+    let colored = wf.app.conversation.wallpaper_color(settings.clone(), dark.clone())
+    assert colored == ui.Color.srgb(0x12u8, 0x34u8, 0x56u8, 1.0)
+    settings.chat_background_color = "invalido".clone()
+    let fallback = wf.app.conversation.wallpaper_color(settings.clone(), dark.clone())
+    assert fallback == dark.bg_chat
+
+    settings.chat_background = wf.model.ChatBackground.Image
+    settings.chat_wallpaper = "".clone()
+    assert wf.app.conversation.wallpaper_mode(settings.clone(), false) is wf.app.conversation.WallpaperMode.Off
+    settings.chat_wallpaper = "wallpaper.jpg".clone()
+    assert wf.app.conversation.wallpaper_mode(settings.clone(), false) is wf.app.conversation.WallpaperMode.Image
+    assert wf.app.conversation.wallpaper_mode(settings.clone(), true) is wf.app.conversation.WallpaperMode.Off
+
+    // Glifos y celdas del patron con desplazamiento deterministico.
+    assert wf.app.conversation.wallpaper_glyphs().len() == 8u64
+    assert wf.app.conversation.hash_u64(0u64) == wf.app.conversation.hash_u64(0u64)
+    assert wf.app.conversation.hash_u64(0u64) != wf.app.conversation.hash_u64(1u64)
+
+    assert wf.app.conversation.wallpaper_cells(0.0, 100.0, 8u64).is_empty()
+    let cells = wf.app.conversation.wallpaper_cells(120.0, 104.0, 8u64)
+    assert cells.len() == 4u64
+    let h0 = wf.app.conversation.hash_u64(0u64)
+    let ox = ((h0 % 21u64).to_f32() - 10.0) * 2.5
+    let h1 = wf.app.conversation.hash_u64(1u64)
+    let oy = ((h1 % 15u64).to_f32() - 7.0) * 2.5
+    assert approx(cells[0u64].left, ox)
+    assert approx(cells[0u64].top, oy)
+    assert approx(cells[0u64].size, 54.0 * 0.85)
+    assert cells[0u64].glyph == 0u64
+    assert cells[1u64].glyph == 1u64
+    assert cells[3u64].glyph == 3u64
+    assert approx(cells[1u64].size, 54.0 * 0.95)
+    assert approx(cells[2u64].size, 54.0 * 1.05)
+    assert approx(cells[3u64].size, 54.0 * 1.15)
+    // Fila siguiente: celda indice 2, top = 104 + offset_y(hash(3)).
+    let h3 = wf.app.conversation.hash_u64(3u64)
+    let oy_row = ((h3 % 15u64).to_f32() - 7.0) * 2.5
+    assert approx(cells[2u64].top, 104.0 + oy_row)
+    // glyph_count 0 no divide por cero.
+    let no_glyphs = wf.app.conversation.wallpaper_cells(1.0, 1.0, 0u64)
+    assert no_glyphs.len() == 4u64
+    assert no_glyphs[0u64].glyph == 0u64
+    let _ = light
+}
+
+test "conversation: update composer, send, reply, templates and modes" {
+    let cat = wf.i18n.Catalog.fallback()
+    let store = base_store()
+    store.upsert_chat(group_chat("g1", "Familia"))
+    store.selected_chat_id = Option.Some("g1".clone())
+    let state = wf.app.conversation.ConversationState.new()
+
+    let action = wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.ComposerChanged { text: "hola".clone() },
+        store.clone(),
+        cat.clone(),
+    )
+    assert action is wf.app.conversation.ConversationAction.None
+    assert state.text == "hola" && state.cursor == 4u64
+    assert state.mention_picker is Option.None
+
+    // Escribir '@' en grupo abre el picker; CursorMoved lo recalcula y limita.
+    let action2 = wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.ComposerChanged { text: "hola @an".clone() },
+        store.clone(),
+        cat.clone(),
+    )
+    assert action2 is wf.app.conversation.ConversationAction.None
+    match state.mention_picker.clone() {
+        Option.Some(picker) => {
+            assert picker.token_start == 5u64 && picker.query == "an"
+        }
+        Option.None => assert false
+    }
+    wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.CursorMoved { cursor: 4u64 },
+        store.clone(),
+        cat.clone(),
+    )
+    assert state.cursor == 4u64
+    assert state.mention_picker is Option.None
+    wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.CursorMoved { cursor: 999u64 },
+        store.clone(),
+        cat.clone(),
+    )
+    assert state.cursor == 8u64
+
+    // Ninguna plantilla con texto comun; '/' arma la barra.
+    assert !state.text.is_empty()
+    let quick_state = wf.app.conversation.ConversationState.new()
+    quick_state.text = "/ok".clone()
+    quick_state.cursor = 3u64
+    let quick_action = wf.app.conversation.update(
+        mut quick_state,
+        wf.app.conversation.ConversationMsg.QuickTemplate {
+            body: "Perfect, thank you very much.".clone()
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    assert quick_action is wf.app.conversation.ConversationAction.None
+    assert quick_state.text == "Perfect, thank you very much."
+    assert quick_state.cursor == quick_state.text.len()
+
+    // Click en un atajo '/' no escribe barra final; dos clicks cambian de texto.
+    // Enviar vacio no hace nada.
+    let empty_state = wf.app.conversation.ConversationState.new()
+    let empty_action = wf.app.conversation.update(
+        mut empty_state,
+        wf.app.conversation.ConversationMsg.Send,
+        store.clone(),
+        cat.clone(),
+    )
+    assert empty_action is wf.app.conversation.ConversationAction.None
+
+    // Enviar con mencion encodifica y limpia todo el estado del pie.
+    let send_state = wf.app.conversation.ConversationState.new()
+    send_state.text = "Hola @Ana ".clone()
+    send_state.cursor = send_state.text.len()
+    send_state.mentions = [
+        wf.app.text.MentionEntry {
+            display_name: "Ana".clone()
+            jid: "ana@lid".clone()
+        }
+    ]
+    send_state.replying_to_message_id = Option.Some("m1".clone())
+    send_state.mention_picker = Option.Some(wf.app.conversation.MentionPicker { chat_id: "g1".clone() })
+    let sent = wf.app.conversation.update(
+        mut send_state,
+        wf.app.conversation.ConversationMsg.Send,
+        store.clone(),
+        cat.clone(),
+    )
+    match sent {
+        wf.app.conversation.ConversationAction.SendText {
+            text,
+            mentioned_jids,
+            reply_to_message_id,
+            reply_to_chat_id,
+        } => {
+            assert text.contains("@ana")
+            assert mentioned_jids.len() == 1u64 && mentioned_jids[0u64] == "ana@lid"
+            assert reply_to_message_id == "m1"
+            assert reply_to_chat_id == ""
+        }
+        _ => assert false
+    }
+    assert send_state.text == ""
+    assert send_state.cursor == 0u64
+    assert send_state.mentions.is_empty()
+    assert send_state.replying_to_message_id is Option.None
+    assert send_state.mention_picker is Option.None
+
+    // Respuesta privada define reply_to y reply_to_chat.
+    let priv_state = wf.app.conversation.ConversationState.new()
+    priv_state.text = "respuesta privada".clone()
+    priv_state.private_reply = Option.Some(wf.app.conversation.PrivateReply {
+        group_chat_id: "g1".clone()
+        message_id: "gm1".clone()
+        author: "Ana".clone()
+        preview: "hola".clone()
+    })
+    let priv_sent = wf.app.conversation.update(
+        mut priv_state,
+        wf.app.conversation.ConversationMsg.Send,
+        store.clone(),
+        cat.clone(),
+    )
+    match priv_sent {
+        wf.app.conversation.ConversationAction.SendText {
+            reply_to_message_id,
+            reply_to_chat_id,
+            ..
+        } => {
+            assert reply_to_message_id == "gm1"
+            assert reply_to_chat_id == "g1"
+        }
+        _ => assert false
+    }
+
+    // ReplyTo / ReplyPrivate / CancelReply.
+    let reply_state = wf.app.conversation.ConversationState.new()
+    wf.app.conversation.update(
+        mut reply_state,
+        wf.app.conversation.ConversationMsg.ReplyTo { message_id: "m9".clone() },
+        store.clone(),
+        cat.clone(),
+    )
+    assert reply_state.replying_to_message_id == Option.Some("m9".clone())
+    assert reply_state.private_reply is Option.None
+    wf.app.conversation.update(
+        mut reply_state,
+        wf.app.conversation.ConversationMsg.ReplyPrivate {
+            group_chat_id: "g1".clone()
+            message_id: "pm1".clone()
+            author: "Ana".clone()
+            preview: "preview".clone()
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    assert reply_state.replying_to_message_id is Option.None
+    match reply_state.private_reply.clone() {
+        Option.Some(private) => {
+            assert private.message_id == "pm1" && private.author == "Ana"
+            assert private.preview == "preview"
+        }
+        Option.None => assert false
+    }
+    wf.app.conversation.update(
+        mut reply_state,
+        wf.app.conversation.ConversationMsg.CancelReply,
+        store.clone(),
+        cat.clone(),
+    )
+    assert reply_state.private_reply is Option.None
+    assert reply_state.replying_to_message_id is Option.None
+
+    // Toggles del pie y acciones simples.
+    let toggle_state = wf.app.conversation.ConversationState.new()
+    wf.app.conversation.update(
+        mut toggle_state,
+        wf.app.conversation.ConversationMsg.ToggleEmojiPanel,
+        store.clone(),
+        cat.clone(),
+    )
+    assert toggle_state.emoji_panel.open
+    wf.app.conversation.update(
+        mut toggle_state,
+        wf.app.conversation.ConversationMsg.ToggleStickerTray,
+        store.clone(),
+        cat.clone(),
+    )
+    assert toggle_state.sticker_tray_open && !toggle_state.emoji_panel.open
+    wf.app.conversation.update(
+        mut toggle_state,
+        wf.app.conversation.ConversationMsg.ToggleGifTray,
+        store.clone(),
+        cat.clone(),
+    )
+    assert toggle_state.gif_tray_open && !toggle_state.sticker_tray_open
+    let side = wf.app.conversation.update(
+        mut toggle_state,
+        wf.app.conversation.ConversationMsg.ToggleSidebar,
+        store.clone(),
+        cat.clone(),
+    )
+    assert toggle_state.sidebar_hidden
+    assert side is wf.app.conversation.ConversationAction.ToggleSidebar
+    let members = wf.app.conversation.update(
+        mut toggle_state,
+        wf.app.conversation.ConversationMsg.ToggleMembers,
+        store.clone(),
+        cat.clone(),
+    )
+    assert toggle_state.member_panel_open
+    assert members is wf.app.conversation.ConversationAction.ToggleMembers
+    assert wf.app.conversation.update(
+        mut toggle_state,
+        wf.app.conversation.ConversationMsg.LoadOlder,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.LoadOlder
+    assert wf.app.conversation.update(
+        mut toggle_state,
+        wf.app.conversation.ConversationMsg.OpenMenu,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.OpenConversationMenu
+    assert wf.app.conversation.update(
+        mut toggle_state,
+        wf.app.conversation.ConversationMsg.OpenInfo,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.OpenChatInfo
+    assert wf.app.conversation.update(
+        mut toggle_state,
+        wf.app.conversation.ConversationMsg.CallVoice,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.Call { video: false }
+    assert wf.app.conversation.update(
+        mut toggle_state,
+        wf.app.conversation.ConversationMsg.CallVideo,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.Call { video: true }
+    assert wf.app.conversation.update(
+        mut toggle_state,
+        wf.app.conversation.ConversationMsg.AttachImage,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.ChooseImage
+    assert wf.app.conversation.update(
+        mut toggle_state,
+        wf.app.conversation.ConversationMsg.OpenZapComposer,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.OpenZapComposer
+    toggle_state.messages_scrolled_up = true
+    toggle_state.sticky_date_label = Option.Some("Today".clone())
+    let jumped = wf.app.conversation.update(
+        mut toggle_state,
+        wf.app.conversation.ConversationMsg.JumpLatest,
+        store.clone(),
+        cat.clone(),
+    )
+    assert jumped is wf.app.conversation.ConversationAction.JumpLatest
+    assert !toggle_state.messages_scrolled_up
+    assert toggle_state.sticky_date_label is Option.None
+    let now_action = wf.app.conversation.update(
+        mut toggle_state,
+        wf.app.conversation.ConversationMsg.SetNow { now_ms: 12345i64 },
+        store.clone(),
+        cat.clone(),
+    )
+    assert now_action is wf.app.conversation.ConversationAction.None
+    assert toggle_state.now_ms == 12345i64
+}
+
+test "conversation: update mentions, link preview, search and selection actions" {
+    let cat = wf.i18n.Catalog.fallback()
+    let store = base_store()
+    store.upsert_chat(group_chat("g1", "Familia"))
+    store.selected_chat_id = Option.Some("g1".clone())
+
+    // Menciones por update.
+    let mstate = wf.app.conversation.ConversationState.new()
+    mstate.group_participants = [
+        participant("ana@lid", "Ana", "", false),
+        participant("bob@lid", "Bob", "", false)
+    ]
+    wf.app.conversation.update(
+        mut mstate,
+        wf.app.conversation.ConversationMsg.ComposerChanged { text: "hola @a".clone() },
+        store.clone(),
+        cat.clone(),
+    )
+    match mstate.mention_picker.clone() {
+        Option.Some(picker) => assert picker.query == "a",
+        Option.None => assert false
+    }
+    let highlight = wf.app.conversation.update(
+        mut mstate,
+        wf.app.conversation.ConversationMsg.MentionHighlighted { index: 1u64 },
+        store.clone(),
+        cat.clone(),
+    )
+    assert highlight is wf.app.conversation.ConversationAction.None
+    match mstate.mention_picker.clone() {
+        Option.Some(picker) => assert picker.highlighted == 0u64,
+        Option.None => assert false
+    }
+    // Con dos coincidencias el indice 1 es valido.
+    mstate.group_participants = [
+        participant("a1@lid", "Ana", "", false),
+        participant("a2@lid", "Alicia", "", false)
+    ]
+    wf.app.conversation.update(
+        mut mstate,
+        wf.app.conversation.ConversationMsg.MentionHighlighted { index: 1u64 },
+        store.clone(),
+        cat.clone(),
+    )
+    match mstate.mention_picker.clone() {
+        Option.Some(picker) => assert picker.highlighted == 1u64,
+        Option.None => assert false
+    }
+    mstate.group_participants = [
+        participant("a3@lid", "Alicia", "", false)
+    ]
+    mstate.text = "hola @ali".clone()
+    mstate.cursor = 9u64
+    mstate.mention_picker = Option.Some(wf.app.conversation.MentionPicker {
+        chat_id: "g1".clone()
+        token_start: 5u64
+        query: "ali".clone()
+    })
+    wf.app.conversation.update(
+        mut mstate,
+        wf.app.conversation.ConversationMsg.MentionPicked { index: 0u64 },
+        store.clone(),
+        cat.clone(),
+    )
+    assert mstate.text == "hola @Alicia "
+    assert mstate.mentions.len() == 1u64
+
+    // Link preview por update.
+    let lstate = wf.app.conversation.ConversationState.new()
+    lstate.now_ms = 1_000i64
+    wf.app.conversation.update(
+        mut lstate,
+        wf.app.conversation.ConversationMsg.ComposerChanged {
+            text: "mirá https://example.com".clone()
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    assert lstate.composer_link.pending_url == "https://example.com"
+    assert lstate.composer_link.pending_since_ms == Option.Some(1_000i64)
+    let no_poll = wf.app.conversation.update(
+        mut lstate,
+        wf.app.conversation.ConversationMsg.PollComposerLink,
+        store.clone(),
+        cat.clone(),
+    )
+    assert no_poll is wf.app.conversation.ConversationAction.None
+    lstate.now_ms = 1_800i64
+    let request = wf.app.conversation.update(
+        mut lstate,
+        wf.app.conversation.ConversationMsg.PollComposerLink,
+        store.clone(),
+        cat.clone(),
+    )
+    match request {
+        wf.app.conversation.ConversationAction.RequestLinkPreview { url } => {
+            assert url == "https://example.com"
+        }
+        _ => assert false
+    }
+    wf.app.conversation.update(
+        mut lstate,
+        wf.app.conversation.ConversationMsg.LinkPreviewLoaded {
+            url: "https://example.com".clone()
+            title: "Ejemplo".clone()
+            description: "Desc".clone()
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    assert lstate.composer_link.title == "Ejemplo"
+    assert lstate.composer_link.visible()
+    wf.app.conversation.update(
+        mut lstate,
+        wf.app.conversation.ConversationMsg.ComposerLinkDismissed,
+        store.clone(),
+        cat.clone(),
+    )
+    assert !lstate.composer_link.visible()
+    assert lstate.composer_link.dismissed_url == "https://example.com"
+
+    // Busqueda en chat.
+    let store_msgs = store.clone()
+    store_msgs.set_messages("g1", [
+        text_msg("m1", "g1", "s1", 1_000i64, "hola mundo"),
+        text_msg("m2", "g1", "s1", 2_000i64, "mundo de nuevo")
+    ])
+    let cstate = wf.app.conversation.ConversationState.new()
+    wf.app.conversation.update(
+        mut cstate,
+        wf.app.conversation.ConversationMsg.ToggleChatSearch,
+        store_msgs.clone(),
+        cat.clone(),
+    )
+    assert cstate.chat_search_open
+    let changed = wf.app.conversation.update(
+        mut cstate,
+        wf.app.conversation.ConversationMsg.ChatSearchChanged { text: "mundo".clone() },
+        store_msgs.clone(),
+        cat.clone(),
+    )
+    match changed {
+        wf.app.conversation.ConversationAction.ScrollTo { message_id } => assert message_id == "m1",
+        _ => assert false
+    }
+    assert cstate.chat_search_current == 1u64
+    let next = wf.app.conversation.update(
+        mut cstate,
+        wf.app.conversation.ConversationMsg.ChatSearchNext,
+        store_msgs.clone(),
+        cat.clone(),
+    )
+    match next {
+        wf.app.conversation.ConversationAction.ScrollTo { message_id } => assert message_id == "m2",
+        _ => assert false
+    }
+    let prev = wf.app.conversation.update(
+        mut cstate,
+        wf.app.conversation.ConversationMsg.ChatSearchPrev,
+        store_msgs.clone(),
+        cat.clone(),
+    )
+    match prev {
+        wf.app.conversation.ConversationAction.ScrollTo { message_id } => assert message_id == "m1",
+        _ => assert false
+    }
+    wf.app.conversation.update(
+        mut cstate,
+        wf.app.conversation.ConversationMsg.CloseChatSearch,
+        store_msgs.clone(),
+        cat.clone(),
+    )
+    assert !cstate.chat_search_open
+    assert cstate.chat_search_matches.is_empty()
+    let opened = wf.app.conversation.update(
+        mut cstate,
+        wf.app.conversation.ConversationMsg.OpenChatSearch,
+        store_msgs.clone(),
+        cat.clone(),
+    )
+    assert opened is wf.app.conversation.ConversationAction.None
+    assert cstate.chat_search_open
+
+    // Seleccion multiple por update.
+    store_msgs.selected_chat_id = Option.Some("g1".clone())
+    let sstate = wf.app.conversation.ConversationState.new()
+    wf.app.conversation.update(
+        mut sstate,
+        wf.app.conversation.ConversationMsg.StartSelection { message_id: "m1".clone() },
+        store_msgs.clone(),
+        cat.clone(),
+    )
+    wf.app.conversation.update(
+        mut sstate,
+        wf.app.conversation.ConversationMsg.ToggleSelection { message_id: "m2".clone() },
+        store_msgs.clone(),
+        cat.clone(),
+    )
+    let copy = wf.app.conversation.update(
+        mut sstate,
+        wf.app.conversation.ConversationMsg.CopySelected,
+        store_msgs.clone(),
+        cat.clone(),
+    )
+    match copy {
+        wf.app.conversation.ConversationAction.CopySelected { message_ids } => {
+            assert message_ids.len() == 2u64
+            assert message_ids[0u64] == "m1" && message_ids[1u64] == "m2"
+        }
+        _ => assert false
+    }
+    let forwarded = wf.app.conversation.update(
+        mut sstate,
+        wf.app.conversation.ConversationMsg.ForwardSelected,
+        store_msgs.clone(),
+        cat.clone(),
+    )
+    match forwarded {
+        wf.app.conversation.ConversationAction.ForwardSelected { message_ids } => {
+            assert message_ids.len() == 2u64
+            assert message_ids[0u64] == "m1" && message_ids[1u64] == "m2"
+        }
+        _ => assert false
+    }
+    let deleted = wf.app.conversation.update(
+        mut sstate,
+        wf.app.conversation.ConversationMsg.DeleteSelected,
+        store_msgs.clone(),
+        cat.clone(),
+    )
+    match deleted {
+        wf.app.conversation.ConversationAction.DeleteSelected { message_ids } => {
+            assert message_ids.len() == 2u64
+            assert message_ids[0u64] == "m1" && message_ids[1u64] == "m2"
+        }
+        _ => assert false
+    }
+    wf.app.conversation.update(
+        mut sstate,
+        wf.app.conversation.ConversationMsg.CancelSelection,
+        store_msgs.clone(),
+        cat.clone(),
+    )
+    assert sstate.message_selection is Option.None
+    let nothing = wf.app.conversation.update(
+        mut sstate,
+        wf.app.conversation.ConversationMsg.CopySelected,
+        store_msgs.clone(),
+        cat.clone(),
+    )
+    assert nothing is wf.app.conversation.ConversationAction.None
+
+    // Buscador global por update.
+    let gstate = wf.app.conversation.ConversationState.new()
+    let cleared = wf.app.conversation.update(
+        mut gstate,
+        wf.app.conversation.ConversationMsg.SearchQueryChanged { text: "   ".clone() },
+        store.clone(),
+        cat.clone(),
+    )
+    assert cleared is wf.app.conversation.ConversationAction.None
+    assert gstate.search_overlay_open
+    assert !gstate.search_pending
+    let search = wf.app.conversation.update(
+        mut gstate,
+        wf.app.conversation.ConversationMsg.SearchQueryChanged { text: "  hola ".clone() },
+        store.clone(),
+        cat.clone(),
+    )
+    match search {
+        wf.app.conversation.ConversationAction.SearchLocal { query } => assert query == "hola",
+        _ => assert false
+    }
+    assert gstate.search_pending
+    assert gstate.search_overlay_open
+    let results = wf.app.conversation.SearchResults {
+        contacts: [wf.protocol.ContactSearchResult {
+            contact_jid: "a@s.whatsapp.net".clone()
+            display_name: "Ana".clone()
+        }]
+    }
+    let loaded = wf.app.conversation.update(
+        mut gstate,
+        wf.app.conversation.ConversationMsg.SearchResultsLoaded { results: results.clone() },
+        store.clone(),
+        cat.clone(),
+    )
+    assert loaded is wf.app.conversation.ConversationAction.None
+    assert !gstate.search_pending
+    assert wf.app.conversation.SearchResults.len(gstate.search_results.clone()) == 1u64
+    let failed = wf.app.conversation.update(
+        mut gstate,
+        wf.app.conversation.ConversationMsg.SearchFailed { error: "sin red".clone() },
+        store.clone(),
+        cat.clone(),
+    )
+    assert failed is wf.app.conversation.ConversationAction.None
+    assert gstate.search_error == Option.Some("sin red".clone())
+    let activated = wf.app.conversation.update(
+        mut gstate,
+        wf.app.conversation.ConversationMsg.SearchHighlighted { result_index: 0u64 },
+        store.clone(),
+        cat.clone(),
+    )
+    match activated {
+        wf.app.conversation.ConversationAction.ActivateSearchResult { result_index } => {
+            assert result_index == 0u64
+        }
+        _ => assert false
+    }
+    assert gstate.search_highlighted == 0u64
+    let out_of_range = wf.app.conversation.update(
+        mut gstate,
+        wf.app.conversation.ConversationMsg.SearchHighlighted { result_index: 9u64 },
+        store.clone(),
+        cat.clone(),
+    )
+    assert out_of_range is wf.app.conversation.ConversationAction.None
+    wf.app.conversation.update(
+        mut gstate,
+        wf.app.conversation.ConversationMsg.CloseSearch,
+        store.clone(),
+        cat.clone(),
+    )
+    assert !gstate.search_overlay_open
+    assert gstate.search_query == ""
+    assert wf.app.conversation.SearchResults.len(gstate.search_results.clone()) == 0u64
+    assert gstate.search_error is Option.None
+    wf.app.conversation.update(
+        mut gstate,
+        wf.app.conversation.ConversationMsg.OpenSearch,
+        store.clone(),
+        cat.clone(),
+    )
+    assert gstate.search_overlay_open
+
+    // Hijos envueltos y ScrollToMessage.
+    let scrolled = wf.app.conversation.update(
+        mut gstate,
+        wf.app.conversation.ConversationMsg.ScrollToMessage { message_id: "m1".clone() },
+        store.clone(),
+        cat.clone(),
+    )
+    match scrolled {
+        wf.app.conversation.ConversationAction.ScrollTo { message_id } => {
+            assert message_id == "m1"
+        }
+        _ => assert false
+    }
+    let picked = wf.app.conversation.update(
+        mut gstate,
+        wf.app.conversation.ConversationMsg.PickEmoji { emoji: "😀".clone() },
+        store.clone(),
+        cat.clone(),
+    )
+    match picked {
+        wf.app.conversation.ConversationAction.PickEmoji { emoji } => {
+            assert emoji == "😀"
+        }
+        _ => assert false
+    }
+    let emoji_child = wf.app.conversation.update(
+        mut gstate,
+        wf.app.conversation.ConversationMsg.OpenEmoji {
+            msg: wf.app.emoji_panel.EmojiMsg.Close
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    match emoji_child {
+        wf.app.conversation.ConversationAction.EmojiPanel { msg } => {
+            assert msg is wf.app.emoji_panel.EmojiMsg.Close
+        }
+        _ => assert false
+    }
+    let album_scrolled = wf.app.conversation.update(
+        mut gstate,
+        wf.app.conversation.ConversationMsg.Album {
+            msg: wf.app.album.AlbumMsg.ScrollToReply { message_id: "r1".clone() }
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    match album_scrolled {
+        wf.app.conversation.ConversationAction.ScrollTo { message_id } => {
+            assert message_id == "r1"
+        }
+        _ => assert false
+    }
+    // Album ToggleSelection toca la seleccion local.
+    let album_state = wf.app.conversation.ConversationState.new()
+    album_state.message_selection = Option.Some(wf.app.conversation.MessageSelection {
+        chat_id: "g1".clone()
+        ids: ["m1".clone()]
+    })
+    wf.app.conversation.update(
+        mut album_state,
+        wf.app.conversation.ConversationMsg.Album {
+            msg: wf.app.album.AlbumMsg.ToggleSelection { ids: ["m2".clone()] }
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    match album_state.message_selection.clone() {
+        Option.Some(sel) => {
+            assert sel.ids.len() == 2u64
+            assert wf.app.conversation.MessageSelection.contains(sel.clone(), "m2".clone())
+        }
+        Option.None => assert false
+    }
+}
+
+test "conversation: update recording state machine and errors" {
+    let cat = wf.i18n.Catalog.fallback()
+    let store = base_store()
+    store.upsert_chat(group_chat("g1", "Familia"))
+    store.selected_chat_id = Option.Some("g1".clone())
+
+    // Sin conexion: Error.
+    store.set_connection_state(wf.protocol.ConnectionState.Offline)
+    let offline_state = wf.app.conversation.ConversationState.new()
+    let err = wf.app.conversation.update(
+        mut offline_state,
+        wf.app.conversation.ConversationMsg.StartRecording,
+        store.clone(),
+        cat.clone(),
+    )
+    match err {
+        wf.app.conversation.ConversationAction.Error { message } => {
+            assert message == cat.t("Reconnect to WhatsApp before sending")
+        }
+        _ => assert false
+    }
+    assert offline_state.recording is Option.None
+
+    // Conectado pero sin chat: Error.
+    store.set_connection_state(wf.protocol.ConnectionState.Connected)
+    store.selected_chat_id = Option.None
+    let no_chat_state = wf.app.conversation.ConversationState.new()
+    let err2 = wf.app.conversation.update(
+        mut no_chat_state,
+        wf.app.conversation.ConversationMsg.StartRecording,
+        store.clone(),
+        cat.clone(),
+    )
+    match err2 {
+        wf.app.conversation.ConversationAction.Error { message } => {
+            assert message == cat.t("Choose a conversation before sending")
+        }
+        _ => assert false
+    }
+    store.selected_chat_id = Option.Some("g1".clone())
+
+    // Grabacion feliz: iniciar, duplicado, pausa, progreso, reanudar, terminar.
+    let state = wf.app.conversation.ConversationState.new()
+    let start = wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.StartRecording,
+        store.clone(),
+        cat.clone(),
+    )
+    match start {
+        wf.app.conversation.ConversationAction.StartRecording { chat_id } => {
+            assert chat_id == "g1"
+        }
+        _ => assert false
+    }
+    match state.recording.clone() {
+        Option.Some(rec) => {
+            assert rec.chat_id == "g1"
+            assert rec.elapsed_seconds == 0.0
+            assert !rec.paused && !rec.finishing
+        }
+        Option.None => assert false
+    }
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.StartRecording,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+
+    wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.PauseRecording,
+        store.clone(),
+        cat.clone(),
+    )
+    match state.recording.clone() {
+        Option.Some(rec) => assert rec.paused,
+        Option.None => assert false
+    }
+    wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.RecordingProgress {
+            elapsed_seconds: 5.0
+            level: 0.5
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    match state.recording.clone() {
+        Option.Some(rec) => {
+            assert rec.elapsed_seconds == 5.0
+            assert rec.levels.is_empty()
+        }
+        Option.None => assert false
+    }
+    wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.ResumeRecording,
+        store.clone(),
+        cat.clone(),
+    )
+    wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.RecordingProgress {
+            elapsed_seconds: 6.0
+            level: 2.0
+        },
+        store.clone(),
+        cat.clone(),
+    )
+    match state.recording.clone() {
+        Option.Some(rec) => {
+            assert !rec.paused
+            assert rec.elapsed_seconds == 6.0
+            assert rec.levels.len() == 1u64
+            assert rec.levels[0u64] == 1.0
+        }
+        Option.None => assert false
+    }
+    let finish = wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.FinishRecording,
+        store.clone(),
+        cat.clone(),
+    )
+    match finish {
+        wf.app.conversation.ConversationAction.StopRecording { chat_id, discard } => {
+            assert chat_id == "g1"
+            assert !discard
+        }
+        _ => assert false
+    }
+    match state.recording.clone() {
+        Option.Some(rec) => assert rec.finishing,
+        Option.None => assert false
+    }
+    let cancel = wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.CancelRecording,
+        store.clone(),
+        cat.clone(),
+    )
+    match cancel {
+        wf.app.conversation.ConversationAction.StopRecording { chat_id, discard } => {
+            assert chat_id == "g1"
+            assert discard
+        }
+        _ => assert false
+    }
+    assert state.recording is Option.None
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.PauseRecording,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.ResumeRecording,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.FinishRecording,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+    assert wf.app.conversation.update(
+        mut state,
+        wf.app.conversation.ConversationMsg.CancelRecording,
+        store.clone(),
+        cat.clone(),
+    ) is wf.app.conversation.ConversationAction.None
+}
+
+test "conversation: smoke render claro/oscuro con y sin mensajes y overlays" {
+    provide { std.sys.MemFs } {
+        let cat = wf.i18n.Catalog.fallback()
+        let dark = wf.app.theme.palette_for_id("whatsapp-dark")
+        let light = wf.app.theme.palette_for_id("whatsapp-light")
+
+        // Sin conversacion.
+        let empty_store = wf.model.Store.new()
+        let ev = ui.View.new<wf.app.conversation.ConversationMsg>(256u64, 960.0, 640.0)
+        wf.app.conversation.draw(
+            mut ev,
+            wf.app.conversation.ConversationState.new(),
+            empty_store.clone(),
+            dark.clone(),
+            1.0,
+            960.0,
+            640.0,
+            cat.clone(),
+        )
+        assert ev.node_count() > 10u64
+
+        let store = base_store()
+        store.upsert_chat(group_chat("g1", "Familia"))
+        store.upsert_chat(direct_chat("d1", "Cliente"))
+        let ts = 1_700_000_000_000i64
+        let msgs: Vec<wf.protocol.Message> = []
+        msgs.push(text_msg("m1", "g1", "s1", ts, "Hola a todos"))
+        msgs.push(text_msg("m2", "g1", "s1", ts + 70_000i64, "segundo mensaje"))
+        msgs.push(own_text_msg("m3", "g1", ts + 150_000i64, "respuesta propia"))
+        msgs.push(text_msg("m4", "g1", "s2", ts + 86_400_000i64, "de otro dia"))
+        store.set_messages("g1", msgs.clone())
+        store.selected_chat_id = Option.Some("g1".clone())
+
+        // Chat con mensajes en claro y oscuro, con y sin escala.
+        let state_dark = wf.app.conversation.ConversationState.new()
+        state_dark.now_ms = ts + 200_000i64
+        let vd = ui.View.new<wf.app.conversation.ConversationMsg>(1024u64, 900.0, 700.0)
+        wf.app.conversation.draw(
+            mut vd,
+            state_dark.clone(),
+            store.clone(),
+            dark.clone(),
+            1.0,
+            900.0,
+            700.0,
+            cat.clone(),
+        )
+        assert vd.node_count() > 40u64
+
+        let vl = ui.View.new<wf.app.conversation.ConversationMsg>(1024u64, 900.0, 700.0)
+        wf.app.conversation.draw(
+            mut vl,
+            state_dark.clone(),
+            store.clone(),
+            light.clone(),
+            1.25,
+            900.0,
+            700.0,
+            cat.clone(),
+        )
+        assert vl.node_count() > 40u64
+
+        // Chat sin mensajes (con esqueleto de sincronizacion).
+        let empty_thread = base_store()
+        empty_thread.upsert_chat(direct_chat("d1", "Cliente"))
+        empty_thread.selected_chat_id = Option.Some("d1".clone())
+        let no_msgs = wf.app.conversation.ConversationState.new()
+        no_msgs.sync_active = true
+        let v0 = ui.View.new<wf.app.conversation.ConversationMsg>(512u64, 700.0, 500.0)
+        wf.app.conversation.draw(
+            mut v0,
+            no_msgs.clone(),
+            empty_thread.clone(),
+            dark.clone(),
+            1.0,
+            700.0,
+            500.0,
+            cat.clone(),
+        )
+        assert v0.node_count() > 10u64
+
+        // Estado con casi todos los overlays y pie: seleccion, fijados, busqueda
+        // en chat, cargar viejos, fecha fija, saltar, banners, grabadora,
+        // link, atajos, menciones, panel emoji y borradores.
+        let rich_store = store.clone()
+        rich_store.set_connection_state(wf.protocol.ConnectionState.Offline)
+        let rich = wf.app.conversation.ConversationState.new()
+        rich.now_ms = ts + 200_000i64
+        rich.connection_detail = "Sin red".clone()
+        rich.offline_outbox_len = 2u64
+        rich.has_older_messages = true
+        rich.has_newer_messages = true
+        rich.messages_scrolled_up = true
+        rich.sticky_date_label = Option.Some("Today".clone())
+        rich.chat_search_open = true
+        rich.chat_search_query = "hola".clone()
+        rich.chat_search_matches = ["m1".clone(), "m2".clone()]
+        rich.chat_search_current = 1u64
+        rich.search_target_message_id = Option.Some("m1".clone())
+        rich.message_selection = Option.Some(wf.app.conversation.MessageSelection {
+            chat_id: "g1".clone()
+            ids: ["m1".clone(), "m2".clone()]
+        })
+        rich.pinned_messages = [
+            wf.protocol.PinnedMessage {
+                message_id: "m1".clone()
+                message: Option.Some(msgs[0u64].clone())
+            }
+        ]
+        rich.group_participants = [
+            participant("s1@lid", "Ana", "", false),
+            participant("s2@lid", "Luis", "+52 55 1234", false)
+        ]
+        rich.mention_directory_pending = true
+        rich.mention_picker = Option.Some(wf.app.conversation.MentionPicker {
+            chat_id: "g1".clone()
+            token_start: 0u64
+            query: "a".clone()
+        })
+        rich.text = "/ok @a".clone()
+        rich.cursor = rich.text.len()
+        rich.composer_link = wf.app.conversation.ComposerLinkPreview {
+            url: "https://example.com".clone()
+            title: "Ejemplo".clone()
+            description: "Descripcion".clone()
+        }
+        rich.recording = Option.Some(wf.app.conversation.RecordingState {
+            chat_id: "g1".clone()
+            elapsed_seconds: 12.0
+            levels: [0.2, 0.5, 0.9, 0.4]
+        })
+        rich.emoji_panel.open = true
+        rich.emoji_panel.query = "son".clone()
+        rich.chat_drafts.drafts = [
+            wf.auto.Draft {
+                id: 1i64
+                agent_id: "codex".clone()
+                chat_id: "g1".clone()
+                text: "borrador".clone()
+            }
+        ]
+        rich.drop_flash = Option.Some(wf.app.composer_attachments.DropFlash {
+            files: [("foto.jpg".clone(), 12u64)]
+        })
+        let vr = ui.View.new<wf.app.conversation.ConversationMsg>(2048u64, 900.0, 700.0)
+        wf.app.conversation.draw(
+            mut vr,
+            rich.clone(),
+            rich_store.clone(),
+            dark.clone(),
+            1.0,
+            900.0,
+            700.0,
+            cat.clone(),
+        )
+        assert vr.node_count() > 80u64
+
+        // Variante sin grabacion y con reply bar + sender typing.
+        let rich2 = wf.app.conversation.ConversationState.new()
+        rich2.now_ms = ts + 200_000i64
+        rich2.replying_to_message_id = Option.Some("m1".clone())
+        rich2.text = "/".clone()
+        rich_store.typing_by_chat.insert("g1".clone(), wf.protocol.TypingChanged {
+            chat_id: "g1".clone()
+            sender_name: "Ana".clone()
+            typing: true
+        })
+        let vr2 = ui.View.new<wf.app.conversation.ConversationMsg>(1024u64, 900.0, 700.0)
+        wf.app.conversation.draw(
+            mut vr2,
+            rich2.clone(),
+            rich_store.clone(),
+            light.clone(),
+            1.0,
+            900.0,
+            700.0,
+            cat.clone(),
+        )
+        assert vr2.node_count() > 40u64
+
+        // Album de tres fotos y pila de Zaps.
+        let album_store = base_store()
+        album_store.upsert_chat(group_chat("g2", "Fotos"))
+        album_store.selected_chat_id = Option.Some("g2".clone())
+        let album_msgs: Vec<wf.protocol.Message> = []
+        album_msgs.push(image_msg("p1", "g2", "s1", ts, "a.jpg", "at.jpg"))
+        album_msgs.push(image_msg("p2", "g2", "s1", ts + 5_000i64, "b.jpg", "bt.jpg"))
+        album_msgs.push(image_msg("p3", "g2", "s1", ts + 10_000i64, "c.jpg", "ct.jpg"))
+        album_store.set_messages("g2", album_msgs.clone())
+        let va = ui.View.new<wf.app.conversation.ConversationMsg>(512u64, 800.0, 600.0)
+        wf.app.conversation.draw(
+            mut va,
+            wf.app.conversation.ConversationState.new(),
+            album_store.clone(),
+            dark.clone(),
+            1.0,
+            800.0,
+            600.0,
+            cat.clone(),
+        )
+        assert va.node_count() > 30u64
+
+        // Overlay del buscador global: resultados, estados y pie.
+        let search_state = wf.app.conversation.ConversationState.new()
+        search_state.search_overlay_open = true
+        search_state.search_query = "ana".clone()
+        search_state.now_ms = ts
+        search_state.search_results = wf.app.conversation.SearchResults {
+            contacts: [wf.protocol.ContactSearchResult {
+                contact_jid: "a@s.whatsapp.net".clone()
+                display_name: "Ana Lopez".clone()
+            }]
+            groups: [group_chat("g1", "Familia Ana")]
+            messages: [wf.protocol.MessageSearchResult {
+                chat_id: "g1".clone()
+                message_id: "m1".clone()
+                chat_title: "Familia Ana".clone()
+                sender_name: "Ana".clone()
+                snippet: "hola ana".clone()
+                timestamp_ms: ts
+                chat: Option.Some(group_chat("g1", "Familia Ana"))
+            }]
+        }
+        search_state.search_highlighted = 1u64
+        let vs = ui.View.new<wf.app.conversation.ConversationMsg>(1024u64, 900.0, 700.0)
+        wf.app.conversation.draw(
+            mut vs,
+            search_state.clone(),
+            store.clone(),
+            dark.clone(),
+            1.0,
+            900.0,
+            700.0,
+            cat.clone(),
+        )
+        assert vs.node_count() > 20u64
+
+        let pending_state = wf.app.conversation.ConversationState.new()
+        pending_state.search_overlay_open = true
+        pending_state.search_pending = true
+        let vp = ui.View.new<wf.app.conversation.ConversationMsg>(256u64, 900.0, 700.0)
+        wf.app.conversation.draw(
+            mut vp,
+            pending_state.clone(),
+            store.clone(),
+            light.clone(),
+            1.0,
+            900.0,
+            700.0,
+            cat.clone(),
+        )
+        assert vp.node_count() > 0u64
+
+        let error_state = wf.app.conversation.ConversationState.new()
+        error_state.search_overlay_open = true
+        error_state.search_error = Option.Some("Fallo".clone())
+        let ve = ui.View.new<wf.app.conversation.ConversationMsg>(128u64, 900.0, 700.0)
+        wf.app.conversation.draw(
+            mut ve,
+            error_state.clone(),
+            store.clone(),
+            light.clone(),
+            1.0,
+            900.0,
+            700.0,
+            cat.clone(),
+        )
+        assert ve.node_count() > 0u64
+
+        // Wallpaper directo: patron pinta un canvas, color y off.
+        let wall_state = wf.app.conversation.ConversationState.new()
+        let vw = ui.View.new<wf.app.conversation.ConversationMsg>(64u64, 800.0, 600.0)
+        wf.app.conversation.draw_wallpaper(mut vw, wall_state.clone(), dark.clone(), 800.0, 600.0)
+        assert vw.node_count() > 0u64
+        wall_state.settings.chat_background = wf.model.ChatBackground.Color
+        wall_state.settings.chat_background_color = "#224466".clone()
+        let vc = ui.View.new<wf.app.conversation.ConversationMsg>(32u64, 800.0, 600.0)
+        wf.app.conversation.draw_wallpaper(mut vc, wall_state.clone(), dark.clone(), 800.0, 600.0)
+        assert vc.node_count() > 0u64
+        wall_state.settings.chat_background = wf.model.ChatBackground.None
+        let voff = ui.View.new<wf.app.conversation.ConversationMsg>(8u64, 800.0, 600.0)
+        wf.app.conversation.draw_wallpaper(mut voff, wall_state.clone(), dark.clone(), 800.0, 600.0)
+        assert voff.node_count() == 0u64
+    }
+}

@@ -1,0 +1,4818 @@
+namespace wf.app.navigation
+
+// Port 1:1 de `crates/whatfast-ui/src/app/navigation.rs` y del estado de
+// navegacion de `app/mod.rs` / `app/state.rs` / `app/rpc_events.rs`.
+//
+// El oraculo mutaba `self` y `self.store` desde metodos GPUI. En Blood el
+// estado de navegacion y el `wf.model.Store` se pasan como parametros `mut` y
+// el resultado externo (RPC, foco, scroll, composer, clipboard, etc.) sale como
+// una lista de `NavigationAction` que el shell conecta con sus entidades.
+//
+// Todo lo que el oraculo escribia en `self.store` y no existe en
+// `wf.model.Store` (favoritos, estrellados, filtro de chats, paginacion de la
+// ventana de mensajes, pines, etc.) vive en `NavigationState`.
+
+// ---------------------------------------------------------------------------
+// Constantes
+// ---------------------------------------------------------------------------
+
+/// Maximo de conversaciones del historial reciente (MAX_RECENT_CHATS).
+pub const MAX_RECENT_CHATS: u64 = 10u64
+
+/// Cada cuanto se revisa el archivo de enlaces pendientes (LINK_CHECK).
+pub const LINK_CHECK_MS: i64 = 1_000i64
+
+/// Espera antes de repetir la apertura de la conversacion de un enlace.
+pub const LINK_OPEN_RETRY_MS: i64 = 10_000i64
+
+/// Debounce de la busqueda local (Timer::after(150ms)).
+pub const SEARCH_DEBOUNCE_MS: i64 = 150i64
+
+/// Reintento de la confirmacion del leido (MARK_READ_RETRY).
+pub const MARK_READ_RETRY_MS: i64 = 10_000i64
+
+/// Reintento de la reparacion de reacciones.
+pub const REACTION_REPAIR_RETRY_MS: i64 = 10_000i64
+
+/// Cuantas publicaciones se piden al abrir un canal.
+pub const NEWSLETTER_PAGE_SIZE: i32 = 25i32
+
+/// Ancho por defecto de la columna de chats (DEFAULT_SIDEBAR_WIDTH).
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 384.0
+
+/// Ancho de la ventana por debajo del cual la columna se considera compacta.
+pub const COMPACT_VIEWPORT_WIDTH: f32 = 800.0
+
+/// Textos del oracle usados por la navegacion (claves i18n).
+pub const TEXT_LOST_BACKEND: str = "Whatfast lost the connection with its backend. Restart Whatfast."
+pub const TEXT_EMPTY_RESPONSE: str = "Backend returned an empty response"
+pub const TEXT_SOMETHING_WRONG: str = "Something went wrong. Try again."
+pub const TEXT_SEARCH_FAILED: str = "The search failed. Try again."
+pub const TEXT_MESSAGE_NOT_FOUND: str = "The message could not be found."
+pub const TEXT_CHAT_INFO_ERROR: str = "The chat information could not be loaded. Try again."
+pub const TEXT_RECONNECT_BEFORE_SEND: str = "Reconnect to WhatsApp before sending"
+pub const TEXT_LINK_UNSUPPORTED: str = "This WhatsApp link cannot be opened yet"
+pub const TEXT_MEMBER_NOT_IN_CHATS: str = "This member is not in your conversations yet"
+pub const TEXT_NUMBER_COPIED: str = "Number copied"
+pub const TEXT_ALL_CHATS_READ: str = "All chats are read"
+pub const TEXT_CONVERSATION: str = "Conversation"
+pub const TEXT_ONLY_OWN_DELETE: str = "Only your own messages can be deleted for everyone"
+pub const TEXT_PHOTO_COPIED: str = "Photo copied"
+pub const TEXT_PHOTO_COPY_FAILED: str = "The photo could not be copied"
+pub const TEXT_SELECTION_NO_TEXT: str = "The selected messages have no text to copy"
+pub const TEXT_SELECTION_COPIED: str = "The selected messages were copied"
+pub const TEXT_SELECTION_CANNOT_FORWARD: str = "The selected messages cannot be forwarded"
+pub const TEXT_TRANSLATING: str = "Translating…"
+pub const TEXT_STAR_SAVE_FAILED: str = "The starred messages could not be saved"
+pub const TEXT_FAVORITES_SAVE_FAILED: str = "Could not save the favorites: {error}"
+pub const TEXT_PIN_FAILED: str = "The chat could not be pinned. Try again."
+pub const TEXT_ARCHIVE_FAILED: str = "The chat could not be archived. Try again."
+pub const TEXT_MUTE_FAILED: str = "The chat could not be muted. Try again."
+pub const TEXT_BLOCK_FAILED: str = "The chat could not be blocked. Try again."
+pub const TEXT_CLEAR_FAILED: str = "The chat could not be cleared. Try again."
+pub const TEXT_DELETE_FAILED: str = "The chat could not be deleted. Try again."
+pub const TEXT_MESSAGE_DELETE_FAILED: str = "The message could not be deleted. Try again."
+pub const TEXT_CONTACT_NO_PHONE: str = "That chat has no phone number to share"
+pub const TEXT_JOIN_PENDING_APPROVAL: str = "The group is waiting for an admin to approve the entry"
+
+// ---------------------------------------------------------------------------
+// Tipos puros
+// ---------------------------------------------------------------------------
+
+/// La pantalla principal del cliente (Screen del oracle).
+@derive(Copy, Eq)
+pub enum Screen {
+    Starting
+    Pairing
+    Syncing
+    Chats
+    Fatal
+}
+
+/// La zona que tiene el foco del teclado (FocusZone).
+@derive(Copy, Eq)
+pub enum FocusZone {
+    NavRail
+    ChatList
+    MessageList
+    Composer
+}
+
+/// Superficie de scroll suave que el shell detiene.
+@derive(Copy, Eq)
+pub enum ScrollSurface {
+    Search
+    Messages
+    ChatInfo
+}
+
+/// A donde pide foco el estado.
+@derive(Copy, Eq)
+pub enum FocusTarget {
+    Root
+    SearchInput
+    ChatSearchInput
+    Composer
+}
+
+/// El borrador de una conversacion (ChatDraft del oracle).
+pub struct ChatDraft {
+    pub text: str = ""
+    pub reply_to_message_id: Option<str> = Option<str>.None
+    pub mentions: Vec<wf.app.text.MentionEntry> = []
+    pub editing_message_id: Option<str> = Option<str>.None
+    pub pending_attachment_paths: Vec<str> = []
+}
+
+pub fn ChatDraft.new() -> ChatDraft {
+    ChatDraft {}
+}
+
+/// Si el borrador no tiene nada.
+pub fn ChatDraft.is_empty(draft: ChatDraft) -> bool {
+    draft.text.is_empty()
+        && draft.reply_to_message_id.is_none()
+        && draft.editing_message_id.is_none()
+        && draft.mentions.len() == 0u64
+}
+
+/// La tarjeta de un miembro de un grupo abierta desde la cabecera de un
+/// mensaje (ParticipantMenu del oracle; la posicion es x/y flotante).
+pub struct ParticipantMenu {
+    pub chat_id: str = ""
+    pub participant_id: str = ""
+    pub name: str = ""
+    pub phone_number: str = ""
+    pub shows_number: bool = false
+    pub message_id: str = ""
+    pub preview: str = ""
+    pub position_x: f32 = 0.0
+    pub position_y: f32 = 0.0
+}
+
+/// La respuesta privada armada desde un mensaje de grupo.
+@derive(Eq)
+pub struct PrivateReply {
+    pub group_chat_id: str = ""
+    pub message_id: str = ""
+    pub author: str = ""
+    pub preview: str = ""
+}
+
+/// Lo que encontro la busqueda local.
+pub struct SearchResults {
+    pub contacts: Vec<wf.protocol.ContactSearchResult> = []
+    pub groups: Vec<wf.protocol.Chat> = []
+    pub messages: Vec<wf.protocol.MessageSearchResult> = []
+}
+
+pub fn SearchResults.new() -> SearchResults {
+    SearchResults {}
+}
+
+/// Una fila visible de la lista de resultados de la busqueda local.
+pub enum SearchResultRow {
+    Header { title: str }
+    Contact { result_index: u64, source_index: u64 }
+    Group { result_index: u64, source_index: u64 }
+    Message { result_index: u64, source_index: u64 }
+}
+
+/// A donde apunta un resultado de la busqueda local.
+pub enum SearchTarget {
+    Contact(str)
+    Group(wf.protocol.Chat)
+    Message {
+        chat: Option<wf.protocol.Chat>
+        chat_id: str
+        message_id: str
+    }
+}
+
+pub fn SearchResults.len(results: SearchResults) -> u64 {
+    results.contacts.len() + results.groups.len() + results.messages.len()
+}
+
+pub fn SearchResults.target(results: SearchResults, index: u64) -> Option<SearchTarget> {
+    if index < results.contacts.len() {
+        return Option<SearchTarget>.Some(SearchTarget.Contact(results.contacts[index].contact_jid.clone()))
+    }
+    let after_contacts = index - results.contacts.len()
+    if after_contacts < results.groups.len() {
+        return Option<SearchTarget>.Some(SearchTarget.Group(results.groups[after_contacts].clone()))
+    }
+    let after_groups = after_contacts - results.groups.len()
+    if after_groups < results.messages.len() {
+        let message = results.messages[after_groups].clone()
+        return Option<SearchTarget>.Some(SearchTarget.Message {
+            chat: message.chat.clone()
+            chat_id: message.chat_id.clone()
+            message_id: message.message_id.clone()
+        })
+    }
+    Option<SearchTarget>.None
+}
+
+pub fn SearchResults.rows(results: SearchResults, catalog: wf.i18n.Catalog) -> Vec<SearchResultRow> {
+    let rows: Vec<SearchResultRow> = []
+    if !results.contacts.is_empty() {
+        rows.push(SearchResultRow.Header { title: catalog.t("Contacts") })
+        for i in 0..results.contacts.len() {
+            rows.push(SearchResultRow.Contact { result_index: i, source_index: i })
+        }
+    }
+    if !results.groups.is_empty() {
+        rows.push(SearchResultRow.Header { title: catalog.t("Chats") })
+        for i in 0..results.groups.len() {
+            rows.push(SearchResultRow.Group {
+                result_index: results.contacts.len() + i
+                source_index: i
+            })
+        }
+    }
+    if !results.messages.is_empty() {
+        rows.push(SearchResultRow.Header { title: catalog.t("Messages") })
+        for i in 0..results.messages.len() {
+            rows.push(SearchResultRow.Message {
+                result_index: results.contacts.len() + results.groups.len() + i
+                source_index: i
+            })
+        }
+    }
+    rows
+}
+
+pub fn SearchResults.row_index_for_result(results: SearchResults, result_index: u64) -> Option<u64> {
+    let row_start: u64 = 0u64
+    let result_start: u64 = 0u64
+    let counts: [u64; 3] = [results.contacts.len(), results.groups.len(), results.messages.len()]
+    for i in 0..3u64 {
+        let count = counts[i]
+        if count == 0u64 {
+            continue
+        }
+        row_start += 1u64
+        if result_index < result_start + count {
+            return Option<u64>.Some(row_start + result_index - result_start)
+        }
+        row_start += count
+        result_start += count
+    }
+    Option<u64>.None
+}
+
+/// La seleccion multiple de mensajes del chat abierto.
+pub struct MessageSelection {
+    pub chat_id: str = ""
+    pub ids: Set<str> = Set.new()
+}
+
+/// Ancla para conservar la posicion visible al anteponer mensajes viejos.
+pub struct PendingPrependAnchor {
+    pub message_id: str = ""
+    pub offset_y: f32 = 0.0
+}
+
+// ---------------------------------------------------------------------------
+// Estado de navegacion
+// ---------------------------------------------------------------------------
+
+pub struct NavigationState {
+    // Pantalla y avisos.
+    pub screen: Screen = Screen.Starting
+    pub account_ready: bool = false
+    pub fatal_error: Option<str> = Option<str>.None
+    pub toast_error: Option<str> = Option<str>.None
+    pub toast_info: Option<str> = Option<str>.None
+    pub locked: bool = false
+    pub language: str = "en"
+
+    // Columnas y vistas.
+    pub sidebar_view: wf.app.navrail.SidebarView = wf.app.navrail.SidebarView.Chats
+    pub sidebar_hidden: bool = false
+    pub sidebar_width: f32 = DEFAULT_SIDEBAR_WIDTH
+    pub ui_scale: f32 = 1.0
+    pub split_view: bool = false
+    pub viewport_width: f32 = 1024.0
+    pub chat_filter: wf.model.ChatFilter = wf.model.ChatFilter.All
+    pub total_chats: u64 = 0u64
+    pub next_chat_cursor: str = ""
+    pub loaded_later_chat_page: bool = false
+    pub sync_active: bool = false
+    pub sync_ready: bool = false
+    pub settings_open: Option<str> = Option<str>.None
+    pub profile_error: Option<str> = Option<str>.None
+
+    // Historial reciente y cambiador.
+    pub recent_chat_ids: Vec<str> = []
+    pub chat_switcher: Option<wf.app.sidebar.ChatSwitcher> = Option<wf.app.sidebar.ChatSwitcher>.None
+
+    // Paneles, menus y dialogos.
+    pub chat_info: Option<wf.app.chat_info.ChatInfoState> = Option<wf.app.chat_info.ChatInfoState>.None
+    pub chat_context_menu: Option<wf.app.sidebar.ChatContextMenu> = Option<wf.app.sidebar.ChatContextMenu>.None
+    pub chat_menu: Option<wf.app.sidebar.ChatMenu> = Option<wf.app.sidebar.ChatMenu>.None
+    pub chat_sound_menu: Option<wf.app.sidebar.ChatSoundMenu> = Option<wf.app.sidebar.ChatSoundMenu>.None
+    pub participant_menu: Option<ParticipantMenu> = Option<ParticipantMenu>.None
+    pub private_reply: Option<PrivateReply> = Option<PrivateReply>.None
+    pub pending_private_reply: Option<PrivateReply> = Option<PrivateReply>.None
+    pub chat_list_menu: bool = false
+    pub selection: Option<wf.app.sidebar.ChatSelection> = Option<wf.app.sidebar.ChatSelection>.None
+    pub chat_drafts: Map<str, ChatDraft> = Map.new()
+    pub drafts_dirty: bool = false
+    pub replying_to_message_id: Option<str> = Option<str>.None
+
+    // Busqueda en el chat y busqueda local.
+    pub chat_search_open: bool = false
+    pub chat_search_query: str = ""
+    pub chat_search_matches: Vec<str> = []
+    pub chat_search_current: u64 = 0u64
+    pub search_query: str = ""
+    pub search_results: SearchResults = SearchResults {}
+    pub search_generation: u64 = 0u64
+    pub search_highlighted: u64 = 0u64
+    pub search_error: Option<str> = Option<str>.None
+    pub search_due_ms: Option<i64> = Option<i64>.None
+    pub search_scroll_index: Option<u64> = Option<u64>.None
+    pub search_target_message_id: Option<str> = Option<str>.None
+    pub pending_search_scroll_id: Option<str> = Option<str>.None
+    pub pending_top_scroll_id: Option<str> = Option<str>.None
+    pub search_input_focused: bool = false
+    pub search_target_expires_at: Option<i64> = Option<i64>.None
+
+    // Scroll y ventana de mensajes.
+    pub pending_focus: Option<FocusTarget> = Option<FocusTarget>.None
+    pub message_scroll_index: Option<u64> = Option<u64>.None
+    pub scroll_to_bottom_generation: Option<u64> = Option<u64>.None
+    pub jump_to_bottom_requested: bool = false
+    pub messages_scrolled_up: bool = false
+    pub message_generation: u64 = 0u64
+    pub has_older_messages: bool = false
+    pub has_newer_messages: bool = false
+    pub newer_activity: bool = false
+    pub newer_load_failed: bool = false
+    pub pending_prepend_anchor: Option<PendingPrependAnchor> = Option<PendingPrependAnchor>.None
+    pub pending_chat_sync_ts: Option<i64> = Option<i64>.None
+    pub mark_read_retry_at: Option<i64> = Option<i64>.None
+    pub last_mark_read_id: Option<str> = Option<str>.None
+    pub tz_offset_min: i32 = 0i32
+    pub now_ms: i64 = 0i64
+    pub viewport_height: f32 = 800.0
+    pub pending_message_deletes: Map<str, wf.protocol.Message> = Map.new()
+    pub pin_generations: Map<str, u64> = Map.new()
+    pub pinned_messages: Map<str, Vec<wf.protocol.PinnedMessage>> = Map.new()
+
+    // Enlaces externos.
+    pub pending_link: Option<wf.platform.deeplink.Link> = Option<wf.platform.deeplink.Link>.None
+    pub pending_link_at: Option<i64> = Option<i64>.None
+    pub pending_link_check_at: Option<i64> = Option<i64>.None
+
+    // Escribiendo / recreacion / adjuntos de la conversacion.
+    pub typing_signal: Option<str> = Option<str>.None
+    pub pending_images_count: u64 = 0u64
+    pub pending_files_count: u64 = 0u64
+    pub drop_flash: Option<str> = Option<str>.None
+    pub recording_active: bool = false
+    pub recording_finishing: bool = false
+    pub video_playing: bool = false
+    pub image_download_attempted: Set<str> = Set.new()
+    pub image_failures: Set<str> = Set.new()
+    pub mention_directories: Map<str, Vec<wf.protocol.ChatParticipant>> = Map.new()
+    pub mention_directory_pending: Set<str> = Set.new()
+    pub reaction_repair_attempted: Set<str> = Set.new()
+    pub reaction_repair_retry_at: Option<i64> = Option<i64>.None
+
+    // Favoritos, estrellados y pines.
+    pub favorites: Set<str> = Set.new()
+    pub starred: Map<str, Set<str>> = Map.new()
+
+    // Traduccion.
+    pub translation_cache: Map<str, str> = Map.new()
+
+    // Seleccion multiple y menu de mensaje / reenvio.
+    pub message_selection: Option<MessageSelection> = Option<MessageSelection>.None
+    pub message_menu: Option<wf.app.message_actions.MessageMenu> = Option<wf.app.message_actions.MessageMenu>.None
+    pub forward_picker: Option<wf.app.message_actions.ForwardPicker> = Option<wf.app.message_actions.ForwardPicker>.None
+    pub copy_image_clears_selection: bool = false
+    pub copy_image_was_action: bool = false
+
+    // Foco del teclado.
+    pub active_focus_zone: FocusZone = FocusZone.NavRail
+    pub focused_message_id: Option<str> = Option<str>.None
+    pub focused_action_accepted: bool = false
+
+    // Capas que tapa la cadena de Escape.
+    pub avatar_viewer_open: bool = false
+    pub show_shortcuts_help: bool = false
+    pub command_palette_open: bool = false
+    pub confirm_delete_status: Option<str> = Option<str>.None
+    pub confirm_delete_message: Option<wf.app.overlays.ConfirmDeleteMessageState> = Option<wf.app.overlays.ConfirmDeleteMessageState>.None
+    pub confirm_chat_action: Option<wf.app.overlays.ConfirmChatActionState> = Option<wf.app.overlays.ConfirmChatActionState>.None
+    pub video_fullscreen: bool = false
+    pub media_editor_open: bool = false
+    pub image_viewer_open: bool = false
+    pub image_context_menu_open: bool = false
+    pub viewer_info_open: bool = false
+    pub viewer_reactions_open: bool = false
+    pub emoji_target: Option<str> = Option<str>.None
+    pub sticker_tray_open: bool = false
+    pub mention_picker_open: bool = false
+    pub reaction_details: Option<str> = Option<str>.None
+    pub member_panel_open: bool = false
+    pub quick_ask_open: bool = false
+
+    // Canales / noticias.
+    pub newsletters_loading: bool = false
+    pub selected_newsletter: Option<str> = Option<str>.None
+    pub newsletter_messages: Map<str, Vec<wf.protocol.Message>> = Map.new()
+
+    // Peticiones en vuelo (espejo de rpc.pending_requests()).
+    pub pending: Vec<wf.app.rpc.PendingRequest> = []
+    pub client_message_seq: u64 = 0u64
+}
+
+pub fn NavigationState.new() -> NavigationState {
+    NavigationState {}
+}
+
+/// Lo que el estado le pide al shell o al RPC.
+pub enum NavigationAction {
+    Request {
+        pending: wf.app.rpc.PendingRequest
+        request: wf.protocol.RpcRequest_Request
+    }
+    SetComposerText { chat_id: str, text: str, focus: bool }
+    ClearComposer
+    RefreshComposerPlaceholder
+    FocusPlace { target: FocusTarget }
+    SetSearchInput { text: str }
+    SetChatSearchInput { text: str }
+    ScrollSearchTo { index: u64, center: bool }
+    ScrollMessagesTo { index: u64, center: bool }
+    ScrollMessagesToBottom { index: u64 }
+    PageMessages { delta_y: f32 }
+    StopSmoothScroll { surface: ScrollSurface }
+    ResetChatInfoScroll
+    SyncShell
+    ReloadAgentDrafts
+    ReloadAgents
+    ReloadProfiles
+    OpenAutomations
+    SaveFavorites { favorites: Set<str> }
+    SaveStarred { starred: Map<str, Set<str>> }
+    ClipboardText { text: str }
+    CopyImage { chat_id: str, message_id: str }
+    SaveMessageImage { chat_id: str, message_id: str, save_as: bool }
+    SaveImageAlbum { chat_id: str, message_ids: Vec<str> }
+    Translate { message_id: str, text: str, target_lang: str }
+    PlayDeletedSound
+    PlaySentSound
+    StopVideo
+    DiscardVoiceRecording
+    InvalidateMessageHeights
+    QueueChatAudios { chat_id: str, limit: u64 }
+    QueueBotPictures { chat_id: str }
+    PumpImageQueue
+}
+
+/// Mensajes que entran al estado de navegacion.
+pub enum NavigationMsg {
+    // Enlaces externos y apertura.
+    LinkTick { incoming_raw: Option<str>, locked: bool }
+    OpenPhoneChat { phone: str }
+    OpenChat { chat_id: str }
+    OpenChatWith { chat_id: str, record_recent: bool }
+    SelectOpenTab { chat_id: str }
+    LeaveConversation
+
+    // Busqueda en el chat abierto.
+    SetChatSearchQuery { query: str }
+    ChatSearchNext
+    ChatSearchPrev
+    CloseChatSearch
+
+    // Busqueda local.
+    SetSearchQuery { query: str }
+    RunSearchDebounce
+    FocusSearch
+    ClearSearch
+    MoveSearchSelection { reverse: bool }
+    ActivateSearchResult
+
+    // Lista de chats y filtros.
+    LoadChats { cursor: str }
+    ScrollToMessage { message_id: str }
+    SetChatFilter { filter: wf.model.ChatFilter }
+    ToggleFavorite { chat_id: str }
+
+    // Menus de la lista de chats.
+    OpenChatContextMenu { chat_id: str, x: f32, y: f32 }
+    CloseChatContextMenu
+    OpenParticipantMenu { menu: ParticipantMenu }
+    CloseParticipantMenu
+    MessageParticipant
+    ReplyPrivately
+    CopyParticipantNumber
+    OpenChatMenu { chat_id: str, x: f32, y: f32 }
+    CloseChatMenu
+    CloseChatSoundMenu
+    RunChatMenuAction { action: wf.app.sidebar.ChatMenuAction, chat_id: str }
+    MarkChatUnread { chat_id: str }
+    MarkChatRead { chat_id: str }
+    MarkAllChatsRead
+    StartChatSelection
+    CancelChatSelection
+    ToggleChatSelection { chat_id: str }
+    SelectionMarkRead
+    SelectionMute
+    SelectionArchive
+    SelectionPin
+    RunChatContextAction { action: wf.app.sidebar.ChatContextAction, chat_id: str }
+    PromptClearChat { chat_id: str }
+    PromptDeleteChat { chat_id: str }
+    ConfirmChatAction
+    OpenChatInfo { chat_id: str }
+    SelectChatInfoMediaTab { category: str }
+
+    // Cambiador reciente y salida.
+    CycleRecentChat { reverse: bool }
+    CancelChatSwitcher
+    CommitChatSwitcher
+    CommitChatSwitcherTo { chat_id: str }
+
+    // Carga de mensajes.
+    LoadOlderMessages
+    LoadNewerMessages
+    RefreshLatest
+    JumpToBottom
+    SelectAdjacentChat { next: bool }
+    PageMessages { down: bool }
+    HandleEscape
+    RetryMarkRead
+
+    // Reenvio y seleccion de mensajes.
+    ForwardMessage { source_chat_id: str, message_id: str, target_chat_id: str }
+    StartMessageSelection { message_id: str }
+    ToggleMessageSelection { message_id: str }
+    CancelMessageSelection
+    CopySelectedMessages
+    ForwardSelectedMessages
+    DeleteMessages { message_ids: Vec<str>, delete_for_everyone: bool }
+    DeleteMessage { message_id: str, delete_for_everyone: bool }
+    SetMessagePin { message_id: str, pinned: bool }
+    LoadPinnedMessages { chat_id: str }
+    SetMessageStar { chat_id: str, message_id: str, wanted: bool }
+    TranslateMessage { message_id: str, text: str }
+    OpenMessageMenu { message_id: str, x: f32, y: f32 }
+    OnMessageAction { action: wf.app.message_actions.MessageAction }
+    CyclePaneFocus { reverse: bool }
+    StepFocusedMessage { forward: bool }
+    OpenMenuForFocusedMessage
+    TriggerFocusedMessageAction { action: wf.app.message_actions.MessageAction }
+
+    // Selectores de reenvio.
+    OpenForwardPicker { chat_id: str, message_id: str }
+    OpenForwardMany { chat_id: str, message_ids: Vec<str> }
+    OpenShareContactPicker
+    ShareContactToChat { contact_chat_id: str }
+    OpenSharePicker { text: str }
+    OnForwardAction { action: wf.app.message_actions.ForwardAction }
+
+    // Riel y pestanas.
+    Nav { action: wf.app.navrail.NavAction }
+    ToggleSettings
+    Tab { action: wf.app.tabs.TabAction }
+
+    // Acciones optimistas de conversacion.
+    SetChatPinned { chat_id: str, pinned: bool }
+    SetChatArchived { chat_id: str, archived: bool }
+    SetChatMuted { chat_id: str, muted: bool, duration_ms: Option<i64> }
+    SetChatBlocked { chat_id: str, blocked: bool }
+
+    // Estados y canales.
+    LoadStatuses
+    LoadNewsletters
+    SubscribeNewsletter { invite_key: str }
+    SelectNewsletter { jid: str }
+    UnsubscribeNewsletter { jid: str }
+
+    // Respuestas y fallos del RPC.
+    RpcResponse { pending: wf.app.rpc.PendingRequest, response: wf.protocol.RpcResponse }
+    RpcError { pending: wf.app.rpc.PendingRequest, error: wf.protocol.RpcError }
+    RpcSendFailed { pending: wf.app.rpc.PendingRequest }
+
+    // Resultados de acciones externas.
+    CopyImageResult { chat_id: str, message_id: str, ok: bool, error: str }
+    TranslationLoaded { message_id: str, text: str }
+    TranslationFailed { error: str }
+    FavoritesSaveFailed { error: str }
+    StarredSaveFailed { error: str }
+    ExpireSearchTarget { message_id: str }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers de estado, chats y pendientes
+// ---------------------------------------------------------------------------
+
+pub fn pair_key(a: str, b: str) -> str {
+    let key = std.text.with_capacity(a.len() + b.len() + 24u64)
+    key.push_u64(a.len)
+    key.push(":")
+    key.push(a.clone())
+    key.push(b.clone())
+    key
+}
+
+pub fn message_is_starred(state: NavigationState, chat_id: str, message_id: str) -> bool {
+    wf.model.is_starred(state.starred.clone(), chat_id, message_id)
+}
+
+pub fn message_is_pinned(state: NavigationState, chat_id: str, message_id: str) -> bool {
+    match state.pinned_messages.lookup_str(chat_id) {
+        .Some(pins) => {
+            for i in 0..pins.len() {
+                if pins[i].message_id == message_id {
+                    return true
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+pub fn chat_message_count(store: wf.model.Store, chat_id: str) -> u64 {
+    store.messages_for(chat_id).len()
+}
+
+pub fn selected_chat_messages(store: wf.model.Store, state: NavigationState) -> Vec<wf.protocol.Message> {
+    match store.selected_chat_id.clone() {
+        .Some(chat_id) => store.messages_for(chat_id),
+        .None => [],
+    }
+}
+
+pub fn store_message_by_id(store: wf.model.Store, message_id: str) -> Option<wf.protocol.Message> {
+    match store.selected_chat_id.clone() {
+        .Some(chat_id) => {
+            match store.message_by_id(chat_id.clone(), message_id.clone()) {
+                .Some(message) => return Option<wf.protocol.Message>.Some(message),
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    for i in 0..store.chats.len() {
+        let chat_id = store.chats[i].id.clone()
+        let selected = store.selected_chat_id.clone()
+        let skip = false
+        if selected is .Some(id) {
+            if id == chat_id {
+                skip = true
+            }
+        }
+        if skip {
+            continue
+        }
+        match store.message_by_id(chat_id, message_id.clone()) {
+            .Some(message) => return Option<wf.protocol.Message>.Some(message),
+            .None => (),
+        }
+    }
+    Option<wf.protocol.Message>.None
+}
+
+priv fn split_once_at(s: str, sep: str) -> Option<(str, str)> {
+    let at: Option<u64> = try {
+        Option<u64>.Some(std.text.find(s.clone(), sep.clone())?)
+    } catch {
+        _ => Option<u64>.None
+    }
+    match at {
+        .Some(pos) => {
+            let left = s[0u64..pos].clone()
+            let right = s[pos + sep.len..s.len].clone()
+            Option<(str, str)>.Some((left, right))
+        },
+        .None => Option<(str, str)>.None,
+    }
+}
+
+pub fn phone_of_chat(chat_id: str) -> Option<str> {
+    match split_once_at(chat_id, "@") {
+        .Some(parts) => {
+            let user = parts.0
+            let server = parts.1
+            if server != "s.whatsapp.net" && server != "c.us" {
+                return Option<str>.None
+            }
+            let phone = match split_once_at(user.clone(), ":") {
+                .Some(colon) => colon.0,
+                .None => user,
+            }
+            if phone.is_empty() {
+                Option<str>.None
+            } else {
+                Option<str>.Some(phone)
+            }
+        },
+        .None => Option<str>.None,
+    }
+}
+
+pub fn digits_only_text(raw: str) -> str {
+    let out = ""
+    for ch in raw.chars() {
+        if ch >= '0' && ch <= '9' {
+            out.push_char(ch)
+        }
+    }
+    out
+}
+
+pub fn participant_digits(value: str) -> str {
+    let before = match split_once_at(value.clone(), "@") {
+        .Some(parts) => parts.0,
+        .None => value.clone(),
+    }
+    digits_only_text(before)
+}
+
+pub fn participant_contact_jid(participant_id: str, phone_number: str) -> str {
+    let member = digits_only_text(participant_id)
+    let phone = digits_only_text(phone_number)
+    if participant_id.ends_with("@lid") && !phone.is_empty() && phone != member {
+        "${phone}@s.whatsapp.net"
+    } else {
+        participant_id.clone()
+    }
+}
+
+pub fn chat_of_phone(store: wf.model.Store, phone: str) -> Option<str> {
+    for i in 0..store.chats.len() {
+        let chat = store.chats[i].clone()
+        match phone_of_chat(chat.id.clone()) {
+            .Some(candidate) => {
+                if candidate == phone {
+                    return Option<str>.Some(chat.id.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    Option<str>.None
+}
+
+pub fn direct_chat_for_participant(
+    store: wf.model.Store,
+    participant_id: str,
+    phone_number: str,
+) -> Option<str> {
+    let member = participant_digits(participant_id)
+    let phone = participant_digits(phone_number)
+    for i in 0..store.chats.len() {
+        let chat = store.chats[i].clone()
+        let is_group = match chat.kind {
+            .Group => true,
+            _ => false,
+        }
+        if is_group {
+            continue
+        }
+        let jid = participant_digits(chat.transport_jid.clone())
+        let id = participant_digits(chat.id.clone())
+        if chat.transport_jid == participant_id
+            || (!member.is_empty() && (jid == member || id == member))
+            || (!phone.is_empty() && (jid == phone || id == phone)) {
+            return Option<str>.Some(chat.id.clone())
+        }
+    }
+    Option<str>.None
+}
+
+pub fn is_status_chat(chat: wf.protocol.Chat) -> bool {
+    chat.id == "status@broadcast" || chat.transport_jid == "status@broadcast"
+}
+
+pub fn sidebar_shows(hidden: bool, compact: bool, selected: bool) -> bool {
+    (!hidden && !compact) || !selected
+}
+
+pub fn sidebar_visible(state: NavigationState, store: wf.model.Store, compact: bool) -> bool {
+    sidebar_shows(state.sidebar_hidden, compact, store.selected_chat_id.is_some())
+}
+
+pub fn sidebar_width_for(state: NavigationState, viewport_width: f32) -> f32 {
+    wf.app.sidebar.clamp_sidebar_width(state.sidebar_width, viewport_width, state.ui_scale)
+}
+
+pub fn get_draft(state: NavigationState, chat_id: str) -> ChatDraft {
+    match state.chat_drafts.lookup_str(chat_id) {
+        .Some(draft) => draft.clone(),
+        .None => ChatDraft.new(),
+    }
+}
+
+pub fn put_draft(mut state: NavigationState, chat_id: str, draft: ChatDraft) {
+    state.chat_drafts.insert(chat_id.clone(), draft.clone())
+}
+
+pub fn record_recent_chat(mut state: NavigationState, chat_id: str) {
+    let next: Vec<str> = []
+    next.push(chat_id.clone())
+    for i in 0..state.recent_chat_ids.len() {
+        let existing = state.recent_chat_ids[i].clone()
+        if existing != chat_id && next.len() < MAX_RECENT_CHATS {
+            next.push(existing)
+        }
+    }
+    state.recent_chat_ids = next
+}
+
+pub fn remove_recent_chat(mut state: NavigationState, chat_id: str) {
+    let kept: Vec<str> = []
+    for i in 0..state.recent_chat_ids.len() {
+        if state.recent_chat_ids[i] != chat_id {
+            kept.push(state.recent_chat_ids[i].clone())
+        }
+    }
+    state.recent_chat_ids = kept
+}
+
+pub fn move_recent_chat(mut state: NavigationState, chat_id: str, index: u64) {
+    let from_index: Option<u64> = Option<u64>.None
+    for i in 0..state.recent_chat_ids.len() {
+        if state.recent_chat_ids[i] == chat_id {
+            from_index = Option<u64>.Some(i)
+            break
+        }
+    }
+    let from = match from_index {
+        .Some(i) => i,
+        .None => return,
+    }
+    let without: Vec<str> = []
+    for i in 0..state.recent_chat_ids.len() {
+        if i != from {
+            without.push(state.recent_chat_ids[i].clone())
+        }
+    }
+    let target = if index > without.len() { without.len() } else { index }
+    let next: Vec<str> = []
+    for i in 0..without.len() {
+        if i == target {
+            next.push(chat_id.clone())
+        }
+        next.push(without[i].clone())
+    }
+    if target >= without.len() {
+        next.push(chat_id.clone())
+    }
+    state.recent_chat_ids = next
+}
+
+pub fn remove_at(values: Vec<str>, index: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..values.len() {
+        if i != index {
+            out.push(values[i].clone())
+        }
+    }
+    out
+}
+
+pub fn insert_at(values: Vec<str>, index: u64, value: str) -> Vec<str> {
+    let target = if index > values.len() { values.len() } else { index }
+    let out: Vec<str> = []
+    for i in 0..values.len() {
+        if i == target {
+            out.push(value.clone())
+        }
+        out.push(values[i].clone())
+    }
+    if target >= values.len() {
+        out.push(value.clone())
+    }
+    out
+}
+
+pub fn recent_chat_candidates(state: NavigationState, store: wf.model.Store) -> Vec<str> {
+    let candidates: Vec<str> = []
+    for i in 0..state.recent_chat_ids.len() {
+        let chat_id = state.recent_chat_ids[i].clone()
+        if store.chat_by_id(chat_id.clone()).is_some() {
+            candidates.push(chat_id)
+        }
+    }
+    if candidates.len() < 2u64 {
+        let visible = wf.model.Store.chat_ids(store.clone(), state.chat_filter)
+        for i in 0..visible.len() {
+            let chat_id = visible[i].clone()
+            let present = false
+            for j in 0..candidates.len() {
+                if candidates[j] == chat_id {
+                    present = true
+                    break
+                }
+            }
+            if !present {
+                candidates.push(chat_id)
+            }
+            if candidates.len() >= MAX_RECENT_CHATS {
+                break
+            }
+        }
+    }
+    match store.selected_chat_id.clone() {
+        .Some(selected) => {
+            let selected_index: Option<u64> = Option<u64>.None
+            for i in 0..candidates.len() {
+                if candidates[i] == selected {
+                    selected_index = Option<u64>.Some(i)
+                    break
+                }
+            }
+            match selected_index {
+                .Some(index) => {
+                    if index > 0u64 && index < candidates.len() {
+                        let first = candidates[0u64].clone()
+                        candidates[0u64] = candidates[index].clone()
+                        candidates[index] = first
+                    }
+                },
+                .None => {
+                    if store.chat_by_id(selected.clone()).is_some() {
+                        let next: Vec<str> = []
+                        next.push(selected)
+                        for i in 0..candidates.len() {
+                            if next.len() < MAX_RECENT_CHATS {
+                                next.push(candidates[i].clone())
+                            }
+                        }
+                        return next
+                    }
+                },
+            }
+        },
+        .None => (),
+    }
+    if candidates.len() > MAX_RECENT_CHATS {
+        let cut: Vec<str> = []
+        for i in 0..MAX_RECENT_CHATS {
+            cut.push(candidates[i].clone())
+        }
+        return cut
+    }
+    candidates
+}
+
+pub fn switcher_new(
+    chat_ids: Vec<str>,
+    reverse: bool,
+    selected_is_first: bool,
+) -> Option<wf.app.sidebar.ChatSwitcher> {
+    let min_len = if selected_is_first { 2u64 } else { 1u64 }
+    if chat_ids.len() < min_len {
+        return Option<wf.app.sidebar.ChatSwitcher>.None
+    }
+    let highlighted = if reverse {
+        chat_ids.len() - 1u64
+    } else if selected_is_first {
+        1u64
+    } else {
+        0u64
+    }
+    Option<wf.app.sidebar.ChatSwitcher>.Some(wf.app.sidebar.ChatSwitcher {
+        chat_ids: chat_ids.clone()
+        highlighted: highlighted
+    })
+}
+
+pub fn switcher_cycle(mut switcher: wf.app.sidebar.ChatSwitcher, reverse: bool) {
+    if switcher.chat_ids.len() == 0u64 {
+        return
+    }
+    if reverse {
+        switcher.highlighted = if switcher.highlighted == 0u64 {
+            switcher.chat_ids.len() - 1u64
+        } else {
+            switcher.highlighted - 1u64
+        }
+    } else {
+        switcher.highlighted = (switcher.highlighted + 1u64) % switcher.chat_ids.len()
+    }
+}
+
+pub fn switcher_selected(switcher: wf.app.sidebar.ChatSwitcher) -> Option<str> {
+    if switcher.highlighted < switcher.chat_ids.len() {
+        Option<str>.Some(switcher.chat_ids[switcher.highlighted].clone())
+    } else {
+        Option<str>.None
+    }
+}
+
+pub fn pending_matches(a: wf.app.rpc.PendingRequest, b: wf.app.rpc.PendingRequest) -> bool {
+    match (a, b) {
+        (wf.app.rpc.PendingRequest.Chats { cursor: ca }, wf.app.rpc.PendingRequest.Chats { cursor: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.Messages { chat_id: ca, prepend: pa, generation: ga }, wf.app.rpc.PendingRequest.Messages { chat_id: cb, prepend: pb, generation: gb }) => ca == cb && pa == pb && ga == gb,
+        (wf.app.rpc.PendingRequest.Search { query: qa, generation: ga }, wf.app.rpc.PendingRequest.Search { query: qb, generation: gb }) => qa == qb && ga == gb,
+        (wf.app.rpc.PendingRequest.OpenContact, wf.app.rpc.PendingRequest.OpenContact) => true,
+        (wf.app.rpc.PendingRequest.MessagesAround { chat_id: ca, message_id: ma, generation: ga }, wf.app.rpc.PendingRequest.MessagesAround { chat_id: cb, message_id: mb, generation: gb }) => ca == cb && ma == mb && ga == gb,
+        (wf.app.rpc.PendingRequest.OpenMessageWindow { chat_id: ca, generation: ga }, wf.app.rpc.PendingRequest.OpenMessageWindow { chat_id: cb, generation: gb }) => ca == cb && ga == gb,
+        (wf.app.rpc.PendingRequest.MessagesAfter { chat_id: ca, generation: ga }, wf.app.rpc.PendingRequest.MessagesAfter { chat_id: cb, generation: gb }) => ca == cb && ga == gb,
+        (wf.app.rpc.PendingRequest.ChatInfo { chat_id: ca }, wf.app.rpc.PendingRequest.ChatInfo { chat_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.ChatMedia { chat_id: ca, category: ka }, wf.app.rpc.PendingRequest.ChatMedia { chat_id: cb, category: kb }) => ca == cb && ka == kb,
+        (wf.app.rpc.PendingRequest.MentionDirectory { chat_id: ca }, wf.app.rpc.PendingRequest.MentionDirectory { chat_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.SetTyping, wf.app.rpc.PendingRequest.SetTyping) => true,
+        (wf.app.rpc.PendingRequest.MarkRead { chat_id: ca, .. }, wf.app.rpc.PendingRequest.MarkRead { chat_id: cb, .. }) => ca == cb,
+        (wf.app.rpc.PendingRequest.RepairRecentReactions { chat_id: ca }, wf.app.rpc.PendingRequest.RepairRecentReactions { chat_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.HistoryCoverage { chat_id: ca }, wf.app.rpc.PendingRequest.HistoryCoverage { chat_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.SetChatPin { chat_id: ca, .. }, wf.app.rpc.PendingRequest.SetChatPin { chat_id: cb, .. }) => ca == cb,
+        (wf.app.rpc.PendingRequest.SetChatArchive { chat_id: ca, .. }, wf.app.rpc.PendingRequest.SetChatArchive { chat_id: cb, .. }) => ca == cb,
+        (wf.app.rpc.PendingRequest.SetChatMute { chat_id: ca, .. }, wf.app.rpc.PendingRequest.SetChatMute { chat_id: cb, .. }) => ca == cb,
+        (wf.app.rpc.PendingRequest.SetChatBlock { chat_id: ca, .. }, wf.app.rpc.PendingRequest.SetChatBlock { chat_id: cb, .. }) => ca == cb,
+        (wf.app.rpc.PendingRequest.ClearChat { chat_id: ca }, wf.app.rpc.PendingRequest.ClearChat { chat_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.DeleteChat { chat_id: ca }, wf.app.rpc.PendingRequest.DeleteChat { chat_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.DeleteMessage { chat_id: ca, message_id: ma }, wf.app.rpc.PendingRequest.DeleteMessage { chat_id: cb, message_id: mb }) => ca == cb && ma == mb,
+        (wf.app.rpc.PendingRequest.SetMessagePin { chat_id: ca, message_id: ma, generation: ga }, wf.app.rpc.PendingRequest.SetMessagePin { chat_id: cb, message_id: mb, generation: gb }) => ca == cb && ma == mb && ga == gb,
+        (wf.app.rpc.PendingRequest.PinnedMessages { chat_id: ca }, wf.app.rpc.PendingRequest.PinnedMessages { chat_id: cb }) => ca == cb,
+        (wf.app.rpc.PendingRequest.Statuses, wf.app.rpc.PendingRequest.Statuses) => true,
+        (wf.app.rpc.PendingRequest.SubscribeNewsletter, wf.app.rpc.PendingRequest.SubscribeNewsletter) => true,
+        (wf.app.rpc.PendingRequest.Newsletters, wf.app.rpc.PendingRequest.Newsletters) => true,
+        (wf.app.rpc.PendingRequest.NewsletterMessages { jid: ja }, wf.app.rpc.PendingRequest.NewsletterMessages { jid: jb }) => ja == jb,
+        (wf.app.rpc.PendingRequest.UnsubscribeNewsletter { jid: ja }, wf.app.rpc.PendingRequest.UnsubscribeNewsletter { jid: jb }) => ja == jb,
+        (wf.app.rpc.PendingRequest.JoinGroup { invite_code: ia }, wf.app.rpc.PendingRequest.JoinGroup { invite_code: ib }) => ia == ib,
+        (wf.app.rpc.PendingRequest.ForwardMessage { source_chat_id: sa, message_id: ma, target_chat_id: ta }, wf.app.rpc.PendingRequest.ForwardMessage { source_chat_id: sb, message_id: mb, target_chat_id: tb }) => sa == sb && ma == mb && ta == tb,
+        (wf.app.rpc.PendingRequest.SendText { chat_id: ca, draft_text: da, .. }, wf.app.rpc.PendingRequest.SendText { chat_id: cb, draft_text: db, .. }) => ca == cb && da == db,
+        (wf.app.rpc.PendingRequest.SendContact { chat_id: ca, display_name: da }, wf.app.rpc.PendingRequest.SendContact { chat_id: cb, display_name: db }) => ca == cb && da == db,
+        (wf.app.rpc.PendingRequest.StorageUsage, wf.app.rpc.PendingRequest.StorageUsage) => true,
+        _ => false,
+    }
+}
+
+pub fn remove_pending(mut state: NavigationState, pending: wf.app.rpc.PendingRequest) -> bool {
+    let kept: Vec<wf.app.rpc.PendingRequest> = []
+    let removed = false
+    for i in 0..state.pending.len() {
+        let item = state.pending[i].clone()
+        if !removed && pending_matches(item.clone(), pending.clone()) {
+            removed = true
+        } else {
+            kept.push(item)
+        }
+    }
+    state.pending = kept
+    removed
+}
+
+pub fn push_pending(mut state: NavigationState, pending: wf.app.rpc.PendingRequest) {
+    state.pending.push(pending.clone())
+}
+
+pub fn has_pending(state: NavigationState, pending: wf.app.rpc.PendingRequest) -> bool {
+    for i in 0..state.pending.len() {
+        if pending_matches(state.pending[i].clone(), pending.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn emit_request(
+    mut state: NavigationState,
+    pending: wf.app.rpc.PendingRequest,
+    request: wf.protocol.RpcRequest_Request,
+    mut actions: Vec<NavigationAction>,
+) {
+    state.pending.push(pending.clone())
+    actions.push(NavigationAction.Request {
+        pending: pending.clone()
+        request: request.clone()
+    })
+}
+
+pub fn next_client_message_id(mut state: NavigationState) -> str {
+    state.client_message_seq += 1u64
+    "nav-client-${state.client_message_seq}"
+}
+
+// ---------------------------------------------------------------------------
+// Adapter RPC
+// ---------------------------------------------------------------------------
+
+/// Sends one request through the rpc client. False means the request could not
+/// even be queued (the caller reports it with RpcSendFailed).
+pub fn send_request(
+    mut client: wf.app.rpc.RpcClient,
+    pending: wf.app.rpc.PendingRequest,
+    request: wf.protocol.RpcRequest_Request,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    match client.send(request, pending) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Applies the fatal screen of a request that could not be queued.
+pub fn report_send_failed(
+    mut state: NavigationState,
+    pending: wf.app.rpc.PendingRequest,
+    catalog: wf.i18n.Catalog,
+) {
+    let _ = remove_pending(mut state, pending)
+    state.screen = Screen.Fatal
+    state.fatal_error = Option<str>.Some(catalog.t(TEXT_LOST_BACKEND))
+}
+
+
+// ---------------------------------------------------------------------------
+// Helpers de store y de estado
+// ---------------------------------------------------------------------------
+
+/// Tope de mensajes vivos de una conversacion (MAX_ACTIVE_MESSAGES).
+pub const MAX_ACTIVE_MESSAGES: u64 = 2_000u64
+
+/// Audios que se prefieren al abrir o refrescar una conversacion.
+pub const AUDIO_PREFETCH_PER_CHAT: u64 = 25u64
+
+/// Tamano de pagina de la lista de chats (CHAT_PAGE_SIZE).
+pub const CHAT_PAGE_SIZE: u32 = 40u32
+
+/// Tamano de pagina de los mensajes (MESSAGE_PAGE_SIZE).
+pub const MESSAGE_PAGE_SIZE: u32 = 50u32
+
+pub fn is_connected(store: wf.model.Store) -> bool {
+    match store.connection_state {
+        .Connected => true,
+        _ => false,
+    }
+}
+
+pub fn is_group_chat(chat: wf.protocol.Chat) -> bool {
+    match chat.kind {
+        .Group => true,
+        _ => false,
+    }
+}
+
+pub fn is_direct_chat(chat: wf.protocol.Chat) -> bool {
+    match chat.kind {
+        .Direct => true,
+        _ => false,
+    }
+}
+
+pub fn visible_chat_ids(state: NavigationState, store: wf.model.Store) -> Vec<str> {
+    let chats = store.filtered_chats(
+        "",
+        state.chat_filter,
+        state.favorites.clone(),
+        Option<wf.model.ChatFolder>.None,
+    )
+    let ids: Vec<str> = []
+    for i in 0..chats.len() {
+        ids.push(chats[i].id.clone())
+    }
+    ids
+}
+
+pub fn all_chat_ids(store: wf.model.Store) -> Vec<str> {
+    store.chat_ids(wf.model.ChatFilter.All)
+}
+
+pub fn all_chats(state: NavigationState, store: wf.model.Store) -> Vec<wf.protocol.Chat> {
+    let _ = state
+    let chats: Vec<wf.protocol.Chat> = []
+    let ids = all_chat_ids(store)
+    for i in 0..ids.len() {
+        match wf.model.Store.chat_by_id(store.clone(), ids[i].clone()) {
+            .Some(chat) => chats.push(chat),
+            .None => (),
+        }
+    }
+    chats
+}
+
+pub fn toast_error(mut state: NavigationState, text: str) {
+    state.toast_error = Option<str>.Some(text.clone())
+}
+
+pub fn toast_info(mut state: NavigationState, text: str) {
+    state.toast_info = Option<str>.Some(text.clone())
+}
+
+pub fn translation_key(message_id: str, target_lang: str) -> str {
+    let lang = if target_lang.is_empty() { "en" } else { target_lang }
+    "${lang}:${message_id}"
+}
+
+pub fn selected_messages(store: wf.model.Store) -> Vec<wf.protocol.Message> {
+    match store.selected_chat_id.clone() {
+        .Some(chat_id) => store.messages_for(chat_id),
+        .None => [],
+    }
+}
+
+pub fn message_has_copyable_image(message: wf.protocol.Message) -> bool {
+    match message.content.clone() {
+        .Some(.Image(image)) => {
+            !message.revoked
+                && (!image.local_path.is_empty()
+                    || !image.thumbnail_path.is_empty()
+                    || !image.jpeg_thumbnail.is_empty())
+        },
+        _ => false,
+    }
+}
+
+pub fn message_is_image(message: wf.protocol.Message) -> bool {
+    match message.content.clone() {
+        .Some(.Image(_)) => true,
+        _ => false,
+    }
+}
+
+pub fn photo_album_size(
+    messages: Vec<wf.protocol.Message>,
+    message_id: str,
+    now_ms: i64,
+    tz_offset_min: i32,
+) -> u64 {
+    let ids = wf.app.album.album_ids_for_message(messages, message_id, now_ms, tz_offset_min)
+    if ids.is_empty() {
+        1u64
+    } else {
+        ids.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Apertura de conversaciones, salida y carga
+// ---------------------------------------------------------------------------
+
+pub fn show_chat_in_the_column(mut state: NavigationState, store: wf.model.Store, chat_id: str) {
+    let archived = match store.chat_by_id(chat_id.clone()) {
+        .Some(chat) => chat.archived,
+        .None => false,
+    }
+    let filter = if archived {
+        wf.model.ChatFilter.Archived
+    } else {
+        wf.model.ChatFilter.All
+    }
+    state.chat_filter = filter.clone()
+    match state.sidebar_view {
+        .States | .Channels | .Archived => {
+            state.sidebar_view = if filter == wf.model.ChatFilter.Archived {
+                wf.app.navrail.SidebarView.Archived
+            } else {
+                wf.app.navrail.SidebarView.Chats
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn update_active_draft_reply(mut state: NavigationState, store: wf.model.Store, reply: Option<str>) {
+    match store.selected_chat_id.clone() {
+        .Some(chat_id) => {
+            let mut_draft = get_draft(state, chat_id.clone())
+            mut_draft.reply_to_message_id = reply.clone()
+            if mut_draft.is_empty() {
+                let _ = state.chat_drafts.remove(chat_id)
+            } else {
+                state.chat_drafts.insert(chat_id, mut_draft)
+            }
+            state.drafts_dirty = true
+        },
+        .None => (),
+    }
+}
+
+pub fn cancel_reply(mut state: NavigationState, store: wf.model.Store) {
+    state.replying_to_message_id = Option<str>.None
+    state.private_reply = Option<PrivateReply>.None
+    update_active_draft_reply(mut state, store, Option<str>.None)
+}
+
+pub fn ensure_mention_directory(mut state: NavigationState, store: wf.model.Store, chat_id: str, mut actions: Vec<NavigationAction>) {
+    if state.mention_directories.lookup_str(chat_id.clone()).is_some() {
+        return
+    }
+    if state.mention_directory_pending.contains_str(chat_id.clone()) {
+        return
+    }
+    if !is_connected(store) {
+        return
+    }
+    state.mention_directory_pending.insert(chat_id.clone())
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.MentionDirectory { chat_id: chat_id.clone() },
+        wf.protocol.RpcRequest_Request.GetChatInfo(wf.protocol.GetChatInfoRequest { chat_id: chat_id.clone() }),
+        mut actions,
+    )
+}
+
+pub fn repair_recent_reactions(mut state: NavigationState, store: wf.model.Store, chat_id: str, mut actions: Vec<NavigationAction>) {
+    if !is_connected(store) {
+        return
+    }
+    if state.reaction_repair_attempted.contains_str(chat_id.clone()) {
+        return
+    }
+    state.reaction_repair_attempted.insert(chat_id.clone())
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.RepairRecentReactions { chat_id: chat_id.clone() },
+        wf.protocol.RpcRequest_Request.RepairRecentReactions(wf.protocol.RepairRecentReactionsRequest { chat_id: chat_id.clone() }),
+        mut actions,
+    )
+}
+
+pub fn load_pinned_messages(mut state: NavigationState, chat_id: str, mut actions: Vec<NavigationAction>) {
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.PinnedMessages { chat_id: chat_id.clone() },
+        wf.protocol.RpcRequest_Request.ListPinnedMessages(wf.protocol.ListPinnedMessagesRequest { chat_id: chat_id.clone() }),
+        mut actions,
+    )
+}
+
+pub fn load_history_coverage(mut state: NavigationState, chat_id: str, mut actions: Vec<NavigationAction>) {
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.HistoryCoverage { chat_id: chat_id.clone() },
+        wf.protocol.RpcRequest_Request.GetChatHistoryCoverage(wf.protocol.GetChatHistoryCoverageRequest { chat_id: chat_id.clone() }),
+        mut actions,
+    )
+}
+
+pub fn load_selected_chat(mut state: NavigationState, mut store: wf.model.Store, chat_id: str, mut actions: Vec<NavigationAction>) {
+    let signal = state.typing_signal.clone()
+    state.typing_signal = Option<str>.None
+    match signal {
+        .Some(signaled) => {
+            if signaled != chat_id {
+                emit_request(
+                    mut state,
+                    wf.app.rpc.PendingRequest.SetTyping,
+                    wf.protocol.RpcRequest_Request.SetTyping(wf.protocol.SetTypingRequest {
+                        chat_id: signaled
+                        typing: false
+                    }),
+                    mut actions,
+                )
+            }
+        },
+        .None => (),
+    }
+    state.message_generation = state.message_generation + 1u64
+    actions.push(NavigationAction.StopSmoothScroll { surface: ScrollSurface.Messages })
+    store.select_chat(chat_id.clone())
+    actions.push(NavigationAction.ReloadAgentDrafts)
+    state.emoji_target = Option<str>.None
+    state.reaction_details = Option<str>.None
+    state.image_viewer_open = false
+    state.chat_info = Option<wf.app.chat_info.ChatInfoState>.None
+    state.mention_picker_open = false
+    state.message_selection = Option<MessageSelection>.None
+    state.scroll_to_bottom_generation = Option<u64>.None
+    state.messages_scrolled_up = false
+    state.pending_chat_sync_ts = Option<i64>.None
+    state.search_target_message_id = Option<str>.None
+    state.search_target_expires_at = Option<i64>.None
+    state.pending_search_scroll_id = Option<str>.None
+    state.pending_top_scroll_id = Option<str>.None
+    state.pending_prepend_anchor = Option<PendingPrependAnchor>.None
+    state.newer_load_failed = false
+    state.image_download_attempted = Set.new()
+    state.image_failures = Set.new()
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.OpenMessageWindow { chat_id: chat_id.clone(), generation: state.message_generation },
+        wf.protocol.RpcRequest_Request.OpenMessageWindow(wf.protocol.OpenMessageWindowRequest { chat_id: chat_id.clone() }),
+        mut actions,
+    )
+    load_history_coverage(mut state, chat_id.clone(), mut actions)
+    load_pinned_messages(mut state, chat_id.clone(), mut actions)
+    actions.push(NavigationAction.InvalidateMessageHeights)
+    ensure_mention_directory(mut state, store, chat_id.clone(), mut actions)
+    repair_recent_reactions(mut state, store, chat_id, mut actions)
+}
+
+pub fn open_chat_with(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    chat_id: str,
+    record_recent: bool,
+    mut actions: Vec<NavigationAction>,
+) {
+    let loaded = match store.chat_by_id(chat_id.clone()) {
+        .Some(chat) => chat,
+        .None => return,
+    }
+    let switching_chat = match store.selected_chat_id.clone() {
+        .Some(id) => id != chat_id,
+        .None => true,
+    }
+    state.mark_read_retry_at = Option<i64>.None
+    show_chat_in_the_column(mut state, store, chat_id.clone())
+    if record_recent {
+        record_recent_chat(mut state, chat_id.clone())
+    }
+    let previous_unread = loaded.unread_count
+    load_selected_chat(mut state, mut store, chat_id.clone(), mut actions)
+    let _ = store.mark_chat_read(chat_id.clone())
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.MarkRead { chat_id: chat_id.clone(), previous_unread: previous_unread },
+        wf.protocol.RpcRequest_Request.MarkRead(wf.protocol.MarkReadRequest {
+            chat_id: chat_id.clone()
+            through_message_id: ""
+        }),
+        mut actions,
+    )
+    if switching_chat {
+        state.pending_images_count = 0u64
+        state.pending_files_count = 0u64
+        state.drop_flash = Option<str>.None
+        state.private_reply = Option<PrivateReply>.None
+        actions.push(NavigationAction.StopVideo)
+        if state.recording_active && !state.recording_finishing {
+            state.recording_active = false
+            actions.push(NavigationAction.DiscardVoiceRecording)
+        }
+    }
+    let draft = get_draft(state, chat_id.clone())
+    state.replying_to_message_id = draft.reply_to_message_id
+    actions.push(NavigationAction.SetComposerText {
+        chat_id: chat_id.clone()
+        text: draft.text
+        focus: true
+    })
+    actions.push(NavigationAction.RefreshComposerPlaceholder)
+    actions.push(NavigationAction.SyncShell)
+}
+
+pub fn open_chat(mut state: NavigationState, mut store: wf.model.Store, chat_id: str, mut actions: Vec<NavigationAction>) {
+    open_chat_with(mut state, mut store, chat_id, true, mut actions)
+}
+
+pub fn select_open_tab(mut state: NavigationState, mut store: wf.model.Store, chat_id: str, mut actions: Vec<NavigationAction>) {
+    open_chat_with(mut state, mut store, chat_id, false, mut actions)
+}
+
+pub fn leave_conversation(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let had = match store.selected_chat_id.clone() {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !had {
+        return
+    }
+    store.selected_chat_id = Option<str>.None
+    state.emoji_target = Option<str>.None
+    state.reaction_details = Option<str>.None
+    state.image_viewer_open = false
+    state.chat_switcher = Option<wf.app.sidebar.ChatSwitcher>.None
+    state.chat_info = Option<wf.app.chat_info.ChatInfoState>.None
+    state.message_selection = Option<MessageSelection>.None
+    cancel_reply(mut state, store)
+    actions.push(NavigationAction.ReloadAgentDrafts)
+    if !state.search_input_focused {
+        actions.push(NavigationAction.FocusPlace { target: FocusTarget.Root })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enlaces externos
+// ---------------------------------------------------------------------------
+
+pub fn apply_link_draft(mut state: NavigationState, chat_id: str, text: str) {
+    if text.is_empty() {
+        return
+    }
+    let draft = get_draft(state, chat_id.clone())
+    if draft.text.is_empty() {
+        let updated = ChatDraft {
+            text: text.clone()
+            reply_to_message_id: draft.reply_to_message_id
+            mentions: draft.mentions.clone()
+            editing_message_id: draft.editing_message_id
+            pending_attachment_paths: draft.pending_attachment_paths.clone()
+        }
+        state.chat_drafts.insert(chat_id.clone(), updated)
+        state.drafts_dirty = true
+    }
+}
+
+pub fn subscribe_newsletter(mut state: NavigationState, invite_key: str, mut actions: Vec<NavigationAction>) {
+    let key = invite_key.trim()
+    if key.is_empty() {
+        return
+    }
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.SubscribeNewsletter,
+        wf.protocol.RpcRequest_Request.SubscribeNewsletter(wf.protocol.SubscribeNewsletterRequest { invite_key: key.clone() }),
+        mut actions,
+    )
+}
+
+pub fn open_share_picker(mut state: NavigationState, store: wf.model.Store, text: str) {
+    let picker = wf.app.message_actions.ForwardPicker.new_share(text)
+    picker.set_scale(state.ui_scale)
+    picker.set_chats(all_chats(state, store))
+    state.forward_picker = Option<wf.app.message_actions.ForwardPicker>.Some(picker)
+}
+
+pub fn poll_pending_link(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    locked: bool,
+    incoming_raw: Option<str>,
+    mut actions: Vec<NavigationAction>,
+) {
+    let due = match state.pending_link_check_at {
+        .Some(at) => state.now_ms - at >= LINK_CHECK_MS,
+        .None => true,
+    }
+    if due {
+        state.pending_link_check_at = Option<i64>.Some(state.now_ms)
+        let no_link = state.pending_link.is_none()
+        if no_link {
+            match incoming_raw {
+                .Some(raw) => {
+                    match wf.platform.deeplink.parse(raw) {
+                        .Some(link) => {
+                            state.pending_link = Option<wf.platform.deeplink.Link>.Some(link)
+                            state.pending_link_at = Option<i64>.None
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    let link = match state.pending_link.clone() {
+        .Some(link) => link,
+        .None => return,
+    }
+    if locked || !is_connected(store) {
+        return
+    }
+    match link.kind {
+        .Chat => {
+            match chat_of_phone(store.clone(), link.phone.clone()) {
+                .Some(chat_id) => {
+                    state.pending_link = Option<wf.platform.deeplink.Link>.None
+                    state.pending_link_at = Option<i64>.None
+                    apply_link_draft(mut state, chat_id.clone(), link.text.clone())
+                    open_chat(mut state, mut store, chat_id, mut actions)
+                    return
+                },
+                .None => (),
+            }
+            let retry_due = match state.pending_link_at {
+                .Some(at) => state.now_ms - at >= LINK_OPEN_RETRY_MS,
+                .None => true,
+            }
+            if retry_due {
+                state.pending_link_at = Option<i64>.Some(state.now_ms)
+                emit_request(
+                    mut state,
+                    wf.app.rpc.PendingRequest.OpenContact,
+                    wf.protocol.RpcRequest_Request.OpenContact(wf.protocol.OpenContactRequest {
+                        contact_jid: "${link.phone}@s.whatsapp.net"
+                    }),
+                    mut actions,
+                )
+            }
+        },
+        .Share => {
+            if state.forward_picker.is_some() {
+                return
+            }
+            state.pending_link = Option<wf.platform.deeplink.Link>.None
+            state.pending_link_at = Option<i64>.None
+            open_share_picker(mut state, store, link.text.clone())
+        },
+        .GroupInvite => {
+            state.pending_link = Option<wf.platform.deeplink.Link>.None
+            state.pending_link_at = Option<i64>.None
+            emit_request(
+                mut state,
+                wf.app.rpc.PendingRequest.JoinGroup { invite_code: link.code.clone() },
+                wf.protocol.RpcRequest_Request.JoinGroup(wf.protocol.JoinGroupRequest { invite_code: link.code.clone() }),
+                mut actions,
+            )
+        },
+        .Channel => {
+            state.pending_link = Option<wf.platform.deeplink.Link>.None
+            state.pending_link_at = Option<i64>.None
+            subscribe_newsletter(mut state, link.code.clone(), mut actions)
+        },
+        .Resolve => {
+            state.pending_link = Option<wf.platform.deeplink.Link>.None
+            state.pending_link_at = Option<i64>.None
+            toast_error(mut state, TEXT_LINK_UNSUPPORTED)
+        },
+    }
+}
+
+pub fn open_phone_chat(mut state: NavigationState, mut store: wf.model.Store, phone: str, mut actions: Vec<NavigationAction>) {
+    state.pending_link = Option<wf.platform.deeplink.Link>.Some(wf.platform.deeplink.Link {
+        kind: wf.platform.deeplink.LinkKind.Chat
+        phone: phone.clone()
+        text: ""
+        code: ""
+    })
+    state.pending_link_at = Option<i64>.None
+    let locked = state.locked
+    poll_pending_link(mut state, mut store, locked, Option<str>.None, mut actions)
+}
+
+// ---------------------------------------------------------------------------
+// Busqueda en el chat y busqueda local
+// ---------------------------------------------------------------------------
+
+pub fn scroll_to_message(mut state: NavigationState, store: wf.model.Store, message_id: str, mut actions: Vec<NavigationAction>) {
+    let messages = selected_messages(store)
+    let index = wf.app.album.display_index_for_message(messages, message_id, state.now_ms, state.tz_offset_min)
+    match index {
+        .Some(i) => {
+            actions.push(NavigationAction.StopSmoothScroll { surface: ScrollSurface.Messages })
+            actions.push(NavigationAction.ScrollMessagesTo { index: i, center: true })
+        },
+        .None => (),
+    }
+}
+
+pub fn set_chat_search_query(mut state: NavigationState, store: wf.model.Store, query: str, mut actions: Vec<NavigationAction>) {
+    state.chat_search_query = query.clone()
+    let query_lower = std.text.lower(query.trim())
+    if query_lower.is_empty() {
+        state.chat_search_matches = []
+        state.chat_search_current = 0u64
+        state.search_target_message_id = Option<str>.None
+        return
+    }
+    let matches: Vec<str> = []
+    let messages = selected_messages(store)
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        let text = std.text.lower(wf.app.attachments.bubble_text(message.clone()))
+        if text.contains(query_lower.clone()) {
+            matches.push(message.id.clone())
+        }
+    }
+    state.chat_search_matches = matches
+    if state.chat_search_matches.len() > 0u64 {
+        state.chat_search_current = 1u64
+        let target_id = state.chat_search_matches[0u64].clone()
+        scroll_to_message(mut state, store, target_id.clone(), mut actions)
+        state.search_target_message_id = Option<str>.Some(target_id)
+    } else {
+        state.chat_search_current = 0u64
+        state.search_target_message_id = Option<str>.None
+    }
+}
+
+pub fn chat_search_next(mut state: NavigationState, store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    if state.chat_search_matches.is_empty() {
+        return
+    }
+    if state.chat_search_current >= state.chat_search_matches.len() {
+        state.chat_search_current = 1u64
+    } else {
+        state.chat_search_current += 1u64
+    }
+    let target_id = state.chat_search_matches[state.chat_search_current - 1u64].clone()
+    scroll_to_message(mut state, store, target_id.clone(), mut actions)
+    state.search_target_message_id = Option<str>.Some(target_id)
+}
+
+pub fn chat_search_prev(mut state: NavigationState, store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    if state.chat_search_matches.is_empty() {
+        return
+    }
+    if state.chat_search_current <= 1u64 {
+        state.chat_search_current = state.chat_search_matches.len()
+    } else {
+        state.chat_search_current -= 1u64
+    }
+    let target_id = state.chat_search_matches[state.chat_search_current - 1u64].clone()
+    scroll_to_message(mut state, store, target_id.clone(), mut actions)
+    state.search_target_message_id = Option<str>.Some(target_id)
+}
+
+pub fn close_chat_search(mut state: NavigationState, mut actions: Vec<NavigationAction>) {
+    state.chat_search_open = false
+    state.chat_search_query = ""
+    state.chat_search_matches = []
+    state.chat_search_current = 0u64
+    state.search_target_message_id = Option<str>.None
+    actions.push(NavigationAction.SetChatSearchInput { text: "" })
+}
+
+pub fn set_search_query(mut state: NavigationState, query: str, mut actions: Vec<NavigationAction>) {
+    state.search_query = query.clone()
+    state.search_generation += 1u64
+    state.search_results = SearchResults.new()
+    state.search_highlighted = 0u64
+    state.search_error = Option<str>.None
+    actions.push(NavigationAction.StopSmoothScroll { surface: ScrollSurface.Search })
+    actions.push(NavigationAction.ScrollSearchTo { index: 0u64, center: false })
+    let trimmed = state.search_query.trim()
+    if std.text.char_count(trimmed.clone()) < 2u64 {
+        state.search_due_ms = Option<i64>.None
+        return
+    }
+    state.search_due_ms = Option<i64>.Some(state.now_ms + SEARCH_DEBOUNCE_MS)
+}
+
+pub fn run_search_debounce(mut state: NavigationState, mut actions: Vec<NavigationAction>) {
+    let due = match state.search_due_ms {
+        .Some(at) => at,
+        .None => return,
+    }
+    if state.now_ms < due {
+        return
+    }
+    state.search_due_ms = Option<i64>.None
+    let trimmed = state.search_query.trim()
+    if std.text.char_count(trimmed.clone()) < 2u64 {
+        return
+    }
+    let generation = state.search_generation
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.Search { query: trimmed.clone(), generation: generation },
+        wf.protocol.RpcRequest_Request.SearchLocal(wf.protocol.SearchLocalRequest { query: trimmed.clone() }),
+        mut actions,
+    )
+}
+
+pub fn focus_search(mut state: NavigationState, store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    if state.screen != Screen.Chats {
+        return
+    }
+    if store.selected_chat_id.is_some() {
+        state.chat_search_open = true
+        state.search_input_focused = false
+        actions.push(NavigationAction.FocusPlace { target: FocusTarget.ChatSearchInput })
+        return
+    }
+    state.sidebar_view = wf.app.navrail.SidebarView.Chats
+    state.chat_switcher = Option<wf.app.sidebar.ChatSwitcher>.None
+    state.reaction_details = Option<str>.None
+    state.image_viewer_open = false
+    state.chat_info = Option<wf.app.chat_info.ChatInfoState>.None
+    state.search_input_focused = true
+    actions.push(NavigationAction.FocusPlace { target: FocusTarget.SearchInput })
+}
+
+pub fn clear_search(mut state: NavigationState, mut actions: Vec<NavigationAction>) {
+    state.search_generation += 1u64
+    state.search_query = ""
+    state.search_results = SearchResults.new()
+    state.search_highlighted = 0u64
+    state.search_error = Option<str>.None
+    state.search_due_ms = Option<i64>.None
+    actions.push(NavigationAction.StopSmoothScroll { surface: ScrollSurface.Search })
+    actions.push(NavigationAction.ScrollSearchTo { index: 0u64, center: false })
+    actions.push(NavigationAction.SetSearchInput { text: "" })
+}
+
+pub fn move_search_selection(mut state: NavigationState, reverse: bool, mut actions: Vec<NavigationAction>) {
+    let count = state.search_results.len()
+    if count == 0u64 {
+        state.search_highlighted = 0u64
+    } else if reverse {
+        state.search_highlighted = if state.search_highlighted == 0u64 {
+            count - 1u64
+        } else {
+            state.search_highlighted - 1u64
+        }
+    } else {
+        state.search_highlighted = (state.search_highlighted + 1u64) % count
+    }
+    match state.search_results.clone().row_index_for_result(state.search_highlighted) {
+        .Some(row) => {
+            actions.push(NavigationAction.StopSmoothScroll { surface: ScrollSurface.Search })
+            actions.push(NavigationAction.ScrollSearchTo { index: row, center: true })
+        },
+        .None => (),
+    }
+}
+
+pub fn activate_search_result(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let target = match state.search_results.clone().target(state.search_highlighted) {
+        .Some(target) => target,
+        .None => return,
+    }
+    match target {
+        SearchTarget.Contact(contact_jid) => {
+            emit_request(
+                mut state,
+                wf.app.rpc.PendingRequest.OpenContact,
+                wf.protocol.RpcRequest_Request.OpenContact(wf.protocol.OpenContactRequest { contact_jid: contact_jid.clone() }),
+                mut actions,
+            )
+        },
+        SearchTarget.Group(chat) => {
+            let chat_id = chat.id.clone()
+            store.upsert_chat(chat)
+            clear_search(mut state, mut actions)
+            open_chat(mut state, mut store, chat_id, mut actions)
+        },
+        SearchTarget.Message { chat, chat_id, message_id } => {
+            match chat {
+                .Some(value) => store.upsert_chat(value),
+                .None => (),
+            }
+            clear_search(mut state, mut actions)
+            state.message_generation += 1u64
+            store.select_chat(chat_id.clone())
+            show_chat_in_the_column(mut state, store, chat_id.clone())
+            record_recent_chat(mut state, chat_id.clone())
+            let draft = get_draft(state, chat_id.clone())
+            state.replying_to_message_id = draft.reply_to_message_id
+            actions.push(NavigationAction.SetComposerText { chat_id: chat_id.clone(), text: draft.text, focus: true })
+            state.emoji_target = Option<str>.None
+            state.reaction_details = Option<str>.None
+            state.image_viewer_open = false
+            state.scroll_to_bottom_generation = Option<u64>.None
+            state.pending_top_scroll_id = Option<str>.None
+            state.newer_load_failed = false
+            state.image_download_attempted = Set.new()
+            state.image_failures = Set.new()
+            state.search_target_message_id = Option<str>.Some(message_id.clone())
+            emit_request(
+                mut state,
+                wf.app.rpc.PendingRequest.MessagesAround {
+                    chat_id: chat_id.clone()
+                    message_id: message_id.clone()
+                    generation: state.message_generation
+                },
+                wf.protocol.RpcRequest_Request.ListMessagesAround(wf.protocol.ListMessagesAroundRequest {
+                    chat_id: chat_id.clone()
+                    message_id: message_id.clone()
+                }),
+                mut actions,
+            )
+        },
+    }
+}
+
+pub fn load_chats(mut state: NavigationState, cursor: str, mut actions: Vec<NavigationAction>) {
+    let existing = wf.app.rpc.PendingRequest.Chats { cursor: cursor.clone() }
+    if has_pending(state, existing) {
+        return
+    }
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.Chats { cursor: cursor.clone() },
+        wf.protocol.RpcRequest_Request.ListChats(wf.protocol.ListChatsRequest {
+            cursor: cursor.clone()
+            limit: CHAT_PAGE_SIZE
+        }),
+        mut actions,
+    )
+}
+
+pub fn set_chat_filter(mut state: NavigationState, mut store: wf.model.Store, filter: wf.model.ChatFilter, mut actions: Vec<NavigationAction>) {
+    if state.chat_filter == filter {
+        return
+    }
+    state.chat_filter = filter.clone()
+    state.message_generation += 1u64
+    store.selected_chat_id = Option<str>.None
+    state.emoji_target = Option<str>.None
+    state.reaction_details = Option<str>.None
+    state.image_viewer_open = false
+    state.replying_to_message_id = Option<str>.None
+    state.chat_switcher = Option<wf.app.sidebar.ChatSwitcher>.None
+    state.chat_info = Option<wf.app.chat_info.ChatInfoState>.None
+    if !state.search_input_focused {
+        actions.push(NavigationAction.FocusPlace { target: FocusTarget.Root })
+    }
+}
+
+pub fn toggle_favorite(mut state: NavigationState, chat_id: str, mut actions: Vec<NavigationAction>) {
+    let favs = state.favorites.clone()
+    let _ = wf.model.toggle_favorite(mut favs, chat_id.clone())
+    state.favorites = favs
+    actions.push(NavigationAction.SaveFavorites { favorites: state.favorites.clone() })
+}
+
+
+// ---------------------------------------------------------------------------
+// Menus de la lista de conversaciones
+// ---------------------------------------------------------------------------
+
+pub fn open_chat_context_menu(mut state: NavigationState, chat_id: str, x: f32, y: f32) {
+    state.chat_context_menu = Option<wf.app.sidebar.ChatContextMenu>.Some(wf.app.sidebar.ChatContextMenu {
+        chat_id: chat_id.clone()
+        position_x: x
+        position_y: y
+    })
+}
+
+pub fn direct_chat_for_participant_id(store: wf.model.Store, participant_id: str, phone_number: str) -> Option<str> {
+    direct_chat_for_participant(store, participant_id, phone_number)
+}
+
+pub fn set_chat_muted(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    chat_id: str,
+    muted: bool,
+    duration_ms: Option<i64>,
+    mut actions: Vec<NavigationAction>,
+) {
+    let chat = match store.chat_by_id(chat_id.clone()) {
+        .Some(chat) => chat,
+        .None => return,
+    }
+    let previous_muted = chat.muted
+    let previous_mute_until_ms = chat.mute_until_ms
+    let mute_until_ms = if muted {
+        match duration_ms {
+            .Some(duration) => {
+                if duration > 0i64 {
+                    state.now_ms + duration
+                } else {
+                    wf.app.sidebar.MUTE_UNTIL_INDEFINITE
+                }
+            },
+            .None => wf.app.sidebar.MUTE_UNTIL_INDEFINITE,
+        }
+    } else {
+        0i64
+    }
+    let _ = store.set_chat_muted(chat_id.clone(), muted, mute_until_ms)
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.SetChatMute {
+            chat_id: chat_id.clone()
+            previous_muted: previous_muted
+            previous_mute_until_ms: previous_mute_until_ms
+        },
+        wf.protocol.RpcRequest_Request.SetChatMute(wf.protocol.SetChatMuteRequest {
+            chat_id: chat_id.clone()
+            mute_until_ms: mute_until_ms
+        }),
+        mut actions,
+    )
+}
+
+pub fn set_chat_pinned(mut state: NavigationState, mut store: wf.model.Store, chat_id: str, pinned: bool, mut actions: Vec<NavigationAction>) {
+    let chat = match store.chat_by_id(chat_id.clone()) {
+        .Some(chat) => chat,
+        .None => return,
+    }
+    let previous_pinned = chat.pinned
+    let _ = store.set_chat_pinned(chat_id.clone(), pinned)
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.SetChatPin { chat_id: chat_id.clone(), previous_pinned: previous_pinned },
+        wf.protocol.RpcRequest_Request.SetChatPin(wf.protocol.SetChatPinRequest { chat_id: chat_id.clone(), pinned: pinned }),
+        mut actions,
+    )
+}
+
+pub fn set_chat_archived(mut state: NavigationState, mut store: wf.model.Store, chat_id: str, archived: bool, mut actions: Vec<NavigationAction>) {
+    let chat = match store.chat_by_id(chat_id.clone()) {
+        .Some(chat) => chat,
+        .None => return,
+    }
+    let previous_archived = chat.archived
+    let _ = store.set_chat_archived(chat_id.clone(), archived)
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.SetChatArchive { chat_id: chat_id.clone(), previous_archived: previous_archived },
+        wf.protocol.RpcRequest_Request.SetChatArchive(wf.protocol.SetChatArchiveRequest { chat_id: chat_id.clone(), archived: archived }),
+        mut actions,
+    )
+}
+
+pub fn set_chat_blocked(mut state: NavigationState, mut store: wf.model.Store, chat_id: str, blocked: bool, mut actions: Vec<NavigationAction>) {
+    let chat = match store.chat_by_id(chat_id.clone()) {
+        .Some(chat) => chat,
+        .None => return,
+    }
+    let previous_blocked = chat.blocked
+    let _ = store.set_chat_blocked(chat_id.clone(), blocked)
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.SetChatBlock { chat_id: chat_id.clone(), previous_blocked: previous_blocked },
+        wf.protocol.RpcRequest_Request.SetChatBlock(wf.protocol.SetChatBlockRequest { chat_id: chat_id.clone(), blocked: blocked }),
+        mut actions,
+    )
+}
+
+pub fn message_participant(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let menu = match state.participant_menu.clone() {
+        .Some(menu) => menu,
+        .None => return,
+    }
+    state.participant_menu = Option<ParticipantMenu>.None
+    let contact_jid = participant_contact_jid(menu.participant_id.clone(), menu.phone_number.clone())
+    if contact_jid.is_empty() {
+        toast_error(mut state, TEXT_MEMBER_NOT_IN_CHATS)
+        return
+    }
+    match direct_chat_for_participant(store.clone(), menu.participant_id.clone(), menu.phone_number.clone()) {
+        .Some(chat_id) => open_chat(mut state, mut store, chat_id, mut actions),
+        .None => {
+            emit_request(
+                mut state,
+                wf.app.rpc.PendingRequest.OpenContact,
+                wf.protocol.RpcRequest_Request.OpenContact(wf.protocol.OpenContactRequest { contact_jid: contact_jid.clone() }),
+                mut actions,
+            )
+        },
+    }
+}
+
+pub fn reply_privately(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let menu = match state.participant_menu.clone() {
+        .Some(menu) => menu,
+        .None => return,
+    }
+    state.participant_menu = Option<ParticipantMenu>.None
+    let contact_jid = participant_contact_jid(menu.participant_id.clone(), menu.phone_number.clone())
+    if contact_jid.is_empty() {
+        toast_error(mut state, TEXT_MEMBER_NOT_IN_CHATS)
+        return
+    }
+    let private = PrivateReply {
+        group_chat_id: menu.chat_id.clone()
+        message_id: menu.message_id.clone()
+        author: menu.name.clone()
+        preview: menu.preview.clone()
+    }
+    match direct_chat_for_participant(store.clone(), menu.participant_id.clone(), menu.phone_number.clone()) {
+        .Some(chat_id) => {
+            open_chat(mut state, mut store, chat_id, mut actions)
+            state.private_reply = Option<PrivateReply>.Some(private)
+        },
+        .None => {
+            state.pending_private_reply = Option<PrivateReply>.Some(private.clone())
+            emit_request(
+                mut state,
+                wf.app.rpc.PendingRequest.OpenContact,
+                wf.protocol.RpcRequest_Request.OpenContact(wf.protocol.OpenContactRequest { contact_jid: contact_jid.clone() }),
+                mut actions,
+            )
+        },
+    }
+}
+
+pub fn copy_participant_number(mut state: NavigationState, mut actions: Vec<NavigationAction>) {
+    let menu = match state.participant_menu.clone() {
+        .Some(menu) => menu,
+        .None => return,
+    }
+    state.participant_menu = Option<ParticipantMenu>.None
+    let number = wf.core.phone.format(menu.phone_number.clone())
+    actions.push(NavigationAction.ClipboardText { text: number })
+    toast_info(mut state, TEXT_NUMBER_COPIED)
+}
+
+pub fn open_chat_menu(mut state: NavigationState, chat_id: str, x: f32, y: f32) {
+    state.chat_menu = Option<wf.app.sidebar.ChatMenu>.Some(wf.app.sidebar.ChatMenu {
+        chat_id: chat_id.clone()
+        position_x: x
+        position_y: y
+    })
+}
+
+pub fn run_chat_menu_action(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    action: wf.app.sidebar.ChatMenuAction,
+    chat_id: str,
+    mut actions: Vec<NavigationAction>,
+) {
+    let menu_x: f32 = match state.chat_menu.clone() {
+        .Some(menu) => menu.position_x,
+        .None => 0.0
+    }
+    let menu_y: f32 = match state.chat_menu.clone() {
+        .Some(menu) => menu.position_y,
+        .None => 0.0
+    }
+    state.chat_menu = Option<wf.app.sidebar.ChatMenu>.None
+    match action {
+        .Info => open_chat_info(mut state, chat_id.clone(), mut actions),
+        .Search => focus_search(mut state, store, mut actions),
+        .Mute => {
+            let muted = match store.chat_by_id(chat_id.clone()) {
+                .Some(chat) => !chat.muted,
+                .None => false
+            }
+            set_chat_muted(mut state, mut store, chat_id.clone(), muted, Option<i64>.None, mut actions)
+        },
+        .Sound => {
+            state.chat_sound_menu = Option<wf.app.sidebar.ChatSoundMenu>.Some(wf.app.sidebar.ChatSoundMenu {
+                chat_id: chat_id.clone()
+                position_x: menu_x
+                position_y: menu_y
+            })
+        },
+        .Favorite => toggle_favorite(mut state, chat_id.clone(), mut actions),
+        .Block => {
+            let blocked = match store.chat_by_id(chat_id.clone()) {
+                .Some(chat) => !chat.blocked,
+                .None => false
+            }
+            set_chat_blocked(mut state, mut store, chat_id.clone(), blocked, mut actions)
+        },
+        .Clear => prompt_clear_chat(mut state, store, chat_id.clone()),
+        .Delete => prompt_delete_chat(mut state, store, chat_id.clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Leido, seleccion multiple de la lista y menu contextual
+// ---------------------------------------------------------------------------
+
+pub fn mark_chat_unread(mut store: wf.model.Store, chat_id: str) {
+    store.mark_chat_unread(chat_id)
+}
+
+pub fn mark_chat_read(mut state: NavigationState, mut store: wf.model.Store, chat_id: str, mut actions: Vec<NavigationAction>) {
+    let previous_unread = store.mark_chat_read(chat_id.clone())
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.MarkRead { chat_id: chat_id.clone(), previous_unread: previous_unread },
+        wf.protocol.RpcRequest_Request.MarkRead(wf.protocol.MarkReadRequest {
+            chat_id: chat_id.clone()
+            through_message_id: ""
+        }),
+        mut actions,
+    )
+}
+
+pub fn mark_all_chats_read(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    state.chat_list_menu = false
+    let unread: Vec<str> = []
+    for i in 0..store.chats.len() {
+        let chat = store.chats[i].clone()
+        if chat.unread_count > 0u32 && !is_status_chat(chat.clone()) {
+            unread.push(chat.id.clone())
+        }
+    }
+    if unread.is_empty() {
+        toast_info(mut state, TEXT_ALL_CHATS_READ)
+        return
+    }
+    for i in 0..unread.len() {
+        mark_chat_read(mut state, mut store, unread[i].clone(), mut actions)
+    }
+}
+
+pub fn take_selected_chats(mut state: NavigationState) -> Vec<str> {
+    let ids: Vec<str> = []
+    match state.selection.clone() {
+        .Some(selection) => {
+            let items = selection.ids.items_view()
+            for i in 0..items.len() {
+                ids.push(items[i].clone())
+            }
+        },
+        .None => (),
+    }
+    state.selection = Option<wf.app.sidebar.ChatSelection>.None
+    ids
+}
+
+pub fn selection_mark_read(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let ids = take_selected_chats(mut state)
+    for i in 0..ids.len() {
+        mark_chat_read(mut state, mut store, ids[i].clone(), mut actions)
+    }
+}
+
+pub fn selection_mute(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let ids = take_selected_chats(mut state)
+    for i in 0..ids.len() {
+        set_chat_muted(mut state, mut store, ids[i].clone(), true, Option<i64>.None, mut actions)
+    }
+}
+
+pub fn selection_archive(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let ids = take_selected_chats(mut state)
+    for i in 0..ids.len() {
+        set_chat_archived(mut state, mut store, ids[i].clone(), true, mut actions)
+    }
+}
+
+pub fn selection_pin(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let ids = take_selected_chats(mut state)
+    for i in 0..ids.len() {
+        set_chat_pinned(mut state, mut store, ids[i].clone(), true, mut actions)
+    }
+}
+
+pub fn prompt_clear_chat(mut state: NavigationState, store: wf.model.Store, chat_id: str) {
+    let title = match store.chat_by_id(chat_id.clone()) {
+        .Some(chat) => {
+            if chat.title.trim().is_empty() {
+                TEXT_CONVERSATION
+            } else {
+                chat.title.clone()
+            }
+        },
+        .None => TEXT_CONVERSATION
+    }
+    state.confirm_chat_action = Option<wf.app.overlays.ConfirmChatActionState>.Some(wf.app.overlays.ConfirmChatActionState {
+        chat_id: chat_id.clone()
+        title: title.clone()
+        delete: false
+    })
+}
+
+pub fn prompt_delete_chat(mut state: NavigationState, store: wf.model.Store, chat_id: str) {
+    let title = match store.chat_by_id(chat_id.clone()) {
+        .Some(chat) => {
+            if chat.title.trim().is_empty() {
+                TEXT_CONVERSATION
+            } else {
+                chat.title.clone()
+            }
+        },
+        .None => TEXT_CONVERSATION
+    }
+    state.confirm_chat_action = Option<wf.app.overlays.ConfirmChatActionState>.Some(wf.app.overlays.ConfirmChatActionState {
+        chat_id: chat_id.clone()
+        title: title.clone()
+        delete: true
+    })
+}
+
+pub fn confirm_chat_action_execute(mut state: NavigationState, mut actions: Vec<NavigationAction>) {
+    let target = match state.confirm_chat_action.clone() {
+        .Some(target) => target,
+        .None => return,
+    }
+    state.confirm_chat_action = Option<wf.app.overlays.ConfirmChatActionState>.None
+    if target.delete {
+        emit_request(
+            mut state,
+            wf.app.rpc.PendingRequest.DeleteChat { chat_id: target.chat_id.clone() },
+            wf.protocol.RpcRequest_Request.DeleteChat(wf.protocol.DeleteChatRequest {
+                chat_id: target.chat_id.clone()
+                delete_media: false
+            }),
+            mut actions,
+        )
+    } else {
+        emit_request(
+            mut state,
+            wf.app.rpc.PendingRequest.ClearChat { chat_id: target.chat_id.clone() },
+            wf.protocol.RpcRequest_Request.ClearChat(wf.protocol.ClearChatRequest {
+                chat_id: target.chat_id.clone()
+                delete_starred: false
+                delete_media: false
+            }),
+            mut actions,
+        )
+    }
+}
+
+pub fn run_chat_context_action(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    action: wf.app.sidebar.ChatContextAction,
+    chat_id: str,
+    mut actions: Vec<NavigationAction>,
+) {
+    state.chat_context_menu = Option<wf.app.sidebar.ChatContextMenu>.None
+    match action {
+        .Pin => {
+            let pinned = match store.chat_by_id(chat_id.clone()) {
+                .Some(chat) => !chat.pinned,
+                .None => false
+            }
+            set_chat_pinned(mut state, mut store, chat_id.clone(), pinned, mut actions)
+        },
+        .Mute => {
+            let muted = match store.chat_by_id(chat_id.clone()) {
+                .Some(chat) => !chat.muted,
+                .None => false
+            }
+            set_chat_muted(mut state, mut store, chat_id.clone(), muted, Option<i64>.None, mut actions)
+        },
+        .Archive => {
+            let archived = match store.chat_by_id(chat_id.clone()) {
+                .Some(chat) => !chat.archived,
+                .None => false
+            }
+            set_chat_archived(mut state, mut store, chat_id.clone(), archived, mut actions)
+        },
+        .Favorite => toggle_favorite(mut state, chat_id.clone(), mut actions),
+        .MarkRead => mark_chat_read(mut state, mut store, chat_id.clone(), mut actions),
+        .MarkUnread => mark_chat_unread(mut store, chat_id.clone()),
+        .Block => {
+            let blocked = match store.chat_by_id(chat_id.clone()) {
+                .Some(chat) => !chat.blocked,
+                .None => false
+            }
+            set_chat_blocked(mut state, mut store, chat_id.clone(), blocked, mut actions)
+        },
+        .Clear => prompt_clear_chat(mut state, store, chat_id.clone()),
+        .Delete => prompt_delete_chat(mut state, store, chat_id.clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Informacion del chat
+// ---------------------------------------------------------------------------
+
+pub fn open_chat_info(mut state: NavigationState, chat_id: str, mut actions: Vec<NavigationAction>) {
+    state.sidebar_view = wf.app.navrail.SidebarView.Chats
+    state.emoji_target = Option<str>.None
+    state.reaction_details = Option<str>.None
+    state.image_viewer_open = false
+    state.chat_switcher = Option<wf.app.sidebar.ChatSwitcher>.None
+    actions.push(NavigationAction.StopSmoothScroll { surface: ScrollSurface.ChatInfo })
+    actions.push(NavigationAction.ResetChatInfoScroll)
+    state.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(wf.app.chat_info.ChatInfoState.new(chat_id.clone()))
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.ChatInfo { chat_id: chat_id.clone() },
+        wf.protocol.RpcRequest_Request.GetChatInfo(wf.protocol.GetChatInfoRequest { chat_id: chat_id.clone() }),
+        mut actions,
+    )
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.ChatMedia { chat_id: chat_id.clone(), category: wf.app.chat_info.DEFAULT_MEDIA_TAB.clone() },
+        wf.protocol.RpcRequest_Request.ListChatMedia(wf.protocol.ListChatMediaRequest {
+            chat_id: chat_id.clone()
+            category: wf.app.chat_info.DEFAULT_MEDIA_TAB.clone()
+            limit: wf.app.chat_info.MEDIA_LIMIT
+        }),
+        mut actions,
+    )
+}
+
+pub fn select_chat_info_media_tab(mut state: NavigationState, category: str, mut actions: Vec<NavigationAction>) {
+    let info = match state.chat_info.clone() {
+        .Some(info) => info,
+        .None => return,
+    }
+    let chat_id = info.chat_id.clone()
+    let updated = wf.app.chat_info.ChatInfoState {
+        chat_id: info.chat_id.clone()
+        loading: info.loading
+        error: info.error.clone()
+        info: info.info.clone()
+        media_tab: category.clone()
+        media_loading: true
+        media_items: []
+        media_counts: info.media_counts.clone()
+    }
+    state.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(updated)
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.ChatMedia { chat_id: chat_id.clone(), category: category.clone() },
+        wf.protocol.RpcRequest_Request.ListChatMedia(wf.protocol.ListChatMediaRequest {
+            chat_id: chat_id.clone()
+            category: category.clone()
+            limit: wf.app.chat_info.MEDIA_LIMIT
+        }),
+        mut actions,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Cambiador de chats recientes
+// ---------------------------------------------------------------------------
+
+pub fn cycle_recent_chat(mut state: NavigationState, store: wf.model.Store, reverse: bool, mut actions: Vec<NavigationAction>) {
+    if state.screen != Screen.Chats {
+        return
+    }
+    match state.chat_switcher.clone() {
+        .Some(switcher) => {
+            let updated = wf.app.sidebar.ChatSwitcher {
+                chat_ids: switcher.chat_ids.clone()
+                highlighted: switcher.highlighted
+            }
+            switcher_cycle(mut updated, reverse)
+            state.chat_switcher = Option<wf.app.sidebar.ChatSwitcher>.Some(updated)
+            return
+        },
+        .None => (),
+    }
+    let candidates = recent_chat_candidates(state, store)
+    let selected_is_first = match store.selected_chat_id.clone() {
+        .Some(selected) => {
+            if candidates.len() > 0u64 {
+                candidates[0u64] == selected
+            } else {
+                false
+            }
+        },
+        .None => false
+    }
+    match switcher_new(candidates, reverse, selected_is_first) {
+        .Some(switcher) => {
+            state.emoji_target = Option<str>.None
+            state.reaction_details = Option<str>.None
+            state.image_viewer_open = false
+            state.chat_info = Option<wf.app.chat_info.ChatInfoState>.None
+            state.sidebar_view = wf.app.navrail.SidebarView.Chats
+            state.chat_switcher = Option<wf.app.sidebar.ChatSwitcher>.Some(switcher)
+            actions.push(NavigationAction.FocusPlace { target: FocusTarget.Root })
+        },
+        .None => (),
+    }
+}
+
+pub fn cancel_chat_switcher(mut state: NavigationState, store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    state.chat_switcher = Option<wf.app.sidebar.ChatSwitcher>.None
+    if store.selected_chat_id.is_some() {
+        actions.push(NavigationAction.FocusPlace { target: FocusTarget.Composer })
+    }
+}
+
+pub fn commit_chat_switcher(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let switcher = match state.chat_switcher.clone() {
+        .Some(switcher) => switcher,
+        .None => return,
+    }
+    state.chat_switcher = Option<wf.app.sidebar.ChatSwitcher>.None
+    match switcher_selected(switcher) {
+        .Some(chat_id) => open_chat(mut state, mut store, chat_id, mut actions),
+        .None => (),
+    }
+}
+
+pub fn commit_chat_switcher_to(mut state: NavigationState, mut store: wf.model.Store, chat_id: str, mut actions: Vec<NavigationAction>) {
+    state.chat_switcher = Option<wf.app.sidebar.ChatSwitcher>.None
+    open_chat(mut state, mut store, chat_id, mut actions)
+}
+
+// ---------------------------------------------------------------------------
+// Mensajes: carga, paginacion, escape y reenvio
+// ---------------------------------------------------------------------------
+
+pub fn load_older_messages(mut state: NavigationState, store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let chat_id = match store.selected_chat_id.clone() {
+        .Some(chat_id) => chat_id,
+        .None => return,
+    }
+    let probe = wf.app.rpc.PendingRequest.Messages {
+        chat_id: chat_id.clone()
+        prepend: true
+        generation: state.message_generation
+    }
+    if has_pending(state, probe) {
+        return
+    }
+    let messages = store.messages_for(chat_id.clone())
+    if messages.is_empty() {
+        return
+    }
+    let first = messages[0u64].clone()
+    state.pending_prepend_anchor = Option<PendingPrependAnchor>.Some(PendingPrependAnchor {
+        message_id: first.id.clone()
+        offset_y: 0.0
+    })
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.Messages {
+            chat_id: chat_id.clone()
+            prepend: true
+            generation: state.message_generation
+        },
+        wf.protocol.RpcRequest_Request.ListMessages(wf.protocol.ListMessagesRequest {
+            chat_id: chat_id.clone()
+            before_timestamp_ms: first.timestamp_ms
+            before_message_id: first.id.clone()
+            limit: MESSAGE_PAGE_SIZE
+        }),
+        mut actions,
+    )
+}
+
+pub fn load_newer_messages(mut state: NavigationState, store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let chat_id = match store.selected_chat_id.clone() {
+        .Some(chat_id) => chat_id,
+        .None => return,
+    }
+    if state.newer_load_failed || (!state.has_newer_messages && !state.newer_activity) {
+        return
+    }
+    let probe = wf.app.rpc.PendingRequest.MessagesAfter {
+        chat_id: chat_id.clone()
+        generation: state.message_generation
+    }
+    if has_pending(state, probe) {
+        return
+    }
+    let messages = store.messages_for(chat_id.clone())
+    if messages.is_empty() {
+        return
+    }
+    let last = messages[messages.len() - 1u64].clone()
+    state.newer_activity = false
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.MessagesAfter {
+            chat_id: chat_id.clone()
+            generation: state.message_generation
+        },
+        wf.protocol.RpcRequest_Request.ListMessagesAfter(wf.protocol.ListMessagesAfterRequest {
+            chat_id: chat_id.clone()
+            after_timestamp_ms: last.timestamp_ms
+            after_message_id: last.id.clone()
+            limit: MESSAGE_PAGE_SIZE
+        }),
+        mut actions,
+    )
+}
+
+pub fn refresh_latest(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let chat_id = match store.selected_chat_id.clone() {
+        .Some(chat_id) => chat_id,
+        .None => return,
+    }
+    load_selected_chat(mut state, mut store, chat_id, mut actions)
+}
+
+pub fn mark_read(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let chat_id = match store.selected_chat_id.clone() {
+        .Some(chat_id) => chat_id,
+        .None => return,
+    }
+    let probe = wf.app.rpc.PendingRequest.MarkRead { chat_id: chat_id.clone(), previous_unread: 0u32 }
+    if has_pending(state, probe) {
+        return
+    }
+    match state.mark_read_retry_at {
+        .Some(at) => {
+            if state.now_ms < at {
+                return
+            }
+        },
+        .None => (),
+    }
+    let previous_unread = store.mark_chat_read(chat_id.clone())
+    let messages = store.messages_for(chat_id.clone())
+    let through_message_id = if messages.len() == 0u64 {
+        ""
+    } else {
+        let msg = messages[messages.len() - 1u64].clone()
+        if !msg.from_me {
+            msg.id.clone()
+        } else {
+            let found = ""
+            let idx: u64 = messages.len()
+            while idx > 0u64 {
+                let candidate = messages[idx - 1u64].clone()
+                if !candidate.from_me {
+                    found = candidate.id.clone()
+                    break
+                }
+                idx = idx - 1u64
+            }
+            found
+        }
+    }
+    if through_message_id.is_empty() {
+        return
+    }
+    let same_last = match state.last_mark_read_id.clone() {
+        .Some(id) => id == through_message_id && previous_unread == 0u32,
+        .None => false
+    }
+    if same_last {
+        return
+    }
+    state.last_mark_read_id = Option<str>.Some(through_message_id.clone())
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.MarkRead {
+            chat_id: chat_id.clone()
+            previous_unread: previous_unread
+        },
+        wf.protocol.RpcRequest_Request.MarkRead(wf.protocol.MarkReadRequest {
+            chat_id: chat_id.clone()
+            through_message_id: through_message_id.clone()
+        }),
+        mut actions,
+    )
+}
+
+pub fn jump_to_bottom(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    actions.push(NavigationAction.StopSmoothScroll { surface: ScrollSurface.Messages })
+    state.messages_scrolled_up = false
+    state.pending_top_scroll_id = Option<str>.None
+    state.pending_search_scroll_id = Option<str>.None
+    if state.has_newer_messages || state.newer_activity {
+        refresh_latest(mut state, mut store, mut actions)
+    } else {
+        let messages = selected_messages(store)
+        let count = messages.len()
+        if count > 0u64 {
+            actions.push(NavigationAction.ScrollMessagesToBottom { index: count - 1u64 })
+        }
+        mark_read(mut state, mut store, mut actions)
+    }
+}
+
+pub fn select_adjacent_chat(mut state: NavigationState, mut store: wf.model.Store, next: bool, mut actions: Vec<NavigationAction>) {
+    let visible = visible_chat_ids(state, store)
+    if visible.is_empty() {
+        return
+    }
+    let current_selected = store.selected_chat_id.clone()
+    let current_index: Option<u64> = Option<u64>.None
+    if current_selected is .Some(selected) {
+        for i in 0..visible.len() {
+            if visible[i] == selected {
+                current_index = Option<u64>.Some(i)
+                break
+            }
+        }
+    }
+    let target_index = match current_index {
+        .Some(idx) => {
+            if next {
+                if idx + 1u64 < visible.len() { idx + 1u64 } else { visible.len() - 1u64 }
+            } else {
+                if idx > 0u64 { idx - 1u64 } else { 0u64 }
+            }
+        },
+        .None => 0u64
+    }
+    let target_id = visible[target_index].clone()
+    open_chat(mut state, mut store, target_id, mut actions)
+}
+
+pub fn handle_escape(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    if state.avatar_viewer_open {
+        state.avatar_viewer_open = false
+        return
+    }
+    if state.show_shortcuts_help {
+        state.show_shortcuts_help = false
+        return
+    }
+    if state.command_palette_open {
+        state.command_palette_open = false
+        actions.push(NavigationAction.FocusPlace { target: FocusTarget.Root })
+        return
+    }
+    if state.confirm_delete_status.is_some() {
+        state.confirm_delete_status = Option<str>.None
+        return
+    }
+    if state.confirm_delete_message.is_some() {
+        state.confirm_delete_message = Option<wf.app.overlays.ConfirmDeleteMessageState>.None
+        return
+    }
+    if state.confirm_chat_action.is_some() {
+        state.confirm_chat_action = Option<wf.app.overlays.ConfirmChatActionState>.None
+        return
+    }
+    if state.message_selection.is_some() {
+        state.message_selection = Option<MessageSelection>.None
+        return
+    }
+    if state.video_fullscreen {
+        state.video_fullscreen = false
+        return
+    }
+    if state.media_editor_open {
+        state.media_editor_open = false
+        actions.push(NavigationAction.SyncShell)
+        return
+    }
+    if state.image_viewer_open {
+        if state.image_context_menu_open {
+            state.image_context_menu_open = false
+        } else if state.viewer_info_open {
+            state.viewer_info_open = false
+        } else if state.viewer_reactions_open {
+            state.viewer_reactions_open = false
+        } else {
+            state.image_viewer_open = false
+        }
+        return
+    }
+    if state.emoji_target.is_some() {
+        state.emoji_target = Option<str>.None
+        return
+    }
+    if state.sticker_tray_open {
+        state.sticker_tray_open = false
+        return
+    }
+    if state.mention_picker_open {
+        state.mention_picker_open = false
+        return
+    }
+    if state.reaction_details.is_some() {
+        state.reaction_details = Option<str>.None
+        return
+    }
+    if state.chat_info.is_some() {
+        state.chat_info = Option<wf.app.chat_info.ChatInfoState>.None
+        return
+    }
+    if state.member_panel_open {
+        state.member_panel_open = false
+        return
+    }
+    if state.quick_ask_open {
+        state.quick_ask_open = false
+        return
+    }
+    if state.chat_search_open {
+        close_chat_search(mut state, mut actions)
+        return
+    }
+    if state.replying_to_message_id.is_some() {
+        cancel_reply(mut state, store)
+        return
+    }
+    if !state.search_query.is_empty() {
+        clear_search(mut state, mut actions)
+        return
+    }
+    if state.sidebar_view == wf.app.navrail.SidebarView.Settings {
+        state.sidebar_view = wf.app.navrail.SidebarView.Chats
+        actions.push(NavigationAction.SyncShell)
+        return
+    }
+    if store.selected_chat_id.is_some() {
+        actions.push(NavigationAction.FocusPlace { target: FocusTarget.Composer })
+    }
+}
+
+pub fn forward_message(
+    mut state: NavigationState,
+    store: wf.model.Store,
+    source_chat_id: str,
+    message_id: str,
+    target_chat_id: str,
+    mut actions: Vec<NavigationAction>,
+) {
+    if !is_connected(store) {
+        toast_error(mut state, TEXT_RECONNECT_BEFORE_SEND)
+        return
+    }
+    state.toast_error = Option<str>.None
+    let client_message_id = next_client_message_id(mut state)
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.ForwardMessage {
+            source_chat_id: source_chat_id.clone()
+            message_id: message_id.clone()
+            target_chat_id: target_chat_id.clone()
+        },
+        wf.protocol.RpcRequest_Request.ForwardMessage(wf.protocol.ForwardMessageRequest {
+            client_message_id: client_message_id
+            source_chat_id: source_chat_id.clone()
+            message_id: message_id.clone()
+            target_chat_id: target_chat_id.clone()
+        }),
+        mut actions,
+    )
+}
+
+
+// ---------------------------------------------------------------------------
+// Seleccion multiple de mensajes, borrado, pines, estrellas y traduccion
+// ---------------------------------------------------------------------------
+
+pub fn start_message_selection(mut state: NavigationState, store: wf.model.Store, message_id: str) {
+    let chat_id = match store.selected_chat_id.clone() {
+        .Some(chat_id) => chat_id,
+        .None => return,
+    }
+    let message = match wf.model.Store.message_by_id(store.clone(), chat_id.clone(), message_id.clone()) {
+        .Some(message) => message,
+        .None => return,
+    }
+    if message.chat_id != chat_id {
+        return
+    }
+    let same_chat = match state.message_selection.clone() {
+        .Some(selection) => selection.chat_id == chat_id,
+        .None => false
+    }
+    if same_chat {
+        match state.message_selection.clone() {
+            .Some(selection) => {
+                let ids = selection.ids.clone()
+                ids.insert(message_id.clone())
+                state.message_selection = Option<MessageSelection>.Some(MessageSelection {
+                    chat_id: selection.chat_id.clone()
+                    ids: ids.clone()
+                })
+            },
+            .None => (),
+        }
+    } else {
+        let ids: Set<str> = Set.new()
+        ids.insert(message_id.clone())
+        state.message_selection = Option<MessageSelection>.Some(MessageSelection {
+            chat_id: chat_id.clone()
+            ids: ids.clone()
+        })
+    }
+}
+
+pub fn toggle_message_selection(mut state: NavigationState, message_id: str) {
+    match state.message_selection.clone() {
+        .Some(selection) => {
+            let ids = selection.ids.clone()
+            if ids.contains_str(message_id.clone()) {
+                let _ = ids.remove(message_id.clone())
+            } else {
+                ids.insert(message_id.clone())
+            }
+            state.message_selection = Option<MessageSelection>.Some(MessageSelection {
+                chat_id: selection.chat_id.clone()
+                ids: ids.clone()
+            })
+        },
+        .None => (),
+    }
+}
+
+pub fn selected_message_ids(state: NavigationState, store: wf.model.Store) -> Vec<str> {
+    let ids: Vec<str> = []
+    let selection = match state.message_selection.clone() {
+        .Some(selection) => selection,
+        .None => return ids,
+    }
+    let messages = selected_messages(store)
+    for i in 0..messages.len() {
+        if selection.ids.contains_str(messages[i].id.clone()) {
+            ids.push(messages[i].id.clone())
+        }
+    }
+    ids
+}
+
+pub fn selection_has_copyable(state: NavigationState, store: wf.model.Store) -> bool {
+    let selection = match state.message_selection.clone() {
+        .Some(selection) => selection,
+        .None => return false,
+    }
+    let messages = selected_messages(store)
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if !selection.ids.contains_str(message.id.clone()) {
+            continue
+        }
+        if message.revoked {
+            continue
+        }
+        let text = wf.model.message_text(message.clone())
+        if !text.is_empty() {
+            return true
+        }
+        match message.content.clone() {
+            .Some(.Image(image)) => {
+                if !image.local_path.is_empty()
+                    || !image.thumbnail_path.is_empty()
+                    || !image.jpeg_thumbnail.is_empty() {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+pub fn selection_has_forwardable(state: NavigationState, store: wf.model.Store) -> bool {
+    let selection = match state.message_selection.clone() {
+        .Some(selection) => selection,
+        .None => return false,
+    }
+    let messages = selected_messages(store)
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if !selection.ids.contains_str(message.id.clone()) {
+            continue
+        }
+        if message.content.is_some() && !message.revoked {
+            return true
+        }
+    }
+    false
+}
+
+pub fn copy_selected_messages(mut state: NavigationState, store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let message_ids = selected_message_ids(state, store)
+    if message_ids.is_empty() {
+        return
+    }
+    if message_ids.len() == 1u64 {
+        match store_message_by_id(store.clone(), message_ids[0u64].clone()) {
+            .Some(message) => {
+                if !message.revoked && message_is_image(message.clone()) {
+                    state.copy_image_clears_selection = true
+                    state.copy_image_was_action = false
+                    actions.push(NavigationAction.CopyImage {
+                        chat_id: message.chat_id.clone()
+                        message_id: message.id.clone()
+                    })
+                    return
+                }
+            },
+            .None => (),
+        }
+    }
+    let texts: Vec<str> = []
+    for i in 0..message_ids.len() {
+        match store_message_by_id(store.clone(), message_ids[i].clone()) {
+            .Some(message) => {
+                if message.revoked {
+                    continue
+                }
+                let text = wf.model.message_text(message.clone())
+                if !text.is_empty() {
+                    texts.push(text)
+                }
+            },
+            .None => (),
+        }
+    }
+    if texts.is_empty() {
+        toast_error(mut state, TEXT_SELECTION_NO_TEXT)
+        return
+    }
+    let joined = std.text.join(texts, "\n")
+    actions.push(NavigationAction.ClipboardText { text: joined })
+    toast_info(mut state, TEXT_SELECTION_COPIED)
+    state.message_selection = Option<MessageSelection>.None
+}
+
+pub fn copy_message(mut state: NavigationState, store: wf.model.Store, message_id: str, text: str, mut actions: Vec<NavigationAction>) {
+    match store_message_by_id(store, message_id.clone()) {
+        .Some(message) => {
+            if !message.revoked && message_is_image(message.clone()) {
+                state.copy_image_clears_selection = false
+                state.copy_image_was_action = true
+                actions.push(NavigationAction.CopyImage {
+                    chat_id: message.chat_id.clone()
+                    message_id: message.id.clone()
+                })
+                return
+            }
+        },
+        .None => (),
+    }
+    actions.push(NavigationAction.ClipboardText { text: text.clone() })
+}
+
+pub fn apply_copy_image_result(mut state: NavigationState, ok: bool, error: str) {
+    if ok {
+        toast_info(mut state, TEXT_PHOTO_COPIED)
+        if state.copy_image_clears_selection {
+            state.message_selection = Option<MessageSelection>.None
+        }
+    } else {
+        let detail = if error.is_empty() {
+            TEXT_PHOTO_COPY_FAILED
+        } else {
+            "${TEXT_PHOTO_COPY_FAILED}: ${error}"
+        }
+        toast_error(mut state, detail)
+    }
+    state.copy_image_clears_selection = false
+    state.copy_image_was_action = false
+}
+
+pub fn delete_message(mut state: NavigationState, mut store: wf.model.Store, message_id: str, delete_for_everyone: bool, mut actions: Vec<NavigationAction>) {
+    let message = match store_message_by_id(store.clone(), message_id.clone()) {
+        .Some(message) => message,
+        .None => return,
+    }
+    let chat_id = message.chat_id.clone()
+    if chat_id.is_empty() {
+        return
+    }
+    if delete_for_everyone && !message.from_me {
+        toast_error(mut state, TEXT_ONLY_OWN_DELETE)
+        return
+    }
+    let previous = message.clone()
+    let removed = store.delete_message(chat_id.clone(), message_id.clone())
+    if !removed {
+        return
+    }
+    actions.push(NavigationAction.PlayDeletedSound)
+    state.pending_message_deletes.insert(pair_key(chat_id.clone(), message_id.clone()), previous)
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.DeleteMessage { chat_id: chat_id.clone(), message_id: message_id.clone() },
+        wf.protocol.RpcRequest_Request.DeleteMessage(wf.protocol.DeleteMessageRequest {
+            chat_id: chat_id.clone()
+            message_id: message_id.clone()
+            delete_for_everyone: delete_for_everyone
+        }),
+        mut actions,
+    )
+}
+
+pub fn delete_messages(mut state: NavigationState, mut store: wf.model.Store, message_ids: Vec<str>, delete_for_everyone: bool, mut actions: Vec<NavigationAction>) {
+    for i in 0..message_ids.len() {
+        delete_message(mut state, mut store, message_ids[i].clone(), delete_for_everyone, mut actions)
+    }
+    state.message_selection = Option<MessageSelection>.None
+}
+
+pub fn set_message_pin(mut state: NavigationState, store: wf.model.Store, message_id: str, pinned: bool, mut actions: Vec<NavigationAction>) {
+    let chat_id = match store.selected_chat_id.clone() {
+        .Some(chat_id) => chat_id,
+        .None => return,
+    }
+    let key = pair_key(chat_id.clone(), message_id.clone())
+    let generation = match state.pin_generations.lookup_str(key.clone()) {
+        .Some(old) => old + 1u64,
+        .None => 1u64
+    }
+    generation = generation
+    state.pin_generations.insert(key.clone(), generation)
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.SetMessagePin {
+            chat_id: chat_id.clone()
+            message_id: message_id.clone()
+            generation: generation
+        },
+        wf.protocol.RpcRequest_Request.SetMessagePin(wf.protocol.SetMessagePinRequest {
+            chat_id: chat_id.clone()
+            message_id: message_id.clone()
+            pinned: pinned
+        }),
+        mut actions,
+    )
+}
+
+pub fn set_message_star(mut state: NavigationState, chat_id: str, message_id: str, wanted: bool, mut actions: Vec<NavigationAction>) {
+    let currently = wf.model.is_starred(state.starred.clone(), chat_id.clone(), message_id.clone())
+    if currently != wanted {
+        let starred = state.starred.clone()
+        let _ = wf.model.toggle_starred(mut starred, chat_id.clone(), message_id.clone())
+        state.starred = starred
+    }
+    actions.push(NavigationAction.SaveStarred { starred: state.starred.clone() })
+}
+
+pub fn translate_message(mut state: NavigationState, message_id: str, text: str, mut actions: Vec<NavigationAction>) {
+    let target_lang = state.language.clone()
+    match state.translation_cache.lookup_str(translation_key(message_id.clone(), target_lang.clone())) {
+        .Some(hit) => {
+            toast_info(mut state, hit)
+            return
+        },
+        .None => (),
+    }
+    toast_info(mut state, TEXT_TRANSLATING)
+    actions.push(NavigationAction.Translate {
+        message_id: message_id.clone()
+        text: text.clone()
+        target_lang: target_lang.clone()
+    })
+}
+
+pub fn open_message_menu(mut state: NavigationState, store: wf.model.Store, message_id: str, x: f32, y: f32) {
+    let chat_id = match store.selected_chat_id.clone() {
+        .Some(chat_id) => chat_id,
+        .None => return,
+    }
+    let message = match wf.model.Store.message_by_id(store.clone(), chat_id.clone(), message_id.clone()) {
+        .Some(message) => message,
+        .None => return,
+    }
+    let pinned = message_is_pinned(state, chat_id.clone(), message_id.clone())
+    let starred = wf.model.is_starred(state.starred.clone(), chat_id.clone(), message_id.clone())
+    let messages = store.messages_for(chat_id.clone())
+    let album_size = photo_album_size(messages, message_id.clone(), state.now_ms, state.tz_offset_min)
+    let menu0 = wf.app.message_actions.MessageMenu.new(
+        chat_id.clone(),
+        message.clone(),
+        pinned,
+        starred,
+        state.now_ms,
+        state.ui_scale,
+        album_size,
+    )
+    let menu = menu0.clone()
+    menu.at(x, y)
+    state.message_menu = Option<wf.app.message_actions.MessageMenu>.Some(menu)
+}
+
+pub fn start_reply(mut state: NavigationState, mut store: wf.model.Store, message_id: str) {
+    if store_message_by_id(store.clone(), message_id.clone()).is_none() {
+        return
+    }
+    state.replying_to_message_id = Option<str>.Some(message_id.clone())
+    update_active_draft_reply(mut state, store, Option<str>.Some(message_id.clone()))
+    state.emoji_target = Option<str>.None
+    state.reaction_details = Option<str>.None
+    state.scroll_to_bottom_generation = Option<u64>.Some(state.message_generation)
+}
+
+pub fn start_edit(mut state: NavigationState, store: wf.model.Store, message_id: str, mut actions: Vec<NavigationAction>) {
+    let chat_id = match store.selected_chat_id.clone() {
+        .Some(chat_id) => chat_id,
+        .None => return,
+    }
+    let message = match wf.model.Store.message_by_id(store.clone(), chat_id.clone(), message_id.clone()) {
+        .Some(message) => message,
+        .None => return,
+    }
+    if !message.from_me || message.revoked {
+        return
+    }
+    let text = match message.content.clone() {
+        .Some(.Text(content)) => content.text.clone(),
+        _ => return,
+    }
+    let draft = get_draft(state, chat_id.clone())
+    let updated = ChatDraft {
+        text: text.clone()
+        reply_to_message_id: Option<str>.None
+        mentions: []
+        editing_message_id: Option<str>.Some(message_id.clone())
+        pending_attachment_paths: draft.pending_attachment_paths.clone()
+    }
+    state.chat_drafts.insert(chat_id.clone(), updated)
+    state.drafts_dirty = true
+    state.replying_to_message_id = Option<str>.None
+    actions.push(NavigationAction.SetComposerText {
+        chat_id: chat_id.clone()
+        text: text.clone()
+        focus: false
+    })
+}
+
+pub fn dispatch_message_action(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    chat_id: str,
+    message_id: str,
+    text: str,
+    action: wf.app.message_actions.MessageAction,
+    mut actions: Vec<NavigationAction>,
+) {
+    match action {
+        .Reply => start_reply(mut state, mut store, message_id.clone()),
+        .Forward => open_forward_picker(mut state, store, chat_id.clone(), message_id.clone()),
+        .Edit => start_edit(mut state, store, message_id.clone(), mut actions),
+        .SelectMessages => start_message_selection(mut state, store, message_id.clone()),
+        .Delete => {
+            state.confirm_delete_message = Option<wf.app.overlays.ConfirmDeleteMessageState>.Some(
+                wf.app.overlays.ConfirmDeleteMessageState.single(message_id.clone(), false)
+            )
+        },
+        .DeleteForEveryone => {
+            state.confirm_delete_message = Option<wf.app.overlays.ConfirmDeleteMessageState>.Some(
+                wf.app.overlays.ConfirmDeleteMessageState.single(message_id.clone(), true)
+            )
+        },
+        .Copy => copy_message(mut state, store, message_id.clone(), text.clone(), mut actions),
+        .Download => {
+            actions.push(NavigationAction.SaveMessageImage {
+                chat_id: chat_id.clone()
+                message_id: message_id.clone()
+                save_as: false
+            })
+        },
+        .SaveAs => {
+            actions.push(NavigationAction.SaveMessageImage {
+                chat_id: chat_id.clone()
+                message_id: message_id.clone()
+                save_as: true
+            })
+        },
+        .DownloadGroup => {
+            let messages = selected_messages(store)
+            let ids = wf.app.album.album_ids_for_message(messages, message_id.clone(), state.now_ms, state.tz_offset_min)
+            let final_ids: Vec<str> = if ids.is_empty() {
+                let one: Vec<str> = []
+                one.push(message_id.clone())
+                one
+            } else {
+                ids
+            }
+            actions.push(NavigationAction.SaveImageAlbum {
+                chat_id: chat_id.clone()
+                message_ids: final_ids
+            })
+        },
+        .Translate => translate_message(mut state, message_id.clone(), text.clone(), mut actions),
+        .Pin => set_message_pin(mut state, store, message_id.clone(), true, mut actions),
+        .Unpin => set_message_pin(mut state, store, message_id.clone(), false, mut actions),
+        .Star => set_message_star(mut state, chat_id.clone(), message_id.clone(), true, mut actions),
+        .Unstar => set_message_star(mut state, chat_id.clone(), message_id.clone(), false, mut actions),
+    }
+}
+
+pub fn on_message_action(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    action: wf.app.message_actions.MessageAction,
+    mut actions: Vec<NavigationAction>,
+) {
+    let menu = match state.message_menu.clone() {
+        .Some(menu) => menu,
+        .None => return,
+    }
+    state.message_menu = Option<wf.app.message_actions.MessageMenu>.None
+    dispatch_message_action(
+        mut state,
+        mut store,
+        menu.chat_id.clone(),
+        menu.message_id.clone(),
+        menu.text.clone(),
+        action,
+        mut actions,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Foco entre paneles y mensaje enfocado
+// ---------------------------------------------------------------------------
+
+pub fn cycle_pane_focus(mut state: NavigationState, store: wf.model.Store, reverse: bool, mut actions: Vec<NavigationAction>) {
+    let has_chat = store.selected_chat_id.is_some()
+    let current = state.active_focus_zone
+    let next = if current == FocusZone.NavRail {
+        if !reverse {
+            FocusZone.ChatList
+        } else if has_chat {
+            FocusZone.Composer
+        } else {
+            FocusZone.ChatList
+        }
+    } else if current == FocusZone.ChatList {
+        if !reverse {
+            if has_chat { FocusZone.MessageList } else { FocusZone.NavRail }
+        } else {
+            FocusZone.NavRail
+        }
+    } else if current == FocusZone.MessageList {
+        if !reverse {
+            if has_chat { FocusZone.Composer } else { FocusZone.NavRail }
+        } else {
+            FocusZone.ChatList
+        }
+    } else {
+        if !reverse {
+            FocusZone.NavRail
+        } else if has_chat {
+            FocusZone.MessageList
+        } else {
+            FocusZone.ChatList
+        }
+    }
+    state.active_focus_zone = next
+    if next == FocusZone.Composer && has_chat {
+        actions.push(NavigationAction.FocusPlace { target: FocusTarget.Composer })
+    } else if next == FocusZone.MessageList {
+        actions.push(NavigationAction.FocusPlace { target: FocusTarget.Root })
+        if state.focused_message_id.is_none() {
+            let messages = selected_messages(store)
+            if messages.len() > 0u64 {
+                state.focused_message_id = Option<str>.Some(messages[messages.len() - 1u64].id.clone())
+            }
+        }
+    } else {
+        actions.push(NavigationAction.FocusPlace { target: FocusTarget.Root })
+    }
+}
+
+pub fn step_focused_message(mut state: NavigationState, store: wf.model.Store, forward: bool, mut actions: Vec<NavigationAction>) {
+    let messages = selected_messages(store)
+    if messages.is_empty() {
+        state.focused_message_id = Option<str>.None
+        return
+    }
+    let focused = state.focused_message_id.clone()
+    let current: Option<u64> = match focused {
+        .Some(id) => {
+            let found: Option<u64> = Option<u64>.None
+            for i in 0..messages.len() {
+                if messages[i].id == id {
+                    found = Option<u64>.Some(i)
+                    break
+                }
+            }
+            match found {
+                .Some(index) => Option<u64>.Some(index),
+                .None => Option<u64>.None,
+            }
+        },
+        .None => Option<u64>.None,
+    }
+    let next_idx = match current {
+        .Some(idx) => {
+            if forward {
+                if idx + 1u64 < messages.len() { idx + 1u64 } else { messages.len() - 1u64 }
+            } else if idx > 0u64 {
+                idx - 1u64
+            } else {
+                0u64
+            }
+        },
+        .None => messages.len() - 1u64,
+    }
+    state.focused_message_id = Option<str>.Some(messages[next_idx].id.clone())
+    actions.push(NavigationAction.StopSmoothScroll { surface: ScrollSurface.Messages })
+    actions.push(NavigationAction.ScrollMessagesTo { index: next_idx, center: true })
+}
+
+pub fn open_menu_for_focused_message(mut state: NavigationState, store: wf.model.Store) {
+    let message_id = match state.focused_message_id.clone() {
+        .Some(id) => id,
+        .None => return,
+    }
+    let x = state.viewport_width * 0.5
+    let y = state.viewport_height * 0.5
+    open_message_menu(mut state, store, message_id.clone(), x, y)
+    match state.message_menu.clone() {
+        .Some(menu0) => {
+            let menu = menu0
+            menu.move_highlight(true)
+            state.message_menu = Option<wf.app.message_actions.MessageMenu>.Some(menu)
+        },
+        .None => (),
+    }
+}
+
+pub fn trigger_focused_message_action(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    action: wf.app.message_actions.MessageAction,
+    mut actions: Vec<NavigationAction>,
+) -> bool {
+    let chat_id = match store.selected_chat_id.clone() {
+        .Some(chat_id) => chat_id,
+        .None => return false,
+    }
+    let msg_id = match state.focused_message_id.clone() {
+        .Some(id) => id,
+        .None => return false,
+    }
+    let message = match wf.model.Store.message_by_id(store.clone(), chat_id.clone(), msg_id.clone()) {
+        .Some(message) => message,
+        .None => return false,
+    }
+    let starred = wf.model.is_starred(state.starred.clone(), chat_id.clone(), msg_id.clone())
+    let effective = match action {
+        .Star => {
+            if starred { wf.app.message_actions.MessageAction.Unstar } else { wf.app.message_actions.MessageAction.Star }
+        },
+        other => other,
+    }
+    let text = wf.model.message_text(message.clone())
+    dispatch_message_action(mut state, mut store, chat_id, msg_id, text, effective, mut actions)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Selectores de reenvio y de compartir
+// ---------------------------------------------------------------------------
+
+pub fn open_forward_picker(mut state: NavigationState, store: wf.model.Store, chat_id: str, message_id: str) {
+    let ids: Vec<str> = []
+    ids.push(message_id.clone())
+    open_forward_many(mut state, store, chat_id, ids)
+}
+
+pub fn open_forward_many(mut state: NavigationState, store: wf.model.Store, chat_id: str, message_ids: Vec<str>) {
+    let picker = wf.app.message_actions.ForwardPicker.new_many(chat_id.clone(), message_ids.clone())
+    picker.set_scale(state.ui_scale)
+    picker.set_chats(all_chats(state, store))
+    state.forward_picker = Option<wf.app.message_actions.ForwardPicker>.Some(picker)
+}
+
+pub fn open_share_contact_picker(mut state: NavigationState, store: wf.model.Store) {
+    let picker = wf.app.message_actions.ForwardPicker.new_share_contact()
+    picker.set_scale(state.ui_scale)
+    let direct: Vec<wf.protocol.Chat> = []
+    let chats = all_chats(state, store)
+    for i in 0..chats.len() {
+        if is_direct_chat(chats[i].clone()) {
+            direct.push(chats[i].clone())
+        }
+    }
+    picker.set_chats(direct)
+    state.forward_picker = Option<wf.app.message_actions.ForwardPicker>.Some(picker)
+}
+
+pub fn share_contact_to_chat(mut state: NavigationState, mut store: wf.model.Store, contact_chat_id: str, mut actions: Vec<NavigationAction>) {
+    let target = match store.selected_chat_id.clone() {
+        .Some(target) => target,
+        .None => return,
+    }
+    if !is_connected(store) {
+        toast_error(mut state, TEXT_RECONNECT_BEFORE_SEND)
+        return
+    }
+    let contact = match store.chat_by_id(contact_chat_id.clone()) {
+        .Some(contact) => contact,
+        .None => return,
+    }
+    let digits = digits_only_text(contact.phone_number.clone())
+    if digits.is_empty() {
+        toast_error(mut state, TEXT_CONTACT_NO_PHONE)
+        return
+    }
+    let name = if contact.title.trim().is_empty() {
+        wf.core.phone.format(digits.clone())
+    } else {
+        contact.title.clone()
+    }
+    let vcard = wf.app.contacts.vcard(name.clone(), digits.clone())
+    state.toast_error = Option<str>.None
+    let client_message_id = next_client_message_id(mut state)
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.SendContact { chat_id: target.clone(), display_name: name.clone() },
+        wf.protocol.RpcRequest_Request.SendContact(wf.protocol.SendContactRequest {
+            client_message_id: client_message_id
+            chat_id: target.clone()
+            display_name: name.clone()
+            vcard: vcard.clone()
+        }),
+        mut actions,
+    )
+}
+
+pub fn share_text_to_chats(mut state: NavigationState, store: wf.model.Store, text: str, targets: Vec<str>, mut actions: Vec<NavigationAction>) {
+    if !is_connected(store) {
+        toast_error(mut state, TEXT_RECONNECT_BEFORE_SEND)
+        return
+    }
+    state.toast_error = Option<str>.None
+    for i in 0..targets.len() {
+        let target = targets[i].clone()
+        let client_message_id = next_client_message_id(mut state)
+        let mentioned: Vec<str> = []
+        let mentions: Vec<(str, str)> = []
+        emit_request(
+            mut state,
+            wf.app.rpc.PendingRequest.SendText {
+                chat_id: target.clone()
+                draft_text: text.clone()
+                reply_to_message_id: Option<str>.None
+                mentions: mentions.clone()
+                draft_id: Option<i64>.None
+            },
+            wf.protocol.RpcRequest_Request.SendText(wf.protocol.SendTextRequest {
+                client_message_id: client_message_id
+                chat_id: target.clone()
+                text: text.clone()
+                reply_to_message_id: ""
+                mentioned_jids: mentioned.clone()
+                reply_to_chat_id: ""
+            }),
+            mut actions,
+        )
+    }
+}
+
+pub fn open_forward_for_selection(mut state: NavigationState, store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    let selection = match state.message_selection.clone() {
+        .Some(selection) => selection,
+        .None => return,
+    }
+    let chat_id = selection.chat_id.clone()
+    let all_ids = selected_message_ids(state, store)
+    let message_ids: Vec<str> = []
+    for i in 0..all_ids.len() {
+        match store_message_by_id(store.clone(), all_ids[i].clone()) {
+            .Some(message) => {
+                if message.content.is_some() && !message.revoked {
+                    message_ids.push(all_ids[i].clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    if message_ids.is_empty() {
+        toast_error(mut state, TEXT_SELECTION_CANNOT_FORWARD)
+        return
+    }
+    open_forward_many(mut state, store, chat_id, message_ids)
+}
+
+pub fn on_forward_action(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    action: wf.app.message_actions.ForwardAction,
+    mut actions: Vec<NavigationAction>,
+) {
+    let picker = match state.forward_picker.clone() {
+        .Some(picker) => picker,
+        .None => return,
+    }
+    state.forward_picker = Option<wf.app.message_actions.ForwardPicker>.None
+    match action {
+        .Forward(targets) => {
+            if picker.share_contact {
+                for i in 0..targets.len() {
+                    share_contact_to_chat(mut state, mut store, targets[i].clone(), mut actions)
+                }
+            } else {
+                match picker.share_text.clone() {
+                    .Some(text) => share_text_to_chats(mut state, store.clone(), text.clone(), targets.clone(), mut actions),
+                    .None => {
+                        for t in 0..targets.len() {
+                            let target = targets[t].clone()
+                            for m in 0..picker.message_ids.len() {
+                                forward_message(
+                                    mut state,
+                                    store.clone(),
+                                    picker.source_chat_id.clone(),
+                                    picker.message_ids[m].clone(),
+                                    target.clone(),
+                                    mut actions,
+                                )
+                            }
+                        }
+                    },
+                }
+            }
+            state.message_selection = Option<MessageSelection>.None
+        },
+        .Cancel => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Riel, pestanas y ajustes
+// ---------------------------------------------------------------------------
+
+fn nav_action_keeps_conversation(action: wf.app.navrail.NavAction) -> bool {
+    match action {
+        .Privacy | .Settings => true,
+        _ => false,
+    }
+}
+
+pub fn load_statuses(mut state: NavigationState, mut actions: Vec<NavigationAction>) {
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.Statuses,
+        wf.protocol.RpcRequest_Request.ListStatuses(wf.protocol.ListStatusesRequest {}),
+        mut actions,
+    )
+}
+
+pub fn load_newsletters(mut state: NavigationState, mut actions: Vec<NavigationAction>) {
+    state.newsletters_loading = true
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.Newsletters,
+        wf.protocol.RpcRequest_Request.ListNewsletters(wf.protocol.ListNewslettersRequest {}),
+        mut actions,
+    )
+}
+
+pub fn on_nav_action(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    action: wf.app.navrail.NavAction,
+    mut actions: Vec<NavigationAction>,
+) {
+    let compact = !state.split_view && state.viewport_width < COMPACT_VIEWPORT_WIDTH * state.ui_scale
+    let visible = sidebar_visible(state, store.clone(), compact)
+    let sidebar_action = !nav_action_keeps_conversation(action)
+    if sidebar_action && compact && store.selected_chat_id.is_some() {
+        leave_conversation(mut state, mut store, mut actions)
+    }
+    match action {
+        .Chats => {
+            let in_front = visible && state.sidebar_view == wf.app.navrail.SidebarView.Chats
+            state.sidebar_hidden = in_front
+            state.chat_filter = wf.model.ChatFilter.All
+            state.sidebar_view = wf.app.navrail.SidebarView.Chats
+        },
+        .Search => {
+            state.sidebar_hidden = false
+            state.sidebar_view = wf.app.navrail.SidebarView.Chats
+            focus_search(mut state, store, mut actions)
+        },
+        .States => {
+            state.sidebar_hidden = visible && state.sidebar_view == wf.app.navrail.SidebarView.States
+            state.sidebar_view = wf.app.navrail.SidebarView.States
+            load_statuses(mut state, mut actions)
+        },
+        .Channels => {
+            state.sidebar_hidden = visible && state.sidebar_view == wf.app.navrail.SidebarView.Channels
+            state.sidebar_view = wf.app.navrail.SidebarView.Channels
+            load_newsletters(mut state, mut actions)
+        },
+        .Agents => {
+            state.sidebar_hidden = visible && state.sidebar_view == wf.app.navrail.SidebarView.Agents
+            state.sidebar_view = wf.app.navrail.SidebarView.Agents
+            actions.push(NavigationAction.ReloadAgents)
+            actions.push(NavigationAction.OpenAutomations)
+        },
+        .Archived => {
+            state.sidebar_hidden = visible && state.sidebar_view == wf.app.navrail.SidebarView.Archived
+            state.sidebar_view = wf.app.navrail.SidebarView.Archived
+            state.chat_filter = wf.model.ChatFilter.Archived
+        },
+        .Privacy | .Settings => {
+            state.sidebar_view = wf.app.navrail.SidebarView.Settings
+            emit_request(
+                mut state,
+                wf.app.rpc.PendingRequest.StorageUsage,
+                wf.protocol.RpcRequest_Request.StorageUsage(wf.protocol.StorageUsageRequest {}),
+                mut actions,
+            )
+            if state.settings_open.is_none() {
+                state.settings_open = Option<str>.Some("Accounts")
+            }
+            state.profile_error = Option<str>.None
+            actions.push(NavigationAction.ReloadProfiles)
+        },
+    }
+    actions.push(NavigationAction.SyncShell)
+}
+
+pub fn toggle_settings(mut state: NavigationState, mut store: wf.model.Store, mut actions: Vec<NavigationAction>) {
+    if state.sidebar_view == wf.app.navrail.SidebarView.Settings {
+        state.sidebar_view = wf.app.navrail.SidebarView.Chats
+        actions.push(NavigationAction.SyncShell)
+    } else {
+        on_nav_action(mut state, mut store, wf.app.navrail.NavAction.Settings, mut actions)
+    }
+}
+
+pub fn sync_tab_entries(state: NavigationState, store: wf.model.Store) -> Vec<wf.app.tabs.TabEntry> {
+    let tabs: Vec<wf.app.tabs.TabEntry> = []
+    for i in 0..state.recent_chat_ids.len() {
+        let chat_id = state.recent_chat_ids[i].clone()
+        match wf.model.Store.chat_by_id(store.clone(), chat_id.clone()) {
+            .Some(chat) => tabs.push(wf.app.tabs.TabEntry.from_chat(chat)),
+            .None => (),
+        }
+    }
+    tabs
+}
+
+pub fn sync_tab_strip(mut strip: wf.app.tabs.TabStrip, state: NavigationState, store: wf.model.Store, now_ms: u64) {
+    let tabs = sync_tab_entries(state, store)
+    let active = match store.selected_chat_id.clone() {
+        .Some(chat_id) => chat_id,
+        .None => ""
+    }
+    strip.set_tabs(tabs, active, now_ms)
+}
+
+pub fn on_tab_action(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    action: wf.app.tabs.TabAction,
+    mut actions: Vec<NavigationAction>,
+) {
+    match action {
+        .Select { chat_id } => select_open_tab(mut state, mut store, chat_id, mut actions),
+        .Close { chat_id, next_chat_id, .. } => {
+            remove_recent_chat(mut state, chat_id.clone())
+            let is_selected = match store.selected_chat_id.clone() {
+                .Some(selected) => selected == chat_id,
+                .None => false
+            }
+            if is_selected {
+                match next_chat_id {
+                    .Some(next) => select_open_tab(mut state, mut store, next, mut actions),
+                    .None => leave_conversation(mut state, mut store, mut actions),
+                }
+            }
+        },
+        .Reorder { chat_id, index, .. } => move_recent_chat(mut state, chat_id, index),
+        .MoveToPane { .. } => (),
+        .Add => focus_search(mut state, store, mut actions),
+        .Unhandled => (),
+        .Boundary { .. } => (),
+    }
+    actions.push(NavigationAction.SyncShell)
+}
+
+pub fn select_newsletter(mut state: NavigationState, jid: str, mut actions: Vec<NavigationAction>) {
+    state.selected_newsletter = Option<str>.Some(jid.clone())
+    let empty: Vec<wf.protocol.Message> = []
+    state.newsletter_messages.insert(jid.clone(), empty)
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.NewsletterMessages { jid: jid.clone() },
+        wf.protocol.RpcRequest_Request.ListNewsletterMessages(wf.protocol.ListNewsletterMessagesRequest {
+            jid: jid.clone()
+            limit: NEWSLETTER_PAGE_SIZE
+        }),
+        mut actions,
+    )
+}
+
+pub fn unsubscribe_newsletter(mut state: NavigationState, jid: str, mut actions: Vec<NavigationAction>) {
+    emit_request(
+        mut state,
+        wf.app.rpc.PendingRequest.UnsubscribeNewsletter { jid: jid.clone() },
+        wf.protocol.RpcRequest_Request.UnsubscribeNewsletter(wf.protocol.UnsubscribeNewsletterRequest { jid: jid.clone() }),
+        mut actions,
+    )
+}
+
+
+// ---------------------------------------------------------------------------
+// Respuestas y errores del RPC
+// ---------------------------------------------------------------------------
+
+pub fn replace_chat_page(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    cursor: str,
+    chats: Vec<wf.protocol.Chat>,
+    total_count: u64,
+    next_cursor: str,
+) {
+    for i in 0..chats.len() {
+        let incoming = chats[i].clone()
+        match wf.model.Store.chat_by_id(store.clone(), incoming.id.clone()) {
+            .Some(existing) => {
+                if incoming.avatar_path.is_empty() && !existing.avatar_path.is_empty() {
+                    let patched = wf.protocol.Chat {
+                        id: incoming.id.clone()
+                        kind: incoming.kind
+                        title: incoming.title.clone()
+                        avatar_path: existing.avatar_path.clone()
+                        last_message_preview: incoming.last_message_preview.clone()
+                        last_message_timestamp_ms: incoming.last_message_timestamp_ms
+                        unread_count: incoming.unread_count
+                        muted: incoming.muted
+                        pinned: incoming.pinned
+                        archived: incoming.archived
+                        phone_number: incoming.phone_number.clone()
+                        contact_name: incoming.contact_name.clone()
+                        push_name: incoming.push_name.clone()
+                        business_name: incoming.business_name.clone()
+                        last_message_from_me: incoming.last_message_from_me
+                        transport_jid: incoming.transport_jid.clone()
+                        blocked: incoming.blocked
+                        mute_until_ms: incoming.mute_until_ms
+                    }
+                    store.upsert_chat(patched)
+                } else {
+                    store.upsert_chat(incoming)
+                }
+            },
+            .None => store.upsert_chat(incoming),
+        }
+    }
+    state.total_chats = total_count
+    if cursor.is_empty() {
+        if !state.loaded_later_chat_page {
+            state.next_chat_cursor = next_cursor.clone()
+        }
+    } else {
+        state.loaded_later_chat_page = true
+        state.next_chat_cursor = next_cursor.clone()
+    }
+}
+
+pub fn replace_message_window(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    chat_id: str,
+    messages: Vec<wf.protocol.Message>,
+    has_older: bool,
+    has_newer: bool,
+) {
+    store.set_messages(chat_id.clone(), messages.clone())
+    state.has_older_messages = has_older
+    state.has_newer_messages = has_newer
+    state.newer_activity = false
+}
+
+pub fn append_newer_messages(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    chat_id: str,
+    messages: Vec<wf.protocol.Message>,
+    has_more: bool,
+) {
+    for i in 0..messages.len() {
+        store.upsert_message(messages[i].clone())
+    }
+    let list = store.messages_for(chat_id.clone())
+    if list.len() > MAX_ACTIVE_MESSAGES {
+        let excess = list.len() - MAX_ACTIVE_MESSAGES
+        let kept: Vec<wf.protocol.Message> = []
+        for i in excess..list.len() {
+            kept.push(list[i].clone())
+        }
+        store.set_messages(chat_id.clone(), kept)
+        state.has_older_messages = true
+    }
+    state.has_newer_messages = has_more || state.newer_activity
+    state.newer_activity = false
+}
+
+pub fn apply_chat_cleared(mut state: NavigationState, mut store: wf.model.Store, chat_id: str, chat: Option<wf.protocol.Chat>) {
+    store.clear_chat_messages(chat_id.clone())
+    let _ = state.pinned_messages.remove(chat_id.clone())
+    let selected = match store.selected_chat_id.clone() {
+        .Some(id) => id == chat_id,
+        .None => false
+    }
+    if selected {
+        state.message_selection = Option<MessageSelection>.None
+        state.replying_to_message_id = Option<str>.None
+        state.image_viewer_open = false
+    }
+    match chat {
+        .Some(value) => store.upsert_chat(value),
+        .None => (),
+    }
+}
+
+pub fn apply_chat_deleted(mut state: NavigationState, mut store: wf.model.Store, chat_id: str, mut actions: Vec<NavigationAction>) {
+    let was_selected = store.remove_chat(chat_id.clone())
+    if was_selected {
+        state.message_selection = Option<MessageSelection>.None
+        state.replying_to_message_id = Option<str>.None
+        state.image_viewer_open = false
+    }
+    match state.chat_info.clone() {
+        .Some(info) => {
+            if info.chat_id == chat_id {
+                state.chat_info = Option<wf.app.chat_info.ChatInfoState>.None
+            }
+        },
+        .None => (),
+    }
+    remove_recent_chat(mut state, chat_id.clone())
+    let _ = state.chat_drafts.remove(chat_id.clone())
+    state.drafts_dirty = true
+    let _ = state.pinned_messages.remove(chat_id.clone())
+    actions.push(NavigationAction.SaveFavorites { favorites: state.favorites.clone() })
+    actions.push(NavigationAction.SaveStarred { starred: state.starred.clone() })
+    if was_selected {
+        if state.recent_chat_ids.len() > 0u64 {
+            let next_id = state.recent_chat_ids[0u64].clone()
+            open_chat(mut state, mut store, next_id, mut actions)
+        } else {
+            actions.push(NavigationAction.ClearComposer)
+        }
+    }
+    actions.push(NavigationAction.SyncShell)
+}
+
+fn chat_info_rebuild(
+    cur: wf.app.chat_info.ChatInfoState,
+    loading: bool,
+    error: Option<str>,
+    info: Option<wf.protocol.GetChatInfoResponse>,
+    media_tab: str,
+    media_loading: bool,
+    media_items: Vec<wf.protocol.Message>,
+    media_counts: Option<(u32, u32, u32)>,
+) -> wf.app.chat_info.ChatInfoState {
+    wf.app.chat_info.ChatInfoState {
+        chat_id: cur.chat_id.clone()
+        loading: loading
+        error: error.clone()
+        info: info.clone()
+        media_tab: media_tab.clone()
+        media_loading: media_loading
+        media_items: media_items.clone()
+        media_counts: media_counts.clone()
+    }
+}
+
+pub fn chat_info_error(mut state: NavigationState, chat_id: str) {
+    match state.chat_info.clone() {
+        .Some(cur) => {
+            if cur.chat_id == chat_id {
+                let updated = chat_info_rebuild(
+                    cur.clone(),
+                    false,
+                    Option<str>.Some(TEXT_CHAT_INFO_ERROR),
+                    cur.info.clone(),
+                    cur.media_tab.clone(),
+                    cur.media_loading,
+                    cur.media_items.clone(),
+                    cur.media_counts.clone(),
+                )
+                state.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(updated)
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn chat_info_loaded(mut state: NavigationState, chat_id: str, info_resp: wf.protocol.GetChatInfoResponse) {
+    match state.chat_info.clone() {
+        .Some(cur) => {
+            if cur.chat_id == chat_id {
+                let updated = chat_info_rebuild(
+                    cur.clone(),
+                    false,
+                    Option<str>.None,
+                    Option<wf.protocol.GetChatInfoResponse>.Some(info_resp.clone()),
+                    cur.media_tab.clone(),
+                    cur.media_loading,
+                    cur.media_items.clone(),
+                    cur.media_counts.clone(),
+                )
+                state.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(updated)
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn chat_info_media_counts(mut state: NavigationState, chat_id: str, counts: (u32, u32, u32)) {
+    match state.chat_info.clone() {
+        .Some(cur) => {
+            if cur.chat_id == chat_id {
+                let updated = chat_info_rebuild(
+                    cur.clone(),
+                    cur.loading,
+                    cur.error.clone(),
+                    cur.info.clone(),
+                    cur.media_tab.clone(),
+                    cur.media_loading,
+                    cur.media_items.clone(),
+                    Option<(u32, u32, u32)>.Some(counts),
+                )
+                state.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(updated)
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn chat_info_media_loaded(mut state: NavigationState, chat_id: str, category: str, messages: Vec<wf.protocol.Message>) {
+    match state.chat_info.clone() {
+        .Some(cur) => {
+            if cur.chat_id == chat_id && cur.media_tab == category {
+                let updated = chat_info_rebuild(
+                    cur.clone(),
+                    cur.loading,
+                    cur.error.clone(),
+                    cur.info.clone(),
+                    cur.media_tab.clone(),
+                    false,
+                    messages,
+                    cur.media_counts.clone(),
+                )
+                state.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(updated)
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn chat_info_media_failed(mut state: NavigationState, chat_id: str, category: str) {
+    match state.chat_info.clone() {
+        .Some(cur) => {
+            if cur.chat_id == chat_id && cur.media_tab == category {
+                let updated = chat_info_rebuild(
+                    cur.clone(),
+                    cur.loading,
+                    cur.error.clone(),
+                    cur.info.clone(),
+                    cur.media_tab.clone(),
+                    false,
+                    cur.media_items.clone(),
+                    cur.media_counts.clone(),
+                )
+                state.chat_info = Option<wf.app.chat_info.ChatInfoState>.Some(updated)
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn apply_response(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    catalog: wf.i18n.Catalog,
+    pending: wf.app.rpc.PendingRequest,
+    response: wf.protocol.RpcResponse,
+    mut actions: Vec<NavigationAction>,
+) {
+    let _ = remove_pending(mut state, pending.clone())
+    let result = match response.result.clone() {
+        .Some(value) => value,
+        .None => {
+            toast_error(mut state, catalog.t(TEXT_EMPTY_RESPONSE))
+            let synthetic = wf.protocol.RpcError {
+                code: "empty_response"
+                message: "the backend answered without a result"
+                retryable: true
+            }
+            apply_error_core(mut state, mut store, pending.clone(), synthetic, mut actions)
+            return
+        },
+    }
+    match result.clone() {
+        .Error(error) => {
+            apply_error_core(mut state, mut store, pending.clone(), error, mut actions)
+            return
+        },
+        _ => (),
+    }
+    match (pending.clone(), result) {
+        (.Chats { cursor }, .ListChats(page)) => {
+            let newest_chat_id: Option<str> = if cursor.is_empty() && page.chats.len() > 0u64 {
+                Option<str>.Some(page.chats[0u64].id.clone())
+            } else {
+                Option<str>.None
+            }
+            let has_chats = page.chats.len() > 0u64
+            if has_chats && !state.sync_active {
+                state.sync_ready = true
+            }
+            replace_chat_page(mut state, mut store, cursor.clone(), page.chats.clone(), page.total_count, page.next_cursor.clone())
+            if has_chats || !cursor.is_empty() || state.account_ready || state.screen != Screen.Starting {
+                state.screen = Screen.Chats
+            }
+            match newest_chat_id {
+                .Some(chat_id) => repair_recent_reactions(mut state, store.clone(), chat_id, mut actions),
+                .None => (),
+            }
+        },
+        (.Search { query, generation }, .SearchLocal(results)) => {
+            if generation == state.search_generation && state.search_query.trim() == query {
+                state.search_results = SearchResults {
+                    contacts: results.contacts.clone()
+                    groups: results.groups.clone()
+                    messages: results.messages.clone()
+                }
+                state.search_highlighted = 0u64
+                state.search_error = Option<str>.None
+                actions.push(NavigationAction.ScrollSearchTo { index: 0u64, center: false })
+            }
+        },
+        (.OpenContact, .OpenContact(opened)) => {
+            match opened.chat.clone() {
+                .Some(chat) => {
+                    let chat_id = chat.id.clone()
+                    store.upsert_chat(chat)
+                    let link_match = match state.pending_link.clone() {
+                        .Some(link) => {
+                            match link.kind {
+                                .Chat => {
+                                    match phone_of_chat(chat_id.clone()) {
+                                        .Some(phone) => phone == link.phone,
+                                        .None => false
+                                    }
+                                },
+                                _ => false,
+                            }
+                        },
+                        .None => false,
+                    }
+                    if link_match {
+                        match state.pending_link.clone() {
+                            .Some(link) => {
+                                state.pending_link = Option<wf.platform.deeplink.Link>.None
+                                state.pending_link_at = Option<i64>.None
+                                apply_link_draft(mut state, chat_id.clone(), link.text.clone())
+                            },
+                            .None => (),
+                        }
+                    }
+                    clear_search(mut state, mut actions)
+                    open_chat(mut state, mut store, chat_id, mut actions)
+                    match state.pending_private_reply.clone() {
+                        .Some(private) => {
+                            state.pending_private_reply = Option<PrivateReply>.None
+                            state.private_reply = Option<PrivateReply>.Some(private)
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        },
+        (.MessagesAround { chat_id, message_id, generation }, .ListMessagesAround(page)) => {
+            let selected_match = match store.selected_chat_id.clone() {
+                .Some(id) => id == chat_id,
+                .None => false
+            }
+            if selected_match && generation == state.message_generation && page.anchor_message_id == message_id {
+                replace_message_window(mut state, mut store, chat_id.clone(), page.messages.clone(), page.has_older, page.has_newer)
+                state.pending_search_scroll_id = Option<str>.Some(message_id.clone())
+                state.search_target_message_id = Option<str>.Some(message_id.clone())
+                state.search_target_expires_at = Option<i64>.Some(state.now_ms + 3_000i64)
+            }
+        },
+        (.OpenMessageWindow { chat_id, generation }, .OpenMessageWindow(page)) => {
+            let selected_match = match store.selected_chat_id.clone() {
+                .Some(id) => id == chat_id,
+                .None => false
+            }
+            if selected_match && generation == state.message_generation {
+                replace_message_window(mut state, mut store, chat_id.clone(), page.messages.clone(), page.has_older, page.has_newer)
+                if page.first_unread_message_id.is_empty() {
+                    state.scroll_to_bottom_generation = Option<u64>.Some(generation)
+                } else {
+                    state.pending_top_scroll_id = Option<str>.Some(page.first_unread_message_id.clone())
+                }
+                mark_read(mut state, mut store, mut actions)
+                actions.push(NavigationAction.QueueBotPictures { chat_id: chat_id.clone() })
+                actions.push(NavigationAction.PumpImageQueue)
+            }
+        },
+        (.MessagesAfter { chat_id, generation }, .ListMessagesAfter(page)) => {
+            let selected_match = match store.selected_chat_id.clone() {
+                .Some(id) => id == chat_id,
+                .None => false
+            }
+            if selected_match && generation == state.message_generation {
+                let added = page.messages.len() > 0u64
+                append_newer_messages(mut state, mut store, chat_id.clone(), page.messages.clone(), page.has_more)
+                if added && !state.messages_scrolled_up {
+                    state.scroll_to_bottom_generation = Option<u64>.Some(generation)
+                }
+            }
+        },
+        (.Messages { chat_id, prepend, generation }, .ListMessages(page)) => {
+            let selected_match = match store.selected_chat_id.clone() {
+                .Some(id) => id == chat_id,
+                .None => false
+            }
+            if selected_match && generation == state.message_generation {
+                state.has_older_messages = page.has_more
+                if prepend {
+                    store.prepend_messages(chat_id.clone(), page.messages.clone())
+                } else {
+                    for i in 0..page.messages.len() {
+                        store.upsert_message(page.messages[i].clone())
+                    }
+                    state.scroll_to_bottom_generation = Option<u64>.Some(generation)
+                    actions.push(NavigationAction.QueueChatAudios { chat_id: chat_id.clone(), limit: AUDIO_PREFETCH_PER_CHAT })
+                    actions.push(NavigationAction.QueueBotPictures { chat_id: chat_id.clone() })
+                    actions.push(NavigationAction.PumpImageQueue)
+                }
+            }
+        },
+        (.ChatInfo { chat_id }, .GetChatInfo(info)) => {
+            match info.chat.clone() {
+                .Some(chat) => store.upsert_chat(chat),
+                .None => (),
+            }
+            state.mention_directories.insert(chat_id.clone(), info.participants.clone())
+            chat_info_loaded(mut state, chat_id.clone(), info.clone())
+        },
+        (.ChatMedia { chat_id, category }, .ListChatMedia(resp)) => {
+            chat_info_media_counts(mut state, chat_id.clone(), (resp.media_count, resp.doc_count, resp.link_count))
+            chat_info_media_loaded(mut state, chat_id.clone(), category.clone(), resp.messages.clone())
+        },
+        (.MentionDirectory { chat_id }, .GetChatInfo(info)) => {
+            let _ = state.mention_directory_pending.remove(chat_id.clone())
+            match info.chat.clone() {
+                .Some(chat) => store.upsert_chat(chat),
+                .None => (),
+            }
+            state.mention_directories.insert(chat_id.clone(), info.participants.clone())
+        },
+        (.SetChatPin { .. }, .SetChatPin(resp)) => {
+            match resp.chat.clone() {
+                .Some(chat) => store.upsert_chat(chat),
+                .None => (),
+            }
+        },
+        (.SetChatArchive { .. }, .SetChatArchive(resp)) => {
+            match resp.chat.clone() {
+                .Some(chat) => store.upsert_chat(chat),
+                .None => (),
+            }
+        },
+        (.SetChatMute { .. }, .SetChatMute(resp)) => {
+            match resp.chat.clone() {
+                .Some(chat) => store.upsert_chat(chat),
+                .None => (),
+            }
+        },
+        (.SetChatBlock { .. }, .SetChatBlock(resp)) => {
+            match resp.chat.clone() {
+                .Some(chat) => store.upsert_chat(chat),
+                .None => (),
+            }
+        },
+        (.ClearChat { chat_id }, .ClearChat(resp)) => {
+            apply_chat_cleared(mut state, mut store, chat_id.clone(), resp.chat.clone())
+        },
+        (.DeleteChat { chat_id }, .DeleteChat(resp)) => {
+            let target = if resp.chat_id.is_empty() { chat_id.clone() } else { resp.chat_id.clone() }
+            apply_chat_deleted(mut state, mut store, target, mut actions)
+        },
+        (.DeleteMessage { chat_id, message_id }, .DeleteMessage(deleted)) => {
+            let _ = state.pending_message_deletes.remove(pair_key(chat_id.clone(), message_id.clone()))
+            match deleted.message.clone() {
+                .Some(message) => store.upsert_message(message),
+                .None => (),
+            }
+        },
+        (.SetMessagePin { chat_id, message_id, generation }, .SetMessagePin(_)) => {
+            let key = pair_key(chat_id.clone(), message_id.clone())
+            let current = match state.pin_generations.lookup_str(key.clone()) {
+                .Some(value) => value == generation,
+                .None => false
+            }
+            if current {
+                load_pinned_messages(mut state, chat_id.clone(), mut actions)
+            }
+        },
+        (.PinnedMessages { chat_id }, .ListPinnedMessages(resp)) => {
+            state.pinned_messages.insert(chat_id.clone(), resp.pins.clone())
+        },
+        (.ForwardMessage { target_chat_id, .. }, .ForwardMessage(sent)) => {
+            match sent.message.clone() {
+                .Some(message) => {
+                    let sent_to_selected = match store.selected_chat_id.clone() {
+                        .Some(id) => id == target_chat_id,
+                        .None => false
+                    }
+                    store.upsert_message(message)
+                    if sent_to_selected {
+                        state.scroll_to_bottom_generation = Option<u64>.Some(state.message_generation)
+                    }
+                    actions.push(NavigationAction.PlaySentSound)
+                },
+                .None => (),
+            }
+        },
+        (.SendText { chat_id, .. }, .SendText(sent)) => {
+            let _ = chat_id
+            match sent.message.clone() {
+                .Some(message) => {
+                    store.upsert_message(message)
+                    state.scroll_to_bottom_generation = Option<u64>.Some(state.message_generation)
+                    actions.push(NavigationAction.PlaySentSound)
+                },
+                .None => (),
+            }
+        },
+        (.SendContact { chat_id, .. }, .SendContact(sent)) => {
+            match sent.message.clone() {
+                .Some(message) => {
+                    let sent_to_selected = match store.selected_chat_id.clone() {
+                        .Some(id) => id == chat_id,
+                        .None => false
+                    }
+                    store.upsert_message(message)
+                    if sent_to_selected {
+                        state.scroll_to_bottom_generation = Option<u64>.Some(state.message_generation)
+                    }
+                    actions.push(NavigationAction.PlaySentSound)
+                },
+                .None => (),
+            }
+        },
+        (.SendImage { .. }, .SendImage(sent)) => {
+            match sent.message.clone() {
+                .Some(message) => {
+                    store.upsert_message(message)
+                    state.scroll_to_bottom_generation = Option<u64>.Some(state.message_generation)
+                    actions.push(NavigationAction.PlaySentSound)
+                },
+                .None => (),
+            }
+        },
+        (.SendAttachment { .. }, .SendAttachment(sent)) => {
+            match sent.message.clone() {
+                .Some(message) => {
+                    let sent_to_selected = match store.selected_chat_id.clone() {
+                        .Some(id) => id == message.chat_id,
+                        .None => false
+                    }
+                    store.upsert_message(message)
+                    if sent_to_selected {
+                        state.scroll_to_bottom_generation = Option<u64>.Some(state.message_generation)
+                    }
+                    actions.push(NavigationAction.PlaySentSound)
+                },
+                .None => (),
+            }
+        },
+        (.SendSticker, .SendSticker(sent)) => {
+            match sent.message.clone() {
+                .Some(message) => {
+                    let sent_to_selected = match store.selected_chat_id.clone() {
+                        .Some(id) => id == message.chat_id,
+                        .None => false
+                    }
+                    store.upsert_message(message)
+                    if sent_to_selected {
+                        state.scroll_to_bottom_generation = Option<u64>.Some(state.message_generation)
+                    }
+                    actions.push(NavigationAction.PlaySentSound)
+                },
+                .None => (),
+            }
+        },
+        (.SendStickerFromLibrary { .. }, .SendStickerFromLibrary(sent)) => {
+            match sent.message.clone() {
+                .Some(message) => {
+                    let sent_to_selected = match store.selected_chat_id.clone() {
+                        .Some(id) => id == message.chat_id,
+                        .None => false
+                    }
+                    store.upsert_message(message)
+                    if sent_to_selected {
+                        state.scroll_to_bottom_generation = Option<u64>.Some(state.message_generation)
+                    }
+                    actions.push(NavigationAction.PlaySentSound)
+                },
+                .None => (),
+            }
+        },
+        (.EditMessage { .. }, .EditMessage(edited)) => {
+            match edited.message.clone() {
+                .Some(message) => {
+                    store.upsert_message(message)
+                    state.scroll_to_bottom_generation = Option<u64>.Some(state.message_generation)
+                },
+                .None => (),
+            }
+        },
+        (.CreatePoll { .. }, .CreatePoll(created)) => {
+            match created.message.clone() {
+                .Some(message) => {
+                    store.upsert_message(message)
+                    state.scroll_to_bottom_generation = Option<u64>.Some(state.message_generation)
+                    actions.push(NavigationAction.PlaySentSound)
+                },
+                .None => (),
+            }
+        },
+        (.JoinGroup { .. }, .JoinGroup(joined)) => {
+            match joined.chat.clone() {
+                .Some(chat) => {
+                    let chat_id = chat.id.clone()
+                    store.upsert_chat(chat)
+                    if joined.pending_approval {
+                        toast_error(mut state, TEXT_JOIN_PENDING_APPROVAL)
+                    }
+                    open_chat(mut state, mut store, chat_id, mut actions)
+                },
+                .None => (),
+            }
+        },
+        (.Statuses, .ListStatuses(resp)) => {
+            store.set_statuses(resp.groups.clone())
+        },
+        (.Newsletters, .ListNewsletters(resp)) => {
+            state.newsletters_loading = false
+            store.set_newsletters(resp.newsletters.clone())
+        },
+        (.NewsletterMessages { jid }, .ListNewsletterMessages(resp)) => {
+            state.newsletter_messages.insert(jid.clone(), resp.messages.clone())
+        },
+        (.SubscribeNewsletter, .SubscribeNewsletter(resp)) => {
+            match resp.newsletter.clone() {
+                .Some(newsletter) => {
+                    let jid = newsletter.jid.clone()
+                    let existing = store.newsletters.clone()
+                    let present = false
+                    for i in 0..existing.len() {
+                        if existing[i].jid == jid {
+                            present = true
+                        }
+                    }
+                    if !present {
+                        existing.push(newsletter)
+                        store.set_newsletters(existing.clone())
+                    }
+                    select_newsletter(mut state, jid.clone(), mut actions)
+                },
+                .None => (),
+            }
+        },
+        (.UnsubscribeNewsletter { jid }, .UnsubscribeNewsletter(_)) => {
+            let existing = store.newsletters.clone()
+            let kept: Vec<wf.protocol.Newsletter> = []
+            let removed = false
+            for i in 0..existing.len() {
+                if existing[i].jid == jid {
+                    removed = true
+                } else {
+                    kept.push(existing[i].clone())
+                }
+            }
+            if removed {
+                store.set_newsletters(kept)
+                let was_selected = match state.selected_newsletter.clone() {
+                    .Some(selected) => selected == jid,
+                    .None => false
+                }
+                if was_selected {
+                    state.selected_newsletter = Option<str>.None
+                    let empty: Vec<wf.protocol.Message> = []
+                    state.newsletter_messages.insert(jid.clone(), empty)
+                }
+            }
+        },
+        (.RepairRecentReactions { chat_id }, .RepairRecentReactions(repair)) => {
+            if repair.chat_id == chat_id {
+                state.reaction_repair_retry_at = Option<i64>.Some(state.now_ms + REACTION_REPAIR_RETRY_MS)
+            }
+        },
+        (.SetTyping, _) => (),
+        (.MarkRead { .. }, _) => (),
+        _ => (),
+    }
+}
+
+pub fn apply_error_core(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    pending: wf.app.rpc.PendingRequest,
+    error: wf.protocol.RpcError,
+    mut actions: Vec<NavigationAction>,
+) {
+    match pending.clone() {
+        .OpenContact => state.pending_private_reply = Option<PrivateReply>.None,
+        _ => (),
+    }
+    match pending.clone() {
+        .Search { generation } => {
+            if generation == state.search_generation {
+                state.search_error = Option<str>.Some(TEXT_SEARCH_FAILED)
+            }
+            return
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .MessagesAround { chat_id, generation, .. } => {
+            if generation == state.message_generation {
+                state.search_target_message_id = Option<str>.None
+                state.search_target_expires_at = Option<i64>.None
+                state.pending_search_scroll_id = Option<str>.None
+                load_selected_chat(mut state, mut store, chat_id.clone(), mut actions)
+                toast_error(mut state, TEXT_MESSAGE_NOT_FOUND)
+                return
+            }
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .MessagesAfter { .. } => state.newer_load_failed = true,
+        _ => (),
+    }
+    match pending.clone() {
+        .SetTyping => return,
+        _ => (),
+    }
+    match pending.clone() {
+        .ChatInfo { chat_id } => {
+            chat_info_error(mut state, chat_id.clone())
+            return
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .MentionDirectory { chat_id } => {
+            let _ = state.mention_directory_pending.remove(chat_id.clone())
+            return
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .MarkRead { chat_id, previous_unread } => {
+            let is_selected = match store.selected_chat_id.clone() {
+                .Some(id) => id == chat_id,
+                .None => false
+            }
+            if !is_selected {
+                store.restore_unread(chat_id.clone(), previous_unread)
+                state.last_mark_read_id = Option<str>.None
+            } else if error.retryable {
+                state.last_mark_read_id = Option<str>.None
+                state.mark_read_retry_at = Option<i64>.Some(state.now_ms + MARK_READ_RETRY_MS)
+            }
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .SetChatPin { chat_id, previous_pinned } => {
+            let _ = store.set_chat_pinned(chat_id.clone(), previous_pinned)
+            toast_error(mut state, TEXT_PIN_FAILED)
+            return
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .SetChatArchive { chat_id, previous_archived } => {
+            let _ = store.set_chat_archived(chat_id.clone(), previous_archived)
+            toast_error(mut state, TEXT_ARCHIVE_FAILED)
+            return
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .SetChatMute { chat_id, previous_muted, previous_mute_until_ms } => {
+            let _ = store.set_chat_muted(chat_id.clone(), previous_muted, previous_mute_until_ms)
+            toast_error(mut state, TEXT_MUTE_FAILED)
+            return
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .SetChatBlock { chat_id, previous_blocked } => {
+            let _ = store.set_chat_blocked(chat_id.clone(), previous_blocked)
+            toast_error(mut state, TEXT_BLOCK_FAILED)
+            return
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .ClearChat { .. } => {
+            toast_error(mut state, TEXT_CLEAR_FAILED)
+            return
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .DeleteChat { .. } => {
+            toast_error(mut state, TEXT_DELETE_FAILED)
+            return
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .DeleteMessage { chat_id, message_id } => {
+            match state.pending_message_deletes.remove(pair_key(chat_id.clone(), message_id.clone())) {
+                .Some(previous) => store.upsert_message(previous),
+                .None => (),
+            }
+            toast_error(mut state, TEXT_MESSAGE_DELETE_FAILED)
+            return
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .RepairRecentReactions { .. } => {
+            if error.code == "not_found" {
+                return
+            }
+            if error.retryable {
+                state.reaction_repair_retry_at = Option<i64>.Some(state.now_ms + REACTION_REPAIR_RETRY_MS)
+                return
+            }
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .Newsletters => state.newsletters_loading = false,
+        _ => (),
+    }
+    match pending.clone() {
+        .ChatMedia { chat_id, category } => {
+            chat_info_media_failed(mut state, chat_id.clone(), category.clone())
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .Messages { prepend, .. } => {
+            if prepend {
+                state.pending_prepend_anchor = Option<PendingPrependAnchor>.None
+            }
+        },
+        _ => (),
+    }
+    match pending.clone() {
+        .Hello => {
+            state.fatal_error = Option<str>.Some("Whatfast could not start. Restart Whatfast.")
+            state.screen = Screen.Fatal
+        },
+        _ => toast_error(mut state, TEXT_SOMETHING_WRONG),
+    }
+}
+
+pub fn apply_error(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    catalog: wf.i18n.Catalog,
+    pending: wf.app.rpc.PendingRequest,
+    error: wf.protocol.RpcError,
+    mut actions: Vec<NavigationAction>,
+) {
+    let _ = catalog
+    let _ = remove_pending(mut state, pending.clone())
+    apply_error_core(mut state, mut store, pending.clone(), error.clone(), mut actions)
+}
+
+
+// ---------------------------------------------------------------------------
+// Update principal
+// ---------------------------------------------------------------------------
+
+pub fn update(
+    mut state: NavigationState,
+    mut store: wf.model.Store,
+    msg: NavigationMsg,
+    catalog: wf.i18n.Catalog,
+) -> Vec<NavigationAction> {
+    let actions: Vec<NavigationAction> = []
+    match msg {
+        .LinkTick { incoming_raw, locked } => poll_pending_link(mut state, mut store, locked, incoming_raw, mut actions),
+        .OpenPhoneChat { phone } => open_phone_chat(mut state, mut store, phone, mut actions),
+        .OpenChat { chat_id } => open_chat(mut state, mut store, chat_id, mut actions),
+        .OpenChatWith { chat_id, record_recent } => open_chat_with(mut state, mut store, chat_id, record_recent, mut actions),
+        .SelectOpenTab { chat_id } => select_open_tab(mut state, mut store, chat_id, mut actions),
+        .LeaveConversation => leave_conversation(mut state, mut store, mut actions),
+
+        .SetChatSearchQuery { query } => set_chat_search_query(mut state, store, query, mut actions),
+        .ChatSearchNext => chat_search_next(mut state, store, mut actions),
+        .ChatSearchPrev => chat_search_prev(mut state, store, mut actions),
+        .CloseChatSearch => close_chat_search(mut state, mut actions),
+
+        .SetSearchQuery { query } => set_search_query(mut state, query, mut actions),
+        .RunSearchDebounce => run_search_debounce(mut state, mut actions),
+        .FocusSearch => focus_search(mut state, store, mut actions),
+        .ClearSearch => clear_search(mut state, mut actions),
+        .MoveSearchSelection { reverse } => move_search_selection(mut state, reverse, mut actions),
+        .ActivateSearchResult => activate_search_result(mut state, mut store, mut actions),
+
+        .LoadChats { cursor } => load_chats(mut state, cursor, mut actions),
+        .ScrollToMessage { message_id } => scroll_to_message(mut state, store, message_id, mut actions),
+        .SetChatFilter { filter } => set_chat_filter(mut state, mut store, filter, mut actions),
+        .ToggleFavorite { chat_id } => toggle_favorite(mut state, chat_id, mut actions),
+
+        .OpenChatContextMenu { chat_id, x, y } => open_chat_context_menu(mut state, chat_id, x, y),
+        .CloseChatContextMenu => state.chat_context_menu = Option<wf.app.sidebar.ChatContextMenu>.None,
+        .OpenParticipantMenu { menu } => state.participant_menu = Option<ParticipantMenu>.Some(menu.clone()),
+        .CloseParticipantMenu => state.participant_menu = Option<ParticipantMenu>.None,
+        .MessageParticipant => message_participant(mut state, mut store, mut actions),
+        .ReplyPrivately => reply_privately(mut state, mut store, mut actions),
+        .CopyParticipantNumber => copy_participant_number(mut state, mut actions),
+        .OpenChatMenu { chat_id, x, y } => open_chat_menu(mut state, chat_id, x, y),
+        .CloseChatMenu => state.chat_menu = Option<wf.app.sidebar.ChatMenu>.None,
+        .CloseChatSoundMenu => state.chat_sound_menu = Option<wf.app.sidebar.ChatSoundMenu>.None,
+        .RunChatMenuAction { action, chat_id } => run_chat_menu_action(mut state, mut store, action, chat_id, mut actions),
+        .MarkChatUnread { chat_id } => mark_chat_unread(mut store, chat_id),
+        .MarkChatRead { chat_id } => mark_chat_read(mut state, mut store, chat_id, mut actions),
+        .MarkAllChatsRead => mark_all_chats_read(mut state, mut store, mut actions),
+        .StartChatSelection => {
+            state.chat_list_menu = false
+            let ids: Set<str> = Set.new()
+            state.selection = Option<wf.app.sidebar.ChatSelection>.Some(wf.app.sidebar.ChatSelection { ids: ids.clone() })
+        },
+        .CancelChatSelection => state.selection = Option<wf.app.sidebar.ChatSelection>.None,
+        .ToggleChatSelection { chat_id } => {
+            match state.selection.clone() {
+                .Some(selection) => {
+                    let ids = selection.ids.clone()
+                    if ids.contains_str(chat_id.clone()) {
+                        let _ = ids.remove(chat_id.clone())
+                    } else {
+                        ids.insert(chat_id.clone())
+                    }
+                    state.selection = Option<wf.app.sidebar.ChatSelection>.Some(wf.app.sidebar.ChatSelection { ids: ids.clone() })
+                },
+                .None => (),
+            }
+        },
+        .SelectionMarkRead => selection_mark_read(mut state, mut store, mut actions),
+        .SelectionMute => selection_mute(mut state, mut store, mut actions),
+        .SelectionArchive => selection_archive(mut state, mut store, mut actions),
+        .SelectionPin => selection_pin(mut state, mut store, mut actions),
+        .RunChatContextAction { action, chat_id } => run_chat_context_action(mut state, mut store, action, chat_id, mut actions),
+        .PromptClearChat { chat_id } => prompt_clear_chat(mut state, store, chat_id),
+        .PromptDeleteChat { chat_id } => prompt_delete_chat(mut state, store, chat_id),
+        .ConfirmChatAction => confirm_chat_action_execute(mut state, mut actions),
+        .OpenChatInfo { chat_id } => open_chat_info(mut state, chat_id, mut actions),
+        .SelectChatInfoMediaTab { category } => select_chat_info_media_tab(mut state, category, mut actions),
+
+        .CycleRecentChat { reverse } => cycle_recent_chat(mut state, store, reverse, mut actions),
+        .CancelChatSwitcher => cancel_chat_switcher(mut state, store, mut actions),
+        .CommitChatSwitcher => commit_chat_switcher(mut state, mut store, mut actions),
+        .CommitChatSwitcherTo { chat_id } => commit_chat_switcher_to(mut state, mut store, chat_id, mut actions),
+
+        .LoadOlderMessages => load_older_messages(mut state, store, mut actions),
+        .LoadNewerMessages => load_newer_messages(mut state, store, mut actions),
+        .RefreshLatest => refresh_latest(mut state, mut store, mut actions),
+        .JumpToBottom => jump_to_bottom(mut state, mut store, mut actions),
+        .SelectAdjacentChat { next } => select_adjacent_chat(mut state, mut store, next, mut actions),
+        .PageMessages { down } => {
+            let delta_y = if down { -350.0 } else { 350.0 }
+            actions.push(NavigationAction.PageMessages { delta_y: delta_y })
+        },
+        .HandleEscape => handle_escape(mut state, mut store, mut actions),
+        .RetryMarkRead => {
+            let allowed = match state.mark_read_retry_at {
+                .Some(at) => state.now_ms >= at,
+                .None => true
+            }
+            if allowed {
+                state.mark_read_retry_at = Option<i64>.None
+                mark_read(mut state, mut store, mut actions)
+            }
+        },
+
+        .ForwardMessage { source_chat_id, message_id, target_chat_id } => {
+            forward_message(mut state, store, source_chat_id, message_id, target_chat_id, mut actions)
+        },
+        .StartMessageSelection { message_id } => start_message_selection(mut state, store, message_id),
+        .ToggleMessageSelection { message_id } => toggle_message_selection(mut state, message_id),
+        .CancelMessageSelection => state.message_selection = Option<MessageSelection>.None,
+        .CopySelectedMessages => copy_selected_messages(mut state, store, mut actions),
+        .ForwardSelectedMessages => open_forward_for_selection(mut state, store, mut actions),
+        .DeleteMessages { message_ids, delete_for_everyone } => {
+            delete_messages(mut state, mut store, message_ids, delete_for_everyone, mut actions)
+        },
+        .DeleteMessage { message_id, delete_for_everyone } => {
+            delete_message(mut state, mut store, message_id, delete_for_everyone, mut actions)
+        },
+        .SetMessagePin { message_id, pinned } => set_message_pin(mut state, store, message_id, pinned, mut actions),
+        .LoadPinnedMessages { chat_id } => load_pinned_messages(mut state, chat_id, mut actions),
+        .SetMessageStar { chat_id, message_id, wanted } => set_message_star(mut state, chat_id, message_id, wanted, mut actions),
+        .TranslateMessage { message_id, text } => translate_message(mut state, message_id, text, mut actions),
+        .OpenMessageMenu { message_id, x, y } => open_message_menu(mut state, store, message_id, x, y),
+        .OnMessageAction { action } => on_message_action(mut state, mut store, action, mut actions),
+        .CyclePaneFocus { reverse } => cycle_pane_focus(mut state, store, reverse, mut actions),
+        .StepFocusedMessage { forward } => step_focused_message(mut state, store, forward, mut actions),
+        .OpenMenuForFocusedMessage => open_menu_for_focused_message(mut state, store),
+        .TriggerFocusedMessageAction { action } => {
+            let _ = trigger_focused_message_action(mut state, mut store, action, mut actions)
+        },
+
+        .OpenForwardPicker { chat_id, message_id } => open_forward_picker(mut state, store, chat_id, message_id),
+        .OpenForwardMany { chat_id, message_ids } => open_forward_many(mut state, store, chat_id, message_ids),
+        .OpenShareContactPicker => open_share_contact_picker(mut state, store),
+        .ShareContactToChat { contact_chat_id } => share_contact_to_chat(mut state, mut store, contact_chat_id, mut actions),
+        .OpenSharePicker { text } => open_share_picker(mut state, store, text),
+        .OnForwardAction { action } => on_forward_action(mut state, mut store, action, mut actions),
+
+        .Nav { action } => on_nav_action(mut state, mut store, action, mut actions),
+        .ToggleSettings => toggle_settings(mut state, mut store, mut actions),
+        .Tab { action } => on_tab_action(mut state, mut store, action, mut actions),
+
+        .SetChatPinned { chat_id, pinned } => set_chat_pinned(mut state, mut store, chat_id, pinned, mut actions),
+        .SetChatArchived { chat_id, archived } => set_chat_archived(mut state, mut store, chat_id, archived, mut actions),
+        .SetChatMuted { chat_id, muted, duration_ms } => set_chat_muted(mut state, mut store, chat_id, muted, duration_ms, mut actions),
+        .SetChatBlocked { chat_id, blocked } => set_chat_blocked(mut state, mut store, chat_id, blocked, mut actions),
+
+        .LoadStatuses => load_statuses(mut state, mut actions),
+        .LoadNewsletters => load_newsletters(mut state, mut actions),
+        .SubscribeNewsletter { invite_key } => subscribe_newsletter(mut state, invite_key, mut actions),
+        .SelectNewsletter { jid } => select_newsletter(mut state, jid, mut actions),
+        .UnsubscribeNewsletter { jid } => unsubscribe_newsletter(mut state, jid, mut actions),
+
+        .RpcResponse { pending, response } => apply_response(mut state, mut store, catalog, pending, response, mut actions),
+        .RpcError { pending, error } => apply_error(mut state, mut store, catalog, pending, error, mut actions),
+        .RpcSendFailed { pending } => report_send_failed(mut state, pending, catalog),
+
+        .CopyImageResult { chat_id, message_id, ok, error } => {
+            let _ = chat_id
+            let _ = message_id
+            apply_copy_image_result(mut state, ok, error)
+        },
+        .TranslationLoaded { message_id, text } => {
+            let key = translation_key(message_id.clone(), state.language.clone())
+            state.translation_cache.insert(key, text.clone())
+            toast_info(mut state, text.clone())
+        },
+        .TranslationFailed { error } => toast_error(mut state, error.clone()),
+        .FavoritesSaveFailed { error } => {
+            let text = catalog.t_args(TEXT_FAVORITES_SAVE_FAILED, [("error", error.clone())])
+            toast_error(mut state, text)
+        },
+        .StarredSaveFailed { error } => {
+            let text = "${TEXT_STAR_SAVE_FAILED}: ${error}"
+            toast_error(mut state, text)
+        },
+        .ExpireSearchTarget { message_id } => {
+            match state.search_target_message_id.clone() {
+                .Some(current) => {
+                    if current == message_id {
+                        state.search_target_message_id = Option<str>.None
+                        state.search_target_expires_at = Option<i64>.None
+                    }
+                },
+                .None => (),
+            }
+        },
+    }
+    actions
+}
+
+// __END__
