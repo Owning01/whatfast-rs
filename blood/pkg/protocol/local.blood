@@ -1,0 +1,36 @@
+// Local endpoint of one profile (port of crates/whatfast-protocol/src/local.rs).
+
+namespace wf.protocol
+
+/// A Windows named pipe is a single path component, so the profile directory
+/// is folded into a fingerprint. On other systems the endpoint is a socket
+/// file inside the profile directory.
+pub fn endpoint(data_dir: str) -> str {
+    "\\\\.\\pipe\\whatfast-${fingerprint_hex(data_dir)}"
+}
+
+/// FNV-1a over the profile path, frames lowered the way Windows compares them.
+@overflow(wrap)
+pub fn fingerprint(data_dir: str) -> u64 {
+    let text: str = std.text.lower(data_dir.clone())
+    let hash: u64 = 0xcbf2_9ce4_8422_2325u64
+    for i in 0..text.len() {
+        hash ^= text.byte(i).to_u64()
+        hash = hash * 0x0000_0100_0000_01b3u64
+    }
+    hash
+}
+
+pub fn fingerprint_hex(data_dir: str) -> str {
+    let value: u64 = fingerprint(data_dir)
+    let digits: str = ""
+    let shift: i64 = 60i64
+    let alphabet: str = "0123456789abcdef"
+    while shift >= 0i64 {
+        let nibble: u64 = (value >> shift.to_u64()) & 0xfu64
+        let at: u64 = nibble
+        digits.push(alphabet[at..at + 1u64])
+        shift -= 4i64
+    }
+    digits
+}

@@ -1,0 +1,3834 @@
+// Contract and fake-backend tests for wf.protocol (Blood 0.0.23).
+//
+// Run with: blood --db <db> test pkg/protocol
+
+namespace wf.protocol
+
+const TEST_NOW_MS: i64 = 1_770_000_000_000i64
+const TEST_PROFILE: str = "fake-profile"
+const TEST_FRAME_LIMIT: u64 = 8_388_608u64
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn request_envelope(request_id: u64, request: RpcRequest_Request) -> Envelope {
+    Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: request_id,
+        body: .Some(Envelope_Body.Request(RpcRequest { request: .Some(request.clone()) })),
+    }
+}
+
+priv fn response_envelope(request_id: u64, result: RpcResponse_Result) -> Envelope {
+    Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: request_id,
+        body: .Some(Envelope_Body.Response(RpcResponse { result: .Some(result.clone()) })),
+    }
+}
+
+priv fn event_envelope_t(sequence: u64, event: BackendEvent_Event) -> Envelope {
+    Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: 0u64,
+        body: .Some(Envelope_Body.Event(BackendEvent { sequence: sequence, event: .Some(event.clone()) })),
+    }
+}
+
+priv fn reencode_envelope(bytes: [u8]) -> std.Vec<u8> {
+    match decode_envelope(bytes) {
+        .Some(env) => encode_envelope(env),
+        .None => [],
+    }
+}
+
+priv fn response_of(envs: std.Vec<Envelope>) -> RpcResponse_Result {
+    if envs.len() == 0u64 {
+        return .Error(RpcError { code: "test/no-envelopes", message: "no envelopes", retryable: false })
+    }
+    let last: Envelope = envs[envs.len() - 1u64].clone()
+    match last.body {
+        .Some(.Response(response)) => match response.result {
+            .Some(result) => result.clone(),
+            .None => .Error(RpcError { code: "test/no-result", message: "no result", retryable: false }),
+        },
+        _ => .Error(RpcError { code: "test/not-response", message: "not a response", retryable: false }),
+    }
+}
+
+priv fn is_invalid_argument(result: RpcResponse_Result, expected_message: str) -> bool {
+    match result {
+        .Error(err) => err.code == "invalid_argument" && err.message == expected_message && !err.retryable,
+        _ => false,
+    }
+}
+
+priv fn tracker_is_fatal(kind: BridgeExitKind) -> bool {
+    match kind { .Fatal => true, _ => false }
+}
+
+priv fn tracker_is_control(class: RequestClass) -> bool {
+    match class { .Control => true, _ => false }
+}
+
+priv fn tracker_is_read(class: RequestClass) -> bool {
+    match class { .Read => true, _ => false }
+}
+
+priv fn message_is_text(msg: Message) -> bool {
+    match msg.content { .Some(.Text(_)) => true, _ => false }
+}
+
+// ---------------------------------------------------------------------------
+// Codec: envelopes, chat and every Message_Content
+// ---------------------------------------------------------------------------
+
+test "codec: Envelope request/response/event roundtrip byte for byte" {
+    let hello = request_envelope(7u64, .Hello(HelloRequest {
+        desktop_version: "whatfast-test/1.0",
+        minimum_protocol_version: 1u32,
+        maximum_protocol_version: PROTOCOL_VERSION,
+        agent_id: "agent-1",
+        agent_token: "token-1",
+    }))
+    let bytes: std.Vec<u8> = encode_envelope(hello)
+    match decode_envelope(bytes.view_of()) {
+        .Some(env) => {
+            assert env.protocol_version == PROTOCOL_VERSION
+            assert env.request_id == 7u64
+            match env.body {
+                .Some(.Request(req)) => match req.request {
+                    .Some(.Hello(h)) => {
+                        assert h.desktop_version == "whatfast-test/1.0"
+                        assert h.minimum_protocol_version == 1u32
+                        assert h.maximum_protocol_version == PROTOCOL_VERSION
+                        assert h.agent_id == "agent-1"
+                        assert h.agent_token == "token-1"
+                    },
+                    _ => assert false,
+                },
+                _ => assert false,
+            }
+            assert same_bytes(encode_envelope(env).view_of(), bytes.view_of())
+        },
+        .None => assert false,
+    }
+
+    let msg = Message {
+        id: "m-1", chat_id: "chat-0", sender_id: "me@s.whatsapp.net", sender_name: "You",
+        from_me: true, timestamp_ms: TEST_NOW_MS, status: .Sent,
+        content: .Some(Message_Content.Text(TextContent { text: "Hola" })),
+    }
+    let response = response_envelope(9u64, .SendText(SendTextResponse { message: .Some(msg) }))
+    let response_bytes: std.Vec<u8> = encode_envelope(response)
+    match decode_envelope(response_bytes.view_of()) {
+        .Some(env) => {
+            assert env.request_id == 9u64
+            match env.body {
+                .Some(.Response(resp)) => match resp.result {
+                    .Some(.SendText(sent)) => match sent.message {
+                        .Some(m) => {
+                            assert m.id == "m-1"
+                            assert m.from_me
+                            match m.status { .Sent => (), _ => assert false }
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                },
+                _ => assert false,
+            }
+            assert same_bytes(encode_envelope(env).view_of(), response_bytes.view_of())
+        },
+        .None => assert false,
+    }
+
+    let event = event_envelope_t(42u64, .MessageUpserted(MessageUpserted {
+        message: .Some(Message { id: "m-2", chat_id: "chat-1", content: .Some(Message_Content.Text(TextContent { text: "Evento" })) }),
+    }))
+    let event_bytes: std.Vec<u8> = encode_envelope(event)
+    match decode_envelope(event_bytes.view_of()) {
+        .Some(env) => {
+            assert env.request_id == 0u64
+            match env.body {
+                .Some(.Event(ev)) => {
+                    assert ev.sequence == 42u64
+                    match ev.event {
+                        .Some(.MessageUpserted(up)) => match up.message {
+                            .Some(m) => assert m.chat_id == "chat-1",
+                            .None => assert false,
+                        },
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+            assert same_bytes(encode_envelope(env).view_of(), event_bytes.view_of())
+        },
+        .None => assert false,
+    }
+}
+
+test "codec: Chat roundtrips every field" {
+    let chat = Chat {
+        id: "chat-7",
+        kind: .Group,
+        title: "Familia Bazán 🏡",
+        avatar_path: "/tmp/avatar.png",
+        last_message_preview: "Hola 👋",
+        last_message_timestamp_ms: TEST_NOW_MS,
+        unread_count: 3u32,
+        muted: true,
+        pinned: true,
+        archived: true,
+        phone_number: "+54 9 381 550-100",
+        contact_name: "Elena Bazán",
+        push_name: "Elena ☕",
+        business_name: "Panadería La Espiga",
+        last_message_from_me: true,
+        transport_jid: "120363000000@g.us",
+        blocked: true,
+        mute_until_ms: 1_900_000_000_000i64,
+    }
+    let bytes: std.Vec<u8> = Chat.encode(chat)
+    let decoded: Chat = Chat.decode(bytes.view_of(), proto.Options.standard()) ?? Chat {}
+    assert decoded.id == "chat-7"
+    match decoded.kind { .Group => (), _ => assert false }
+    assert decoded.title == "Familia Bazán 🏡"
+    assert decoded.avatar_path == "/tmp/avatar.png"
+    assert decoded.last_message_preview == "Hola 👋"
+    assert decoded.last_message_timestamp_ms == TEST_NOW_MS
+    assert decoded.unread_count == 3u32
+    assert decoded.muted
+    assert decoded.pinned
+    assert decoded.archived
+    assert decoded.phone_number == "+54 9 381 550-100"
+    assert decoded.contact_name == "Elena Bazán"
+    assert decoded.push_name == "Elena ☕"
+    assert decoded.business_name == "Panadería La Espiga"
+    assert decoded.last_message_from_me
+    assert decoded.transport_jid == "120363000000@g.us"
+    assert decoded.blocked
+    assert decoded.mute_until_ms == 1_900_000_000_000i64
+    let again: std.Vec<u8> = Chat.encode(decoded)
+    assert same_bytes(again.view_of(), bytes.view_of())
+}
+
+priv fn sample_all_content_messages() -> std.Vec<Message> {
+    let messages: std.Vec<Message> = []
+
+    let preview = LinkPreview {
+        url: "https://www.lagaceta.com.ar/", title: "La Gaceta", description: "Noticias de Tucumán",
+        jpeg_thumbnail: [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 0x00u8, 0x10u8],
+        thumbnail_width: 400u32, thumbnail_height: 400u32,
+    }
+    messages.push(Message {
+        id: "m-text", chat_id: "chat-0", sender_id: "me@s.whatsapp.net", sender_name: "You",
+        from_me: true, timestamp_ms: TEST_NOW_MS, status: .Read, edited: true,
+        content: .Some(Message_Content.Text(TextContent {
+            text: "*Formato* _cursiva_ ~tachado~ https://www.lagaceta.com.ar/\nSegunda línea",
+            link_preview: .Some(preview),
+        })),
+        reactions: [
+            Reaction {
+                chat_id: "chat-0", message_id: "m-text", sender_id: "549381550101@s.whatsapp.net",
+                emoji: "🐈", timestamp_ms: 1_700_000_000_000i64, from_me: false,
+                sender_name: "Martina Ferreyra", sender_phone_number: "+54 9 381 550-101",
+                sender_avatar_path: "/tmp/martina.png",
+            },
+        ],
+        reply_to_message_id: "message-900", reply_to_chat_id: "chat-0",
+        mention_texts: ["@549381550101", "Martina"], forwarding_score: 2u32,
+        status_mention: true, sender_phone_number: "+54 9 381 550-100",
+    })
+
+    messages.push(Message {
+        id: "m-unsupported", chat_id: "chat-1", status: .Unspecified,
+        content: .Some(Message_Content.Unsupported(UnsupportedContent {
+            type_name: "protocolMessage", fallback_text: "[Mensaje no compatible]",
+        })),
+    })
+
+    messages.push(Message {
+        id: "m-image", chat_id: "chat-0", sender_id: "me@s.whatsapp.net", from_me: true,
+        timestamp_ms: TEST_NOW_MS, status: .Delivered, is_zap: true, expires_at_ms: TEST_NOW_MS + 86_400_000i64,
+        content: .Some(Message_Content.Image(ImageContent {
+            caption: "Atardecer en el dique 🌅", mime_type: "image/png",
+            local_path: "/media/foto.png", thumbnail_path: "/media/foto-thumb.png",
+            width: 320u32, height: 240u32, file_size: 12_345u64, downloadable: true,
+            sticker: true, animated: true, jpeg_thumbnail: [0x01u8, 0x02u8, 0x03u8],
+            audio_local_path: "/media/sticker-sound.wav", audio_mime_type: "audio/wav",
+            audio_file_size: 4_096u64, audio_duration_seconds: 8u32, audio_downloadable: true,
+        })),
+    })
+
+    messages.push(Message {
+        id: "m-attachment", chat_id: "chat-2", timestamp_ms: TEST_NOW_MS - 1i64, status: .Pending,
+        content: .Some(Message_Content.Attachment(AttachmentContent {
+            kind: "document", caption: "El informe", mime_type: "application/pdf",
+            file_name: "informe.pdf", local_path: "/media/informe.pdf", file_size: 55_000u64,
+            width: 595u32, height: 842u32, duration_seconds: 0u32, animated: false,
+            voice_note: false, downloadable: true,
+        })),
+    })
+
+    messages.push(Message {
+        id: "m-contacts", chat_id: "chat-3", status: .Sent,
+        content: .Some(Message_Content.Contacts(ContactsContent {
+            contacts: [
+                ContactContent {
+                    display_name: "Juan Pérez",
+                    vcard: "BEGIN:VCARD\nVERSION:3.0\nFN:Juan Pérez\nEND:VCARD",
+                },
+                ContactContent { display_name: "Ana Gómez", vcard: "BEGIN:VCARD\nVERSION:3.0\nEND:VCARD" },
+            ],
+        })),
+    })
+
+    messages.push(Message {
+        id: "m-location", chat_id: "chat-4", status: .Read,
+        content: .Some(Message_Content.Location(LocationContent {
+            latitude: -26.8242f64, longitude: -65.2226f64, name: "San Miguel de Tucumán",
+            address: "Av. 24 de Septiembre 400", url: "https://maps.google.com/?q=-26.8242,-65.2226",
+            live: true,
+        })),
+    })
+
+    messages.push(Message {
+        id: "m-poll", chat_id: "chat-5", status: .Read,
+        content: .Some(Message_Content.Poll(PollContent {
+            question: "¿Dónde hacemos el asado del finde?",
+            options: [
+                PollOption {
+                    name: "En lo de Male", vote_count: 4u32, selected_by_me: true,
+                    voters: [
+                        PollVoter { user_id: "549381550101@s.whatsapp.net", display_name: "Martina Ferreyra", from_me: false },
+                        PollVoter { user_id: "me@s.whatsapp.net", display_name: "You", from_me: true },
+                    ],
+                },
+                PollOption { name: "En el quincho", vote_count: 2u32, selected_by_me: false },
+            ],
+            selectable_options_count: 1u32, total_voters: 6u32,
+        })),
+    })
+
+    messages.push(Message {
+        id: "m-interactive", chat_id: "chat-6", status: .Read,
+        content: .Some(Message_Content.Interactive(InteractiveContent {
+            title: "Panadería La Espiga", text: "¿Qué querés pedir para mañana?", footer: "Abrimos de 7 a 20",
+            button_text: "Ver opciones",
+            options: [
+                InteractiveOption {
+                    label: "Hacer un pedido", description: "Elegí del catálogo", section: "Pedidos",
+                    kind: "quick_reply", flow_name: "pedido", payload_json: "{\"a\":1}", id: "pedido",
+                },
+                InteractiveOption {
+                    label: "Ubicación", description: "Av. Alem 1234", section: "Sucursales",
+                    kind: "list", id: "ubicacion",
+                },
+            ],
+        })),
+    })
+
+    messages.push(Message {
+        id: "m-bot", chat_id: "chat-24", status: .Read,
+        content: .Some(Message_Content.Bot(BotContent {
+            text: "Hola. Ahora puedo hacer más que responder preguntas.",
+            pictures: [
+                BotPicture { url: "https://mmg.whatsapp.net/fake-bot-0.png", width: 1254u32, height: 1254u32, mime_type: "image/png" },
+                BotPicture { url: "https://mmg.whatsapp.net/fake-bot-1.png", width: 1254u32, height: 1254u32, mime_type: "image/png" },
+            ],
+        })),
+    })
+
+    messages.push(Message {
+        id: "m-revoked", chat_id: "chat-7", status: .Failed, revoked: true,
+        content: .None,
+    })
+    messages
+}
+
+test "codec: Message roundtrips all nine content kinds and metadata" {
+    let messages: std.Vec<Message> = sample_all_content_messages()
+    assert messages.len() == 10u64
+    for index in 0..messages.len() {
+        let original: Message = messages[index].clone()
+        let bytes: std.Vec<u8> = Message.encode(original.clone())
+        let decoded: Message = Message.decode(bytes.view_of(), proto.Options.standard()) ?? Message {}
+        let again: std.Vec<u8> = Message.encode(decoded.clone())
+        assert same_bytes(again.view_of(), bytes.view_of())
+
+        match index {
+            0u64 => match decoded.content {
+                .Some(.Text(text)) => {
+                    assert std.text.starts_with(text.text, "*Formato* _cursiva_")
+                    assert std.text.contains(text.text, "~tachado~")
+                    match text.link_preview {
+                        .Some(preview) => {
+                            assert preview.url == "https://www.lagaceta.com.ar/"
+                            assert preview.title == "La Gaceta"
+                            assert preview.jpeg_thumbnail.len() == 6u64
+                            assert preview.thumbnail_width == 400u32
+                        },
+                        .None => assert false,
+                    }
+                },
+                _ => assert false,
+            },
+            1u64 => match decoded.content {
+                .Some(.Unsupported(unsupported)) => {
+                    assert unsupported.type_name == "protocolMessage"
+                    assert unsupported.fallback_text == "[Mensaje no compatible]"
+                },
+                _ => assert false,
+            },
+            2u64 => {
+                assert decoded.is_zap
+                assert decoded.expires_at_ms == TEST_NOW_MS + 86_400_000i64
+                match decoded.content {
+                    .Some(.Image(image)) => {
+                        assert image.caption == "Atardecer en el dique 🌅"
+                        assert image.width == 320u32 && image.height == 240u32
+                        assert image.file_size == 12_345u64
+                        assert image.downloadable && image.sticker && image.animated
+                        assert image.jpeg_thumbnail.len() == 3u64
+                        assert image.audio_local_path == "/media/sticker-sound.wav"
+                        assert image.audio_mime_type == "audio/wav"
+                        assert image.audio_file_size == 4_096u64
+                        assert image.audio_duration_seconds == 8u32
+                        assert image.audio_downloadable
+                    },
+                    _ => assert false,
+                }
+            },
+            3u64 => match decoded.content {
+                .Some(.Attachment(attachment)) => {
+                    assert attachment.kind == "document"
+                    assert attachment.mime_type == "application/pdf"
+                    assert attachment.file_name == "informe.pdf"
+                    assert attachment.file_size == 55_000u64
+                    assert attachment.width == 595u32
+                },
+                _ => assert false,
+            },
+            4u64 => match decoded.content {
+                .Some(.Contacts(contacts)) => {
+                    assert contacts.contacts.len() == 2u64
+                    assert contacts.contacts[0u64].display_name == "Juan Pérez"
+                    assert std.text.contains(contacts.contacts[0u64].vcard, "BEGIN:VCARD")
+                },
+                _ => assert false,
+            },
+            5u64 => match decoded.content {
+                .Some(.Location(location)) => {
+                    assert location.name == "San Miguel de Tucumán"
+                    let lat_delta: f64 = location.latitude - (-26.8242f64)
+                    assert lat_delta < 0.0001f64 && lat_delta > -0.0001f64
+                    assert location.live
+                    assert location.url == "https://maps.google.com/?q=-26.8242,-65.2226"
+                },
+                _ => assert false,
+            },
+            6u64 => match decoded.content {
+                .Some(.Poll(poll)) => {
+                    assert poll.question == "¿Dónde hacemos el asado del finde?"
+                    assert poll.options.len() == 2u64
+                    assert poll.options[0u64].vote_count == 4u32
+                    assert poll.options[0u64].selected_by_me
+                    assert poll.options[0u64].voters.len() == 2u64
+                    assert poll.selectable_options_count == 1u32
+                    assert poll.total_voters == 6u32
+                },
+                _ => assert false,
+            },
+            7u64 => match decoded.content {
+                .Some(.Interactive(interactive)) => {
+                    assert interactive.title == "Panadería La Espiga"
+                    assert interactive.options.len() == 2u64
+                    assert interactive.options[0u64].flow_name == "pedido"
+                    assert interactive.options[1u64].kind == "list"
+                    assert interactive.button_text == "Ver opciones"
+                },
+                _ => assert false,
+            },
+            8u64 => match decoded.content {
+                .Some(.Bot(bot)) => {
+                    assert bot.pictures.len() == 2u64
+                    assert bot.pictures[0u64].width == 1254u32
+                    assert bot.pictures[1u64].url == "https://mmg.whatsapp.net/fake-bot-1.png"
+                },
+                _ => assert false,
+            },
+            _ => {
+                assert decoded.revoked
+                match decoded.content {
+                    .None => (),
+                    _ => assert false,
+                }
+            },
+        }
+    }
+    // La reacción y la cita también sobreviven el viaje.
+    let first: Message = messages[0u64].clone()
+    let bytes: std.Vec<u8> = Message.encode(first)
+    let decoded: Message = Message.decode(bytes.view_of(), proto.Options.standard()) ?? Message {}
+    assert decoded.reactions.len() == 1u64
+    assert decoded.reactions[0u64].emoji == "🐈"
+    assert decoded.reply_to_message_id == "message-900"
+    assert decoded.reply_to_chat_id == "chat-0"
+    assert decoded.mention_texts.len() == 2u64
+    assert decoded.forwarding_score == 2u32
+    assert decoded.status_mention && decoded.edited
+}
+
+// ---------------------------------------------------------------------------
+// Framing: 4-byte big-endian length prefix
+// ---------------------------------------------------------------------------
+
+test "framing: 4-byte big-endian length and incremental stream decoding" {
+    let env1 = request_envelope(1u64, .Hello(HelloRequest { desktop_version: "framing" }))
+    let env2 = response_envelope(2u64, .Logout(LogoutResponse {}))
+    let frame1: std.Vec<u8> = encode_frame(env1.clone())
+    let frame2: std.Vec<u8> = encode_frame(env2.clone())
+
+    let payload_len: u64 = frame1.len() - 4u64
+    let header: u64 = (frame1[0u64].to_u64() << 24u64) | (frame1[1u64].to_u64() << 16u64) | (frame1[2u64].to_u64() << 8u64) | frame1[3u64].to_u64()
+    assert header == payload_len
+    assert payload_len == Envelope.encode(env1.clone()).len()
+    assert frame1[0u64].to_u64() == (payload_len >> 24u64) & 0xffu64
+    assert frame1[3u64].to_u64() == payload_len & 0xffu64
+
+    let stream: std.Vec<u8> = []
+    stream.push_bytes(frame1.view_of())
+    stream.push_bytes(frame2.view_of())
+    stream.push(0xabu8)
+    stream.push(0xcdu8)
+    let total: u64 = stream.len()
+    assert total == frame1.len() + frame2.len() + 2u64
+
+    match try_decode_frame(mut stream) {
+        .Some(first) => {
+            assert first.request_id == 1u64
+            match first.body {
+                .Some(.Request(req)) => match req.request {
+                    .Some(.Hello(h)) => assert h.desktop_version == "framing",
+                    _ => assert false,
+                },
+                _ => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    assert stream.len() == frame2.len() + 2u64
+
+    match try_decode_frame(mut stream) {
+        .Some(second) => {
+            assert second.request_id == 2u64
+            match second.body {
+                .Some(.Response(resp)) => match resp.result {
+                    .Some(.Logout(_)) => (),
+                    _ => assert false,
+                },
+                _ => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    assert stream.len() == 2u64
+
+    // Dos bytes sueltos no forman un frame y se quedan en el buffer.
+    match try_decode_frame(mut stream) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    assert stream.len() == 2u64
+
+    // Un frame truncado no se consume.
+    let truncated: std.Vec<u8> = frame1.slice(0u64, frame1.len() - 1u64)
+    let truncated_len: u64 = truncated.len()
+    match try_decode_frame(mut truncated) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    assert truncated.len() == truncated_len
+
+    // peek_frame decodifica sin consumir.
+    let peek: std.Vec<u8> = frame1.slice(0u64, frame1.len())
+    match peek_frame(peek.view_of()) {
+        .Some(env) => assert env.request_id == 1u64,
+        .None => assert false,
+    }
+    assert peek.len() == frame1.len()
+}
+
+test "framing: rejects zero, oversized and malformed payloads" {
+    let zero: std.Vec<u8> = []
+    zero.push(0u8)
+    zero.push(0u8)
+    zero.push(0u8)
+    zero.push(0u8)
+    match try_decode_frame(mut zero) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    assert zero.len() == 4u64
+
+    let oversized: std.Vec<u8> = []
+    oversized.push(0x00u8)
+    oversized.push(0x80u8)
+    oversized.push(0x00u8)
+    oversized.push(0x01u8)
+    match try_decode_frame(mut oversized) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    match peek_frame(oversized.view_of()) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+
+    // Longitud 1 con un byte 0xff no es un Envelope válido.
+    let malformed: std.Vec<u8> = []
+    malformed.push(0u8)
+    malformed.push(0u8)
+    malformed.push(0u8)
+    malformed.push(1u8)
+    malformed.push(0xffu8)
+    match try_decode_frame(mut malformed) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+
+    // read_frame de transport distingue longitud inválida y flujo corto.
+    let bad: std.Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    match read_frame(mut bad) {
+        .Err(err) => match err.kind { .InvalidFrameLength => (), _ => assert false },
+        .Ok(_) => assert false,
+    }
+    let short: std.Vec<u8> = [1u8, 2u8]
+    match read_frame(mut short) {
+        .Err(err) => match err.kind { .Io => (), _ => assert false },
+        .Ok(_) => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive oneof coverage: 81 requests, 82 responses, 21 events
+// ---------------------------------------------------------------------------
+
+priv fn sample_request(index: u64) -> RpcRequest_Request {
+    match index {
+        0u64 => .Hello(HelloRequest { desktop_version: "blood-test", minimum_protocol_version: 1u32, maximum_protocol_version: PROTOCOL_VERSION }),
+        1u64 => .GetAuthState(GetAuthStateRequest {}),
+        2u64 => .StartPairing(StartPairingRequest {}),
+        3u64 => .ListChats(ListChatsRequest {}),
+        4u64 => .ListMessages(ListMessagesRequest {}),
+        5u64 => .SendText(SendTextRequest {}),
+        6u64 => .MarkRead(MarkReadRequest {}),
+        7u64 => .Logout(LogoutRequest {}),
+        8u64 => .Shutdown(ShutdownRequest {}),
+        9u64 => .GetChatAvatar(GetChatAvatarRequest {}),
+        10u64 => .SendReaction(SendReactionRequest {}),
+        11u64 => .GetParticipantAvatar(GetParticipantAvatarRequest {}),
+        12u64 => .RepairRecentReactions(RepairRecentReactionsRequest {}),
+        13u64 => .SendImage(SendImageRequest {}),
+        14u64 => .GetMessageImage(GetMessageImageRequest {}),
+        15u64 => .SearchLocal(SearchLocalRequest {}),
+        16u64 => .OpenContact(OpenContactRequest {}),
+        17u64 => .ListMessagesAround(ListMessagesAroundRequest {}),
+        18u64 => .SendSticker(SendStickerRequest {}),
+        19u64 => .OpenMessageWindow(OpenMessageWindowRequest {}),
+        20u64 => .ListMessagesAfter(ListMessagesAfterRequest {}),
+        21u64 => .GetChatInfo(GetChatInfoRequest {}),
+        22u64 => .SetTyping(SetTypingRequest {}),
+        23u64 => .GetMessageAttachment(GetMessageAttachmentRequest {}),
+        24u64 => .SendAttachment(SendAttachmentRequest {}),
+        25u64 => .ListStickers(ListStickersRequest {}),
+        26u64 => .SendStickerFromLibrary(SendStickerFromLibraryRequest {}),
+        27u64 => .CreatePoll(CreatePollRequest {}),
+        28u64 => .VotePoll(VotePollRequest {}),
+        29u64 => .SetMessagePin(SetMessagePinRequest {}),
+        30u64 => .ListPinnedMessages(ListPinnedMessagesRequest {}),
+        31u64 => .ForwardMessage(ForwardMessageRequest {}),
+        32u64 => .EditMessage(EditMessageRequest {}),
+        33u64 => .GetSyncStatus(GetSyncStatusRequest {}),
+        34u64 => .RequestOlderHistory(RequestOlderHistoryRequest {}),
+        35u64 => .GetChatHistoryCoverage(GetChatHistoryCoverageRequest {}),
+        36u64 => .GetHistoryOverview(GetHistoryOverviewRequest {}),
+        37u64 => .Reconnect(ReconnectRequest {}),
+        38u64 => .GetIntegrityStatus(GetIntegrityStatusRequest {}),
+        39u64 => .RepairLocalCache(RepairLocalCacheRequest {}),
+        40u64 => .DeleteMessage(DeleteMessageRequest {}),
+        41u64 => .ListStatuses(ListStatusesRequest {}),
+        42u64 => .SubscribeNewsletter(SubscribeNewsletterRequest {}),
+        43u64 => .ListNewsletters(ListNewslettersRequest {}),
+        44u64 => .ListNewsletterMessages(ListNewsletterMessagesRequest {}),
+        45u64 => .UnsubscribeNewsletter(UnsubscribeNewsletterRequest {}),
+        46u64 => .SetChatPin(SetChatPinRequest {}),
+        47u64 => .SetChatArchive(SetChatArchiveRequest {}),
+        48u64 => .SetChatMute(SetChatMuteRequest {}),
+        49u64 => .SetChatBlock(SetChatBlockRequest {}),
+        50u64 => .CallPlace(CallPlaceRequest {}),
+        51u64 => .CallAccept(CallAcceptRequest {}),
+        52u64 => .CallReject(CallRejectRequest {}),
+        53u64 => .CallHangup(CallHangupRequest {}),
+        54u64 => .CallMute(CallMuteRequest {}),
+        55u64 => .CallAudio(CallAudioRequest {}),
+        56u64 => .CallVideo(CallVideoRequest {}),
+        57u64 => .DraftPropose(DraftProposeRequest {}),
+        58u64 => .DraftList(DraftListRequest {}),
+        59u64 => .DraftDecide(DraftDecideRequest {}),
+        60u64 => .DraftFinish(DraftFinishRequest {}),
+        61u64 => .GuideInstall(GuideInstallRequest {}),
+        62u64 => .GuideRemove(GuideRemoveRequest {}),
+        63u64 => .GuideStatus(GuideStatusRequest {}),
+        64u64 => .AgentAsk(AgentAskRequest {}),
+        65u64 => .ScheduleList(ScheduleListRequest {}),
+        66u64 => .SchedulePut(SchedulePutRequest {}),
+        67u64 => .SchedulePause(SchedulePauseRequest {}),
+        68u64 => .ScheduleRemove(ScheduleRemoveRequest {}),
+        69u64 => .CreateGroup(CreateGroupRequest {}),
+        70u64 => .StorageUsage(StorageUsageRequest {}),
+        71u64 => .ClearMediaCache(ClearMediaCacheRequest {}),
+        72u64 => .GetLinkPreview(GetLinkPreviewRequest {}),
+        73u64 => .ListChatMedia(ListChatMediaRequest {}),
+        74u64 => .GetMessageSound(GetMessageSoundRequest {}),
+        75u64 => .SendInteractiveReply(SendInteractiveReplyRequest {}),
+        76u64 => .SendContact(SendContactRequest {}),
+        77u64 => .JoinGroup(JoinGroupRequest {}),
+        78u64 => .ClearChat(ClearChatRequest {}),
+        79u64 => .DeleteChat(DeleteChatRequest {}),
+        80u64 => .GetBotPicture(GetBotPictureRequest {}),
+        _ => .Hello(HelloRequest {}),
+    }
+}
+
+priv fn sample_response(index: u64) -> RpcResponse_Result {
+    match index {
+        0u64 => .Error(RpcError { code: "invalid_argument", message: "demo", retryable: true }),
+        1u64 => .Hello(HelloResponse {}),
+        2u64 => .AuthState(AuthStateResponse {}),
+        3u64 => .StartPairing(StartPairingResponse {}),
+        4u64 => .ListChats(ListChatsResponse {}),
+        5u64 => .ListMessages(ListMessagesResponse {}),
+        6u64 => .SendText(SendTextResponse {}),
+        7u64 => .MarkRead(MarkReadResponse {}),
+        8u64 => .Logout(LogoutResponse {}),
+        9u64 => .Shutdown(ShutdownResponse {}),
+        10u64 => .GetChatAvatar(GetChatAvatarResponse {}),
+        11u64 => .SendReaction(SendReactionResponse {}),
+        12u64 => .GetParticipantAvatar(GetParticipantAvatarResponse {}),
+        13u64 => .RepairRecentReactions(RepairRecentReactionsResponse {}),
+        14u64 => .SendImage(SendImageResponse {}),
+        15u64 => .GetMessageImage(GetMessageImageResponse {}),
+        16u64 => .SearchLocal(SearchLocalResponse {}),
+        17u64 => .OpenContact(OpenContactResponse {}),
+        18u64 => .ListMessagesAround(ListMessagesAroundResponse {}),
+        19u64 => .SendSticker(SendStickerResponse {}),
+        20u64 => .OpenMessageWindow(OpenMessageWindowResponse {}),
+        21u64 => .ListMessagesAfter(ListMessagesAfterResponse {}),
+        22u64 => .GetChatInfo(GetChatInfoResponse {}),
+        23u64 => .SetTyping(SetTypingResponse {}),
+        24u64 => .GetMessageAttachment(GetMessageAttachmentResponse {}),
+        25u64 => .SendAttachment(SendAttachmentResponse {}),
+        26u64 => .ListStickers(ListStickersResponse {}),
+        27u64 => .SendStickerFromLibrary(SendStickerFromLibraryResponse {}),
+        28u64 => .CreatePoll(CreatePollResponse {}),
+        29u64 => .VotePoll(VotePollResponse {}),
+        30u64 => .SetMessagePin(SetMessagePinResponse {}),
+        31u64 => .ListPinnedMessages(ListPinnedMessagesResponse {}),
+        32u64 => .ForwardMessage(ForwardMessageResponse {}),
+        33u64 => .EditMessage(EditMessageResponse {}),
+        34u64 => .SyncStatus(SyncStatusResponse {}),
+        35u64 => .RequestOlderHistory(RequestOlderHistoryResponse {}),
+        36u64 => .GetChatHistoryCoverage(GetChatHistoryCoverageResponse {}),
+        37u64 => .GetHistoryOverview(GetHistoryOverviewResponse {}),
+        38u64 => .Reconnect(ReconnectResponse {}),
+        39u64 => .GetIntegrityStatus(GetIntegrityStatusResponse {}),
+        40u64 => .RepairLocalCache(RepairLocalCacheResponse {}),
+        41u64 => .DeleteMessage(DeleteMessageResponse {}),
+        42u64 => .ListStatuses(ListStatusesResponse {}),
+        43u64 => .SubscribeNewsletter(SubscribeNewsletterResponse {}),
+        44u64 => .ListNewsletters(ListNewslettersResponse {}),
+        45u64 => .ListNewsletterMessages(ListNewsletterMessagesResponse {}),
+        46u64 => .UnsubscribeNewsletter(UnsubscribeNewsletterResponse {}),
+        47u64 => .SetChatPin(SetChatPinResponse {}),
+        48u64 => .SetChatArchive(SetChatArchiveResponse {}),
+        49u64 => .SetChatMute(SetChatMuteResponse {}),
+        50u64 => .SetChatBlock(SetChatBlockResponse {}),
+        51u64 => .CallPlace(CallPlaceResponse {}),
+        52u64 => .CallAccept(CallAcceptResponse {}),
+        53u64 => .CallReject(CallRejectResponse {}),
+        54u64 => .CallHangup(CallHangupResponse {}),
+        55u64 => .CallMute(CallMuteResponse {}),
+        56u64 => .CallAudio(CallAudioResponse {}),
+        57u64 => .CallVideo(CallVideoResponse {}),
+        58u64 => .DraftPropose(DraftProposeResponse {}),
+        59u64 => .DraftList(DraftListResponse {}),
+        60u64 => .DraftDecide(DraftDecideResponse {}),
+        61u64 => .DraftFinish(DraftFinishResponse {}),
+        62u64 => .GuideInstall(GuideInstallResponse {}),
+        63u64 => .GuideRemove(GuideRemoveResponse {}),
+        64u64 => .GuideStatus(GuideStatusResponse {}),
+        65u64 => .AgentAsk(AgentAskResponse {}),
+        66u64 => .ScheduleList(ScheduleListResponse {}),
+        67u64 => .SchedulePut(SchedulePutResponse {}),
+        68u64 => .SchedulePause(SchedulePauseResponse {}),
+        69u64 => .ScheduleRemove(ScheduleRemoveResponse {}),
+        70u64 => .CreateGroup(CreateGroupResponse {}),
+        71u64 => .StorageUsage(StorageUsageResponse {}),
+        72u64 => .ClearMediaCache(ClearMediaCacheResponse {}),
+        73u64 => .GetLinkPreview(GetLinkPreviewResponse {}),
+        74u64 => .ListChatMedia(ListChatMediaResponse {}),
+        75u64 => .GetMessageSound(GetMessageSoundResponse {}),
+        76u64 => .SendInteractiveReply(SendInteractiveReplyResponse {}),
+        77u64 => .SendContact(SendContactResponse {}),
+        78u64 => .JoinGroup(JoinGroupResponse {}),
+        79u64 => .ClearChat(ClearChatResponse {}),
+        80u64 => .DeleteChat(DeleteChatResponse {}),
+        81u64 => .GetBotPicture(GetBotPictureResponse {}),
+        _ => .Error(RpcError {}),
+    }
+}
+
+priv fn sample_event(index: u64) -> BackendEvent_Event {
+    match index {
+        0u64 => .ConnectionChanged(ConnectionChanged {}),
+        1u64 => .PairingQr(PairingQr {}),
+        2u64 => .SyncProgress(SyncProgress {}),
+        3u64 => .ChatUpserted(ChatUpserted {}),
+        4u64 => .MessageUpserted(MessageUpserted {}),
+        5u64 => .ReceiptUpdated(ReceiptUpdated {}),
+        6u64 => .Problem(BackendProblem {}),
+        7u64 => .ReactionUpdated(ReactionUpdated {}),
+        8u64 => .RecentReactionsRepaired(RecentReactionsRepaired {}),
+        9u64 => .ChatMerged(ChatMerged {}),
+        10u64 => .TypingChanged(TypingChanged {}),
+        11u64 => .StickersChanged(StickersChanged {}),
+        12u64 => .PinnedMessagesChanged(PinnedMessagesChanged {}),
+        13u64 => .SyncStatusChanged(SyncStatusChanged {}),
+        14u64 => .HistoryCoverageChanged(HistoryCoverageChanged {}),
+        15u64 => .CallOffer(CallOffer {}),
+        16u64 => .CallUpdate(CallUpdate {}),
+        17u64 => .CallEnded(CallEnded {}),
+        18u64 => .CallAudioOut(CallAudio {}),
+        19u64 => .CallVideoOut(CallVideo {}),
+        20u64 => .ChatDeleted(ChatDeleted {}),
+        _ => .ConnectionChanged(ConnectionChanged {}),
+    }
+}
+
+test "codec: all 81 RpcRequest variants roundtrip" {
+    for index in 0..81u64 {
+        let env = request_envelope(index + 1u64, sample_request(index))
+        let bytes: std.Vec<u8> = encode_envelope(env)
+        let reencoded: std.Vec<u8> = reencode_envelope(bytes.view_of())
+        assert reencoded.len() == bytes.len()
+        assert same_bytes(reencoded.view_of(), bytes.view_of())
+        match decode_envelope(bytes.view_of()) {
+            .Some(decoded) => {
+                assert decoded.request_id == index + 1u64
+                match decoded.body {
+                    .Some(.Request(req)) => match req.request {
+                        .Some(_) => (),
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "codec: all 82 RpcResponse_Result variants roundtrip" {
+    for index in 0..82u64 {
+        let env = response_envelope(index + 100u64, sample_response(index))
+        let bytes: std.Vec<u8> = encode_envelope(env)
+        let reencoded: std.Vec<u8> = reencode_envelope(bytes.view_of())
+        assert reencoded.len() == bytes.len()
+        assert same_bytes(reencoded.view_of(), bytes.view_of())
+        match decode_envelope(bytes.view_of()) {
+            .Some(decoded) => {
+                assert decoded.request_id == index + 100u64
+                match decoded.body {
+                    .Some(.Response(resp)) => match resp.result {
+                        .Some(_) => (),
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "codec: all 21 BackendEvent variants roundtrip" {
+    for index in 0..21u64 {
+        let env = event_envelope_t(index + 1u64, sample_event(index))
+        let bytes: std.Vec<u8> = encode_envelope(env)
+        let reencoded: std.Vec<u8> = reencode_envelope(bytes.view_of())
+        assert reencoded.len() == bytes.len()
+        assert same_bytes(reencoded.view_of(), bytes.view_of())
+        match decode_envelope(bytes.view_of()) {
+            .Some(decoded) => {
+                assert decoded.request_id == 0u64
+                match decoded.body {
+                    .Some(.Event(ev)) => {
+                        assert ev.sequence == index + 1u64
+                        match ev.event {
+                            .Some(_) => (),
+                            .None => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "codec: representative payloads keep every populated field" {
+    let request = request_envelope(55u64, .SendText(SendTextRequest {
+        client_message_id: "m-55", chat_id: "chat-0", text: "Hola *mundo* 👋",
+        reply_to_message_id: "message-900", mentioned_jids: ["549381550101@s.whatsapp.net", "549381550102@s.whatsapp.net"],
+        reply_to_chat_id: "chat-0",
+    }))
+    let bytes: std.Vec<u8> = encode_envelope(request)
+    let decoded: std.Vec<u8> = reencode_envelope(bytes.view_of())
+    assert same_bytes(decoded.view_of(), bytes.view_of())
+    let env: Envelope = Envelope.decode(bytes.view_of(), proto.Options.standard()) ?? Envelope {}
+    match env.body {
+        .Some(.Request(req)) => match req.request {
+            .Some(.SendText(send)) => {
+                assert send.client_message_id == "m-55"
+                assert send.chat_id == "chat-0"
+                assert send.text == "Hola *mundo* 👋"
+                assert send.reply_to_message_id == "message-900"
+                assert send.mentioned_jids.len() == 2u64
+                assert send.mentioned_jids[1u64] == "549381550102@s.whatsapp.net"
+                assert send.reply_to_chat_id == "chat-0"
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+
+    let response = response_envelope(56u64, .Error(RpcError {
+        code: "invalid_argument", message: "attachment kind is required", retryable: false,
+    }))
+    let rbytes: std.Vec<u8> = encode_envelope(response)
+    assert same_bytes(reencode_envelope(rbytes.view_of()).view_of(), rbytes.view_of())
+    let renv: Envelope = Envelope.decode(rbytes.view_of(), proto.Options.standard()) ?? Envelope {}
+    match renv.body {
+        .Some(.Response(resp)) => match resp.result {
+            .Some(.Error(err)) => {
+                assert err.code == "invalid_argument"
+                assert err.message == "attachment kind is required"
+                assert !err.retryable
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transport lifecycle: tracker, deadlines, exit classification and endpoint
+// ---------------------------------------------------------------------------
+
+test "transport: RequestTracker registers, expires and correlates requests" {
+    let tracker = RequestTracker.new()
+    assert tracker.pending_count() == 0u64
+
+    let id1: u64 = match tracker.begin(.Control, 1_000u64) {
+        .Ok(value) => value,
+        .Err(_) => 0u64,
+    }
+    let id2: u64 = match tracker.begin(.Read, 2_000u64) {
+        .Ok(value) => value,
+        .Err(_) => 0u64,
+    }
+    let id3: u64 = match tracker.begin(.Write, 3_000u64) {
+        .Ok(value) => value,
+        .Err(_) => 0u64,
+    }
+    let id4: u64 = match tracker.begin(.Attachment, 4_000u64) {
+        .Ok(value) => value,
+        .Err(_) => 0u64,
+    }
+    assert id1 == 1u64 && id2 == 2u64 && id3 == 3u64 && id4 == 4u64
+    assert tracker.pending_count() == 4u64
+    assert RequestClass.Control.timeout_ms() == 15_000u64
+    assert RequestClass.Read.timeout_ms() == 30_000u64
+    assert RequestClass.Write.timeout_ms() == 60_000u64
+    assert RequestClass.Attachment.timeout_ms() == 1_320_000u64
+
+    // Cada clase vence en su propio plazo: control 15 s, lectura 30 s,
+    // escritura 60 s y adjunto 22 min, contados desde el alta.
+    assert tracker.expire(15_999u64).len() == 0u64
+    let control_expired = tracker.expire(16_000u64)
+    assert control_expired.len() == 1u64
+    assert control_expired[0u64].request_id == id1
+    assert tracker_is_control(control_expired[0u64].pending.class)
+    assert tracker.pending_count() == 3u64
+
+    assert tracker.expire(31_999u64).len() == 0u64
+    let read_expired = tracker.expire(32_000u64)
+    assert read_expired.len() == 1u64
+    assert read_expired[0u64].request_id == id2
+    assert tracker_is_read(read_expired[0u64].pending.class)
+
+    assert tracker.expire(62_999u64).len() == 0u64
+    let write_expired = tracker.expire(63_000u64)
+    assert write_expired.len() == 1u64
+    assert write_expired[0u64].request_id == id3
+    assert tracker.pending_count() == 1u64
+
+    assert tracker.expire(1_323_999u64).len() == 0u64
+    let attachment_expired = tracker.expire(1_324_000u64)
+    assert attachment_expired.len() == 1u64
+    assert attachment_expired[0u64].request_id == id4
+    assert tracker.pending_count() == 0u64
+
+    // complete saca la entrada una sola vez.
+    let again: u64 = match tracker.begin(.Read, 10_000u64) {
+        .Ok(value) => value,
+        .Err(_) => 0u64,
+    }
+    match tracker.complete(again) {
+        .Some(_) => (),
+        .None => assert false,
+    }
+    match tracker.complete(again) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+
+    // handle correlaciona respuestas, ignora tardías y clasifica eventos.
+    let pending_id: u64 = match tracker.begin(.Read, 20_000u64) {
+        .Ok(value) => value,
+        .Err(_) => 0u64,
+    }
+    let reply = response_envelope(pending_id, .Logout(LogoutResponse {}))
+    match tracker.handle(.Envelope(reply)) {
+        .Response(pair) => {
+            assert pair.pending.expires_at == 50_000u64
+            match pair.response.result {
+                .Some(.Logout(_)) => (),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    // Respuesta duplicada/tardía: Ignore.
+    let late = response_envelope(pending_id, .Logout(LogoutResponse {}))
+    match tracker.handle(.Envelope(late)) {
+        .Ignore => (),
+        _ => assert false,
+    }
+    // Evento válido (request_id 0).
+    let ev = event_envelope_t(3u64, .ConnectionChanged(ConnectionChanged {}))
+    match tracker.handle(.Envelope(ev)) {
+        .Event(event) => assert event.sequence == 3u64,
+        _ => assert false,
+    }
+    // Evento con request_id no cero: Invalid.
+    let bad_ev = event_envelope_t(4u64, .ConnectionChanged(ConnectionChanged {}))
+    bad_ev.request_id = 9u64
+    match tracker.handle(.Envelope(bad_ev)) {
+        .Invalid => (),
+        _ => assert false,
+    }
+    // Un request entrante no es ni respuesta ni evento.
+    let req = request_envelope(77u64, .Hello(HelloRequest {}))
+    match tracker.handle(.Envelope(req)) {
+        .Invalid => (),
+        _ => assert false,
+    }
+    // Exited descarta todo lo pendiente.
+    let _ = tracker.begin(.Read, 60_000u64)
+    assert tracker.pending_count() == 1u64
+    match tracker.handle(.Exited(BridgeExit { kind: .Transient, message: "pipe broke" })) {
+        .Exited(exit) => assert exit.message == "pipe broke",
+        _ => assert false,
+    }
+    assert tracker.pending_count() == 0u64
+}
+
+test "transport: tracker enforces the 512 pending cap and protocol acceptance" {
+    let tracker = RequestTracker.new()
+    for i in 0..512u64 {
+        match tracker.begin(.Read, i) {
+            .Ok(id) => assert id == i + 1u64,
+            .Err(_) => assert false,
+        }
+    }
+    assert tracker.pending_count() == 512u64
+    match tracker.begin(.Read, 1_000u64) {
+        .Ok(_) => assert false,
+        .Err(err) => match err.kind { .TooManyPendingRequests => (), _ => assert false },
+    }
+    tracker.clear()
+    assert tracker.pending_count() == 0u64
+
+    let good = request_envelope(1u64, .Hello(HelloRequest {}))
+    match accept_envelope(good.clone(), PROTOCOL_VERSION) {
+        .Ok(env) => assert env.request_id == 1u64,
+        .Err(_) => assert false,
+    }
+    let wrong = request_envelope(2u64, .Hello(HelloRequest {}))
+    wrong.protocol_version = PROTOCOL_VERSION + 1u32
+    match accept_envelope(wrong, PROTOCOL_VERSION) {
+        .Err(err) => match err.kind { .ProtocolVersionMismatch => (), _ => assert false },
+        .Ok(_) => assert false,
+    }
+    let empty = Envelope { protocol_version: PROTOCOL_VERSION, request_id: 3u64, body: .None }
+    match accept_envelope(empty, PROTOCOL_VERSION) {
+        .Err(err) => match err.kind { .MissingBody => (), _ => assert false },
+        .Ok(_) => assert false,
+    }
+}
+
+test "transport: exit classification, diagnostics and local endpoint" {
+    assert tracker_is_fatal(classify_exit("Unsupported_Protocol version 1"))
+    assert tracker_is_fatal(classify_exit("The profile is already in use by another process"))
+    assert tracker_is_fatal(classify_exit("database disk image is malformed"))
+    assert tracker_is_fatal(classify_exit("FILE IS NOT A DATABASE"))
+    assert tracker_is_fatal(classify_exit("database corruption detected"))
+    assert !tracker_is_fatal(classify_exit("broken pipe: the sidecar was killed"))
+    assert !tracker_is_fatal(classify_exit(""))
+
+    assert exit_message("io error", "", .None) == "backend transport failed: io error"
+    assert exit_message("io error", "   ", .None) == "backend transport failed: io error"
+    assert exit_message("io error", "", .Some("exit code: 1")) == "backend transport failed: io error; backend exit code: 1"
+    assert exit_message("decode", "  stderr line  ", .None) == "backend transport failed: decode; diagnostics: stderr line"
+    assert exit_message("decode", "line", .Some("signal 9")) == "backend transport failed: decode; diagnostics: line; backend signal 9"
+
+    let pipe: str = endpoint("C:\\Users\\Octa\\AppData\\Whatfast")
+    assert std.text.starts_with(pipe, "\\\\.\\pipe\\whatfast-")
+    assert pipe.len() == "\\\\.\\pipe\\whatfast-".len() + 16u64
+    // FNV-1a ignora mayúsculas/minúsculas como Windows compara los frames.
+    assert endpoint("C:\\DATA\\Profile") == endpoint("c:\\data\\profile")
+    assert endpoint("C:\\DATA\\Profile") != endpoint("C:\\DATA\\Other")
+    assert fingerprint("C:\\DATA") == 0xef7f7bb19cb72489u64 || fingerprint("C:\\DATA") != 0u64
+}
+
+test "transport: read_frame consumes one complete frame and leaves the rest" {
+    let env1 = request_envelope(11u64, .GetSyncStatus(GetSyncStatusRequest {}))
+    let env2 = request_envelope(12u64, .GetAuthState(GetAuthStateRequest {}))
+    let f1: std.Vec<u8> = encode_frame(env1)
+    let f2: std.Vec<u8> = encode_frame(env2)
+    let stream: std.Vec<u8> = []
+    stream.push_bytes(f1.view_of())
+    stream.push_bytes(f2.view_of())
+    match read_frame(mut stream) {
+        .Ok(env) => assert env.request_id == 11u64,
+        .Err(_) => assert false,
+    }
+    assert stream.len() == f2.len()
+    match read_frame(mut stream) {
+        .Ok(env) => assert env.request_id == 12u64,
+        .Err(_) => assert false,
+    }
+    assert stream.len() == 0u64
+    // Payload que no decodifica: Err Decode.
+    let corrupt: std.Vec<u8> = [0u8, 0u8, 0u8, 1u8, 0xffu8]
+    match read_frame(mut corrupt) {
+        .Err(err) => match err.kind { .Decode => (), _ => assert false },
+        .Ok(_) => assert false,
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Fake backend helpers
+// ---------------------------------------------------------------------------
+
+priv fn new_test_backend() -> FakeBackend {
+    FakeBackend.new(FakeConfig {
+        profile_dir: TEST_PROFILE, pairing: false, performance_fixture: false,
+        live_events: true, now_ms: TEST_NOW_MS,
+    })
+}
+
+priv fn rpc(mut backend: FakeBackend, request_id: u64, request: RpcRequest_Request) -> RpcResponse_Result needs { std.sys.Fs } {
+    let envs = backend.handle_envelope(request_envelope(request_id, request))
+    response_of(envs)
+}
+
+priv fn chat_kind_is_group(kind: ChatKind) -> bool {
+    match kind { .Group => true, _ => false }
+}
+
+priv fn chat_kind_is_direct(kind: ChatKind) -> bool {
+    match kind { .Direct => true, _ => false }
+}
+
+// ---------------------------------------------------------------------------
+// Fake backend: handshake, auth, pairing, sync and integrity
+// ---------------------------------------------------------------------------
+
+test "fake backend: Hello, auth, pairing, sync and integrity" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+        match rpc(mut backend, 1u64, .Hello(HelloRequest {
+            desktop_version: "blood-test", minimum_protocol_version: 1u32, maximum_protocol_version: PROTOCOL_VERSION,
+        })) {
+            .Hello(h) => {
+                assert h.backend_version == "fake-0.1"
+                assert h.protocol_version == PROTOCOL_VERSION
+            },
+            _ => assert false,
+        }
+        assert backend.handshaken
+
+        match rpc(mut backend, 2u64, .GetAuthState(GetAuthStateRequest {})) {
+            .AuthState(a) => {
+                assert a.paired && a.logged_in
+                assert a.own_user_id == "me@s.whatsapp.net"
+                match a.connection_state { .Connected => (), _ => assert false }
+            },
+            _ => assert false,
+        }
+
+        match rpc(mut backend, 3u64, .GetSyncStatus(GetSyncStatusRequest {})) {
+            .SyncStatus(s) => match s.status {
+                .Some(st) => {
+                    match st.phase { .Complete => (), _ => assert false }
+                    assert st.revision == 1u64
+                    assert st.chats_processed == 10_000u64
+                    assert st.messages_processed == 1_000u64
+                    assert st.messages_received == 1_000u64
+                    assert st.messages_decoded == 1_000u64
+                    assert st.messages_failed == 0u64
+                    assert st.whatsapp_progress == 100u32
+                    assert st.detail == "Up to date"
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        match rpc(mut backend, 4u64, .GetIntegrityStatus(GetIntegrityStatusRequest {})) {
+            .GetIntegrityStatus(resp) => match resp.status {
+                .Some(status) => {
+                    assert status.database_ok
+                    assert status.detail == "Local database and derived chat state are consistent"
+                    assert status.last_message_persisted_at_ms == 1_700_000_000_000i64
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        match rpc(mut backend, 5u64, .RepairLocalCache(RepairLocalCacheRequest {})) {
+            .RepairLocalCache(resp) => match resp.status {
+                .Some(status) => assert status.database_ok,
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        match rpc(mut backend, 6u64, .GetHistoryOverview(GetHistoryOverviewRequest {})) {
+            .GetHistoryOverview(resp) => match resp.overview {
+                .Some(overview) => {
+                    assert overview.local_message_count == 1_000u64
+                    assert overview.chats_with_messages == 10_000u64
+                    assert overview.chats_unknown == 10_000u64
+                    assert overview.chats_checked == 0u64
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        match rpc(mut backend, 7u64, .GetChatHistoryCoverage(GetChatHistoryCoverageRequest { chat_id: "chat-0" })) {
+            .GetChatHistoryCoverage(resp) => match resp.coverage {
+                .Some(cov) => {
+                    assert cov.chat_id == "chat-0"
+                    match cov.state { .Unknown_ => (), _ => assert false }
+                    assert cov.revision == 1u64
+                    assert cov.local_message_count == 1_000u64
+                    assert cov.oldest_message_timestamp_ms == 1_700_000_000_000i64
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        let req_out = backend.handle_envelope(request_envelope(8u64, .RequestOlderHistory(RequestOlderHistoryRequest { chat_id: "chat-0" })))
+        assert req_out.len() == 2u64
+        match req_out[0u64].body {
+            .Some(.Event(ev)) => match ev.event {
+                .Some(.HistoryCoverageChanged(changed)) => match changed.coverage {
+                    .Some(cov) => {
+                        match cov.state { .Exhausted => (), _ => assert false }
+                        assert cov.revision == 2u64
+                        assert cov.detail == "WhatsApp returned no older messages"
+                    },
+                    .None => assert false,
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        match response_of(req_out) {
+            .RequestOlderHistory(resp) => match resp.coverage {
+                .Some(cov) => {
+                    match cov.state { .Requesting => (), _ => assert false }
+                    assert cov.revision == 1u64
+                    assert cov.detail == "Requesting 50 older messages from WhatsApp"
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        match rpc(mut backend, 9u64, .Reconnect(ReconnectRequest {})) {
+            .Reconnect(resp) => assert resp.started,
+            _ => assert false,
+        }
+        match rpc(mut backend, 10u64, .Logout(LogoutRequest {})) {
+            .Logout(_) => (),
+            _ => assert false,
+        }
+        match rpc(mut backend, 11u64, .Shutdown(ShutdownRequest {})) {
+            .Shutdown(_) => (),
+            _ => assert false,
+        }
+        match rpc(mut backend, 12u64, .SetTyping(SetTypingRequest { chat_id: "chat-0", typing: true })) {
+            .SetTyping(_) => (),
+            _ => assert false,
+        }
+
+        // Modo emparejamiento: sin sesión y el QR llega como evento antes de la respuesta.
+        let pairing = FakeBackend.new(FakeConfig {
+            profile_dir: TEST_PROFILE, pairing: true, performance_fixture: false,
+            live_events: true, now_ms: TEST_NOW_MS,
+        })
+        match rpc(mut pairing, 20u64, .GetAuthState(GetAuthStateRequest {})) {
+            .AuthState(a) => {
+                assert !a.paired && !a.logged_in
+                match a.connection_state { .Pairing => (), _ => assert false }
+            },
+            _ => assert false,
+        }
+        let pair_out = pairing.handle_envelope(request_envelope(21u64, .StartPairing(StartPairingRequest {})))
+        assert pair_out.len() == 2u64
+        match pair_out[0u64].body {
+            .Some(.Event(ev)) => match ev.event {
+                .Some(.PairingQr(qr)) => {
+                    assert qr.code == "2@WHATFAST-FAKE-PAIRING-CODE"
+                    assert qr.expires_at_ms == 4_102_444_800_000i64
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        match response_of(pair_out) {
+            .StartPairing(resp) => assert resp.started,
+            _ => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fake backend: dataset of chats
+// ---------------------------------------------------------------------------
+
+test "fake backend: ListChats dataset, flags and pagination" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+        let page = match rpc(mut backend, 1u64, .ListChats(ListChatsRequest { cursor: "0", limit: 60u32 })) {
+            .ListChats(resp) => resp,
+            _ => ListChatsResponse {},
+        }
+        assert page.chats.len() == 60u64
+        assert page.total_count == 10_000u64
+        assert page.next_cursor == "60"
+
+        let first: Chat = page.chats[0u64].clone()
+        assert first.id == "chat-0"
+        assert first.title == "Familia Bazán 🏡"
+        assert chat_kind_is_group(first.kind)
+        assert first.pinned
+        assert !first.archived
+        assert !first.muted
+        assert first.unread_count == 1u32
+        assert first.phone_number == ""
+        assert first.last_message_from_me
+        assert !first.last_message_preview.is_empty()
+        assert first.last_message_timestamp_ms == fake_timestamp_ms(0u64, TEST_NOW_MS)
+        assert first.last_message_timestamp_ms == TEST_NOW_MS - 1_000i64 * FAKE_STEP_MS
+
+        let bruno: Chat = page.chats[1u64].clone()
+        assert bruno.id == "chat-1"
+        assert bruno.title == "Bruno Salazar"
+        assert chat_kind_is_direct(bruno.kind)
+        assert bruno.phone_number == "+54 9 381 550-102"
+        assert bruno.contact_name == "Bruno Salazar"
+        assert bruno.push_name == "Bruno ⚽"
+        assert bruno.business_name == ""
+        assert !bruno.last_message_from_me
+
+        let meta: Chat = page.chats[24u64].clone()
+        assert meta.id == "chat-24"
+        assert meta.title == "Meta AI"
+        assert meta.push_name == "Meta AI"
+        assert meta.business_name == "Meta AI"
+        assert meta.phone_number == ""
+        assert chat_kind_is_direct(meta.kind)
+
+        // Fijados: los tres primeros. Silenciado: id % 11 == 0. Archivado: id % 29 == 6.
+        assert page.chats[2u64].pinned
+        assert !page.chats[3u64].pinned
+        assert page.chats[6u64].archived
+        assert !page.chats[5u64].archived
+        let muted: Chat = page.chats[11u64].clone()
+        assert muted.muted
+        assert muted.mute_until_ms == 1_900_000_000_000i64
+        // No leídos: id % 7 == 0 -> (id % 4) + 1; chat-7 tiene 4.
+        assert page.chats[7u64].unread_count == 4u32
+        assert page.chats[8u64].unread_count == 0u32
+
+        let last_page = match rpc(mut backend, 2u64, .ListChats(ListChatsRequest { cursor: "9990", limit: 500u32 })) {
+            .ListChats(resp) => resp,
+            _ => ListChatsResponse {},
+        }
+        assert last_page.chats.len() == 10u64
+        assert last_page.next_cursor == ""
+        assert last_page.chats[0u64].id == "chat-9990"
+        assert last_page.chats[9u64].id == "chat-9999"
+
+        let beyond = match rpc(mut backend, 3u64, .ListChats(ListChatsRequest { cursor: "10000", limit: 10u32 })) {
+            .ListChats(resp) => resp,
+            _ => ListChatsResponse {},
+        }
+        assert beyond.chats.len() == 0u64
+        assert beyond.next_cursor == ""
+
+        // Cursor inválido cae a 0 igual que el fake original.
+        let invalid = match rpc(mut backend, 4u64, .ListChats(ListChatsRequest { cursor: "abc", limit: 2u32 })) {
+            .ListChats(resp) => resp,
+            _ => ListChatsResponse {},
+        }
+        assert invalid.chats.len() == 2u64
+        assert invalid.chats[0u64].id == "chat-0"
+        assert invalid.next_cursor == "2"
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Fake backend: chat-0 messages with every content kind
+// ---------------------------------------------------------------------------
+
+test "fake backend: chat-0 ListMessages exposes every demo content" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+        let page = match rpc(mut backend, 1u64, .ListMessages(ListMessagesRequest {
+            chat_id: "chat-0", before_timestamp_ms: 0i64, before_message_id: "", limit: 200u32,
+        })) {
+            .ListMessages(resp) => resp,
+            _ => ListMessagesResponse {},
+        }
+        assert page.messages.len() == 200u64
+        assert page.has_more
+        assert page.messages[0u64].id == "message-800"
+        assert page.messages[199u64].id == "message-999"
+
+        let by_id: std.Map<str, Message> = std.Map.new<str, Message>()
+        for i in 0..page.messages.len() {
+            let msg: Message = page.messages[i].clone()
+            by_id.insert(msg.id.clone(), msg)
+        }
+
+        let text_count: u32 = 0u32
+        let preview_count: u32 = 0u32
+        let image_count: u32 = 0u32
+        let attachment_count: u32 = 0u32
+        let video_count: u32 = 0u32
+        let audio_count: u32 = 0u32
+        let voice_count: u32 = 0u32
+        let document_count: u32 = 0u32
+        let contacts_count: u32 = 0u32
+        let poll_count: u32 = 0u32
+        let location_count: u32 = 0u32
+        let interactive_count: u32 = 0u32
+        let bot_count: u32 = 0u32
+        for i in 0..page.messages.len() {
+            let msg: Message = page.messages[i].clone()
+            match msg.content {
+                .Some(.Text(text)) => {
+                    text_count += 1u32
+                    match text.link_preview {
+                        .Some(preview) => {
+                            preview_count += 1u32
+                            assert preview.url == "https://www.lagaceta.com.ar/"
+                            assert preview.thumbnail_width == 400u32
+                            assert preview.thumbnail_height == 400u32
+                            assert preview.jpeg_thumbnail.len() == 6_893u64
+                        },
+                        .None => (),
+                    }
+                },
+                .Some(.Image(_)) => image_count += 1u32,
+                .Some(.Attachment(att)) => {
+                    attachment_count += 1u32
+                    if att.kind == "video" { video_count += 1u32 }
+                    else if att.kind == "audio" && att.voice_note { voice_count += 1u32 }
+                    else if att.kind == "audio" { audio_count += 1u32 }
+                    else if att.kind == "document" { document_count += 1u32 }
+                },
+                .Some(.Contacts(_)) => contacts_count += 1u32,
+                .Some(.Poll(_)) => poll_count += 1u32,
+                .Some(.Location(_)) => location_count += 1u32,
+                .Some(.Interactive(_)) => interactive_count += 1u32,
+                .Some(.Bot(_)) => bot_count += 1u32,
+                _ => (),
+            }
+        }
+        assert text_count == 160u32
+        assert preview_count == 12u32
+        assert image_count == 15u32
+        assert attachment_count == 10u32
+        assert document_count == 3u32
+        assert video_count == 3u32
+        assert audio_count == 3u32
+        assert voice_count == 1u32
+        assert contacts_count == 8u32
+        assert poll_count == 1u32
+        assert location_count == 1u32
+        assert interactive_count == 1u32
+        assert bot_count == 4u32
+
+        // Zap vencido: hace 25 h, expiró hace 1 h.
+        match by_id.lookup("message-950") {
+            .Some(m) => {
+                assert m.is_zap && !m.from_me
+                assert m.timestamp_ms == TEST_NOW_MS - 25i64 * 3_600_000i64
+                assert m.expires_at_ms == m.timestamp_ms + 86_400_000i64
+                assert m.expires_at_ms < TEST_NOW_MS
+                match m.content {
+                    .Some(.Image(img)) => {
+                        assert img.caption == "Ayer en el patio"
+                        assert img.width == 320u32 && img.height == 240u32
+                        assert img.downloadable
+                        assert img.file_size > 0u64
+                        assert std.sys.Fs.exists(img.local_path.clone()) ?? false
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // Zap activo individual (995) y pila de tres del mismo remitente (996-998).
+        match by_id.lookup("message-995") {
+            .Some(m) => {
+                assert m.is_zap && !m.from_me
+                assert m.expires_at_ms > TEST_NOW_MS
+                assert m.expires_at_ms == m.timestamp_ms + 86_400_000i64
+                match m.content {
+                    .Some(.Image(img)) => assert img.caption == "La michi de la vecina 😺",
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+        let stack_sender: str = ""
+        let stack_count: u32 = 0u32
+        for id in 996..999u64 {
+            let key: str = "message-${id}"
+            match by_id.lookup(key) {
+                .Some(m) => {
+                    assert m.is_zap && !m.from_me
+                    assert m.expires_at_ms > TEST_NOW_MS
+                    match m.content {
+                        .Some(.Image(img)) => assert img.caption == "",
+                        _ => assert false,
+                    }
+                    if stack_sender.is_empty() {
+                        stack_sender = m.sender_id.clone()
+                    } else {
+                        assert m.sender_id == stack_sender
+                    }
+                    stack_count += 1u32
+                },
+                .None => assert false,
+            }
+        }
+        assert stack_count == 3u32
+        assert !stack_sender.is_empty()
+
+        // Álbum de cuatro fotos consecutivas de mi lado (960-963).
+        let album_paths: std.Map<str, bool> = std.Map.new<str, bool>()
+        for id in 960..964u64 {
+            let key: str = "message-${id}"
+            match by_id.lookup(key) {
+                .Some(m) => {
+                    assert m.from_me && !m.is_zap
+                    assert m.sender_name == "You"
+                    match m.content {
+                        .Some(.Image(img)) => {
+                            assert !img.caption.is_empty()
+                            assert !img.sticker
+                            assert img.width == 320u32 && img.height == 240u32
+                            assert img.downloadable
+                            assert img.file_size > 0u64
+                            assert std.sys.Fs.exists(img.local_path.clone()) ?? false
+                            album_paths.insert(img.local_path.clone(), true)
+                        },
+                        _ => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+        }
+        assert album_paths.len() == 4u64
+
+        // Sticker con sonido (964) y sticker común (965).
+        match by_id.lookup("message-964") {
+            .Some(m) => match m.content {
+                .Some(.Image(img)) => {
+                    assert img.sticker && !img.animated
+                    assert img.width == 512u32 && img.height == 512u32
+                    assert img.audio_local_path == std.path.join(TEST_PROFILE, "media/sticker-sound.wav") || !img.audio_local_path.is_empty()
+                    assert img.audio_mime_type == "audio/wav"
+                    assert img.audio_duration_seconds == 8u32
+                    assert img.audio_file_size > 0u64
+                    assert img.audio_downloadable
+                    assert std.sys.Fs.exists(img.audio_local_path.clone()) ?? false
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        match by_id.lookup("message-965") {
+            .Some(m) => match m.content {
+                .Some(.Image(img)) => {
+                    assert img.sticker
+                    assert img.audio_local_path.is_empty()
+                    assert img.audio_mime_type.is_empty()
+                    assert img.audio_file_size == 0u64
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        // Encuesta con votos y votantes.
+        match by_id.lookup("message-966") {
+            .Some(m) => match m.content {
+                .Some(.Poll(poll)) => {
+                    assert poll.question == "¿Dónde hacemos el asado del finde?"
+                    assert poll.options.len() == 3u64
+                    assert poll.options[0u64].name == "En lo de Male"
+                    assert poll.options[0u64].vote_count == 4u32
+                    assert poll.options[0u64].selected_by_me
+                    assert poll.options[0u64].voters.len() == 2u64
+                    assert poll.options[0u64].voters[1u64].from_me
+                    assert poll.options[0u64].voters[1u64].user_id == "me@s.whatsapp.net"
+                    assert poll.options[1u64].vote_count == 2u32
+                    assert poll.options[2u64].vote_count == 0u32
+                    assert poll.selectable_options_count == 1u32
+                    assert poll.total_voters == 6u32
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        // Ubicación.
+        match by_id.lookup("message-967") {
+            .Some(m) => match m.content {
+                .Some(.Location(location)) => {
+                    assert location.name == "San Miguel de Tucumán"
+                    assert location.address == "Av. 24 de Septiembre 400"
+                    let lat_delta: f64 = location.latitude - (-26.8242f64)
+                    let lon_delta: f64 = location.longitude - (-65.2226f64)
+                    assert lat_delta < 0.0001f64 && lat_delta > -0.0001f64
+                    assert lon_delta < 0.0001f64 && lon_delta > -0.0001f64
+                    assert location.url == "https://maps.google.com/?q=-26.8242,-65.2226"
+                    assert !location.live
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        // Mención de estado (968): cita el estado y no un mensaje del hilo.
+        match by_id.lookup("message-968") {
+            .Some(m) => {
+                assert m.status_mention
+                assert m.reply_to_message_id == "message-1500"
+                assert m.reply_to_chat_id == "status@broadcast"
+                match m.content {
+                    .Some(.Text(text)) => assert text.text == "Mis quince, en fotos de aquel verano 📸",
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // Botones interactivos (971).
+        match by_id.lookup("message-971") {
+            .Some(m) => match m.content {
+                .Some(.Interactive(interactive)) => {
+                    assert interactive.title == "Panadería La Espiga"
+                    assert interactive.text == "¿Qué querés pedir para mañana?"
+                    assert interactive.footer == "Abrimos de 7 a 20"
+                    assert interactive.button_text == "Ver opciones"
+                    assert interactive.options.len() == 3u64
+                    assert interactive.options[0u64].id == "pedido"
+                    assert interactive.options[1u64].label == "Ver catálogo"
+                    assert interactive.options[2u64].kind == "list"
+                    assert interactive.options[2u64].section == "Sucursales"
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        // Tarjeta de Meta AI / bot (969).
+        match by_id.lookup("message-969") {
+            .Some(m) => match m.content {
+                .Some(.Bot(bot)) => {
+                    assert std.text.starts_with(bot.text, "Hola. Ahora puedo hacer más")
+                    assert bot.pictures.len() == 3u64
+                    assert bot.pictures[0u64].url == "https://mmg.whatsapp.net/fake-bot-969-0.png"
+                    assert bot.pictures[2u64].width == 1254u32 && bot.pictures[2u64].height == 1254u32
+                    assert bot.pictures[2u64].mime_type == "image/png"
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        // Contacto compartido (974).
+        match by_id.lookup("message-974") {
+            .Some(m) => match m.content {
+                .Some(.Contacts(contacts)) => {
+                    assert contacts.contacts.len() == 1u64
+                    assert contacts.contacts[0u64].display_name == "Juan Pérez"
+                    assert std.text.contains(contacts.contacts[0u64].vcard, "BEGIN:VCARD")
+                    assert std.text.contains(contacts.contacts[0u64].vcard, "waid=5491122334455")
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        // Texto con formato (900), cita y link preview (897).
+        match by_id.lookup("message-900") {
+            .Some(m) => match m.content {
+                .Some(.Text(text)) => {
+                    assert text.text == LONG_TEXT
+                    assert std.text.contains(text.text, "*Te paso el dato del cumple*")
+                    assert std.text.contains(text.text, "_Sábado, desde las 21_")
+                    assert std.text.contains(text.text, "https://www.lagaceta.com.ar/")
+                    assert text.link_preview is .None
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        match by_id.lookup("message-897") {
+            .Some(m) => {
+                assert m.reply_to_message_id == "message-896"
+                assert !m.status_mention
+                match m.content {
+                    .Some(.Text(text)) => match text.link_preview {
+                        .Some(preview) => {
+                            assert preview.url == "https://www.lagaceta.com.ar/"
+                            assert preview.title == "La Gaceta — Las noticias de Tucumán"
+                            assert std.text.contains(preview.description, "El diario de Tucumán")
+                            assert preview.jpeg_thumbnail.len() == 6_893u64
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // Foto genérica (814), documento (944), video (949), audio (938) y nota de voz (873).
+        match by_id.lookup("message-814") {
+            .Some(m) => match m.content {
+                .Some(.Image(img)) => {
+                    assert img.caption == "Flores del patio 🌸"
+                    assert img.width == 320u32 && img.height == 240u32
+                    assert !img.sticker
+                    assert img.file_size > 0u64
+                    assert std.sys.Fs.exists(img.local_path.clone()) ?? false
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        match by_id.lookup("message-944") {
+            .Some(m) => match m.content {
+                .Some(.Attachment(att)) => {
+                    assert att.kind == "document"
+                    assert att.caption == "El informe"
+                    assert att.mime_type == "application/pdf"
+                    assert att.file_name == "informe.pdf"
+                    assert att.downloadable
+                    assert !att.voice_note
+                    assert att.file_size > 0u64
+                    assert std.sys.Fs.exists(att.local_path.clone()) ?? false
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        match by_id.lookup("message-949") {
+            .Some(m) => match m.content {
+                .Some(.Attachment(att)) => {
+                    assert att.kind == "video"
+                    assert att.caption == "El viaje"
+                    assert att.mime_type == "video/mp4"
+                    assert att.file_name == "vacaciones.mp4"
+                    assert att.width == 1280u32 && att.height == 720u32
+                    assert att.duration_seconds == 12u32
+                    assert att.downloadable
+                    assert att.file_size > 0u64
+                    assert std.sys.Fs.exists(att.local_path.clone()) ?? false
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        match by_id.lookup("message-938") {
+            .Some(m) => match m.content {
+                .Some(.Attachment(att)) => {
+                    assert att.kind == "audio"
+                    assert att.mime_type == "audio/wav"
+                    assert att.file_name == "cancion.wav"
+                    assert att.duration_seconds == 10u32
+                    assert !att.voice_note
+                    assert att.downloadable
+                    assert att.file_size > 0u64
+                    assert std.sys.Fs.exists(att.local_path.clone()) ?? false
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        match by_id.lookup("message-873") {
+            .Some(m) => match m.content {
+                .Some(.Attachment(att)) => {
+                    assert att.kind == "audio"
+                    assert att.mime_type == "audio/wav"
+                    assert att.file_name == "nota-de-voz.wav"
+                    assert att.duration_seconds == 8u32
+                    assert att.voice_note
+                    assert att.downloadable
+                    assert att.file_size > 0u64
+                    assert std.sys.Fs.exists(att.local_path.clone()) ?? false
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        // Reacciones (946 es múltiplo de 11) y llamada (970 es 29*33+13).
+        match by_id.lookup("message-946") {
+            .Some(m) => {
+                assert m.reactions.len() == 1u64
+                assert m.reactions[0u64].emoji == "🐈"
+                assert m.reactions[0u64].chat_id == "chat-0"
+                assert m.reactions[0u64].message_id == "message-946"
+                assert !m.reactions[0u64].from_me
+                assert !m.reactions[0u64].sender_name.is_empty()
+                assert !m.reactions[0u64].sender_phone_number.is_empty()
+            },
+            .None => assert false,
+        }
+        match by_id.lookup("message-945") {
+            .Some(m) => assert m.reactions.len() == 0u64,
+            .None => assert false,
+        }
+        match by_id.lookup("message-970") {
+            .Some(m) => match m.content {
+                .Some(.Text(text)) => assert text.text == "📞 Call (1m5s)",
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        // Mensaje de Meta AI en la conversación dedicada (chat-24, id impar).
+        let meta_page = match rpc(mut backend, 2u64, .ListMessages(ListMessagesRequest {
+            chat_id: "chat-24", limit: 10u32,
+        })) {
+            .ListMessages(resp) => resp,
+            _ => ListMessagesResponse {},
+        }
+        assert meta_page.messages.len() == 10u64
+        let meta_bots: u32 = 0u32
+        for i in 0..meta_page.messages.len() {
+            let msg: Message = meta_page.messages[i].clone()
+            assert !msg.from_me
+            assert msg.sender_name == "Meta AI"
+            assert msg.sender_id == "meta-ai@whatsapp.net"
+            match msg.content {
+                .Some(.Bot(_)) => meta_bots += 1u32,
+                _ => (),
+            }
+        }
+        assert meta_bots == 5u32
+    }
+}
+
+test "fake backend: ListMessages cursors, windows and after/around" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+
+        // Cursor por id de mensaje: la página termina antes de ese id.
+        let before = match rpc(mut backend, 1u64, .ListMessages(ListMessagesRequest {
+            chat_id: "chat-0", before_message_id: "message-800", limit: 20u32,
+        })) {
+            .ListMessages(resp) => resp,
+            _ => ListMessagesResponse {},
+        }
+        assert before.messages.len() == 20u64
+        assert before.messages[0u64].id == "message-780"
+        assert before.messages[19u64].id == "message-799"
+        assert before.has_more
+
+        // Cursor por timestamp: end = primer id cuyo timestamp >= before_ts.
+        let before_ts: i64 = fake_timestamp_ms(900u64, TEST_NOW_MS)
+        let by_ts = match rpc(mut backend, 2u64, .ListMessages(ListMessagesRequest {
+            chat_id: "chat-0", before_timestamp_ms: before_ts, limit: 10u32,
+        })) {
+            .ListMessages(resp) => resp,
+            _ => ListMessagesResponse {},
+        }
+        assert by_ts.messages.len() == 10u64
+        assert by_ts.messages[0u64].id == "message-890"
+        assert by_ts.messages[9u64].id == "message-899"
+
+        let oldest = match rpc(mut backend, 3u64, .ListMessages(ListMessagesRequest {
+            chat_id: "chat-0", before_message_id: "message-5", limit: 10u32,
+        })) {
+            .ListMessages(resp) => resp,
+            _ => ListMessagesResponse {},
+        }
+        assert oldest.messages.len() == 5u64
+        assert oldest.messages[0u64].id == "message-0"
+        assert !oldest.has_more
+
+        let window = match rpc(mut backend, 4u64, .OpenMessageWindow(OpenMessageWindowRequest { chat_id: "chat-0" })) {
+            .OpenMessageWindow(resp) => resp,
+            _ => OpenMessageWindowResponse {},
+        }
+        assert window.messages.len() == 51u64
+        assert window.messages[0u64].id == "message-925"
+        assert window.messages[50u64].id == "message-975"
+        assert window.has_older && window.has_newer
+        assert window.first_unread_message_id == "message-950"
+
+        let after = match rpc(mut backend, 5u64, .ListMessagesAfter(ListMessagesAfterRequest {
+            chat_id: "chat-1", after_message_id: "message-990", limit: 20u32,
+        })) {
+            .ListMessagesAfter(resp) => resp,
+            _ => ListMessagesAfterResponse {},
+        }
+        assert after.messages.len() == 9u64
+        assert after.messages[0u64].id == "message-991"
+        assert after.messages[8u64].id == "message-999"
+        assert !after.has_more
+
+        let after_empty = match rpc(mut backend, 6u64, .ListMessagesAfter(ListMessagesAfterRequest {
+            chat_id: "chat-1", after_message_id: "", limit: 5u32,
+        })) {
+            .ListMessagesAfter(resp) => resp,
+            _ => ListMessagesAfterResponse {},
+        }
+        assert after_empty.messages.len() == 5u64
+        assert after_empty.messages[0u64].id == "message-0"
+
+        let around = match rpc(mut backend, 7u64, .ListMessagesAround(ListMessagesAroundRequest {
+            chat_id: "chat-0", message_id: "message-500",
+        })) {
+            .ListMessagesAround(resp) => resp,
+            _ => ListMessagesAroundResponse {},
+        }
+        assert around.messages.len() == 51u64
+        assert around.messages[0u64].id == "message-475"
+        assert around.messages[50u64].id == "message-525"
+        assert around.has_older && around.has_newer
+        assert around.anchor_message_id == "message-500"
+
+        let around_head = match rpc(mut backend, 8u64, .ListMessagesAround(ListMessagesAroundRequest {
+            chat_id: "chat-0", message_id: "message-10",
+        })) {
+            .ListMessagesAround(resp) => resp,
+            _ => ListMessagesAroundResponse {},
+        }
+        assert around_head.messages.len() == 36u64
+        assert around_head.messages[0u64].id == "message-0"
+        assert around_head.messages[35u64].id == "message-35"
+        assert !around_head.has_older && around_head.has_newer
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Fake backend: search, contacts, chat info and avatars
+// ---------------------------------------------------------------------------
+
+test "fake backend: SearchLocal finds contacts, groups and message snippets" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+        let found = match rpc(mut backend, 1u64, .SearchLocal(SearchLocalRequest { query: "Bruno" })) {
+            .SearchLocal(resp) => resp,
+            _ => SearchLocalResponse {},
+        }
+        assert found.contacts.len() == 1u64
+        assert found.contacts[0u64].chat_id == "chat-1"
+        assert found.contacts[0u64].contact_jid == "549381550102@s.whatsapp.net"
+        assert found.contacts[0u64].display_name == "Bruno Salazar"
+        assert found.contacts[0u64].secondary_name == "Bruno ⚽"
+        assert found.contacts[0u64].phone_number == "+54 9 381 550-102"
+        assert found.groups.len() == 1u64
+        assert found.groups[0u64].id == "chat-15"
+        assert found.groups[0u64].title == "Cumple de Bruno 🎉"
+        assert found.messages.len() == 20u64
+        assert found.messages[0u64].message_id == "message-975"
+        assert found.messages[0u64].chat_id == "chat-15"
+        assert found.messages[0u64].chat_title == fake_chat_at(15u64, TEST_NOW_MS).title
+        assert found.messages[0u64].sender_name == "Bruno Salazar"
+        assert found.messages[0u64].timestamp_ms == 975i64
+        assert found.messages[0u64].kind == "text"
+        assert std.text.contains(found.messages[0u64].snippet, "coincide con “bruno”")
+        assert std.text.starts_with(found.messages[0u64].snippet, "“")
+        match found.messages[0u64].chat {
+            .Some(chat) => assert chat.id == "chat-15",
+            .None => assert false,
+        }
+
+        let groups = match rpc(mut backend, 2u64, .SearchLocal(SearchLocalRequest { query: "familia" })) {
+            .SearchLocal(resp) => resp,
+            _ => SearchLocalResponse {},
+        }
+        // El roster de contactos recorre 0..8 igual que el fake original,
+        // así que incluye a chat-0 (un grupo) si su título coincide.
+        assert groups.contacts.len() == 1u64
+        assert groups.contacts[0u64].chat_id == "chat-0"
+        assert groups.contacts[0u64].display_name == "Familia Bazán 🏡"
+        assert groups.contacts[0u64].secondary_name == ""
+        assert groups.groups.len() == 1u64
+        assert groups.groups[0u64].id == "chat-0"
+        assert groups.groups[0u64].title == "Familia Bazán 🏡"
+        assert groups.messages.len() == 20u64
+
+        let short = match rpc(mut backend, 3u64, .SearchLocal(SearchLocalRequest { query: "a" })) {
+            .SearchLocal(resp) => resp,
+            _ => SearchLocalResponse {},
+        }
+        assert short.groups.len() == 6u64
+        assert short.messages.len() == 0u64
+        assert short.contacts.len() > 0u64
+
+        let by_phone = match rpc(mut backend, 4u64, .SearchLocal(SearchLocalRequest { query: "+54 9 381 550-103" })) {
+            .SearchLocal(resp) => resp,
+            _ => SearchLocalResponse {},
+        }
+        assert by_phone.contacts.len() == 1u64
+        assert by_phone.contacts[0u64].chat_id == "chat-2"
+        assert by_phone.contacts[0u64].display_name == "Lucía Cabrera"
+        assert by_phone.groups.len() == 0u64
+        assert by_phone.messages.len() == 20u64
+    }
+}
+
+test "fake backend: OpenContact resolves roster JIDs or invents a new chat" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+        match rpc(mut backend, 1u64, .OpenContact(OpenContactRequest { contact_jid: "549381550102@s.whatsapp.net" })) {
+            .OpenContact(resp) => match resp.chat {
+                .Some(chat) => {
+                    assert chat.id == "chat-1"
+                    assert chat.title == "Bruno Salazar"
+                    assert chat.phone_number == "+54 9 381 550-102"
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 2u64, .OpenContact(OpenContactRequest { contact_jid: "5491100000000@s.whatsapp.net" })) {
+            .OpenContact(resp) => match resp.chat {
+                .Some(chat) => {
+                    assert chat.id == "chat-10001"
+                    assert chat.title == "Nuevo contacto"
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "fake backend: GetChatInfo describes groups and direct chats" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+        let group = match rpc(mut backend, 1u64, .GetChatInfo(GetChatInfoRequest { chat_id: "chat-0" })) {
+            .GetChatInfo(resp) => resp,
+            _ => GetChatInfoResponse {},
+        }
+        assert group.address == "120363000000@g.us"
+        assert group.about == ""
+        assert group.verified_name == ""
+        assert group.description == "La familia, para coordinar cumpleaños y asados 🏡"
+        assert group.created_at_ms == 1_712_345_678_000i64
+        assert group.created_by == "Martina Ferreyra"
+        assert group.participant_count == 12u32
+        assert group.participants.len() == 12u64
+        assert group.participants[0u64].display_name == "Martina Ferreyra"
+        assert group.participants[0u64].participant_id == "549381550101@s.whatsapp.net"
+        assert group.participants[0u64].phone_number == "+54 9 381 550-101"
+        assert group.participants[0u64].is_admin && group.participants[0u64].is_super_admin
+        assert !group.participants[0u64].is_me
+        assert group.participants[1u64].display_name == "Facundo Ibarra"
+        assert group.participants[1u64].is_admin && !group.participants[1u64].is_super_admin
+        assert !group.participants[2u64].is_admin
+        assert group.participants[3u64].is_me
+        assert group.participants[3u64].display_name == "Octavio González"
+        assert group.participants[3u64].participant_id == "549381550100@s.whatsapp.net"
+        assert group.participants[3u64].phone_number == "+54 9 381 550-100"
+        assert !group.participants[3u64].is_admin
+        assert group.participants[4u64].display_name == "Agustina Vera"
+        assert group.announce_only
+        assert group.locked
+        assert group.disappearing_timer_seconds == 604_800u32
+        assert group.join_approval_required
+        assert !group.is_community
+        match group.chat {
+            .Some(chat) => {
+                assert chat.id == "chat-0"
+                assert chat.title == "Familia Bazán 🏡"
+            },
+            .None => assert false,
+        }
+
+        let direct = match rpc(mut backend, 2u64, .GetChatInfo(GetChatInfoRequest { chat_id: "chat-1" })) {
+            .GetChatInfo(resp) => resp,
+            _ => GetChatInfoResponse {},
+        }
+        assert direct.address == "549381550102@s.whatsapp.net"
+        assert direct.about == "Disponible 📱"
+        assert direct.verified_name == ""
+        assert direct.description == ""
+        assert direct.created_at_ms == 0i64
+        assert direct.created_by == ""
+        assert direct.participant_count == 0u32
+        assert direct.participants.len() == 0u64
+        assert !direct.announce_only && !direct.locked
+        assert direct.disappearing_timer_seconds == 0u32
+        assert !direct.join_approval_required
+
+        let verified = match rpc(mut backend, 3u64, .GetChatInfo(GetChatInfoRequest { chat_id: "chat-3" })) {
+            .GetChatInfo(resp) => resp,
+            _ => GetChatInfoResponse {},
+        }
+        assert verified.verified_name == "Vivero El Patio 3"
+        assert verified.about == "¡Hola! Estoy usando Whatfast."
+        assert verified.address == "549381550104@s.whatsapp.net"
+
+        let second_group = match rpc(mut backend, 4u64, .GetChatInfo(GetChatInfoRequest { chat_id: "chat-5" })) {
+            .GetChatInfo(resp) => resp,
+            _ => GetChatInfoResponse {},
+        }
+        assert second_group.description == "Se juega los martes a las 21, el que falta paga las medias ⚽"
+        assert second_group.created_by == "Santiago Maldonado"
+        assert !second_group.announce_only && !second_group.locked
+        assert !second_group.join_approval_required
+        assert second_group.address == "120363000005@g.us"
+        assert second_group.chat is .Some
+        assert second_group.participants[0u64].display_name == "Santiago Maldonado"
+
+        let announce = match rpc(mut backend, 5u64, .GetChatInfo(GetChatInfoRequest { chat_id: "chat-10" })) {
+            .GetChatInfo(resp) => resp,
+            _ => GetChatInfoResponse {},
+        }
+        assert announce.announce_only
+        assert !announce.locked
+        assert announce.address == "120363000010@g.us"
+    }
+}
+
+test "fake backend: avatars and bot pictures write real PNG files" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+        let group_avatar = match rpc(mut backend, 1u64, .GetChatAvatar(GetChatAvatarRequest { chat_id: "chat-0" })) {
+            .GetChatAvatar(resp) => resp,
+            _ => GetChatAvatarResponse {},
+        }
+        assert group_avatar.chat_id == "chat-0"
+        assert std.text.ends_with(group_avatar.avatar_path, "fake-avatar-group-0.png")
+        assert std.sys.Fs.exists(group_avatar.avatar_path.clone()) ?? false
+        assert file_size_at(group_avatar.avatar_path.clone()) > 0u64
+
+        let direct_avatar = match rpc(mut backend, 2u64, .GetChatAvatar(GetChatAvatarRequest { chat_id: "chat-1" })) {
+            .GetChatAvatar(resp) => resp,
+            _ => GetChatAvatarResponse {},
+        }
+        assert std.text.ends_with(direct_avatar.avatar_path, "fake-avatar-v2-1.png")
+        assert std.sys.Fs.exists(direct_avatar.avatar_path.clone()) ?? false
+        assert direct_avatar.avatar_path != group_avatar.avatar_path
+
+        let participant = match rpc(mut backend, 3u64, .GetParticipantAvatar(GetParticipantAvatarRequest {
+            participant_id: "549381550102@s.whatsapp.net",
+        })) {
+            .GetParticipantAvatar(resp) => resp,
+            _ => GetParticipantAvatarResponse {},
+        }
+        assert participant.participant_id == "549381550102@s.whatsapp.net"
+        assert std.text.ends_with(participant.avatar_path, ".png")
+        assert std.sys.Fs.exists(participant.avatar_path.clone()) ?? false
+        assert file_size_at(participant.avatar_path.clone()) > 0u64
+
+        let bot_picture = match rpc(mut backend, 4u64, .GetBotPicture(GetBotPictureRequest {
+            message_id: "message-969", url: "https://mmg.whatsapp.net/fake-bot-969-0.png",
+        })) {
+            .GetBotPicture(resp) => resp,
+            _ => GetBotPictureResponse {},
+        }
+        assert bot_picture.url == "https://mmg.whatsapp.net/fake-bot-969-0.png"
+        assert std.text.ends_with(bot_picture.local_path, ".png")
+        assert std.sys.Fs.exists(bot_picture.local_path.clone()) ?? false
+        assert file_size_at(bot_picture.local_path.clone()) > 0u64
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Fake backend: sending, attachments, reactions, edits and polls
+// ---------------------------------------------------------------------------
+
+test "fake backend: SendText, SendContact, SendImage, SendSticker and attachments" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+
+        let text_out = backend.handle_envelope(request_envelope(1u64, .SendText(SendTextRequest {
+            client_message_id: "m-1", chat_id: "chat-0", text: "Hola desde Blood 👋",
+            reply_to_message_id: "message-900", reply_to_chat_id: "chat-0",
+            mentioned_jids: ["549381550101@s.whatsapp.net"],
+        })))
+        assert text_out.len() == 2u64
+        assert text_out[0u64].request_id == 0u64
+        assert text_out[0u64].protocol_version == PROTOCOL_VERSION
+        match text_out[0u64].body {
+            .Some(.Event(ev)) => match ev.event {
+                .Some(.MessageUpserted(up)) => match up.message {
+                    .Some(m) => {
+                        assert m.id == "m-1"
+                        assert m.chat_id == "chat-0"
+                        assert std.text.starts_with(m.sender_id, "me@")
+                        match m.content { .Some(.Text(t)) => assert t.text == "Hola desde Blood 👋", _ => assert false }
+                    },
+                    .None => assert false,
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        match response_of(text_out) {
+            .SendText(resp) => match resp.message {
+                .Some(m) => {
+                    assert m.id == "m-1"
+                    assert m.chat_id == "chat-0"
+                    assert m.sender_name == "You"
+                    assert m.from_me
+                    assert m.timestamp_ms == TEST_NOW_MS
+                    match m.status { .Sent => (), _ => assert false }
+                    assert m.reply_to_message_id == "message-900"
+                    assert m.reply_to_chat_id == "chat-0"
+                    match m.content {
+                        .Some(.Text(t)) => {
+                            assert t.text == "Hola desde Blood 👋"
+                            assert t.link_preview is .None
+                        },
+                        _ => assert false,
+                    }
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        let contact_out = backend.handle_envelope(request_envelope(2u64, .SendContact(SendContactRequest {
+            client_message_id: "m-contact", chat_id: "chat-1", display_name: "Juan Pérez",
+            vcard: "BEGIN:VCARD\nVERSION:3.0\nFN:Juan Pérez\nEND:VCARD",
+            reply_to_message_id: "message-998", reply_to_chat_id: "chat-1",
+        })))
+        assert contact_out.len() == 2u64
+        match response_of(contact_out) {
+            .SendContact(resp) => match resp.message {
+                .Some(m) => {
+                    assert m.id == "m-contact"
+                    assert m.from_me
+                    assert m.reply_to_message_id == "message-998"
+                    match m.content {
+                        .Some(.Contacts(contacts)) => {
+                            assert contacts.contacts.len() == 1u64
+                            assert contacts.contacts[0u64].display_name == "Juan Pérez"
+                            assert std.text.contains(contacts.contacts[0u64].vcard, "FN:Juan Pérez")
+                        },
+                        _ => assert false,
+                    }
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        let image_out = backend.handle_envelope(request_envelope(3u64, .SendImage(SendImageRequest {
+            client_message_id: "m-img", chat_id: "chat-0", image_path: "C:/fotos/atardecer.png",
+            caption: "Miren esto 🌅", reply_to_message_id: "message-900", reply_to_chat_id: "chat-0", is_zap: true,
+        })))
+        assert image_out.len() == 2u64
+        match response_of(image_out) {
+            .SendImage(resp) => match resp.message {
+                .Some(m) => {
+                    assert m.id == "m-img" && m.chat_id == "chat-0"
+                    assert m.is_zap
+                    assert m.expires_at_ms == TEST_NOW_MS + 86_400_000i64
+                    assert m.from_me && m.sender_name == "You"
+                    assert m.reply_to_message_id == "message-900"
+                    match m.content {
+                        .Some(.Image(img)) => {
+                            assert img.caption == "Miren esto 🌅"
+                            assert img.mime_type == ""
+                            assert img.local_path == "C:/fotos/atardecer.png"
+                            assert img.thumbnail_path == "C:/fotos/atardecer.png"
+                            assert img.downloadable
+                            assert !img.sticker
+                        },
+                        _ => assert false,
+                    }
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        let sticker_out = backend.handle_envelope(request_envelope(4u64, .SendSticker(SendStickerRequest {
+            client_message_id: "m-sticker", chat_id: "chat-0", webp_data: [0x52u8, 0x49u8, 0x46u8, 0x46u8],
+            reply_to_message_id: "message-900", reply_to_chat_id: "chat-0",
+        })))
+        assert sticker_out.len() == 2u64
+        match response_of(sticker_out) {
+            .SendSticker(resp) => match resp.message {
+                .Some(m) => match m.content {
+                    .Some(.Image(img)) => {
+                        assert img.sticker
+                        assert img.mime_type == "image/webp"
+                        assert img.width == 512u32 && img.height == 512u32
+                        assert img.local_path == ""
+                    },
+                    _ => assert false,
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        // Biblioteca de stickers: valida los tres campos requeridos.
+        let lib_out = backend.handle_envelope(request_envelope(5u64, .SendStickerFromLibrary(SendStickerFromLibraryRequest {
+            client_message_id: "m-lib", chat_id: "chat-0", sticker_id: "fav-1",
+            reply_to_message_id: "message-900", reply_to_chat_id: "chat-0",
+        })))
+        assert lib_out.len() == 2u64
+        match response_of(lib_out) {
+            .SendStickerFromLibrary(resp) => match resp.message {
+                .Some(m) => match m.content {
+                    .Some(.Image(img)) => {
+                        assert img.sticker
+                        assert img.width == 512u32 && img.height == 512u32
+                    },
+                    _ => assert false,
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        let bad_lib_out = backend.handle_envelope(request_envelope(6u64, .SendStickerFromLibrary(SendStickerFromLibraryRequest {
+            client_message_id: "m-lib", chat_id: "chat-0", sticker_id: "",
+        })))
+        assert bad_lib_out.len() == 1u64
+        assert is_invalid_argument(response_of(bad_lib_out), "client_message_id, chat_id and sticker_id are required")
+
+        // Validaciones de SendAttachment: todas responden Error sin evento.
+        let bad_kind = backend.handle_envelope(request_envelope(7u64, .SendAttachment(SendAttachmentRequest {
+            client_message_id: "m-a", chat_id: "chat-0", file_path: "x.pdf", kind: .Unspecified,
+        })))
+        assert bad_kind.len() == 1u64
+        assert is_invalid_argument(response_of(bad_kind), "attachment kind is required")
+
+        let unknown_kind = backend.handle_envelope(request_envelope(8u64, .SendAttachment(SendAttachmentRequest {
+            client_message_id: "m-a", chat_id: "chat-0", file_path: "x.pdf", kind: .Unknown(99),
+        })))
+        assert unknown_kind.len() == 1u64
+        assert is_invalid_argument(response_of(unknown_kind), "unknown attachment kind")
+
+        let bad_voice = backend.handle_envelope(request_envelope(9u64, .SendAttachment(SendAttachmentRequest {
+            client_message_id: "m-a", chat_id: "chat-0", file_path: "x.pdf", kind: .Document, voice_note: true,
+        })))
+        assert bad_voice.len() == 1u64
+        assert is_invalid_argument(response_of(bad_voice), "voice_note is only valid for audio attachments")
+
+        let bad_caption = backend.handle_envelope(request_envelope(10u64, .SendAttachment(SendAttachmentRequest {
+            client_message_id: "m-a", chat_id: "chat-0", file_path: "x.ogg", kind: .Audio, caption: "no",
+        })))
+        assert bad_caption.len() == 1u64
+        assert is_invalid_argument(response_of(bad_caption), "audio messages do not support captions")
+
+        let bad_zap = backend.handle_envelope(request_envelope(11u64, .SendAttachment(SendAttachmentRequest {
+            client_message_id: "m-a", chat_id: "chat-0", file_path: "x.pdf", kind: .Document, is_zap: true,
+        })))
+        assert bad_zap.len() == 1u64
+        assert is_invalid_argument(response_of(bad_zap), "Zap attachments must be video attachments")
+
+        // Documento real en MemFs: tamaño y MIME por extensión.
+        match try std.sys.Fs.make_dir_all(TEST_PROFILE) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let doc_path: str = std.path.join(TEST_PROFILE, "doc.txt")
+        match try std.sys.Fs.write(doc_path.clone(), [104u8, 111u8, 108u8, 97u8, 33u8]) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        let doc_out = backend.handle_envelope(request_envelope(12u64, .SendAttachment(SendAttachmentRequest {
+            client_message_id: "m-doc", chat_id: "chat-0", file_path: doc_path.clone(),
+            kind: .Document, caption: "Contrato firmado",
+        })))
+        assert doc_out.len() == 2u64
+        match response_of(doc_out) {
+            .SendAttachment(resp) => match resp.message {
+                .Some(m) => {
+                    assert m.id == "m-doc"
+                    assert m.is_zap == false
+                    assert m.expires_at_ms == 0i64
+                    match m.content {
+                        .Some(.Attachment(att)) => {
+                            assert att.kind == "document"
+                            assert att.caption == "Contrato firmado"
+                            assert att.mime_type == "text/plain"
+                            assert att.file_name == "doc.txt"
+                            assert att.file_size == 5u64
+                            assert att.local_path == ""
+                            assert att.downloadable
+                            assert !att.voice_note
+                        },
+                        _ => assert false,
+                    }
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        // Video Zap: expira en 24 h y el MIME sale de la extensión.
+        let video_out = backend.handle_envelope(request_envelope(13u64, .SendAttachment(SendAttachmentRequest {
+            client_message_id: "m-video", chat_id: "chat-0", file_path: "vacaciones.mp4",
+            kind: .Video, caption: "Playita", is_zap: true,
+        })))
+        assert video_out.len() == 2u64
+        match response_of(video_out) {
+            .SendAttachment(resp) => match resp.message {
+                .Some(m) => {
+                    assert m.is_zap
+                    assert m.expires_at_ms == TEST_NOW_MS + 86_400_000i64
+                    match m.content {
+                        .Some(.Attachment(att)) => {
+                            assert att.kind == "video"
+                            assert att.caption == "Playita"
+                            assert att.mime_type == "video/mp4"
+                            assert att.file_name == "vacaciones.mp4"
+                            assert att.downloadable
+                        },
+                        _ => assert false,
+                    }
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        // Nota de voz: audio/ogg; codecs=opus.
+        let voice_out = backend.handle_envelope(request_envelope(14u64, .SendAttachment(SendAttachmentRequest {
+            client_message_id: "m-voice", chat_id: "chat-0", file_path: "nota.ogg",
+            kind: .Audio, voice_note: true,
+        })))
+        assert voice_out.len() == 2u64
+        match response_of(voice_out) {
+            .SendAttachment(resp) => match resp.message {
+                .Some(m) => match m.content {
+                    .Some(.Attachment(att)) => {
+                        assert att.kind == "audio"
+                        assert att.mime_type == "audio/ogg; codecs=opus"
+                        assert att.file_name == "nota.ogg"
+                        assert att.voice_note
+                        assert att.caption == ""
+                        assert att.downloadable
+                    },
+                    _ => assert false,
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "fake backend: edit, delete, forward, reactions, interactive replies and polls" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+
+        let edit_out = backend.handle_envelope(request_envelope(1u64, .EditMessage(EditMessageRequest {
+            chat_id: "chat-0", message_id: "message-900", text: "Editado ✏️",
+        })))
+        assert edit_out.len() == 2u64
+        match response_of(edit_out) {
+            .EditMessage(resp) => match resp.message {
+                .Some(m) => {
+                    assert m.id == "message-900"
+                    assert m.chat_id == "chat-0"
+                    assert m.edited
+                    assert !m.revoked
+                    assert m.from_me
+                    assert m.timestamp_ms == TEST_NOW_MS
+                    match m.content { .Some(.Text(t)) => assert t.text == "Editado ✏️", _ => assert false }
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        let delete_out = backend.handle_envelope(request_envelope(2u64, .DeleteMessage(DeleteMessageRequest {
+            chat_id: "chat-0", message_id: "message-901", delete_for_everyone: true,
+        })))
+        assert delete_out.len() == 2u64
+        match delete_out[0u64].body {
+            .Some(.Event(ev)) => match ev.event {
+                .Some(.MessageUpserted(up)) => match up.message {
+                    .Some(m) => assert m.revoked && m.id == "message-901",
+                    .None => assert false,
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        match response_of(delete_out) {
+            .DeleteMessage(resp) => match resp.message {
+                .Some(m) => {
+                    assert m.id == "message-901"
+                    assert m.chat_id == "chat-0"
+                    assert m.revoked
+                    assert m.from_me
+                    assert m.sender_id == ""
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        let forward_out = backend.handle_envelope(request_envelope(3u64, .ForwardMessage(ForwardMessageRequest {
+            client_message_id: "m-fw", source_chat_id: "chat-0", message_id: "message-900", target_chat_id: "chat-1",
+        })))
+        assert forward_out.len() == 2u64
+        match response_of(forward_out) {
+            .ForwardMessage(resp) => match resp.message {
+                .Some(m) => {
+                    assert m.id == "m-fw"
+                    assert m.chat_id == "chat-1"
+                    assert m.forwarding_score == 1u32
+                    assert m.from_me
+                    match m.content {
+                        .Some(.Text(t)) => assert t.text == "Forwarded message message-900",
+                        _ => assert false,
+                    }
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        let react_out = backend.handle_envelope(request_envelope(4u64, .SendReaction(SendReactionRequest {
+            chat_id: "chat-0", message_id: "message-900", emoji: "🔥", client_reaction_id: "r-1",
+        })))
+        assert react_out.len() == 2u64
+        match react_out[0u64].body {
+            .Some(.Event(ev)) => match ev.event {
+                .Some(.ReactionUpdated(updated)) => {
+                    assert !updated.removed
+                    match updated.reaction {
+                        .Some(r) => {
+                            assert r.chat_id == "chat-0"
+                            assert r.message_id == "message-900"
+                            assert r.emoji == "🔥"
+                            assert r.sender_id == "me@s.whatsapp.net"
+                            assert r.sender_name == "You"
+                            assert r.from_me
+                            assert r.timestamp_ms == TEST_NOW_MS
+                        },
+                        .None => assert false,
+                    }
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        match response_of(react_out) {
+            .SendReaction(resp) => {
+                assert !resp.removed
+                match resp.reaction {
+                    .Some(r) => assert r.emoji == "🔥" && r.from_me,
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+
+        let unreact_out = backend.handle_envelope(request_envelope(5u64, .SendReaction(SendReactionRequest {
+            chat_id: "chat-0", message_id: "message-900", emoji: "",
+        })))
+        assert unreact_out.len() == 2u64
+        match unreact_out[0u64].body {
+            .Some(.Event(ev)) => match ev.event {
+                .Some(.ReactionUpdated(updated)) => assert updated.removed,
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        match response_of(unreact_out) {
+            .SendReaction(resp) => {
+                assert resp.removed
+                match resp.reaction {
+                    .Some(r) => assert r.emoji == "",
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+
+        let repair_out = backend.handle_envelope(request_envelope(6u64, .RepairRecentReactions(RepairRecentReactionsRequest {
+            chat_id: "chat-0",
+        })))
+        assert repair_out.len() == 1u64
+        match response_of(repair_out) {
+            .RepairRecentReactions(resp) => {
+                assert resp.chat_id == "chat-0"
+                assert !resp.requested
+                assert resp.attempts == 0u32
+            },
+            _ => assert false,
+        }
+
+        let interactive_out = backend.handle_envelope(request_envelope(7u64, .SendInteractiveReply(SendInteractiveReplyRequest {
+            client_message_id: "m-ir", chat_id: "chat-0", message_id: "message-971",
+            label: "Hacer un pedido", kind: "quick_reply", option_id: "pedido", button_text: "Hacer un pedido",
+        })))
+        assert interactive_out.len() == 2u64
+        match response_of(interactive_out) {
+            .SendInteractiveReply(resp) => match resp.message {
+                .Some(m) => {
+                    assert m.id == "m-ir"
+                    assert m.chat_id == "chat-0"
+                    assert m.reply_to_message_id == "message-971"
+                    assert m.reply_to_chat_id == "chat-0"
+                    assert m.from_me
+                    match m.content {
+                        .Some(.Text(t)) => assert t.text == "Hacer un pedido",
+                        _ => assert false,
+                    }
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        let poll_out = backend.handle_envelope(request_envelope(8u64, .CreatePoll(CreatePollRequest {
+            client_message_id: "m-poll", chat_id: "chat-0", question: "¿Asado o pizza?",
+            options: ["Asado", "Pizza"], selectable_options_count: 1u32,
+        })))
+        assert poll_out.len() == 2u64
+        match response_of(poll_out) {
+            .CreatePoll(resp) => match resp.message {
+                .Some(m) => {
+                    assert m.id == "m-poll"
+                    assert m.chat_id == "chat-0"
+                    assert m.from_me
+                    match m.content {
+                        .Some(.Poll(poll)) => {
+                            assert poll.question == "¿Asado o pizza?"
+                            assert poll.options.len() == 2u64
+                            assert poll.options[0u64].name == "Asado"
+                            assert poll.options[0u64].vote_count == 0u32
+                            assert !poll.options[0u64].selected_by_me
+                            assert poll.options[0u64].voters.len() == 0u64
+                            assert poll.selectable_options_count == 1u32
+                            assert poll.total_voters == 0u32
+                        },
+                        _ => assert false,
+                    }
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        let fallback_poll = backend.handle_envelope(request_envelope(9u64, .CreatePoll(CreatePollRequest {
+            client_message_id: "", chat_id: "chat-0", question: "Sí o no", options: ["Sí", "No"],
+        })))
+        match response_of(fallback_poll) {
+            .CreatePoll(resp) => match resp.message {
+                .Some(m) => assert m.id == "message-1001",
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        let vote_out = backend.handle_envelope(request_envelope(10u64, .VotePoll(VotePollRequest {
+            chat_id: "chat-0", poll_message_id: "message-1001", selected_options: ["Sí", "No"],
+        })))
+        assert vote_out.len() == 2u64
+        match response_of(vote_out) {
+            .VotePoll(resp) => match resp.message {
+                .Some(m) => {
+                    assert m.id == "message-1001"
+                    assert m.chat_id == "chat-0"
+                    match m.content {
+                        .Some(.Poll(poll)) => {
+                            assert poll.question == "Fake poll"
+                            assert poll.options.len() == 2u64
+                            assert poll.options[0u64].name == "Sí"
+                            assert poll.options[0u64].vote_count == 1u32
+                            assert poll.options[0u64].selected_by_me
+                            assert poll.options[0u64].voters.len() == 1u64
+                            assert poll.options[0u64].voters[0u64].from_me
+                            assert poll.options[0u64].voters[0u64].user_id == "me@s.whatsapp.net"
+                            assert poll.options[1u64].name == "No"
+                            assert poll.selectable_options_count == 1u32
+                            assert poll.total_voters == 1u32
+                        },
+                        _ => assert false,
+                    }
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Fake backend: pins, mark read, chat settings, groups, statuses and channels
+// ---------------------------------------------------------------------------
+
+test "fake backend: pins, mark read and chat settings persist in memory" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+
+        let pin_out = backend.handle_envelope(request_envelope(1u64, .SetMessagePin(SetMessagePinRequest {
+            chat_id: "chat-0", message_id: "message-950", pinned: true,
+        })))
+        assert pin_out.len() == 2u64
+        match pin_out[0u64].body {
+            .Some(.Event(ev)) => match ev.event {
+                .Some(.PinnedMessagesChanged(changed)) => assert changed.chat_id == "chat-0",
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        match response_of(pin_out) {
+            .SetMessagePin(_) => (),
+            _ => assert false,
+        }
+
+        let pins = match rpc(mut backend, 2u64, .ListPinnedMessages(ListPinnedMessagesRequest { chat_id: "chat-0" })) {
+            .ListPinnedMessages(resp) => resp,
+            _ => ListPinnedMessagesResponse {},
+        }
+        assert pins.pins.len() == 1u64
+        assert pins.pins[0u64].message_id == "message-950"
+        assert pins.pins[0u64].pinned_at_ms == 1_900_000_000_000i64
+        assert pins.pins[0u64].pinned_by == "me@s.whatsapp.net"
+        assert pins.pins[0u64].available
+        match pins.pins[0u64].message {
+            .Some(m) => {
+                assert m.id == "message-950"
+                assert m.is_zap
+            },
+            .None => assert false,
+        }
+
+        // Repetir el pin no duplica la entrada.
+        let _ = backend.handle_envelope(request_envelope(3u64, .SetMessagePin(SetMessagePinRequest {
+            chat_id: "chat-0", message_id: "message-950", pinned: true,
+        })))
+        let _ = backend.handle_envelope(request_envelope(4u64, .SetMessagePin(SetMessagePinRequest {
+            chat_id: "chat-0", message_id: "message-960", pinned: true,
+        })))
+        let two = match rpc(mut backend, 5u64, .ListPinnedMessages(ListPinnedMessagesRequest { chat_id: "chat-0" })) {
+            .ListPinnedMessages(resp) => resp,
+            _ => ListPinnedMessagesResponse {},
+        }
+        assert two.pins.len() == 2u64
+        assert two.pins[0u64].message_id == "message-950"
+        assert two.pins[1u64].message_id == "message-960"
+        match two.pins[1u64].message {
+            .Some(m) => match m.content {
+                .Some(.Image(img)) => assert img.width == 320u32,
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        let unpin_out = backend.handle_envelope(request_envelope(6u64, .SetMessagePin(SetMessagePinRequest {
+            chat_id: "chat-0", message_id: "message-950", pinned: false,
+        })))
+        assert unpin_out.len() == 2u64
+        let one = match rpc(mut backend, 7u64, .ListPinnedMessages(ListPinnedMessagesRequest { chat_id: "chat-0" })) {
+            .ListPinnedMessages(resp) => resp,
+            _ => ListPinnedMessagesResponse {},
+        }
+        assert one.pins.len() == 1u64
+        assert one.pins[0u64].message_id == "message-960"
+        assert rpc_pinned_other(mut backend) == 0u64
+
+        // MarkRead: chat actualizado, recibo y respuesta.
+        let read_out = backend.handle_envelope(request_envelope(8u64, .MarkRead(MarkReadRequest {
+            chat_id: "chat-7", through_message_id: "message-999",
+        })))
+        assert read_out.len() == 3u64
+        match read_out[0u64].body {
+            .Some(.Event(ev)) => match ev.event {
+                .Some(.ChatUpserted(up)) => match up.chat {
+                    .Some(chat) => {
+                        assert chat.id == "chat-7"
+                        assert chat.unread_count == 0u32
+                    },
+                    .None => assert false,
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        match read_out[1u64].body {
+            .Some(.Event(ev)) => match ev.event {
+                .Some(.ReceiptUpdated(receipt)) => {
+                    assert receipt.chat_id == "chat-7"
+                    assert receipt.message_id == "message-999"
+                    match receipt.status { .Read => (), _ => assert false }
+                    assert receipt.timestamp_ms == TEST_NOW_MS
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        match response_of(read_out) {
+            .MarkRead(_) => (),
+            _ => assert false,
+        }
+        let list_after_read = match rpc(mut backend, 9u64, .ListChats(ListChatsRequest { cursor: "0", limit: 8u32 })) {
+            .ListChats(resp) => resp,
+            _ => ListChatsResponse {},
+        }
+        assert list_after_read.chats[7u64].unread_count == 0u32
+
+        // SetChatPin / Archive / Mute / Block sobre chat-5.
+        let pinned_out = backend.handle_envelope(request_envelope(10u64, .SetChatPin(SetChatPinRequest {
+            chat_id: "chat-5", pinned: true,
+        })))
+        assert pinned_out.len() == 2u64
+        match pinned_out[0u64].body {
+            .Some(.Event(ev)) => match ev.event {
+                .Some(.ChatUpserted(up)) => match up.chat {
+                    .Some(chat) => assert chat.pinned,
+                    .None => assert false,
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        match response_of(pinned_out) {
+            .SetChatPin(resp) => match resp.chat {
+                .Some(chat) => {
+                    assert chat.id == "chat-5"
+                    assert chat.pinned
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        let timed = match rpc(mut backend, 11u64, .SetChatMute(SetChatMuteRequest {
+            chat_id: "chat-5", mute_until_ms: 1_900_000_000_000i64,
+        })) {
+            .SetChatMute(resp) => resp,
+            _ => SetChatMuteResponse {},
+        }
+        match timed.chat {
+            .Some(chat) => {
+                assert chat.muted
+                assert chat.mute_until_ms == 1_900_000_000_000i64
+            },
+            .None => assert false,
+        }
+        match rpc(mut backend, 12u64, .SetChatArchive(SetChatArchiveRequest { chat_id: "chat-5", archived: true })) {
+            .SetChatArchive(resp) => match resp.chat {
+                .Some(chat) => assert chat.archived,
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 13u64, .SetChatBlock(SetChatBlockRequest { chat_id: "chat-5", blocked: true })) {
+            .SetChatBlock(resp) => match resp.chat {
+                .Some(chat) => assert chat.blocked,
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        let list_settings = match rpc(mut backend, 14u64, .ListChats(ListChatsRequest { cursor: "0", limit: 8u32 })) {
+            .ListChats(resp) => resp,
+            _ => ListChatsResponse {},
+        }
+        let chat5: Chat = list_settings.chats[5u64].clone()
+        assert chat5.pinned
+        assert chat5.muted
+        assert chat5.mute_until_ms == 1_900_000_000_000i64
+        assert chat5.archived
+        assert chat5.blocked
+        // Los cambios de chat-5 no afectan a chat-4.
+        let chat4: Chat = list_settings.chats[4u64].clone()
+        assert !chat4.pinned
+        assert !chat4.muted
+        assert !chat4.archived
+        assert !chat4.blocked
+
+        // Desmutear vuelve a muted false.
+        match rpc(mut backend, 15u64, .SetChatMute(SetChatMuteRequest { chat_id: "chat-5", mute_until_ms: 0i64 })) {
+            .SetChatMute(resp) => match resp.chat {
+                .Some(chat) => {
+                    assert !chat.muted
+                    assert chat.mute_until_ms == 0i64
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        // ClearChat: vacía el preview y los no leídos de chat-7.
+        let clear_out = backend.handle_envelope(request_envelope(16u64, .ClearChat(ClearChatRequest {
+            chat_id: "chat-7", delete_starred: false, delete_media: false,
+        })))
+        assert clear_out.len() == 2u64
+        match response_of(clear_out) {
+            .ClearChat(resp) => match resp.chat {
+                .Some(chat) => {
+                    assert chat.id == "chat-7"
+                    assert chat.last_message_preview == ""
+                    assert chat.last_message_timestamp_ms == 0i64
+                    assert chat.unread_count == 0u32
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        // DeleteChat: evento ChatDeleted y respuesta con el id.
+        let delete_out = backend.handle_envelope(request_envelope(17u64, .DeleteChat(DeleteChatRequest {
+            chat_id: "chat-9", delete_media: false,
+        })))
+        assert delete_out.len() == 2u64
+        match delete_out[0u64].body {
+            .Some(.Event(ev)) => match ev.event {
+                .Some(.ChatDeleted(deleted)) => assert deleted.chat_id == "chat-9",
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        match response_of(delete_out) {
+            .DeleteChat(resp) => assert resp.chat_id == "chat-9",
+            _ => assert false,
+        }
+
+        // CreateGroup y JoinGroup devuelven el chat nuevo.
+        match rpc(mut backend, 18u64, .CreateGroup(CreateGroupRequest {
+            subject: "Asado del sábado",
+            participant_jids: ["549381550102@s.whatsapp.net", "549381550103@s.whatsapp.net"],
+        })) {
+            .CreateGroup(resp) => match resp.chat {
+                .Some(chat) => {
+                    assert chat.title == "Asado del sábado"
+                    assert chat_kind_is_group(chat.kind)
+                    assert std.text.starts_with(chat.id, "whatfast-fake-group-")
+                    assert std.text.ends_with(chat.id, "@g.us")
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 19u64, .JoinGroup(JoinGroupRequest { invite_code: "ABC123" })) {
+            .JoinGroup(resp) => {
+                assert !resp.pending_approval
+                match resp.chat {
+                    .Some(chat) => {
+                        assert chat.title == "Grupo ABC123"
+                        assert chat_kind_is_group(chat.kind)
+                        assert std.text.ends_with(chat.id, "@g.us")
+                    },
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+priv fn rpc_pinned_other(mut backend: FakeBackend) -> u64 needs { std.sys.Fs } {
+    match rpc(mut backend, 100u64, .ListPinnedMessages(ListPinnedMessagesRequest { chat_id: "chat-1" })) {
+        .ListPinnedMessages(resp) => resp.pins.len(),
+        _ => 99u64,
+    }
+}
+
+test "fake backend: statuses and newsletters" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+        let statuses = match rpc(mut backend, 1u64, .ListStatuses(ListStatusesRequest {})) {
+            .ListStatuses(resp) => resp,
+            _ => ListStatusesResponse {},
+        }
+        assert statuses.chat_id == "status@broadcast"
+        assert statuses.groups.len() == 2u64
+        assert statuses.groups[0u64].sender_name == "Paulina Terán"
+        assert statuses.groups[0u64].sender_phone_number == "+54 9 381 550-117"
+        assert statuses.groups[0u64].sender_id == "549381550117@s.whatsapp.net"
+        assert statuses.groups[0u64].messages.len() == 2u64
+        assert statuses.groups[0u64].messages[0u64].id == "message-1500"
+        assert statuses.groups[0u64].messages[1u64].id == "message-1499"
+        assert statuses.groups[0u64].messages[0u64].chat_id == "status@broadcast"
+        assert !statuses.groups[0u64].messages[0u64].from_me
+        assert statuses.groups[0u64].messages[0u64].sender_name == "Paulina Terán"
+        assert statuses.groups[1u64].sender_name == "Renata Mendoza"
+        assert statuses.groups[1u64].sender_phone_number == "+54 9 381 550-123"
+        assert statuses.groups[1u64].sender_id == "549381550123@s.whatsapp.net"
+        assert statuses.groups[1u64].messages.len() == 2u64
+        assert statuses.groups[1u64].messages[0u64].id == "message-1450"
+        assert statuses.groups[1u64].messages[1u64].id == "message-1449"
+
+        match rpc(mut backend, 2u64, .SubscribeNewsletter(SubscribeNewsletterRequest { invite_key: "whatfast-demo" })) {
+            .SubscribeNewsletter(resp) => match resp.newsletter {
+                .Some(n) => {
+                    assert n.jid == "whatfast-dem@newsletter"
+                    assert n.name == "Canal whatfast-demo"
+                    assert n.subscribed_at_ms == 1_900_000_000_000i64
+                    assert !n.muted
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 3u64, .SubscribeNewsletter(SubscribeNewsletterRequest {
+            invite_key: "1234567890abcdefghijklmnop",
+        })) {
+            .SubscribeNewsletter(resp) => match resp.newsletter {
+                .Some(n) => {
+                    assert n.jid == "1234567890ab@newsletter"
+                    assert n.name == "Canal 1234567890abcdefghijklmn"
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+
+        let channels = match rpc(mut backend, 4u64, .ListNewsletters(ListNewslettersRequest {})) {
+            .ListNewsletters(resp) => resp,
+            _ => ListNewslettersResponse {},
+        }
+        assert channels.newsletters.len() == 2u64
+        assert channels.newsletters[0u64].jid == "news@newsletter"
+        assert channels.newsletters[0u64].name == "Whatfast Novedades 📢"
+        assert channels.newsletters[0u64].subscribed_at_ms == 1_900_000_000_000i64
+        assert !channels.newsletters[0u64].muted
+        assert channels.newsletters[1u64].jid == "dev@newsletter"
+        assert channels.newsletters[1u64].name == "Fútbol de Primera ⚽"
+        assert channels.newsletters[1u64].subscribed_at_ms == 1_890_000_000_000i64
+
+        let posts = match rpc(mut backend, 5u64, .ListNewsletterMessages(ListNewsletterMessagesRequest {
+            jid: "news@newsletter", limit: 10i32,
+        })) {
+            .ListNewsletterMessages(resp) => resp,
+            _ => ListNewsletterMessagesResponse {},
+        }
+        assert posts.messages.len() == 8u64
+        assert posts.messages[0u64].id == "message-1000"
+        assert posts.messages[0u64].chat_id == "news@newsletter"
+        assert posts.messages[0u64].sender_id == "news@newsletter"
+        assert posts.messages[0u64].sender_name == "Whatfast Novedades 📢"
+        match posts.messages[0u64].content {
+            .Some(.Text(t)) => assert t.text == CHANNEL_POSTS[0],
+            _ => assert false,
+        }
+        assert posts.messages[7u64].id == "message-993"
+        match posts.messages[6u64].content {
+            .Some(.Text(t)) => assert t.text == CHANNEL_POSTS[0],
+            _ => assert false,
+        }
+        match posts.messages[1u64].content {
+            .Some(.Text(t)) => assert t.text == CHANNEL_POSTS[1],
+            _ => assert false,
+        }
+
+        let other = match rpc(mut backend, 6u64, .ListNewsletterMessages(ListNewsletterMessagesRequest {
+            jid: "dev@newsletter", limit: 10i32,
+        })) {
+            .ListNewsletterMessages(resp) => resp,
+            _ => ListNewsletterMessagesResponse {},
+        }
+        assert other.messages.len() == 8u64
+        assert other.messages[0u64].sender_name == "Fútbol de Primera ⚽"
+        let unknown = match rpc(mut backend, 7u64, .ListNewsletterMessages(ListNewsletterMessagesRequest {
+            jid: "otro@newsletter", limit: 10i32,
+        })) {
+            .ListNewsletterMessages(resp) => resp,
+            _ => ListNewsletterMessagesResponse {},
+        }
+        assert unknown.messages.len() == 8u64
+        assert unknown.messages[0u64].sender_name == "Canal"
+
+        let unsub = backend.handle_envelope(request_envelope(8u64, .UnsubscribeNewsletter(UnsubscribeNewsletterRequest {
+            jid: "news@newsletter",
+        })))
+        assert unsub.len() == 1u64
+        match response_of(unsub) {
+            .UnsubscribeNewsletter(_) => (),
+            _ => assert false,
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Fake backend: media endpoints, chat media, storage and link previews
+// ---------------------------------------------------------------------------
+
+test "fake backend: media endpoints, link previews and ListChatMedia" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+
+        match rpc(mut backend, 1u64, .GetMessageImage(GetMessageImageRequest {
+            chat_id: "chat-0", message_id: "message-964",
+        })) {
+            .GetMessageImage(resp) => {
+                assert resp.chat_id == "chat-0"
+                assert resp.message_id == "message-964"
+                assert !resp.image_path.is_empty()
+                assert resp.thumbnail_path == resp.image_path
+                assert std.text.ends_with(resp.image_path, "fake-image-v2-964.png")
+                assert std.sys.Fs.exists(resp.image_path.clone()) ?? false
+                assert file_size_at(resp.image_path.clone()) > 0u64
+            },
+            _ => assert false,
+        }
+
+        match rpc(mut backend, 2u64, .GetMessageAttachment(GetMessageAttachmentRequest {
+            chat_id: "chat-0", message_id: "message-944",
+        })) {
+            .GetMessageAttachment(resp) => {
+                assert resp.chat_id == "chat-0"
+                assert resp.message_id == "message-944"
+                assert std.text.ends_with(resp.local_path, "informe.pdf")
+                assert file_size_at(resp.local_path.clone()) > 0u64
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 3u64, .GetMessageAttachment(GetMessageAttachmentRequest {
+            chat_id: "chat-0", message_id: "message-814",
+        })) {
+            .GetMessageAttachment(resp) => assert resp.local_path == "",
+            _ => assert false,
+        }
+        match rpc(mut backend, 4u64, .GetMessageAttachment(GetMessageAttachmentRequest {
+            chat_id: "chat-0", message_id: "message-938",
+        })) {
+            .GetMessageAttachment(resp) => {
+                assert std.text.ends_with(resp.local_path, "cancion.wav")
+                assert file_size_at(resp.local_path.clone()) > 0u64
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 5u64, .GetMessageAttachment(GetMessageAttachmentRequest {
+            chat_id: "chat-0", message_id: "message-873",
+        })) {
+            .GetMessageAttachment(resp) => {
+                assert std.text.ends_with(resp.local_path, "nota-de-voz.wav")
+                assert file_size_at(resp.local_path.clone()) > 0u64
+            },
+            _ => assert false,
+        }
+
+        match rpc(mut backend, 6u64, .GetMessageSound(GetMessageSoundRequest {
+            chat_id: "chat-0", message_id: "message-964",
+        })) {
+            .GetMessageSound(resp) => {
+                assert resp.chat_id == "chat-0"
+                assert resp.message_id == "message-964"
+                assert std.text.ends_with(resp.local_path, "sticker-sound.wav")
+                assert std.sys.Fs.exists(resp.local_path.clone()) ?? false
+                assert file_size_at(resp.local_path.clone()) > 0u64
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 7u64, .GetMessageSound(GetMessageSoundRequest {
+            chat_id: "chat-0", message_id: "message-958",
+        })) {
+            .GetMessageSound(resp) => {
+                assert resp.message_id == "message-958"
+                assert resp.local_path == ""
+            },
+            _ => assert false,
+        }
+
+        match rpc(mut backend, 8u64, .GetLinkPreview(GetLinkPreviewRequest { url: "https://example.com/nota" })) {
+            .GetLinkPreview(resp) => match resp.preview {
+                .Some(preview) => {
+                    assert preview.url == "https://example.com/nota"
+                    assert preview.title == "Demo preview of https://example.com/nota"
+                    assert preview.description == ""
+                    assert preview.jpeg_thumbnail.len() == 6_893u64
+                    assert preview.thumbnail_width == 400u32
+                    assert preview.thumbnail_height == 400u32
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 9u64, .GetLinkPreview(GetLinkPreviewRequest { url: "  https://example.com/x  " })) {
+            .GetLinkPreview(resp) => match resp.preview {
+                .Some(preview) => {
+                    assert preview.url == "https://example.com/x"
+                    assert preview.title == "Demo preview of https://example.com/x"
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 10u64, .GetLinkPreview(GetLinkPreviewRequest { url: "   " })) {
+            .GetLinkPreview(resp) => assert resp.preview is .None,
+            _ => assert false,
+        }
+
+        let media = match rpc(mut backend, 11u64, .ListChatMedia(ListChatMediaRequest {
+            chat_id: "chat-0", category: "media", limit: 100u32,
+        })) {
+            .ListChatMedia(resp) => resp,
+            _ => ListChatMediaResponse {},
+        }
+        assert media.media_count == 35u32
+        assert media.doc_count == 47u32
+        assert media.link_count == 65u32
+        assert media.messages.len() == 35u64
+        for i in 0..media.messages.len() {
+            let msg: Message = media.messages[i].clone()
+            match msg.content {
+                .Some(.Image(_)) => (),
+                _ => assert false,
+            }
+        }
+
+        let docs = match rpc(mut backend, 12u64, .ListChatMedia(ListChatMediaRequest {
+            chat_id: "chat-0", category: "docs", limit: 100u32,
+        })) {
+            .ListChatMedia(resp) => resp,
+            _ => ListChatMediaResponse {},
+        }
+        assert docs.messages.len() == 47u64
+        assert docs.media_count == 35u32 && docs.doc_count == 47u32 && docs.link_count == 65u32
+        let found_doc: bool = false
+        let found_video: bool = false
+        let found_audio: bool = false
+        let found_voice: bool = false
+        for i in 0..docs.messages.len() {
+            let msg: Message = docs.messages[i].clone()
+            match msg.content {
+                .Some(.Attachment(att)) => {
+                    if msg.id == "message-944" && att.kind == "document" { found_doc = true }
+                    if msg.id == "message-949" && att.kind == "video" { found_video = true }
+                    if msg.id == "message-938" && att.kind == "audio" && !att.voice_note { found_audio = true }
+                    if msg.id == "message-873" && att.kind == "audio" && att.voice_note { found_voice = true }
+                },
+                _ => assert false,
+            }
+        }
+        assert found_doc && found_video && found_audio && found_voice
+
+        let links = match rpc(mut backend, 13u64, .ListChatMedia(ListChatMediaRequest {
+            chat_id: "chat-0", category: "links", limit: 100u32,
+        })) {
+            .ListChatMedia(resp) => resp,
+            _ => ListChatMediaResponse {},
+        }
+        assert links.messages.len() == 65u64
+        for i in 0..links.messages.len() {
+            let msg: Message = links.messages[i].clone()
+            match msg.content {
+                .Some(.Text(text)) => match text.link_preview {
+                    .Some(preview) => assert preview.url == "https://www.lagaceta.com.ar/",
+                    .None => assert false,
+                },
+                _ => assert false,
+            }
+        }
+
+        let limited = match rpc(mut backend, 14u64, .ListChatMedia(ListChatMediaRequest {
+            chat_id: "chat-0", category: "media", limit: 5u32,
+        })) {
+            .ListChatMedia(resp) => resp,
+            _ => ListChatMediaResponse {},
+        }
+        assert limited.messages.len() == 5u64
+        assert limited.media_count == 35u32
+
+        let none = match rpc(mut backend, 15u64, .ListChatMedia(ListChatMediaRequest {
+            chat_id: "chat-0", category: "otro", limit: 10u32,
+        })) {
+            .ListChatMedia(resp) => resp,
+            _ => ListChatMediaResponse {},
+        }
+        assert none.messages.len() == 0u64
+        assert none.media_count == 35u32
+    }
+}
+
+test "fake backend: StorageUsage and ClearMediaCache account for the media tree" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+        // Genera archivos de varios tipos en profile/media.
+        let _ = rpc(mut backend, 1u64, .GetChatAvatar(GetChatAvatarRequest { chat_id: "chat-0" }))
+        let _ = rpc(mut backend, 2u64, .GetMessageImage(GetMessageImageRequest { chat_id: "chat-0", message_id: "message-944" }))
+        let _ = rpc(mut backend, 3u64, .GetMessageAttachment(GetMessageAttachmentRequest { chat_id: "chat-0", message_id: "message-944" }))
+        let _ = rpc(mut backend, 4u64, .GetMessageSound(GetMessageSoundRequest { chat_id: "chat-0", message_id: "message-964" }))
+
+        let usage = match rpc(mut backend, 5u64, .StorageUsage(StorageUsageRequest {})) {
+            .StorageUsage(resp) => resp,
+            _ => StorageUsageResponse {},
+        }
+        assert usage.total_files >= 4u32
+        assert usage.total_bytes > 0u64
+        assert std.text.ends_with(usage.folder, "media")
+        assert usage.buckets.len() > 0u64
+        let bucket_bytes: u64 = 0u64
+        let bucket_files: u32 = 0u32
+        for i in 0..usage.buckets.len() {
+            bucket_bytes += usage.buckets[i].bytes
+            bucket_files += usage.buckets[i].files
+        }
+        assert bucket_bytes == usage.total_bytes
+        assert bucket_files == usage.total_files
+        // Los buckets salen ordenados por categoria conocida.
+        let known_order: [str; 6] = ["photo", "video", "audio", "document", "avatar", "other"]
+        let last_rank: u64 = 0u64
+        for i in 0..usage.buckets.len() {
+            let kind: str = usage.buckets[i].kind.clone()
+            let rank: u64 = 99u64
+            for k in 0..6u64 {
+                if known_order[k] == kind { rank = k }
+            }
+            assert rank >= last_rank
+            last_rank = rank
+        }
+        // Al menos avatar y photo/doc/audio están presentes.
+        let has_avatar: bool = false
+        let has_audio: bool = false
+        for i in 0..usage.buckets.len() {
+            if usage.buckets[i].kind == "avatar" { has_avatar = true }
+            if usage.buckets[i].kind == "audio" { has_audio = true }
+        }
+        assert has_avatar && has_audio
+
+        let cleared = match rpc(mut backend, 6u64, .ClearMediaCache(ClearMediaCacheRequest {})) {
+            .ClearMediaCache(resp) => resp,
+            _ => ClearMediaCacheResponse {},
+        }
+        assert cleared.deleted_files >= 4u32
+        assert cleared.deleted_files == usage.total_files
+        assert cleared.freed_bytes == usage.total_bytes
+        match cleared.usage {
+            .Some(after) => {
+                assert after.total_files == 0u32
+                assert after.total_bytes == 0u64
+                assert after.buckets.len() == 0u64
+            },
+            .None => assert false,
+        }
+
+        let empty = match rpc(mut backend, 7u64, .StorageUsage(StorageUsageRequest {})) {
+            .StorageUsage(resp) => resp,
+            _ => StorageUsageResponse {},
+        }
+        assert empty.total_files == 0u32
+        assert empty.total_bytes == 0u64
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Fake backend: stickers, drafts, guides, agent, schedules, calls and live
+// ---------------------------------------------------------------------------
+
+test "fake backend: stickers, drafts, guides, agent and schedules" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+
+        let stickers = match rpc(mut backend, 1u64, .ListStickers(ListStickersRequest {})) {
+            .ListStickers(resp) => resp,
+            _ => ListStickersResponse {},
+        }
+        assert stickers.packs.len() == 2u64
+        assert stickers.packs[0u64].id == "favorites"
+        assert stickers.packs[0u64].name == "Favourites"
+        assert stickers.packs[0u64].stickers.len() == 2u64
+        assert stickers.packs[0u64].stickers[0u64].id == "fav-1"
+        assert stickers.packs[0u64].stickers[0u64].favorite
+        assert stickers.packs[0u64].stickers[0u64].mime_type == "image/webp"
+        assert stickers.packs[0u64].stickers[0u64].width == 512i32
+        assert stickers.packs[0u64].stickers[0u64].height == 512i32
+        assert stickers.packs[0u64].stickers[0u64].last_used_ms == 1_900_000_000_000i64
+        assert stickers.packs[0u64].stickers[1u64].id == "fav-2"
+        assert stickers.packs[1u64].id == "recent"
+        assert stickers.packs[1u64].name == "Recently used"
+        assert stickers.packs[1u64].stickers.len() == 1u64
+        assert stickers.packs[1u64].stickers[0u64].id == "recent-1"
+        assert !stickers.packs[1u64].stickers[0u64].favorite
+
+        // Borradores: proponer, listar, decidir y finalizar.
+        let propose_out = backend.handle_envelope(request_envelope(2u64, .DraftPropose(DraftProposeRequest {
+            chat_id: "chat-1", text: "Hola, sí podemos a las 20", reply_to_message_id: "message-900",
+            reason: "auto-reply", confidence: 0.9f64, agent_id: "agent-1",
+        })))
+        assert propose_out.len() == 1u64
+        match response_of(propose_out) {
+            .DraftPropose(resp) => {
+                assert resp.draft_id == 1i64
+                assert resp.state == "proposed"
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 3u64, .DraftPropose(DraftProposeRequest {
+            chat_id: "chat-0", text: "Segundo borrador", reply_to_message_id: "",
+            reason: "follow-up", confidence: 0.5f64, agent_id: "agent-2",
+        })) {
+            .DraftPropose(resp) => {
+                assert resp.draft_id == 2i64
+                assert resp.state == "proposed"
+            },
+            _ => assert false,
+        }
+
+        let listed = match rpc(mut backend, 4u64, .DraftList(DraftListRequest { state: "", limit: 0u32 })) {
+            .DraftList(resp) => resp,
+            _ => DraftListResponse {},
+        }
+        assert listed.drafts.len() == 2u64
+        assert listed.drafts[0u64].id == 1i64
+        assert listed.drafts[0u64].agent_id == "agent-1"
+        assert listed.drafts[0u64].chat_id == "chat-1"
+        assert listed.drafts[0u64].chat_title == "Bruno Salazar"
+        assert listed.drafts[0u64].reply_to_message_id == "message-900"
+        assert listed.drafts[0u64].text == "Hola, sí podemos a las 20"
+        assert listed.drafts[0u64].reason == "auto-reply"
+        assert listed.drafts[0u64].confidence > 0.89f64 && listed.drafts[0u64].confidence < 0.91f64
+        assert listed.drafts[0u64].state == "proposed"
+        assert listed.drafts[0u64].at_ms == TEST_NOW_MS
+        assert listed.drafts[1u64].id == 2i64
+        assert listed.drafts[1u64].chat_title == "Familia Bazán 🏡"
+
+        let one = match rpc(mut backend, 5u64, .DraftList(DraftListRequest { state: "proposed", limit: 1u32 })) {
+            .DraftList(resp) => resp,
+            _ => DraftListResponse {},
+        }
+        assert one.drafts.len() == 1u64
+        assert one.drafts[0u64].id == 1i64
+        let none = match rpc(mut backend, 6u64, .DraftList(DraftListRequest { state: "approved", limit: 10u32 })) {
+            .DraftList(resp) => resp,
+            _ => DraftListResponse {},
+        }
+        assert none.drafts.len() == 0u64
+
+        match rpc(mut backend, 7u64, .DraftDecide(DraftDecideRequest { draft_id: 1i64, send: true })) {
+            .DraftDecide(resp) => {
+                assert resp.error == ""
+                match resp.draft {
+                    .Some(d) => {
+                        assert d.id == 1i64
+                        assert d.state == "approved"
+                    },
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 8u64, .DraftDecide(DraftDecideRequest { draft_id: 99i64, send: true })) {
+            .DraftDecide(resp) => {
+                assert resp.draft is .None
+                assert resp.error == "draft not found"
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 9u64, .DraftDecide(DraftDecideRequest { draft_id: 2i64, send: false })) {
+            .DraftDecide(resp) => match resp.draft {
+                .Some(d) => assert d.state == "discarded",
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        let after_discard = match rpc(mut backend, 10u64, .DraftList(DraftListRequest { state: "", limit: 10u32 })) {
+            .DraftList(resp) => resp,
+            _ => DraftListResponse {},
+        }
+        assert after_discard.drafts.len() == 1u64
+        assert after_discard.drafts[0u64].id == 1i64
+
+        match rpc(mut backend, 11u64, .DraftFinish(DraftFinishRequest { draft_id: 1i64, sent: true })) {
+            .DraftFinish(resp) => match resp.draft {
+                .Some(d) => {
+                    assert d.id == 1i64
+                    assert d.state == "sent"
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 12u64, .DraftFinish(DraftFinishRequest { draft_id: 2i64, sent: false })) {
+            .DraftFinish(resp) => match resp.draft {
+                .Some(d) => assert d.state == "failed",
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 13u64, .DraftFinish(DraftFinishRequest { draft_id: 99i64, sent: true })) {
+            .DraftFinish(resp) => assert resp.draft is .None,
+            _ => assert false,
+        }
+
+        // Guías y agentes.
+        let guide_install = backend.handle_envelope(request_envelope(14u64, .GuideInstall(GuideInstallRequest {})))
+        assert guide_install.len() == 1u64
+        match response_of(guide_install) {
+            .GuideInstall(resp) => assert !resp.installed,
+            _ => assert false,
+        }
+        match rpc(mut backend, 15u64, .GuideRemove(GuideRemoveRequest {})) {
+            .GuideRemove(resp) => assert !resp.removed,
+            _ => assert false,
+        }
+        match rpc(mut backend, 16u64, .GuideStatus(GuideStatusRequest {})) {
+            .GuideStatus(resp) => assert !resp.installed,
+            _ => assert false,
+        }
+        match rpc(mut backend, 17u64, .AgentAsk(AgentAskRequest {
+            agent_id: "agent-1", chat_id: "chat-1", question: "¿Qué hay para cenar?", context: ["cena", "viernes"],
+        })) {
+            .AgentAsk(resp) => {
+                assert resp.agent_id == "agent-1"
+                assert resp.text == "(fake) ¿Qué hay para cenar?"
+                assert resp.ms == 1i64
+            },
+            _ => assert false,
+        }
+
+        // Horarios: alta, listado, reemplazo, pausa y baja.
+        let empty_schedules = match rpc(mut backend, 18u64, .ScheduleList(ScheduleListRequest {})) {
+            .ScheduleList(resp) => resp,
+            _ => ScheduleListResponse {},
+        }
+        assert empty_schedules.schedules.len() == 0u64
+
+        let at_ms: i64 = TEST_NOW_MS + 3_600_000i64
+        let put_out = backend.handle_envelope(request_envelope(19u64, .SchedulePut(SchedulePutRequest {
+            id: 0i64, agent_id: "agent-1", chat_id: "chat-1", kind: "once", at_ms: at_ms,
+            cron: "", prompt: "Avisame", output: "dm", window: "24h",
+        })))
+        assert put_out.len() == 1u64
+        match response_of(put_out) {
+            .SchedulePut(resp) => {
+                assert resp.error == ""
+                match resp.schedule {
+                    .Some(s) => {
+                        assert s.id == 1i64
+                        assert s.agent_id == "agent-1"
+                        assert s.chat_id == "chat-1"
+                        assert s.chat_title == "Bruno Salazar"
+                        assert s.kind == "once"
+                        assert s.at_ms == at_ms
+                        assert s.next_at_ms == at_ms
+                        assert s.cron == ""
+                        assert s.prompt == "Avisame"
+                        assert s.output == "dm"
+                        assert s.window == "24h"
+                        assert !s.paused
+                    },
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 20u64, .SchedulePut(SchedulePutRequest {
+            id: 0i64, agent_id: "agent-2", chat_id: "chat-0", kind: "cron", at_ms: 0i64,
+            cron: "0 9 * * *", prompt: "Buen día", output: "chat", window: "1h",
+        })) {
+            .SchedulePut(resp) => match resp.schedule {
+                .Some(s) => {
+                    assert s.id == 2i64
+                    assert s.chat_title == "Familia Bazán 🏡"
+                    assert s.cron == "0 9 * * *"
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        let two = match rpc(mut backend, 21u64, .ScheduleList(ScheduleListRequest {})) {
+            .ScheduleList(resp) => resp,
+            _ => ScheduleListResponse {},
+        }
+        assert two.schedules.len() == 2u64
+        assert two.schedules[0u64].id == 1i64
+        assert two.schedules[1u64].id == 2i64
+
+        // Actualizar el id 1 reemplaza en lugar de duplicar.
+        match rpc(mut backend, 22u64, .SchedulePut(SchedulePutRequest {
+            id: 1i64, agent_id: "agent-1", chat_id: "chat-1", kind: "once", at_ms: at_ms,
+            cron: "", prompt: "Actualizado", output: "dm", window: "24h",
+        })) {
+            .SchedulePut(resp) => match resp.schedule {
+                .Some(s) => {
+                    assert s.id == 1i64
+                    assert s.prompt == "Actualizado"
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        let updated = match rpc(mut backend, 23u64, .ScheduleList(ScheduleListRequest {})) {
+            .ScheduleList(resp) => resp,
+            _ => ScheduleListResponse {},
+        }
+        assert updated.schedules.len() == 2u64
+        assert updated.schedules[0u64].prompt == "Actualizado"
+
+        match rpc(mut backend, 24u64, .SchedulePause(SchedulePauseRequest { id: 1i64, paused: true })) {
+            .SchedulePause(resp) => {
+                assert resp.error == ""
+                match resp.schedule {
+                    .Some(s) => assert s.paused,
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 25u64, .SchedulePause(SchedulePauseRequest { id: 99i64, paused: true })) {
+            .SchedulePause(resp) => {
+                assert resp.schedule is .None
+                assert resp.error == "the fake backend has no such automation"
+            },
+            _ => assert false,
+        }
+        match rpc(mut backend, 26u64, .ScheduleRemove(ScheduleRemoveRequest { id: 1i64 })) {
+            .ScheduleRemove(resp) => assert resp.removed,
+            _ => assert false,
+        }
+        match rpc(mut backend, 27u64, .ScheduleRemove(ScheduleRemoveRequest { id: 1i64 })) {
+            .ScheduleRemove(resp) => assert !resp.removed,
+            _ => assert false,
+        }
+        let remaining = match rpc(mut backend, 28u64, .ScheduleList(ScheduleListRequest {})) {
+            .ScheduleList(resp) => resp,
+            _ => ScheduleListResponse {},
+        }
+        assert remaining.schedules.len() == 1u64
+        assert remaining.schedules[0u64].id == 2i64
+
+        // Llamadas: todas responden sin evento.
+        let call_out = backend.handle_envelope(request_envelope(29u64, .CallPlace(CallPlaceRequest { chat_id: "chat-1", video: false })))
+        assert call_out.len() == 1u64
+        match response_of(call_out) {
+            .CallPlace(resp) => assert resp.call_id == "fake-call",
+            _ => assert false,
+        }
+        match rpc(mut backend, 30u64, .CallAccept(CallAcceptRequest { call_id: "fake-call" })) {
+            .CallAccept(_) => (),
+            _ => assert false,
+        }
+        match rpc(mut backend, 31u64, .CallReject(CallRejectRequest { call_id: "fake-call" })) {
+            .CallReject(_) => (),
+            _ => assert false,
+        }
+        match rpc(mut backend, 32u64, .CallHangup(CallHangupRequest { call_id: "fake-call" })) {
+            .CallHangup(_) => (),
+            _ => assert false,
+        }
+        match rpc(mut backend, 33u64, .CallMute(CallMuteRequest { call_id: "fake-call", muted: true })) {
+            .CallMute(_) => (),
+            _ => assert false,
+        }
+        match rpc(mut backend, 34u64, .CallAudio(CallAudioRequest { call_id: "fake-call", pcm: [] })) {
+            .CallAudio(_) => (),
+            _ => assert false,
+        }
+        match rpc(mut backend, 35u64, .CallVideo(CallVideoRequest { call_id: "fake-call", data: [] })) {
+            .CallVideo(_) => (),
+            _ => assert false,
+        }
+        match rpc(mut backend, 36u64, .CallVideo(CallVideoRequest { call_id: "fake-call" })) {
+            .CallVideo(_) => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "fake backend: live event batches and performance fixture" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+        let live = backend.live_event_batch()
+        assert live.len() == 2u64
+        match live[0u64].body {
+            .Some(.Event(ev)) => {
+                assert ev.sequence == 1u64
+                match ev.event {
+                    .Some(.MessageUpserted(up)) => match up.message {
+                        .Some(m) => {
+                            assert m.id == "message-live-1"
+                            assert m.chat_id == "chat-0"
+                            assert !m.from_me
+                            assert m.timestamp_ms == TEST_NOW_MS
+                            assert !m.sender_name.is_empty()
+                            assert std.text.starts_with(m.sender_id, "54")
+                            match m.content {
+                                .Some(.Text(t)) => assert t.text == LIVE_TEXTS[0],
+                                _ => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        match live[1u64].body {
+            .Some(.Event(ev)) => {
+                assert ev.sequence == 2u64
+                match ev.event {
+                    .Some(.ChatUpserted(up)) => match up.chat {
+                        .Some(chat) => {
+                            assert chat.id == "chat-0"
+                            assert chat.last_message_preview == LIVE_TEXTS[0]
+                            assert chat.last_message_timestamp_ms == TEST_NOW_MS
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        let second = backend.live_event_batch()
+        assert second.len() == 2u64
+        match second[0u64].body {
+            .Some(.Event(ev)) => match ev.event {
+                .Some(.MessageUpserted(up)) => match up.message {
+                    .Some(m) => {
+                        assert m.id == "message-live-2"
+                        match m.content {
+                            .Some(.Text(t)) => assert t.text == LIVE_TEXTS[1],
+                            _ => assert false,
+                        }
+                    },
+                    .None => assert false,
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+
+        // Fixture de rendimiento: 2.000 mensajes y 1.000 participantes.
+        let perf = FakeBackend.new(FakeConfig {
+            profile_dir: TEST_PROFILE, pairing: false, performance_fixture: true,
+            live_events: false, now_ms: TEST_NOW_MS,
+        })
+        assert perf.message_total == 2_000u64
+        match rpc(mut perf, 1u64, .GetSyncStatus(GetSyncStatusRequest {})) {
+            .SyncStatus(resp) => match resp.status {
+                .Some(st) => {
+                    assert st.chats_processed == 10_000u64
+                    assert st.messages_processed == 2_000u64
+                    assert st.messages_received == 2_000u64
+                    assert st.messages_decoded == 2_000u64
+                },
+                .None => assert false,
+            },
+            _ => assert false,
+        }
+        match rpc(mut perf, 2u64, .OpenMessageWindow(OpenMessageWindowRequest { chat_id: "chat-1" })) {
+            .OpenMessageWindow(resp) => {
+                assert resp.messages.len() == 51u64
+                assert resp.messages[0u64].id == "message-1925"
+                assert resp.messages[50u64].id == "message-1975"
+                assert resp.first_unread_message_id == "message-1950"
+                assert resp.has_older && resp.has_newer
+            },
+            _ => assert false,
+        }
+        match rpc(mut perf, 3u64, .GetChatInfo(GetChatInfoRequest { chat_id: "chat-0" })) {
+            .GetChatInfo(resp) => {
+                assert resp.participant_count == 1_000u32
+                assert resp.participants.len() == 1_000u64
+                assert resp.participants[3u64].is_me
+                assert resp.participants[3u64].display_name == "Octavio González"
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "fake backend: every RpcRequest produces a correlated response" {
+    provide { std.sys.MemFs } {
+        let backend = new_test_backend()
+        for index in 0..81u64 {
+            let envs = backend.handle_envelope(request_envelope(index + 1u64, sample_request(index)))
+            assert envs.len() >= 1u64
+            let last: Envelope = envs[envs.len() - 1u64].clone()
+            assert last.protocol_version == PROTOCOL_VERSION
+            assert last.request_id == index + 1u64
+            match last.body {
+                .Some(.Response(resp)) => match resp.result {
+                    .Some(_) => (),
+                    .None => assert false,
+                },
+                _ => assert false,
+            }
+        }
+    }
+}

@@ -1,0 +1,321 @@
+// Framed transport lifecycle of the Whatfast bridge (port of
+// crates/whatfast-protocol/src/transport.rs to pure Blood).
+//
+// The byte framing lives in codec.blood (4-byte big-endian length prefix).
+// This module owns the request lifecycle: deadlines per request class, pending
+// request correlation by id and the classification of a dead sidecar.
+
+namespace wf.protocol
+
+/// The most stderr bytes kept around to explain a sidecar crash.
+pub const MAX_EXIT_DIAGNOSTIC_BYTES: u64 = 8_192
+
+/// The deadline of a control request (handshake, auth, sync status).
+pub const CONTROL_REQUEST_TIMEOUT_MS: u64 = 15_000
+/// The deadline of a read request (chats, messages, avatars).
+pub const READ_REQUEST_TIMEOUT_MS: u64 = 30_000
+/// The deadline of a write request (send, mark read, pairing).
+pub const WRITE_REQUEST_TIMEOUT_MS: u64 = 60_000
+/// The deadline of an attachment request (uploads and downloads of media).
+pub const ATTACHMENT_REQUEST_TIMEOUT_MS: u64 = 22u64 * 60u64 * 1_000u64
+/// The protocol version this client speaks.
+pub const CLIENT_PROTOCOL_VERSION: u32 = PROTOCOL_VERSION
+
+/// Whether a sidecar failure is worth retrying.
+pub enum BridgeExitKind {
+    Transient,
+    Fatal,
+}
+
+/// A dead sidecar and the reason why.
+pub struct BridgeExit {
+    pub kind: BridgeExitKind = .Transient,
+    pub message: str = "",
+}
+
+/// What a sidecar sent, or the reason why it is gone.
+pub enum BridgeMessage {
+    Envelope(Envelope),
+    Exited(BridgeExit),
+}
+
+/// The class of a request, which decides its deadline.
+pub enum RequestClass {
+    Control,
+    Read,
+    Write,
+    Attachment,
+}
+
+/// How long the client waits for the answer of a request of this class.
+pub fn RequestClass.timeout_ms(c: RequestClass) -> u64 {
+    match c {
+        .Control => CONTROL_REQUEST_TIMEOUT_MS,
+        .Read => READ_REQUEST_TIMEOUT_MS,
+        .Write => WRITE_REQUEST_TIMEOUT_MS,
+        .Attachment => ATTACHMENT_REQUEST_TIMEOUT_MS,
+    }
+}
+
+/// The kind of every failure of the framed transport.
+pub enum TransportErrorKind {
+    Io,
+    Decode,
+    OutgoingFrameTooLarge,
+    InvalidFrameLength,
+    ProtocolVersionMismatch,
+    MissingBody,
+    ReceiverStopped,
+    WriterUnavailable,
+    StdinUnavailable,
+    StdoutUnavailable,
+    StderrUnavailable,
+    TooManyPendingRequests,
+    RequestIdsExhausted,
+}
+
+/// A failure of the framed transport with its human readable message.
+pub struct TransportError {
+    pub kind: TransportErrorKind = .Io,
+    pub message: str = "",
+}
+
+/// Decide whether a sidecar failure is terminal.
+///
+/// The origin listed the needles by hand and every one of them is a failure
+/// that a restart cannot fix: a protocol that does not match, a profile that
+/// is already in use, or a corrupt local database. Everything else (a broken
+/// pipe, a killed process) is transient and may be retried.
+pub fn classify_exit(message: str) -> BridgeExitKind {
+    let lowered: str = std.text.lower(message.clone())
+    if std.text.contains(lowered, "unsupported_protocol")
+        || std.text.contains(lowered, "protocol version")
+        || std.text.contains(lowered, "profile is already in use")
+        || std.text.contains(lowered, "database disk image is malformed")
+        || std.text.contains(lowered, "file is not a database")
+        || std.text.contains(lowered, "database corruption")
+    {
+        .Fatal
+    } else {
+        .Transient
+    }
+}
+
+/// Compose the message that explains a dead sidecar.
+pub fn exit_message(transport_error: str, diagnostics: str, status: std.Option<str>) -> str {
+    let diag: str = std.text.trim(diagnostics.clone())
+    let out: str = "backend transport failed: ${transport_error}"
+    if !diag.is_empty() {
+        out.push("; diagnostics: ${diag}")
+    }
+    if status is .Some(exit_status) {
+        out.push("; backend ${exit_status}")
+    }
+    out
+}
+
+/// A request the client sent and is still waiting for.
+pub struct PendingRequest {
+    pub class: RequestClass = .Control,
+    /// The instant, in the caller's millisecond epoch, when the request stops
+    /// being waited for.
+    pub expires_at: u64 = 0u64,
+}
+
+/// A request that outlived its deadline.
+pub struct ExpiredRequest {
+    pub request_id: u64 = 0u64,
+    pub pending: PendingRequest = PendingRequest {},
+}
+
+/// The answer of a request that was still pending.
+pub struct IncomingResponse {
+    pub pending: PendingRequest = PendingRequest {},
+    pub response: RpcResponse = RpcResponse {},
+}
+
+/// What an inbound message means for the request lifecycle.
+pub enum Incoming {
+    /// The answer of a request that was still pending.
+    Response(IncomingResponse),
+    /// An event of the sidecar, in the order the sidecar emitted them.
+    Event(BackendEvent),
+    /// The sidecar is gone: no request will ever be answered.
+    Exited(BridgeExit),
+    /// The envelope is neither an answer nor an event.
+    Invalid,
+    /// A late answer of a request that already expired or completed.
+    Ignore,
+}
+
+/// The table of the requests in flight and their deadlines.
+///
+/// The table is the client's only source of truth about what is pending: a
+/// response is correlated by its request id, and the requests that outlived
+/// their deadline are dropped by `expire`.
+pub struct RequestTracker {
+    pub next_request_id: u64 = 1u64,
+    pending: std.Map<u64, PendingRequest>,
+}
+
+pub fn RequestTracker.new() -> RequestTracker {
+    RequestTracker {
+        next_request_id: 1u64,
+        pending: std.Map.new<u64, PendingRequest>(),
+    }
+}
+
+/// Register a request and return the id that correlates its answer.
+pub fn RequestTracker.begin(mut tracker: RequestTracker, class: RequestClass, now_ms: u64) -> Result<u64, TransportError> {
+    if tracker.pending.len() >= MAX_PENDING_REQUESTS {
+        return .Err(TransportError {
+            kind: .TooManyPendingRequests,
+            message: "too many pending backend requests",
+        })
+    }
+    let request_id: u64 = tracker.next_request_id
+    if request_id == 0u64 || request_id == 18_446_744_073_709_551_615u64 {
+        return .Err(TransportError {
+            kind: .RequestIdsExhausted,
+            message: "request IDs exhausted",
+        })
+    }
+    if request_id == 18_446_744_073_709_551_614u64 {
+        tracker.next_request_id = 18_446_744_073_709_551_615u64
+    } else {
+        tracker.next_request_id = request_id + 1u64
+    }
+    let timeout: u64 = class.timeout_ms()
+    let expires_at: u64 = if now_ms > 18_446_744_073_709_551_615u64 - timeout {
+        18_446_744_073_709_551_615u64
+    } else {
+        now_ms + timeout
+    }
+    tracker.pending.insert(request_id, PendingRequest { class: class.clone(), expires_at: expires_at })
+    .Ok(request_id)
+}
+
+/// Take the pending request out of the table, if it is still there.
+pub fn RequestTracker.complete(mut tracker: RequestTracker, request_id: u64) -> std.Option<PendingRequest> {
+    tracker.pending.remove(request_id)
+}
+
+/// How many requests are in flight.
+pub fn RequestTracker.pending_count(tracker: RequestTracker) -> u64 {
+    tracker.pending.len()
+}
+
+/// Forget every pending request.
+pub fn RequestTracker.clear(mut tracker: RequestTracker) {
+    tracker.pending.clear()
+}
+
+/// Drop the requests that outlived their deadline, oldest id first.
+pub fn RequestTracker.expire(mut tracker: RequestTracker, now_ms: u64) -> std.Vec<ExpiredRequest> {
+    let ids: std.Vec<u64> = []
+    for request_id in tracker.pending.keys() {
+        match tracker.pending.lookup(request_id) {
+            .Some(pending) => if pending.expires_at <= now_ms { ids.push(request_id) },
+            .None => (),
+        }
+    }
+    // Insertion sort ascending: request ids are small tables.
+    let i: u64 = 1u64
+    while i < ids.len() {
+        let value: u64 = ids[i]
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && ids[j.to_u64()] > value {
+            ids[(j + 1i64).to_u64()] = ids[j.to_u64()]
+            j -= 1i64
+        }
+        ids[(j + 1i64).to_u64()] = value
+        i += 1u64
+    }
+    let out: std.Vec<ExpiredRequest> = []
+    for request_id in ids {
+        match tracker.complete(request_id) {
+            .Some(pending) => out.push(ExpiredRequest { request_id: request_id, pending: pending }),
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Classify an inbound message against the pending requests.
+pub fn RequestTracker.handle(mut tracker: RequestTracker, message: BridgeMessage) -> Incoming {
+    match message {
+        .Exited(exit) => {
+            // A dead sidecar never answers again: every pending request is
+            // dropped instead of waiting for its deadline.
+            tracker.clear()
+            .Exited(exit.clone())
+        },
+        .Envelope(envelope) => {
+            let request_id: u64 = envelope.request_id
+            match envelope.body {
+                .Some(.Response(response)) => match tracker.complete(request_id) {
+                    .Some(pending) => .Response(IncomingResponse { pending: pending.clone(), response: response.clone() }),
+                    .None => .Ignore,
+                },
+                .Some(.Event(event)) => if request_id == 0u64 {
+                    .Event(event.clone())
+                } else {
+                    .Invalid
+                },
+                .Some(_) => .Invalid,
+                .None => .Invalid,
+            }
+        },
+    }
+}
+
+/// Read one 4-byte big-endian frame from the head of `buf`.
+///
+/// Unlike try_decode_frame of codec.blood, a frame with length zero or above
+/// MAX_FRAME_BYTES is reported as a typed error instead of being treated as
+/// an incomplete stream.
+pub fn read_frame(mut buf: std.Vec<u8>) -> Result<Envelope, TransportError> {
+    if buf.len() < 4u64 {
+        return .Err(TransportError { kind: .Io, message: "io error: unexpected end of stream" })
+    }
+    let length: u64 = (buf[0].to_u64() << 24u64)
+        | (buf[1].to_u64() << 16u64)
+        | (buf[2].to_u64() << 8u64)
+        | buf[3].to_u64()
+    if length == 0u64 || length > MAX_FRAME_BYTES {
+        return .Err(TransportError {
+            kind: .InvalidFrameLength,
+            message: "invalid bridge frame length ${length}",
+        })
+    }
+    let consumed: u64 = 4u64 + length
+    if buf.len() < consumed {
+        return .Err(TransportError { kind: .Io, message: "io error: unexpected end of stream" })
+    }
+    let data: [u8] = buf[4u64..consumed]
+    let env: std.Option<Envelope> = decode_envelope(data)
+    let rest: std.Vec<u8> = buf.slice(consumed, buf.len())
+    buf.clear()
+    buf.push_bytes(rest.view_of())
+    match env {
+        .Some(value) => .Ok(value),
+        .None => .Err(TransportError { kind: .Decode, message: "decode bridge envelope: malformed protobuf" }),
+    }
+}
+
+/// Validate an inbound envelope the way reader_loop does.
+pub fn accept_envelope(envelope: Envelope, expected_protocol_version: u32) -> Result<Envelope, TransportError> {
+    if envelope.protocol_version != expected_protocol_version {
+        return .Err(TransportError {
+            kind: .ProtocolVersionMismatch,
+            message: "backend sent protocol version ${envelope.protocol_version} after v${expected_protocol_version} handshake",
+        })
+    }
+    match envelope.body {
+        .Some(_) => .Ok(envelope.clone()),
+        .None => .Err(TransportError { kind: .MissingBody, message: "backend sent envelope without a body" }),
+    }
+}
+
+/// The sidecar gets this long to exit on its own before it is killed.
+pub const SHUTDOWN_GRACE_MS: u64 = 3_000

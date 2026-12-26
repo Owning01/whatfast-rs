@@ -1,0 +1,1938 @@
+// Generated from proto/bridge.proto by Blood's bproto (proto.gen) and adapted to wf.protocol.
+// Message structs, oneof enums and the protocol enums, field-for-field with the .proto.
+
+namespace wf.protocol
+
+pub enum ConnectionState {
+    Unspecified,
+    Starting,
+    Pairing,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Offline,
+    LoggedOut,
+    Failed,
+    Unknown(i32),
+}
+
+pub fn ConnectionState.to_i32(s: ConnectionState) -> i32 {
+    match s {
+        .Unspecified => 0,
+        .Starting => 1,
+        .Pairing => 2,
+        .Connecting => 3,
+        .Connected => 4,
+        .Reconnecting => 5,
+        .Offline => 6,
+        .LoggedOut => 7,
+        .Failed => 8,
+        .Unknown(n) => n,
+    }
+}
+
+pub fn ConnectionState.from_i32(n: i32) -> ConnectionState {
+    match n {
+        0 => .Unspecified,
+        1 => .Starting,
+        2 => .Pairing,
+        3 => .Connecting,
+        4 => .Connected,
+        5 => .Reconnecting,
+        6 => .Offline,
+        7 => .LoggedOut,
+        8 => .Failed,
+        other => .Unknown(other),
+    }
+}
+
+impl std.Default for ConnectionState {
+    fn default() -> Self { .Unspecified }
+}
+
+pub enum ChatKind {
+    Unspecified,
+    Direct,
+    Group,
+    Other,
+    Unknown(i32),
+}
+
+pub fn ChatKind.to_i32(s: ChatKind) -> i32 {
+    match s {
+        .Unspecified => 0,
+        .Direct => 1,
+        .Group => 2,
+        .Other => 3,
+        .Unknown(n) => n,
+    }
+}
+
+pub fn ChatKind.from_i32(n: i32) -> ChatKind {
+    match n {
+        0 => .Unspecified,
+        1 => .Direct,
+        2 => .Group,
+        3 => .Other,
+        other => .Unknown(other),
+    }
+}
+
+impl std.Default for ChatKind {
+    fn default() -> Self { .Unspecified }
+}
+
+pub enum MessageStatus {
+    Unspecified,
+    Pending,
+    Sent,
+    Delivered,
+    Read,
+    Failed,
+    Unknown(i32),
+}
+
+pub fn MessageStatus.to_i32(s: MessageStatus) -> i32 {
+    match s {
+        .Unspecified => 0,
+        .Pending => 1,
+        .Sent => 2,
+        .Delivered => 3,
+        .Read => 4,
+        .Failed => 5,
+        .Unknown(n) => n,
+    }
+}
+
+pub fn MessageStatus.from_i32(n: i32) -> MessageStatus {
+    match n {
+        0 => .Unspecified,
+        1 => .Pending,
+        2 => .Sent,
+        3 => .Delivered,
+        4 => .Read,
+        5 => .Failed,
+        other => .Unknown(other),
+    }
+}
+
+impl std.Default for MessageStatus {
+    fn default() -> Self { .Unspecified }
+}
+
+pub enum AttachmentKind {
+    Unspecified,
+    Document,
+    Video,
+    Audio,
+    Unknown(i32),
+}
+
+pub fn AttachmentKind.to_i32(s: AttachmentKind) -> i32 {
+    match s {
+        .Unspecified => 0,
+        .Document => 1,
+        .Video => 2,
+        .Audio => 3,
+        .Unknown(n) => n,
+    }
+}
+
+pub fn AttachmentKind.from_i32(n: i32) -> AttachmentKind {
+    match n {
+        0 => .Unspecified,
+        1 => .Document,
+        2 => .Video,
+        3 => .Audio,
+        other => .Unknown(other),
+    }
+}
+
+impl std.Default for AttachmentKind {
+    fn default() -> Self { .Unspecified }
+}
+
+pub enum SyncPhase {
+    Unspecified,
+    NotStarted,
+    Connecting,
+    InitialHistory,
+    AppState,
+    CatchingUp,
+    Complete,
+    Partial,
+    Failed,
+    Offline,
+    Unknown(i32),
+}
+
+pub fn SyncPhase.to_i32(s: SyncPhase) -> i32 {
+    match s {
+        .Unspecified => 0,
+        .NotStarted => 1,
+        .Connecting => 2,
+        .InitialHistory => 3,
+        .AppState => 4,
+        .CatchingUp => 5,
+        .Complete => 6,
+        .Partial => 7,
+        .Failed => 8,
+        .Offline => 9,
+        .Unknown(n) => n,
+    }
+}
+
+pub fn SyncPhase.from_i32(n: i32) -> SyncPhase {
+    match n {
+        0 => .Unspecified,
+        1 => .NotStarted,
+        2 => .Connecting,
+        3 => .InitialHistory,
+        4 => .AppState,
+        5 => .CatchingUp,
+        6 => .Complete,
+        7 => .Partial,
+        8 => .Failed,
+        9 => .Offline,
+        other => .Unknown(other),
+    }
+}
+
+impl std.Default for SyncPhase {
+    fn default() -> Self { .Unspecified }
+}
+
+pub enum HistoryCoverageState {
+    Unknown_,
+    Requesting,
+    MoreAvailable,
+    Exhausted,
+    NoAnchor,
+    Offline,
+    Failed,
+    Stalled,
+    Unknown(i32),
+}
+
+pub fn HistoryCoverageState.to_i32(s: HistoryCoverageState) -> i32 {
+    match s {
+        .Unknown_ => 0,
+        .Requesting => 1,
+        .MoreAvailable => 2,
+        .Exhausted => 3,
+        .NoAnchor => 4,
+        .Offline => 5,
+        .Failed => 6,
+        .Stalled => 7,
+        .Unknown(n) => n,
+    }
+}
+
+pub fn HistoryCoverageState.from_i32(n: i32) -> HistoryCoverageState {
+    match n {
+        0 => .Unknown_,
+        1 => .Requesting,
+        2 => .MoreAvailable,
+        3 => .Exhausted,
+        4 => .NoAnchor,
+        5 => .Offline,
+        6 => .Failed,
+        7 => .Stalled,
+        other => .Unknown(other),
+    }
+}
+
+impl std.Default for HistoryCoverageState {
+    fn default() -> Self { .Unknown_ }
+}
+
+pub enum Envelope_Body {
+    Request(RpcRequest),
+    Response(RpcResponse),
+    Event(BackendEvent),
+}
+
+pub struct Envelope {
+    pub protocol_version: u32 = 0,
+    pub request_id: u64 = 0,
+    pub body: std.Option<Envelope_Body> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub enum RpcRequest_Request {
+    Hello(HelloRequest),
+    GetAuthState(GetAuthStateRequest),
+    StartPairing(StartPairingRequest),
+    ListChats(ListChatsRequest),
+    ListMessages(ListMessagesRequest),
+    SendText(SendTextRequest),
+    MarkRead(MarkReadRequest),
+    Logout(LogoutRequest),
+    Shutdown(ShutdownRequest),
+    GetChatAvatar(GetChatAvatarRequest),
+    SendReaction(SendReactionRequest),
+    GetParticipantAvatar(GetParticipantAvatarRequest),
+    RepairRecentReactions(RepairRecentReactionsRequest),
+    SendImage(SendImageRequest),
+    GetMessageImage(GetMessageImageRequest),
+    SearchLocal(SearchLocalRequest),
+    OpenContact(OpenContactRequest),
+    ListMessagesAround(ListMessagesAroundRequest),
+    SendSticker(SendStickerRequest),
+    OpenMessageWindow(OpenMessageWindowRequest),
+    ListMessagesAfter(ListMessagesAfterRequest),
+    GetChatInfo(GetChatInfoRequest),
+    SetTyping(SetTypingRequest),
+    GetMessageAttachment(GetMessageAttachmentRequest),
+    SendAttachment(SendAttachmentRequest),
+    ListStickers(ListStickersRequest),
+    SendStickerFromLibrary(SendStickerFromLibraryRequest),
+    CreatePoll(CreatePollRequest),
+    VotePoll(VotePollRequest),
+    SetMessagePin(SetMessagePinRequest),
+    ListPinnedMessages(ListPinnedMessagesRequest),
+    ForwardMessage(ForwardMessageRequest),
+    EditMessage(EditMessageRequest),
+    GetSyncStatus(GetSyncStatusRequest),
+    RequestOlderHistory(RequestOlderHistoryRequest),
+    GetChatHistoryCoverage(GetChatHistoryCoverageRequest),
+    GetHistoryOverview(GetHistoryOverviewRequest),
+    Reconnect(ReconnectRequest),
+    GetIntegrityStatus(GetIntegrityStatusRequest),
+    RepairLocalCache(RepairLocalCacheRequest),
+    DeleteMessage(DeleteMessageRequest),
+    ListStatuses(ListStatusesRequest),
+    SubscribeNewsletter(SubscribeNewsletterRequest),
+    ListNewsletters(ListNewslettersRequest),
+    ListNewsletterMessages(ListNewsletterMessagesRequest),
+    UnsubscribeNewsletter(UnsubscribeNewsletterRequest),
+    SetChatPin(SetChatPinRequest),
+    SetChatArchive(SetChatArchiveRequest),
+    SetChatMute(SetChatMuteRequest),
+    SetChatBlock(SetChatBlockRequest),
+    CallPlace(CallPlaceRequest),
+    CallAccept(CallAcceptRequest),
+    CallReject(CallRejectRequest),
+    CallHangup(CallHangupRequest),
+    CallMute(CallMuteRequest),
+    CallAudio(CallAudioRequest),
+    CallVideo(CallVideoRequest),
+    DraftPropose(DraftProposeRequest),
+    DraftList(DraftListRequest),
+    DraftDecide(DraftDecideRequest),
+    DraftFinish(DraftFinishRequest),
+    GuideInstall(GuideInstallRequest),
+    GuideRemove(GuideRemoveRequest),
+    GuideStatus(GuideStatusRequest),
+    AgentAsk(AgentAskRequest),
+    ScheduleList(ScheduleListRequest),
+    SchedulePut(SchedulePutRequest),
+    SchedulePause(SchedulePauseRequest),
+    ScheduleRemove(ScheduleRemoveRequest),
+    CreateGroup(CreateGroupRequest),
+    StorageUsage(StorageUsageRequest),
+    ClearMediaCache(ClearMediaCacheRequest),
+    GetLinkPreview(GetLinkPreviewRequest),
+    ListChatMedia(ListChatMediaRequest),
+    GetMessageSound(GetMessageSoundRequest),
+    SendInteractiveReply(SendInteractiveReplyRequest),
+    SendContact(SendContactRequest),
+    JoinGroup(JoinGroupRequest),
+    ClearChat(ClearChatRequest),
+    DeleteChat(DeleteChatRequest),
+    GetBotPicture(GetBotPictureRequest),
+}
+
+pub struct RpcRequest {
+    pub request: std.Option<RpcRequest_Request> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub enum RpcResponse_Result {
+    Error(RpcError),
+    Hello(HelloResponse),
+    AuthState(AuthStateResponse),
+    StartPairing(StartPairingResponse),
+    ListChats(ListChatsResponse),
+    ListMessages(ListMessagesResponse),
+    SendText(SendTextResponse),
+    MarkRead(MarkReadResponse),
+    Logout(LogoutResponse),
+    Shutdown(ShutdownResponse),
+    GetChatAvatar(GetChatAvatarResponse),
+    SendReaction(SendReactionResponse),
+    GetParticipantAvatar(GetParticipantAvatarResponse),
+    RepairRecentReactions(RepairRecentReactionsResponse),
+    SendImage(SendImageResponse),
+    GetMessageImage(GetMessageImageResponse),
+    SearchLocal(SearchLocalResponse),
+    OpenContact(OpenContactResponse),
+    ListMessagesAround(ListMessagesAroundResponse),
+    SendSticker(SendStickerResponse),
+    OpenMessageWindow(OpenMessageWindowResponse),
+    ListMessagesAfter(ListMessagesAfterResponse),
+    GetChatInfo(GetChatInfoResponse),
+    SetTyping(SetTypingResponse),
+    GetMessageAttachment(GetMessageAttachmentResponse),
+    SendAttachment(SendAttachmentResponse),
+    ListStickers(ListStickersResponse),
+    SendStickerFromLibrary(SendStickerFromLibraryResponse),
+    CreatePoll(CreatePollResponse),
+    VotePoll(VotePollResponse),
+    SetMessagePin(SetMessagePinResponse),
+    ListPinnedMessages(ListPinnedMessagesResponse),
+    ForwardMessage(ForwardMessageResponse),
+    EditMessage(EditMessageResponse),
+    SyncStatus(SyncStatusResponse),
+    RequestOlderHistory(RequestOlderHistoryResponse),
+    GetChatHistoryCoverage(GetChatHistoryCoverageResponse),
+    GetHistoryOverview(GetHistoryOverviewResponse),
+    Reconnect(ReconnectResponse),
+    GetIntegrityStatus(GetIntegrityStatusResponse),
+    RepairLocalCache(RepairLocalCacheResponse),
+    DeleteMessage(DeleteMessageResponse),
+    ListStatuses(ListStatusesResponse),
+    SubscribeNewsletter(SubscribeNewsletterResponse),
+    ListNewsletters(ListNewslettersResponse),
+    ListNewsletterMessages(ListNewsletterMessagesResponse),
+    UnsubscribeNewsletter(UnsubscribeNewsletterResponse),
+    SetChatPin(SetChatPinResponse),
+    SetChatArchive(SetChatArchiveResponse),
+    SetChatMute(SetChatMuteResponse),
+    SetChatBlock(SetChatBlockResponse),
+    CallPlace(CallPlaceResponse),
+    CallAccept(CallAcceptResponse),
+    CallReject(CallRejectResponse),
+    CallHangup(CallHangupResponse),
+    CallMute(CallMuteResponse),
+    CallAudio(CallAudioResponse),
+    CallVideo(CallVideoResponse),
+    DraftPropose(DraftProposeResponse),
+    DraftList(DraftListResponse),
+    DraftDecide(DraftDecideResponse),
+    DraftFinish(DraftFinishResponse),
+    GuideInstall(GuideInstallResponse),
+    GuideRemove(GuideRemoveResponse),
+    GuideStatus(GuideStatusResponse),
+    AgentAsk(AgentAskResponse),
+    ScheduleList(ScheduleListResponse),
+    SchedulePut(SchedulePutResponse),
+    SchedulePause(SchedulePauseResponse),
+    ScheduleRemove(ScheduleRemoveResponse),
+    CreateGroup(CreateGroupResponse),
+    StorageUsage(StorageUsageResponse),
+    ClearMediaCache(ClearMediaCacheResponse),
+    GetLinkPreview(GetLinkPreviewResponse),
+    ListChatMedia(ListChatMediaResponse),
+    GetMessageSound(GetMessageSoundResponse),
+    SendInteractiveReply(SendInteractiveReplyResponse),
+    SendContact(SendContactResponse),
+    JoinGroup(JoinGroupResponse),
+    ClearChat(ClearChatResponse),
+    DeleteChat(DeleteChatResponse),
+    GetBotPicture(GetBotPictureResponse),
+}
+
+pub struct RpcResponse {
+    pub result: std.Option<RpcResponse_Result> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct DraftProposeRequest {
+    pub chat_id: str = "",
+    pub text: str = "",
+    pub reply_to_message_id: str = "",
+    pub reason: str = "",
+    pub confidence: f64 = 0.0,
+    pub agent_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct DraftProposeResponse {
+    pub draft_id: i64 = 0,
+    pub state: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct DraftListRequest {
+    pub state: str = "",
+    pub limit: u32 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct DraftListResponse {
+    pub drafts: std.Vec<Draft> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct Draft {
+    pub id: i64 = 0,
+    pub agent_id: str = "",
+    pub chat_id: str = "",
+    pub chat_title: str = "",
+    pub reply_to_message_id: str = "",
+    pub text: str = "",
+    pub reason: str = "",
+    pub confidence: f64 = 0.0,
+    pub state: str = "",
+    pub at_ms: i64 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct DraftDecideRequest {
+    pub draft_id: i64 = 0,
+    pub send: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct DraftDecideResponse {
+    pub draft: std.Option<Draft> = .None,
+    pub error: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct DraftFinishRequest {
+    pub draft_id: i64 = 0,
+    pub sent: bool = false,
+    pub error: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct DraftFinishResponse {
+    pub draft: std.Option<Draft> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GuideInstallRequest {
+    pub agent_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GuideInstallResponse {
+    pub installed: bool = false,
+    pub target: str = "",
+    pub backup: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GuideRemoveRequest {
+    pub agent_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GuideRemoveResponse {
+    pub removed: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GuideStatusRequest {
+    pub agent_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GuideStatusResponse {
+    pub installed: bool = false,
+    pub target: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct AgentAskRequest {
+    pub agent_id: str = "",
+    pub chat_id: str = "",
+    pub question: str = "",
+    pub context: std.Vec<str> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct AgentAskResponse {
+    pub agent_id: str = "",
+    pub text: str = "",
+    pub ms: i64 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct Schedule {
+    pub id: i64 = 0,
+    pub agent_id: str = "",
+    pub chat_id: str = "",
+    pub chat_title: str = "",
+    pub kind: str = "",
+    pub at_ms: i64 = 0,
+    pub cron: str = "",
+    pub prompt: str = "",
+    pub output: str = "",
+    pub window: str = "",
+    pub next_at_ms: i64 = 0,
+    pub paused: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ScheduleListRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ScheduleListResponse {
+    pub schedules: std.Vec<Schedule> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SchedulePutRequest {
+    pub id: i64 = 0,
+    pub agent_id: str = "",
+    pub chat_id: str = "",
+    pub kind: str = "",
+    pub at_ms: i64 = 0,
+    pub cron: str = "",
+    pub prompt: str = "",
+    pub output: str = "",
+    pub window: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SchedulePutResponse {
+    pub schedule: std.Option<Schedule> = .None,
+    pub error: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SchedulePauseRequest {
+    pub id: i64 = 0,
+    pub paused: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SchedulePauseResponse {
+    pub schedule: std.Option<Schedule> = .None,
+    pub error: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ScheduleRemoveRequest {
+    pub id: i64 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ScheduleRemoveResponse {
+    pub removed: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub enum BackendEvent_Event {
+    ConnectionChanged(ConnectionChanged),
+    PairingQr(PairingQr),
+    SyncProgress(SyncProgress),
+    ChatUpserted(ChatUpserted),
+    MessageUpserted(MessageUpserted),
+    ReceiptUpdated(ReceiptUpdated),
+    Problem(BackendProblem),
+    ReactionUpdated(ReactionUpdated),
+    RecentReactionsRepaired(RecentReactionsRepaired),
+    ChatMerged(ChatMerged),
+    TypingChanged(TypingChanged),
+    StickersChanged(StickersChanged),
+    PinnedMessagesChanged(PinnedMessagesChanged),
+    SyncStatusChanged(SyncStatusChanged),
+    HistoryCoverageChanged(HistoryCoverageChanged),
+    CallOffer(CallOffer),
+    CallUpdate(CallUpdate),
+    CallEnded(CallEnded),
+    CallAudioOut(CallAudio),
+    CallVideoOut(CallVideo),
+    ChatDeleted(ChatDeleted),
+}
+
+pub struct BackendEvent {
+    pub sequence: u64 = 0,
+    pub event: std.Option<BackendEvent_Event> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct RpcError {
+    pub code: str = "",
+    pub message: str = "",
+    pub retryable: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct HelloRequest {
+    pub desktop_version: str = "",
+    pub minimum_protocol_version: u32 = 0,
+    pub maximum_protocol_version: u32 = 0,
+    pub agent_id: str = "",
+    pub agent_token: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct HelloResponse {
+    pub backend_version: str = "",
+    pub protocol_version: u32 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetAuthStateRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct AuthStateResponse {
+    pub paired: bool = false,
+    pub logged_in: bool = false,
+    pub own_user_id: str = "",
+    pub connection_state: ConnectionState = .Unspecified,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct StartPairingRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct StartPairingResponse {
+    pub started: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ReconnectRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ReconnectResponse {
+    pub started: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetSyncStatusRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SyncStatusResponse {
+    pub status: std.Option<SyncStatus> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListChatsRequest {
+    pub cursor: str = "",
+    pub limit: u32 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListChatsResponse {
+    pub chats: std.Vec<Chat> = [],
+    pub total_count: u64 = 0,
+    pub next_cursor: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListMessagesRequest {
+    pub chat_id: str = "",
+    pub before_timestamp_ms: i64 = 0,
+    pub before_message_id: str = "",
+    pub limit: u32 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListMessagesResponse {
+    pub messages: std.Vec<Message> = [],
+    pub has_more: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct OpenMessageWindowRequest {
+    pub chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct OpenMessageWindowResponse {
+    pub messages: std.Vec<Message> = [],
+    pub has_older: bool = false,
+    pub has_newer: bool = false,
+    pub first_unread_message_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListMessagesAfterRequest {
+    pub chat_id: str = "",
+    pub after_timestamp_ms: i64 = 0,
+    pub after_message_id: str = "",
+    pub limit: u32 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListMessagesAfterResponse {
+    pub messages: std.Vec<Message> = [],
+    pub has_more: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SearchLocalRequest {
+    pub query: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ContactSearchResult {
+    pub contact_jid: str = "",
+    pub chat_id: str = "",
+    pub display_name: str = "",
+    pub secondary_name: str = "",
+    pub phone_number: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct MessageSearchResult {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub chat_title: str = "",
+    pub sender_name: str = "",
+    pub timestamp_ms: i64 = 0,
+    pub snippet: str = "",
+    pub kind: str = "",
+    pub archived: bool = false,
+    pub chat: std.Option<Chat> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SearchLocalResponse {
+    pub contacts: std.Vec<ContactSearchResult> = [],
+    pub groups: std.Vec<Chat> = [],
+    pub messages: std.Vec<MessageSearchResult> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct OpenContactRequest {
+    pub contact_jid: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct OpenContactResponse {
+    pub chat: std.Option<Chat> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListMessagesAroundRequest {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListMessagesAroundResponse {
+    pub messages: std.Vec<Message> = [],
+    pub has_older: bool = false,
+    pub has_newer: bool = false,
+    pub anchor_message_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendTextRequest {
+    pub client_message_id: str = "",
+    pub chat_id: str = "",
+    pub text: str = "",
+    pub reply_to_message_id: str = "",
+    pub mentioned_jids: std.Vec<str> = [],
+    pub reply_to_chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendTextResponse {
+    pub message: std.Option<Message> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendInteractiveReplyRequest {
+    pub client_message_id: str = "",
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub label: str = "",
+    pub kind: str = "",
+    pub flow_name: str = "",
+    pub payload_json: str = "",
+    pub option_id: str = "",
+    pub button_text: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendInteractiveReplyResponse {
+    pub message: std.Option<Message> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ForwardMessageRequest {
+    pub client_message_id: str = "",
+    pub source_chat_id: str = "",
+    pub message_id: str = "",
+    pub target_chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ForwardMessageResponse {
+    pub message: std.Option<Message> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct EditMessageRequest {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub text: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct EditMessageResponse {
+    pub message: std.Option<Message> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct DeleteMessageRequest {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub delete_for_everyone: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct DeleteMessageResponse {
+    pub message: std.Option<Message> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListStatusesRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct StatusGroup {
+    pub sender_id: str = "",
+    pub sender_name: str = "",
+    pub sender_phone_number: str = "",
+    pub messages: std.Vec<Message> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListStatusesResponse {
+    pub chat_id: str = "",
+    pub groups: std.Vec<StatusGroup> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct Newsletter {
+    pub jid: str = "",
+    pub name: str = "",
+    pub subscribed_at_ms: i64 = 0,
+    pub muted: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SubscribeNewsletterRequest {
+    pub invite_key: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SubscribeNewsletterResponse {
+    pub newsletter: std.Option<Newsletter> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListNewslettersRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListNewslettersResponse {
+    pub newsletters: std.Vec<Newsletter> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListNewsletterMessagesRequest {
+    pub jid: str = "",
+    pub limit: i32 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListNewsletterMessagesResponse {
+    pub messages: std.Vec<Message> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct UnsubscribeNewsletterRequest {
+    pub jid: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct UnsubscribeNewsletterResponse {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SetChatPinRequest {
+    pub chat_id: str = "",
+    pub pinned: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SetChatPinResponse {
+    pub chat: std.Option<Chat> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SetChatArchiveRequest {
+    pub chat_id: str = "",
+    pub archived: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SetChatArchiveResponse {
+    pub chat: std.Option<Chat> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SetChatMuteRequest {
+    pub chat_id: str = "",
+    pub mute_until_ms: i64 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SetChatMuteResponse {
+    pub chat: std.Option<Chat> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SetChatBlockRequest {
+    pub chat_id: str = "",
+    pub blocked: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SetChatBlockResponse {
+    pub chat: std.Option<Chat> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CreateGroupRequest {
+    pub subject: str = "",
+    pub participant_jids: std.Vec<str> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CreateGroupResponse {
+    pub chat: std.Option<Chat> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendContactRequest {
+    pub client_message_id: str = "",
+    pub chat_id: str = "",
+    pub display_name: str = "",
+    pub vcard: str = "",
+    pub reply_to_message_id: str = "",
+    pub reply_to_chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendContactResponse {
+    pub message: std.Option<Message> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct JoinGroupRequest {
+    pub invite_code: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct JoinGroupResponse {
+    pub chat: std.Option<Chat> = .None,
+    pub pending_approval: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendImageRequest {
+    pub client_message_id: str = "",
+    pub chat_id: str = "",
+    pub image_path: str = "",
+    pub caption: str = "",
+    pub reply_to_message_id: str = "",
+    pub reply_to_chat_id: str = "",
+    pub is_zap: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendImageResponse {
+    pub message: std.Option<Message> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetMessageImageRequest {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetMessageImageResponse {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub image_path: str = "",
+    pub thumbnail_path: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetMessageSoundRequest {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetMessageSoundResponse {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub local_path: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct MarkReadRequest {
+    pub chat_id: str = "",
+    pub through_message_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct MarkReadResponse {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct LogoutRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct LogoutResponse {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ShutdownRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ShutdownResponse {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetChatAvatarRequest {
+    pub chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetChatAvatarResponse {
+    pub chat_id: str = "",
+    pub avatar_path: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendReactionRequest {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub emoji: str = "",
+    pub client_reaction_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendReactionResponse {
+    pub reaction: std.Option<Reaction> = .None,
+    pub removed: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetChatInfoRequest {
+    pub chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ChatParticipant {
+    pub participant_id: str = "",
+    pub display_name: str = "",
+    pub phone_number: str = "",
+    pub is_admin: bool = false,
+    pub is_super_admin: bool = false,
+    pub is_me: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetChatInfoResponse {
+    pub chat: std.Option<Chat> = .None,
+    pub address: str = "",
+    pub about: str = "",
+    pub verified_name: str = "",
+    pub description: str = "",
+    pub created_at_ms: i64 = 0,
+    pub created_by: str = "",
+    pub participant_count: u32 = 0,
+    pub participants: std.Vec<ChatParticipant> = [],
+    pub announce_only: bool = false,
+    pub locked: bool = false,
+    pub disappearing_timer_seconds: u32 = 0,
+    pub is_community: bool = false,
+    pub join_approval_required: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SetTypingRequest {
+    pub chat_id: str = "",
+    pub typing: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SetTypingResponse {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CreatePollRequest {
+    pub client_message_id: str = "",
+    pub chat_id: str = "",
+    pub question: str = "",
+    pub options: std.Vec<str> = [],
+    pub selectable_options_count: u32 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CreatePollResponse {
+    pub message: std.Option<Message> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct VotePollRequest {
+    pub chat_id: str = "",
+    pub poll_message_id: str = "",
+    pub selected_options: std.Vec<str> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct VotePollResponse {
+    pub message: std.Option<Message> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SetMessagePinRequest {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub pinned: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SetMessagePinResponse {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListPinnedMessagesRequest {
+    pub chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct PinnedMessage {
+    pub message_id: str = "",
+    pub pinned_at_ms: i64 = 0,
+    pub pinned_by: str = "",
+    pub message: std.Option<Message> = .None,
+    pub available: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListPinnedMessagesResponse {
+    pub pins: std.Vec<PinnedMessage> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct PinnedMessagesChanged {
+    pub chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct TypingChanged {
+    pub chat_id: str = "",
+    pub sender_id: str = "",
+    pub sender_name: str = "",
+    pub typing: bool = false,
+    pub recording: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetParticipantAvatarRequest {
+    pub participant_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetParticipantAvatarResponse {
+    pub participant_id: str = "",
+    pub avatar_path: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct RepairRecentReactionsRequest {
+    pub chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct RepairRecentReactionsResponse {
+    pub chat_id: str = "",
+    pub requested: bool = false,
+    pub attempts: u32 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct Chat {
+    pub id: str = "",
+    pub kind: ChatKind = .Unspecified,
+    pub title: str = "",
+    pub avatar_path: str = "",
+    pub last_message_preview: str = "",
+    pub last_message_timestamp_ms: i64 = 0,
+    pub unread_count: u32 = 0,
+    pub muted: bool = false,
+    pub pinned: bool = false,
+    pub archived: bool = false,
+    pub phone_number: str = "",
+    pub contact_name: str = "",
+    pub push_name: str = "",
+    pub business_name: str = "",
+    pub last_message_from_me: bool = false,
+    pub transport_jid: str = "",
+    pub blocked: bool = false,
+    pub mute_until_ms: i64 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub enum Message_Content {
+    Text(TextContent),
+    Unsupported(UnsupportedContent),
+    Image(ImageContent),
+    Attachment(AttachmentContent),
+    Contacts(ContactsContent),
+    Location(LocationContent),
+    Poll(PollContent),
+    Interactive(InteractiveContent),
+    Bot(BotContent),
+}
+
+pub struct Message {
+    pub id: str = "",
+    pub chat_id: str = "",
+    pub sender_id: str = "",
+    pub sender_name: str = "",
+    pub from_me: bool = false,
+    pub timestamp_ms: i64 = 0,
+    pub status: MessageStatus = .Unspecified,
+    pub edited: bool = false,
+    pub revoked: bool = false,
+    pub expires_at_ms: i64 = 0,
+    pub sender_phone_number: str = "",
+    pub sender_avatar_path: str = "",
+    pub reactions: std.Vec<Reaction> = [],
+    pub reply_to_message_id: str = "",
+    pub forwarding_score: u32 = 0,
+    pub mention_texts: std.Vec<str> = [],
+    pub reply_to_chat_id: str = "",
+    pub status_mention: bool = false,
+    pub is_zap: bool = false,
+    pub content: std.Option<Message_Content> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct Reaction {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub sender_id: str = "",
+    pub emoji: str = "",
+    pub timestamp_ms: i64 = 0,
+    pub from_me: bool = false,
+    pub sender_name: str = "",
+    pub sender_phone_number: str = "",
+    pub sender_avatar_path: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ReactionUpdated {
+    pub reaction: std.Option<Reaction> = .None,
+    pub removed: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct RecentReactionsRepaired {
+    pub chat_id: str = "",
+    pub recovered_reactions: u32 = 0,
+    pub complete: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ChatMerged {
+    pub old_chat_id: str = "",
+    pub new_chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct StickersChanged {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct TextContent {
+    pub text: str = "",
+    pub link_preview: std.Option<LinkPreview> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct LinkPreview {
+    pub url: str = "",
+    pub title: str = "",
+    pub description: str = "",
+    pub jpeg_thumbnail: std.Vec<u8> = [],
+    pub thumbnail_width: u32 = 0,
+    pub thumbnail_height: u32 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetLinkPreviewRequest {
+    pub url: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetLinkPreviewResponse {
+    pub preview: std.Option<LinkPreview> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ImageContent {
+    pub caption: str = "",
+    pub mime_type: str = "",
+    pub local_path: str = "",
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub file_size: u64 = 0,
+    pub downloadable: bool = false,
+    pub sticker: bool = false,
+    pub animated: bool = false,
+    pub thumbnail_path: str = "",
+    pub jpeg_thumbnail: std.Vec<u8> = [],
+    pub audio_local_path: str = "",
+    pub audio_mime_type: str = "",
+    pub audio_file_size: u64 = 0,
+    pub audio_duration_seconds: u32 = 0,
+    pub audio_downloadable: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct AttachmentContent {
+    pub kind: str = "",
+    pub caption: str = "",
+    pub mime_type: str = "",
+    pub file_name: str = "",
+    pub local_path: str = "",
+    pub file_size: u64 = 0,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub duration_seconds: u32 = 0,
+    pub animated: bool = false,
+    pub voice_note: bool = false,
+    pub downloadable: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ContactContent {
+    pub display_name: str = "",
+    pub vcard: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ContactsContent {
+    pub contacts: std.Vec<ContactContent> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct LocationContent {
+    pub latitude: f64 = 0.0,
+    pub longitude: f64 = 0.0,
+    pub name: str = "",
+    pub address: str = "",
+    pub url: str = "",
+    pub live: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct UnsupportedContent {
+    pub type_name: str = "",
+    pub fallback_text: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct PollOption {
+    pub name: str = "",
+    pub vote_count: u32 = 0,
+    pub selected_by_me: bool = false,
+    pub voters: std.Vec<PollVoter> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct PollVoter {
+    pub user_id: str = "",
+    pub display_name: str = "",
+    pub avatar_path: str = "",
+    pub from_me: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct PollContent {
+    pub question: str = "",
+    pub options: std.Vec<PollOption> = [],
+    pub selectable_options_count: u32 = 0,
+    pub total_voters: u32 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct InteractiveOption {
+    pub label: str = "",
+    pub description: str = "",
+    pub section: str = "",
+    pub kind: str = "",
+    pub flow_name: str = "",
+    pub payload_json: str = "",
+    pub id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct InteractiveContent {
+    pub title: str = "",
+    pub text: str = "",
+    pub footer: str = "",
+    pub options: std.Vec<InteractiveOption> = [],
+    pub button_text: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct BotContent {
+    pub text: str = "",
+    pub pictures: std.Vec<BotPicture> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct BotPicture {
+    pub url: str = "",
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub mime_type: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ConnectionChanged {
+    pub state: ConnectionState = .Unspecified,
+    pub detail: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct PairingQr {
+    pub code: str = "",
+    pub expires_at_ms: i64 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SyncStatus {
+    pub phase: SyncPhase = .Unspecified,
+    pub revision: u64 = 0,
+    pub chats_processed: u64 = 0,
+    pub messages_processed: u64 = 0,
+    pub whatsapp_progress: u32 = 0,
+    pub started_at_ms: i64 = 0,
+    pub completed_at_ms: i64 = 0,
+    pub detail: str = "",
+    pub messages_received: u64 = 0,
+    pub messages_decoded: u64 = 0,
+    pub messages_failed: u64 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SyncStatusChanged {
+    pub status: std.Option<SyncStatus> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct HistoryCoverage {
+    pub chat_id: str = "",
+    pub state: HistoryCoverageState = .Unknown_,
+    pub revision: u64 = 0,
+    pub local_message_count: u64 = 0,
+    pub oldest_message_timestamp_ms: i64 = 0,
+    pub on_demand_messages_added: u64 = 0,
+    pub last_requested_count: u32 = 0,
+    pub last_received_count: u32 = 0,
+    pub last_added_count: u32 = 0,
+    pub last_requested_at_ms: i64 = 0,
+    pub retry_after_ms: i64 = 0,
+    pub detail: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct RequestOlderHistoryRequest {
+    pub chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct RequestOlderHistoryResponse {
+    pub coverage: std.Option<HistoryCoverage> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetChatHistoryCoverageRequest {
+    pub chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetChatHistoryCoverageResponse {
+    pub coverage: std.Option<HistoryCoverage> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetHistoryOverviewRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct HistoryOverview {
+    pub local_message_count: u64 = 0,
+    pub chats_with_messages: u64 = 0,
+    pub chats_checked: u64 = 0,
+    pub chats_unknown: u64 = 0,
+    pub chats_without_anchor: u64 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetHistoryOverviewResponse {
+    pub overview: std.Option<HistoryOverview> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct HistoryCoverageChanged {
+    pub coverage: std.Option<HistoryCoverage> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct IntegrityStatus {
+    pub database_ok: bool = false,
+    pub detail: str = "",
+    pub pending_inbound: u64 = 0,
+    pub failed_inbound: u64 = 0,
+    pub oldest_pending_at_ms: i64 = 0,
+    pub last_message_persisted_at_ms: i64 = 0,
+    pub last_reconciliation_at_ms: i64 = 0,
+    pub inconsistent_chats: u64 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetIntegrityStatusRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetIntegrityStatusResponse {
+    pub status: std.Option<IntegrityStatus> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct RepairLocalCacheRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct RepairLocalCacheResponse {
+    pub status: std.Option<IntegrityStatus> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct StorageUsageRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct StorageBucket {
+    pub kind: str = "",
+    pub bytes: u64 = 0,
+    pub files: u32 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct StorageUsageResponse {
+    pub total_bytes: u64 = 0,
+    pub total_files: u32 = 0,
+    pub buckets: std.Vec<StorageBucket> = [],
+    pub folder: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ClearMediaCacheRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ClearMediaCacheResponse {
+    pub freed_bytes: u64 = 0,
+    pub deleted_files: u32 = 0,
+    pub usage: std.Option<StorageUsageResponse> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SyncProgress {
+    pub chats_processed: u64 = 0,
+    pub messages_processed: u64 = 0,
+    pub complete: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ChatUpserted {
+    pub chat: std.Option<Chat> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct MessageUpserted {
+    pub message: std.Option<Message> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ReceiptUpdated {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub status: MessageStatus = .Unspecified,
+    pub timestamp_ms: i64 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct BackendProblem {
+    pub code: str = "",
+    pub message: str = "",
+    pub fatal: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendStickerRequest {
+    pub client_message_id: str = "",
+    pub chat_id: str = "",
+    pub webp_data: std.Vec<u8> = [],
+    pub reply_to_message_id: str = "",
+    pub reply_to_chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendStickerResponse {
+    pub message: std.Option<Message> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListStickersRequest {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct Sticker {
+    pub id: str = "",
+    pub local_path: str = "",
+    pub mime_type: str = "",
+    pub animated: bool = false,
+    pub width: i32 = 0,
+    pub height: i32 = 0,
+    pub favorite: bool = false,
+    pub last_used_ms: i64 = 0,
+    pub source_chat_id: str = "",
+    pub source_message_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct StickerPack {
+    pub id: str = "",
+    pub name: str = "",
+    pub stickers: std.Vec<Sticker> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListStickersResponse {
+    pub packs: std.Vec<StickerPack> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendStickerFromLibraryRequest {
+    pub client_message_id: str = "",
+    pub chat_id: str = "",
+    pub sticker_id: str = "",
+    pub reply_to_message_id: str = "",
+    pub reply_to_chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendStickerFromLibraryResponse {
+    pub message: std.Option<Message> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetMessageAttachmentRequest {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetMessageAttachmentResponse {
+    pub chat_id: str = "",
+    pub message_id: str = "",
+    pub local_path: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendAttachmentRequest {
+    pub client_message_id: str = "",
+    pub chat_id: str = "",
+    pub file_path: str = "",
+    pub kind: AttachmentKind = .Unspecified,
+    pub caption: str = "",
+    pub reply_to_message_id: str = "",
+    pub voice_note: bool = false,
+    pub reply_to_chat_id: str = "",
+    pub is_zap: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct SendAttachmentResponse {
+    pub message: std.Option<Message> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallPlaceRequest {
+    pub chat_id: str = "",
+    pub video: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallPlaceResponse {
+    pub call_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallAcceptRequest {
+    pub call_id: str = "",
+    pub video: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallAcceptResponse {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallRejectRequest {
+    pub call_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallRejectResponse {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallHangupRequest {
+    pub call_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallHangupResponse {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallMuteRequest {
+    pub call_id: str = "",
+    pub muted: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallMuteResponse {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallAudioRequest {
+    pub call_id: str = "",
+    pub pcm: std.Vec<u8> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallAudioResponse {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallVideoRequest {
+    pub call_id: str = "",
+    pub data: std.Vec<u8> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallVideoResponse {
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallOffer {
+    pub call_id: str = "",
+    pub chat_id: str = "",
+    pub video: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallUpdate {
+    pub call_id: str = "",
+    pub phase: str = "",
+    pub detail: str = "",
+    pub muted: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallEnded {
+    pub call_id: str = "",
+    pub reason: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallAudio {
+    pub call_id: str = "",
+    pub pcm: std.Vec<u8> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct CallVideo {
+    pub call_id: str = "",
+    pub au: std.Vec<u8> = [],
+    pub keyframe: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListChatMediaRequest {
+    pub chat_id: str = "",
+    pub category: str = "",
+    pub limit: u32 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ListChatMediaResponse {
+    pub messages: std.Vec<Message> = [],
+    pub media_count: u32 = 0,
+    pub doc_count: u32 = 0,
+    pub link_count: u32 = 0,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ClearChatRequest {
+    pub chat_id: str = "",
+    pub delete_starred: bool = false,
+    pub delete_media: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ClearChatResponse {
+    pub chat: std.Option<Chat> = .None,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct DeleteChatRequest {
+    pub chat_id: str = "",
+    pub delete_media: bool = false,
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct DeleteChatResponse {
+    pub chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct ChatDeleted {
+    pub chat_id: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetBotPictureRequest {
+    pub message_id: str = "",
+    pub url: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+pub struct GetBotPictureResponse {
+    pub url: str = "",
+    pub local_path: str = "",
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
