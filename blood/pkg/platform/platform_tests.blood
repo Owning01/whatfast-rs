@@ -241,3 +241,17 @@ test "process argument quoting and namespace paths" {
     assert wf.platform.path_parent("C:\\Users\\x\\whatfast.exe") == Option.Some("C:\\Users\\x")
     assert wf.platform.path_file_name("C:\\Users\\x\\whatfast.exe") == Option.Some("whatfast.exe")
 }
+
+test "path_exists reports the real answer for files and folders" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-platform")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let file = std.path.join(dir, "there.txt")
+        assert wf.platform.path_exists(dir.clone())
+        assert !wf.platform.path_exists(file.clone())
+        std.sys.write_text(file.clone(), "x")?
+        assert wf.platform.path_exists(file.clone())
+        assert !wf.platform.path_exists(std.path.join(dir, "missing/nested.txt"))
+    }
+}

@@ -1,0 +1,296 @@
+namespace wf.app.profiles
+
+// Las cuentas de WhatsApp de este equipo (port of
+// `crates/whatfast-ui/src/profiles.rs`).
+//
+// Un perfil es una cuenta aparte: la configuracion en
+// `%APPDATA%\whatfast\profiles\<nombre>`, la base y la sesion vinculada en
+// `%LOCALAPPDATA%\whatfast\profiles\<nombre>`. Dos ventanas con perfiles
+// distintos tienen dos sidecars y dos sesiones, cada una con su numero.
+//
+// Esta pieza solo describe y abre cuentas: no toca la sesion ni la base.
+//
+// `apply_arguments` is not needed in Blood: [[wf.model.active_profile]]
+// already resolves `--profile` / `--profile-default` from the arguments
+// together with `WHATFAST_PROFILE`, so every folder query sees the account.
+
+// El nombre que la interfaz le da a la cuenta sin perfil.
+pub const DEFAULT_PROFILE: str = "Default"
+
+// Una cuenta que existe en el disco.
+pub struct Profile {
+    /// El nombre que toma `--profile`; `None` para la cuenta sin perfil.
+    pub name: Option<str>
+    /// Si esta ventana es esa cuenta.
+    pub active: bool
+    /// Si la cuenta ya vinculo un telefono (`session.db` con contenido).
+    pub linked: bool
+    /// Si otra ventana tiene abierta esta cuenta ahora mismo.
+    pub running: bool
+}
+
+/// El nombre para mostrar: el de la cuenta o el de la cuenta principal.
+pub fn Profile.display(profile: Profile) -> str {
+    let name = profile.name.clone()
+    if name is .Some(value) {
+        return value
+    }
+    DEFAULT_PROFILE.clone()
+}
+
+/// El nombre que se pasa al ejecutable; `None` es la cuenta principal.
+pub fn Profile.target(profile: Profile) -> Option<str> {
+    profile.name.clone()
+}
+
+/// La cuenta de este proceso, si tiene una.
+pub fn active_name() -> Option<str> needs { std.sys.Env } {
+    wf.model.active_profile()
+}
+
+/// El titulo de la ventana: dos cuentas abiertas no se confunden en Alt-Tab.
+pub fn window_title() -> str needs { std.sys.Env } {
+    if active_name() is .Some(name) {
+        return "Whatfast — ${name}"
+    }
+    "Whatfast"
+}
+
+/// Si el nombre sirve como carpeta de un perfil.
+///
+/// Sin separadores y sin puntos: el nombre se une a la raiz del perfil, y un
+/// `..` sacaria la cuenta de su carpeta.
+pub fn valid_name(name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || trimmed.len() > 40u64 {
+        return false
+    }
+    let bytes: [u8] = trimmed
+    if bytes[0] == '.' || bytes[bytes.len - 1u64] == '.' || bytes[bytes.len - 1u64] == ' ' {
+        return false
+    }
+    for i in 0..bytes.len {
+        let c = bytes[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '-' || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// La carpeta de configuracion de una cuenta.
+pub fn config_folder(name: str) -> str needs { std.sys.Env } {
+    wf.model.join_path(wf.model.profiles_folder(wf.model.config_root()), name)
+}
+
+/// La carpeta de datos de una cuenta.
+pub fn data_folder(name: str) -> str needs { std.sys.Env } {
+    wf.model.join_path(wf.model.profiles_folder(wf.model.data_root()), name)
+}
+
+/// Si la cuenta ya tiene una sesion vinculada.
+priv fn linked(name: Option<str>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let folder = if name is .Some(value) {
+        data_folder(value)
+    } else {
+        wf.model.data_root()
+    }
+    let session = wf.model.join_path(folder, "session.db")
+    let info: Option<std.sys.Stat> = try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.stat(session)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None,
+    }
+    if info is .Some(value) {
+        return value.len > 0u64
+    }
+    false
+}
+
+/// Las cuentas del disco, la principal primero.
+///
+/// Se miran las dos raices porque la configuracion y los datos viven en
+/// carpetas distintas; un perfil que solo tiene una de las dos igual existe.
+pub fn list() -> Vec<Profile> needs { std.sys.Env, std.sys.Fs, wf.platform.WinPlatform } {
+    let active = active_name()
+    let names: Vec<str> = []
+    for root in [wf.model.config_root(), wf.model.data_root()] {
+        let folder = wf.model.profiles_folder(root)
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+            Option<Vec<std.sys.DirEntry>>.Some(std.sys.Fs.list(folder)?)
+        } catch {
+            std.sys.IoError { .. } => Option<Vec<std.sys.DirEntry>>.None,
+        }
+        if entries_opt is .Some(entries) {
+            for i in 0..entries.len() {
+                let entry = entries[i]
+                if !(entry.kind is .Dir) {
+                    continue
+                }
+                let name = entry.name.clone()
+                if valid_name(name.clone()) && !names.contains(name.clone()) {
+                    names.push(name)
+                }
+            }
+        }
+    }
+    // The Rust sort_by_key(|name| name.to_lowercase()) is stable; insertion
+    // sort preserves the same order.
+    let i: u64 = 1u64
+    while i < names.len() {
+        let j: u64 = i
+        while j > 0u64 {
+            let left = std.text.lower(names[j])
+            let right = std.text.lower(names[j - 1u64])
+            if std.text.cmp(left, right) != .Less {
+                break
+            }
+            names.swap(j, j - 1u64)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+
+    let out: Vec<Profile> = []
+    let default_running = wf.platform.instance.is_running(wf.model.data_root())
+    out.push(Profile {
+        name: Option<str>.None
+        active: active.is_none()
+        linked: linked(Option<str>.None)
+        running: default_running
+    })
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let is_active = if active is .Some(value) { value == name } else { false }
+        out.push(Profile {
+            name: Option<str>.Some(name.clone())
+            active: is_active
+            linked: linked(Option<str>.Some(name.clone()))
+            running: wf.platform.instance.is_running(data_folder(name.clone()))
+        })
+    }
+    out
+}
+
+/// Whether a path exists (filesystem check, false on any I/O error).
+///
+/// This mirrors Rust's `Path::exists`; the port keeps the check local because
+/// [[wf.platform.path_exists]] currently discards the boolean returned by
+/// `std.sys.Fs.exists` and reports true for every error-free path.
+priv fn profile_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// El nombre libre siguiente de una cuenta nueva: `Cuenta 2`, `Cuenta 3`...
+pub fn next_name(existing: [Profile]) -> str needs { std.sys.Env, std.sys.Fs } {
+    let number: u64 = 2u64
+    while number < 1_000_000u64 {
+        let candidate = "Cuenta ${number}"
+        let taken = false
+        for i in 0..existing.len() {
+            if std.text.eq_ignore_ascii_case(existing[i].display(), candidate.clone()) {
+                taken = true
+                break
+            }
+        }
+        if !taken && !profile_exists(config_folder(candidate.clone())) && !profile_exists(data_folder(candidate.clone())) {
+            return candidate
+        }
+        number += 1u64
+    }
+    "Cuenta"
+}
+
+/// Crea la carpeta de una cuenta y hereda los ajustes de la cuenta actual.
+///
+/// El PIN no se copia: el bloqueo es de cada perfil, y la cuenta nueva no
+/// tiene por que abrirse con el PIN de la otra.
+pub fn create(name: str) -> Result<(), std.sys.IoError> needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = name.trim()
+    if !valid_name(trimmed) {
+        return Result.Err(std.sys.io(.Invalid, name.clone()))
+    }
+    let config = config_folder(trimmed)
+    let data = data_folder(trimmed)
+    if profile_exists(config.clone()) || profile_exists(data.clone()) {
+        return Result.Err(std.sys.io(.Exists, config))
+    }
+    let made_config = try {
+        std.sys.Fs.make_dir_all(config.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made_config {
+        return Result.Err(std.sys.io(.Other { code: 1 }, config))
+    }
+    let made_data = try {
+        std.sys.Fs.make_dir_all(data.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made_data {
+        return Result.Err(std.sys.io(.Other { code: 1 }, data))
+    }
+    let inherited = wf.model.load_settings()
+    inherited.app_lock_salt = ""
+    inherited.app_lock_hash = ""
+    inherited.auto_lock_minutes = 0u32
+    let settings_file = wf.model.join_path(config.clone(), "settings.json")
+    let saved = try {
+        wf.model.save_to(settings_file, inherited)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !saved {
+        // Una cuenta sin ajustes igual sirve: los ajustes se escriben al
+        // primer cambio. No dejamos carpetas vacias si no se pudo escribir.
+        let _ = try {
+            std.sys.Fs.remove_tree(config.clone())?
+            true
+        } catch {
+            _ => false
+        }
+        let _ = try {
+            std.sys.Fs.remove_tree(data.clone())?
+            true
+        } catch {
+            _ => false
+        }
+        return Result.Err(std.sys.io(.Other { code: 1 }, config))
+    }
+    Result.Ok(())
+}
+
+/// Abre una cuenta en una ventana propia.
+///
+/// La instancia nueva toma el lock de su propio perfil: la ventana actual
+/// sigue abierta con su sesion.
+pub fn open(name: Option<str>) -> Result<(), std.sys.IoError> needs { std.sys.Process, wf.platform.WinPlatform } {
+    let executable: Result<str, std.sys.IoError> = try {
+        Result.Ok(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => Result.Err(std.sys.io(.Other { code: 1 }, "self")),
+    }
+    let .Ok(exe) = executable else { return Result.Err(std.sys.io(.Other { code: 1 }, "self")) }
+    let executable = exe
+    let args: Vec<str> = []
+    if name is .Some(value) {
+        args.push("--profile")
+        args.push(value.clone())
+    } else {
+        args.push("--profile-default")
+    }
+    let id = wf.platform.proc.spawn_args(executable.clone(), args, "")
+    if id < 0 {
+        return Result.Err(std.sys.io_of(id, executable))
+    }
+    Result.Ok(())
+}

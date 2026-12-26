@@ -195,6 +195,6 @@ pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
 
 /// Whether `path` exists (file, directory or link).
 pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.exists(path)?; true } catch { std.sys.IoError { .. } => false }
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 

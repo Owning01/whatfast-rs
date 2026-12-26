@@ -1,0 +1,15 @@
+namespace wf.app.spellcheck
+
+// Cross-platform spellcheck helper (port of
+// `crates/whatfast-ui/src/spellcheck.rs`).
+//
+// On Windows the Rust oracle falls back to an empty result: the hunspell
+// branch is compiled only for non-Windows hosts. This port keeps the same
+// behaviour on the Windows target it builds for.
+
+// Checks a single word or short phrase and returns misspelled words.
+pub fn misspelled_words(text: str, lang: str) -> Vec<str> {
+    let _ = text
+    let _ = lang
+    Vec<str>.new()
+}

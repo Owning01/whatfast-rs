@@ -319,3 +319,500 @@ pub fn accept_envelope(envelope: Envelope, expected_protocol_version: u32) -> Re
 
 /// The sidecar gets this long to exit on its own before it is killed.
 pub const SHUTDOWN_GRACE_MS: u64 = 3_000
+
+// ---------------------------------------------------------------------------
+// BackendClient: the framed client of a spawned sidecar.
+//
+// port: crates/whatfast-protocol/src/transport.rs. The Rust client separates
+// writer, reader and stderr capture in threads fed by async channels. This
+// port is synchronous (Blood's std exposes blocking pipe reads/writes, not a
+// channel-backed child pump): sends write straight to the sidecar stdin and
+// incoming frames are read on demand with a bounded timeout. The child is a
+// linear std.sys.IoChild, so the value of BackendClient is linear and every
+// owner must consume it with BackendClient.close.
+// ---------------------------------------------------------------------------
+
+/// One parsed step of the inbound frame buffer.
+priv enum FrameStep {
+    Frame(Envelope),
+    Incomplete,
+    Failed(TransportError),
+}
+
+/// The client of the sidecar: it owns the pipes and the process.
+pub struct BackendClient {
+    /// The spawned sidecar while it is attached; `.None` after disconnect/kill.
+    child: std.Option<std.sys.IoChild>,
+    /// Ordered incoming messages decoded and not yet returned by `poll`.
+    incoming: std.Vec<BridgeMessage>,
+    /// Raw stdout bytes that do not yet form a complete frame.
+    buf: std.Vec<u8>,
+    /// Index of the next queued message in `incoming`.
+    incoming_head: u64,
+    /// The tail of stderr kept to explain a crash.
+    diagnostics: std.Vec<u8>,
+    /// The outgoing side was closed: new sends fail WriterUnavailable.
+    closed: bool,
+    /// The terminal Exited message was already queued; no more reads.
+    exited: bool,
+    /// A child is owned by this value (even after `shutdown` until `close`).
+    attached: bool,
+}
+
+/// Take over an already spawned sidecar.
+///
+/// In Rust this can fail on a missing pipe (StdinUnavailable and friends).
+/// spawn_io always creates the three pipes, so the Blood port has no
+/// failure path and returns `.Ok`.
+pub fn BackendClient.from_child(move child: std.sys.IoChild) -> Result<BackendClient, TransportError> {
+    .Ok(BackendClient {
+        child: .Some(child),
+        incoming: [],
+        buf: [],
+        incoming_head: 0u64,
+        diagnostics: [],
+        closed: false,
+        exited: false,
+        attached: true,
+    })
+}
+
+/// A client with no sidecar behind it: every send fails.
+pub fn BackendClient.disconnected() -> BackendClient {
+    BackendClient {
+        child: .None,
+        incoming: [],
+        buf: [],
+        incoming_head: 0u64,
+        diagnostics: [],
+        closed: true,
+        exited: false,
+        attached: false,
+    }
+}
+
+/// Take a complete frame off the head of `buf`.
+priv fn parse_frame(mut buf: std.Vec<u8>) -> FrameStep {
+    if buf.len() < 4u64 {
+        return .Incomplete
+    }
+    let length: u64 = (buf[0].to_u64() << 24u64)
+        | (buf[1].to_u64() << 16u64)
+        | (buf[2].to_u64() << 8u64)
+        | buf[3].to_u64()
+    if length == 0u64 || length > MAX_FRAME_BYTES {
+        return .Failed(TransportError {
+            kind: .InvalidFrameLength,
+            message: "invalid bridge frame length ${length}",
+        })
+    }
+    let consumed: u64 = 4u64 + length
+    if buf.len() < consumed {
+        return .Incomplete
+    }
+    let data: [u8] = buf[4u64..consumed]
+    match decode_envelope(data) {
+        .Some(env) => {
+            let rest: std.Vec<u8> = buf.slice(consumed, buf.len())
+            buf.clear()
+            buf.push_bytes(rest.view_of())
+            .Frame(env)
+        },
+        .None => .Failed(TransportError {
+            kind: .Decode,
+            message: "decode bridge envelope: malformed protobuf",
+        }),
+    }
+}
+
+/// Keep the last MAX_EXIT_DIAGNOSTIC_BYTES of stderr.
+priv fn append_diagnostics(mut diagnostics: std.Vec<u8>, bytes: [u8]) {
+    if bytes.len() == 0u64 {
+        return
+    }
+    diagnostics.push_bytes(bytes)
+    if diagnostics.len() > MAX_EXIT_DIAGNOSTIC_BYTES {
+        let extra: u64 = diagnostics.len() - MAX_EXIT_DIAGNOSTIC_BYTES
+        diagnostics.drop_front(extra)
+    }
+}
+
+/// Drain whatever stderr is ready right now (zero timeout: never blocks).
+priv fn drain_stderr(mut child: std.sys.IoChild, mut diagnostics: std.Vec<u8>) {
+    loop {
+        let tmp = std.bytes.Bytes.new()
+        let outcome: std.Result<u64, std.sys.IoError> = try {
+            .Ok(child.read_stderr_within(mut tmp, 0u64)?)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(0u64) => return,
+            .Ok(_) => append_diagnostics(mut diagnostics, tmp.view_of()),
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Whether an IoError is the non-blocking poll timeout.
+priv fn io_timed_out(err: std.sys.IoError) -> bool {
+    match err {
+        std.sys.IoError { kind, .. } => kind is .TimedOut,
+    }
+}
+
+/// Human text for a child exit status.
+priv fn exit_status_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit code ${code}",
+        .Signal { number } => "signal ${number}",
+        .Unknown => "unknown status",
+    }
+}
+
+/// Ask once whether the child exited; never blocks.
+priv fn poll_wait_status(mut child: std.sys.IoChild) -> std.Option<str> {
+    let outcome: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try {
+        .Ok(child.try_wait()?)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(.Some(status)) => .Some(exit_status_text(status)),
+        _ => .None,
+    }
+}
+
+/// Pop the oldest queued incoming message (infallible, FIFO).
+priv fn pop_incoming(mut client: BackendClient) -> std.Option<BridgeMessage> {
+    let head: u64 = client.incoming_head
+    let value: std.Option<BridgeMessage> = client.incoming.get_cloned(head)
+    match value {
+        .Some(message) => {
+            client.incoming_head = head + 1u64
+            if client.incoming_head >= client.incoming.len() {
+                client.incoming.clear()
+                client.incoming_head = 0u64
+            }
+            .Some(message)
+        },
+        .None => {
+            client.incoming.clear()
+            client.incoming_head = 0u64
+            .None
+        },
+    }
+}
+
+/// Whether there is a queued incoming message.
+priv fn has_incoming(client: BackendClient) -> bool {
+    client.incoming_head < client.incoming.len()
+}
+
+/// Queue a validated inbound envelope, or the terminal exit it implies.
+priv fn accept_incoming(mut client: BackendClient, envelope: Envelope) {
+    match accept_envelope(envelope, PROTOCOL_VERSION) {
+        .Ok(valid) => client.incoming.push(.Envelope(valid)),
+        .Err(err) => {
+            client.exited = true
+            let diagnostics: str = std.text.from_utf8_lossy(client.diagnostics.view_of())
+            let message: str = exit_message(err.message.clone(), diagnostics, .None)
+            let kind: BridgeExitKind = classify_exit(message.clone())
+            client.incoming.push(.Exited(BridgeExit { kind: kind, message: message }))
+        },
+    }
+}
+
+/// Queue the terminal Exited message of a broken sidecar.
+priv fn queue_exit(mut client: BackendClient, transport_error: str, status: std.Option<str>) {
+    client.exited = true
+    let diagnostics: str = std.text.from_utf8_lossy(client.diagnostics.view_of())
+    let message: str = exit_message(transport_error, diagnostics, status)
+    let kind: BridgeExitKind = classify_exit(message.clone())
+    client.incoming.push(.Exited(BridgeExit { kind: kind, message: message }))
+}
+
+/// Poll for the next message of the sidecar.
+///
+/// Waits at most `timeout_ns` for stdout bytes (zero polls once). A timeout
+/// returns None with the request state unchanged. The port folds the Rust
+/// reader thread here: EOF, a malformed frame or a protocol validation
+/// failure becomes a queued `Exited` message, read through the same call.
+pub fn BackendClient.poll(mut client: BackendClient, timeout_ns: u64) -> std.Option<BridgeMessage> {
+    if has_incoming(client) {
+        return pop_incoming(mut client)
+    }
+    if client.exited || !client.attached {
+        return .None
+    }
+    // Consume complete frames that a previous read left buffered.
+    loop {
+        match parse_frame(mut client.buf) {
+            .Frame(env) => accept_incoming(mut client, env),
+            .Incomplete => break,
+            .Failed(err) => {
+                queue_exit(mut client, err.message, .None)
+                break
+            },
+        }
+    }
+    if has_incoming(client) {
+        return pop_incoming(mut client)
+    }
+
+    let terminal: bool = false
+    let read_error: str = ""
+    let status_text: std.Option<str> = .None
+    match move client.child {
+        .Some(child) => {
+            drain_stderr(mut child, mut client.diagnostics)
+            let tmp = std.bytes.Bytes.new()
+            let outcome: std.Result<u64, std.sys.IoError> = try {
+                .Ok(child.read_stdout_within(mut tmp, timeout_ns)?)
+            } catch { e => .Err(e) }
+            match outcome {
+                .Ok(0u64) => {
+                    terminal = true
+                    read_error = "io error: unexpected end of stream"
+                    drain_stderr(mut child, mut client.diagnostics)
+                    status_text = poll_wait_status(mut child)
+                },
+                .Ok(_) => {
+                    client.buf.push_bytes(tmp.view_of())
+                },
+                .Err(err) => {
+                    let timed_out: bool = io_timed_out(err.clone())
+                    if !timed_out {
+                        terminal = true
+                        read_error = "io error: ${err}"
+                        drain_stderr(mut child, mut client.diagnostics)
+                        status_text = poll_wait_status(mut child)
+                    }
+                },
+            }
+            client.child = .Some(child)
+        },
+        .None => {
+            client.child = .None
+            client.attached = false
+            return .None
+        },
+    }
+
+    if terminal {
+        queue_exit(mut client, read_error, status_text)
+        return pop_incoming(mut client)
+    }
+
+    // Decode every complete frame the read delivered.
+    loop {
+        match parse_frame(mut client.buf) {
+            .Frame(env) => accept_incoming(mut client, env),
+            .Incomplete => break,
+            .Failed(err) => {
+                queue_exit(mut client, err.message, .None)
+                break
+            },
+        }
+    }
+    if has_incoming(client) {
+        return pop_incoming(mut client)
+    }
+    .None
+}
+
+/// Non-blocking poll: zero-timeout read.
+pub fn BackendClient.try_poll(mut client: BackendClient) -> std.Option<BridgeMessage> {
+    client.poll(0u64)
+}
+
+/// Queue a request for the sidecar by writing its frame to stdin.
+///
+/// Rust queues it into the outgoing channel (failing WriterUnavailable when
+/// the writer is closed). Here the frame is written synchronously; a closed
+/// client or a failed write reports WriterUnavailable and closes the client.
+pub fn BackendClient.send(
+    mut client: BackendClient,
+    request_id: u64,
+    request: RpcRequest_Request,
+) -> Result<(), TransportError> {
+    if client.closed || !client.attached {
+        return .Err(TransportError { kind: .WriterUnavailable, message: "backend writer unavailable" })
+    }
+    let envelope = Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: request_id,
+        body: .Some(Envelope_Body.Request(RpcRequest { request: .Some(request.clone()) })),
+    }
+    let frame: std.Vec<u8> = encode_frame(envelope)
+    let outcome: std.Result<(), TransportError> = .Ok(())
+    match move client.child {
+        .Some(child) => {
+            let write_res: std.Result<(), std.sys.IoError> = try {
+                child.write_all(frame.view_of())?
+                .Ok(())
+            } catch { e => .Err(e) }
+            match write_res {
+                .Ok(_) => {
+                    client.child = .Some(child)
+                    outcome = .Ok(())
+                },
+                .Err(err) => {
+                    client.child = .Some(child)
+                    client.closed = true
+                    outcome = .Err(TransportError {
+                        kind: .WriterUnavailable,
+                        message: "the sidecar stopped taking requests: ${err}",
+                    })
+                },
+            }
+        },
+        .None => {
+            client.child = .None
+            client.closed = true
+            outcome = .Err(TransportError { kind: .WriterUnavailable, message: "backend writer unavailable" })
+        },
+    }
+    outcome
+}
+
+/// Send a request under a deadline and remember it until it answers.
+pub fn BackendClient.send_request(
+    mut client: BackendClient,
+    mut tracker: RequestTracker,
+    class: RequestClass,
+    request: RpcRequest_Request,
+    now_ms: u64,
+) -> Result<u64, TransportError> {
+    let request_id: u64 = match tracker.begin(class.clone(), now_ms) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err),
+    }
+    match client.send(request_id, request) {
+        .Ok(_) => .Ok(request_id),
+        .Err(err) => {
+            tracker.complete(request_id)
+            .Err(err)
+        },
+    }
+}
+
+/// Forcefully terminate the child and drop its handle right away.
+pub fn BackendClient.kill_now(mut client: BackendClient) needs { std.sys.Process } {
+    client.closed = true
+    client.attached = false
+    match move client.child {
+        .Some(child) => {
+            std.sys.IoChild.abort(move child)
+            client.child = .None
+        },
+        .None => {
+            client.child = .None
+        },
+    }
+}
+
+/// Reap a child after the shutdown grace: let it exit, then kill it.
+priv fn reap_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let waited: std.Option<std.sys.Exit> = try {
+        child.wait_within(SHUTDOWN_GRACE_MS * 1_000_000u64)?
+    } catch { e => .None }
+    match waited {
+        .Some(_) => std.sys.IoChild.abort(move child),
+        .None => std.sys.IoChild.abort(move child),
+    }
+}
+
+/// Stop accepting new work, ask the sidecar to shut down and close its stdin.
+///
+/// Rust starts a reaper thread that kills the child after SHUTDOWN_GRACE.
+/// Without threads, the wait and kill live in `shutdown_and_wait` and
+/// `close`; this method only performs the protocol request and closes stdin.
+pub fn BackendClient.shutdown(mut client: BackendClient) needs { std.sys.Process } {
+    if client.closed {
+        return
+    }
+    let _ = client.send(18_446_744_073_709_551_615u64, .Shutdown(ShutdownRequest {}))
+    client.closed = true
+    match move client.child {
+        .Some(child) => {
+            std.sys.IoChild.close_stdin(mut child)
+            client.child = .Some(child)
+        },
+        .None => {
+            client.child = .None
+        },
+    }
+}
+
+/// Stop the sidecar and wait up to `timeout_ms` for it to end.
+///
+/// The wait is bounded by the same grace as Rust's reaper: at the grace
+/// deadline the child is aborted (as the reaper would) and the call reports
+/// true because the child no longer holds the profile lock.
+pub fn BackendClient.shutdown_and_wait(mut client: BackendClient, timeout_ms: u64) -> bool needs { std.sys.Process } {
+    if !client.closed {
+        client.shutdown()
+    }
+    let done: bool = false
+    match move client.child {
+        .Some(child) => {
+            let wait_ms: u64 = if timeout_ms < SHUTDOWN_GRACE_MS { timeout_ms } else { SHUTDOWN_GRACE_MS }
+            let waited: std.Option<std.sys.Exit> = try {
+                child.wait_within(wait_ms * 1_000_000u64)?
+            } catch { e => .None }
+            match waited {
+                .Some(_) => {
+                    client.child = .Some(child)
+                    done = true
+                },
+                .None => {
+                    if timeout_ms >= SHUTDOWN_GRACE_MS {
+                        std.sys.IoChild.abort(move child)
+                        client.child = .None
+                        client.attached = false
+                        done = true
+                    } else {
+                        client.child = .Some(child)
+                        done = false
+                    }
+                },
+            }
+        },
+        .None => {
+            client.child = .None
+            client.attached = false
+            done = true
+        },
+    }
+    done
+}
+
+/// Replace the sidecar child with a freshly spawned one.
+///
+/// The old process is killed (the update already stopped it); the incoming
+/// queue is kept, matching Rust's restart_with on the same event stream.
+pub fn BackendClient.restart_with(mut client: BackendClient, move child: std.sys.IoChild) -> Result<(), TransportError> needs { std.sys.Process } {
+    match move client.child {
+        .Some(old) => {
+            std.sys.IoChild.abort(move old)
+            client.child = .Some(child)
+        },
+        .None => {
+            client.child = .Some(child)
+        },
+    }
+    client.buf.clear()
+    client.diagnostics.clear()
+    client.closed = false
+    client.exited = false
+    client.attached = true
+    .Ok(())
+}
+
+/// Consume the client and reap any live child (the Drop port).
+pub fn BackendClient.close(move client: BackendClient) needs { std.sys.Process } {
+    if !client.closed && client.attached {
+        client.shutdown()
+    }
+    match move client.child {
+        .Some(child) => reap_child(move child),
+        .None => (),
+    }
+}

@@ -1,0 +1,208 @@
+namespace wf.app.export
+
+// Chat export (`TXT`, `JSON`, `HTML`) and portable settings/theme backup
+// (port of `crates/whatfast-ui/src/export.rs`).
+
+// Target directory for user-triggered exports (Cross-platform: Downloads or home).
+pub fn exports_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let userprofile = std.sys.Env.var("USERPROFILE")
+    let home = std.sys.Env.var("HOME")
+    let base = if userprofile is .Some(value) {
+        value.clone()
+    } else if home is .Some(value) {
+        value.clone()
+    } else {
+        "."
+    }
+    let downloads = wf.model.join_path(base.clone(), "Downloads")
+    if export_is_dir(downloads.clone()) {
+        return downloads
+    }
+    base
+}
+
+priv fn export_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let info: Option<std.sys.Stat> = try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None,
+    }
+    if info is .Some(value) {
+        return value.kind is .Dir
+    }
+    false
+}
+
+/// Sanitizes a chat title into a safe filename stem.
+pub fn safe_filename_stem(raw: str) -> str {
+    let clean = ""
+    for character in raw.chars() {
+        if std.text.is_alphanumeric(character) || character == '-' || character == '_' || character == ' ' {
+            clean.push_char(character)
+        } else {
+            clean.push("_")
+        }
+    }
+    let trimmed = std.text.replace(std.text.trim(clean), " ", "_")
+    if trimmed.is_empty() {
+        return "chat"
+    }
+    let out = ""
+    let count: u64 = 0u64
+    for character in trimmed.chars() {
+        if count >= 48u64 {
+            break
+        }
+        out.push_char(character)
+        count += 1u64
+    }
+    out
+}
+
+priv fn msg_body(msg: wf.protocol.Message) -> str {
+    match msg.content.clone() {
+        .Some(.Text(t)) => t.text.clone(),
+        .Some(.Image(img)) => {
+            if img.caption.is_empty() {
+                "[Photo]"
+            } else {
+                "[Photo] ${img.caption}"
+            }
+        }
+        .Some(.Attachment(att)) => {
+            let name = if att.file_name.is_empty() {
+                att.kind.clone()
+            } else {
+                att.file_name.clone()
+            }
+            if att.caption.is_empty() {
+                "<${name}>"
+            } else {
+                "<${name}> ${att.caption}"
+            }
+        }
+        .Some(.Poll(p)) => "[Poll] ${p.question}",
+        _ => "",
+    }
+}
+
+/// Formats messages as plain readable `.txt`.
+pub fn format_chat_txt(chat_title: str, messages: [wf.protocol.Message]) -> str needs { wf.platform.WinPlatform } {
+    let text = ""
+    text.push("# Whatfast Export: ${chat_title}\n\n")
+    for i in 0..messages.len() {
+        let sender = if messages[i].from_me {
+            "Me".clone()
+        } else if !messages[i].sender_name.is_empty() {
+            messages[i].sender_name.clone()
+        } else {
+            messages[i].sender_id.clone()
+        }
+        let ts = wf.app.helpers.format_epoch_date_numeric(messages[i].timestamp_ms)
+        let body = msg_body(messages[i])
+        if !body.is_empty() {
+            text.push("[${ts}] ${sender}: ${body}\n")
+        }
+    }
+    text
+}
+
+/// Formats messages as standalone `.html`.
+pub fn format_chat_html(chat_title: str, messages: [wf.protocol.Message]) -> str needs { wf.platform.WinPlatform } {
+    let out = r#"<!doctype html><html><head><meta charset="utf-8"><title>Whatfast Export</title><style>body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;background:#111b21;color:#e9edef}.msg{padding:8px 12px;border-radius:8px;margin:6px 0;background:#202c33}.me{background:#005c4b;margin-left:20%}.meta{font-size:12px;color:#8696a0;margin-bottom:4px}</style></head><body>"#
+    out.push("<h1>${export_escape_html(chat_title)}</h1>")
+    for i in 0..messages.len() {
+        let sender = if messages[i].from_me {
+            "Me".clone()
+        } else if !messages[i].sender_name.is_empty() {
+            messages[i].sender_name.clone()
+        } else {
+            messages[i].sender_id.clone()
+        }
+        let cls = if messages[i].from_me { "msg me" } else { "msg" }
+        let ts = wf.app.helpers.format_epoch_date_numeric(messages[i].timestamp_ms)
+        let body = export_escape_html(msg_body(messages[i]))
+        if !body.is_empty() {
+            out.push("<div class=\"${cls}\"><div class=\"meta\">${export_escape_html(sender)} · ${ts}</div><div>${body}</div></div>")
+        }
+    }
+    out.push("</body></html>")
+    out
+}
+
+priv fn export_escape_html(text: str) -> str {
+    let out = std.text.replace(text, "&", "&amp;")
+    out = std.text.replace(out, "<", "&lt;")
+    out = std.text.replace(out, ">", "&gt;")
+    out = std.text.replace(out, "\"", "&quot;")
+    out
+}
+
+@derive(std.Json)
+priv struct ExportItem {
+    id: str
+    chat_id: str
+    from_me: bool
+    sender_name: str
+    timestamp_ms: i64
+    body: str
+}
+
+/// Exports a chat's loaded messages to `txt`, `json`, or `html`.
+pub fn export_chat_file(
+    chat_title: str,
+    messages: [wf.protocol.Message],
+    format: str,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, wf.platform.WinPlatform } {
+    let stem = safe_filename_stem(chat_title)
+    let ts = std.time.wall_ns() / 1_000_000_000i64
+    let ext = if format == "json" {
+        "json"
+    } else if format == "html" {
+        "html"
+    } else {
+        "txt"
+    }
+    let folder = exports_dir()
+    let path = wf.model.join_path(folder, "whatfast-${stem}-${ts}.${ext}")
+    let content = if ext == "json" {
+        let items: Vec<ExportItem> = []
+        for i in 0..messages.len() {
+            items.push(ExportItem {
+                id: messages[i].id.clone()
+                chat_id: messages[i].chat_id.clone()
+                from_me: messages[i].from_me
+                sender_name: messages[i].sender_name.clone()
+                timestamp_ms: messages[i].timestamp_ms
+                body: msg_body(messages[i])
+            })
+        }
+        let encoded = std.json.encode<Vec<ExportItem>>(items)
+        try {
+            std.json.format_pretty(encoded)?
+        } catch {
+            std.json.Bad { .. } => encoded.clone(),
+        }
+    } else if ext == "html" {
+        format_chat_html(chat_title, messages)
+    } else {
+        format_chat_txt(chat_title, messages)
+    }
+    let bytes = export_utf8(content)
+    let written = try {
+        std.sys.Fs.write(path.clone(), bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !written {
+        return Result.Err("the export could not be written")
+    }
+    Result.Ok(path)
+}
+
+priv fn export_utf8(text: str) -> Vec<u8> {
+    let buffer = std.bytes.Bytes.with_capacity(text.len)
+    buffer.push_str(text)
+    std.bytes.Bytes.into_vec(move buffer)
+}

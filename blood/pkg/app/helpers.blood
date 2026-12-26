@@ -1,0 +1,719 @@
+namespace wf.app.helpers
+
+// Free helpers of the drawing layer, ported from
+// `crates/whatfast-ui/src/helpers.rs`.
+//
+// The pure formatting functions keep the same rules, constants and i18n keys
+// as the Rust oracle. Helpers that returned GPUI elements are adapted to
+// `ui.View<Msg>` helpers (taking `mut v: ui.View<Msg>, key: str, ...` like
+// `wf.app.uix`) or omitted when they depend on app state that does not exist
+// yet (see the report: `avatar_gesture`).
+//
+// Translations come from `wf.i18n.Catalog` passed as the last parameter.
+
+/// The box an image occupies inside a message bubble.
+///
+/// port: the origin scaled the picture down to a square of at most 220 points
+/// for stickers and 320 points for photographs, keeping the aspect ratio.
+/// The ceiling follows the scale of the interface, and the width of the
+/// bubble wins in a narrow window: a big picture never pushes the tail of the
+/// bubble out of the conversation.
+pub fn image_render_size(
+    image: wf.protocol.ImageContent,
+    scale_in: f32,
+    max_width: f32,
+) -> (f32, f32) {
+    let scale = if scale_in > 1.0 { scale_in } else { 1.0 }
+    let max_edge = (if image.sticker { 220.0 } else { 320.0 }) * scale
+    let width = 0.0
+    let height = 0.0
+    if image.width == 0u32 || image.height == 0u32 {
+        if image.sticker {
+            width = max_edge
+            height = max_edge
+        } else {
+            width = 300.0 * scale
+            height = 220.0 * scale
+        }
+    } else {
+        let source_width = image.width.to_f32()
+        let source_height = image.height.to_f32()
+        let fit_w = max_edge / source_width
+        let fit_h = max_edge / source_height
+        let fit = if fit_w < fit_h { fit_w } else { fit_h }
+        width = source_width * fit
+        height = source_height * fit
+    }
+    let limit = if max_width > 80.0 { max_width } else { 80.0 }
+    let shrink_w = limit / width
+    let shrink = if shrink_w < 1.0 { shrink_w } else { 1.0 }
+    (width * shrink, height * shrink)
+}
+
+/// The pixel box of the picture inside the viewer card.
+///
+/// The card is a fixed rectangle of the window; the picture has to fit inside
+/// it whole, keeping its aspect ratio. The message usually carries the size;
+/// when it does not (an old row, a sticker), the file header answers, and a
+/// square that fills the box is the last resort. Never larger than the box:
+/// the card clips, and a picture painted past its box came out cut in half.
+///
+/// The oracle took `&ImageViewer`; the viewer state does not exist yet in
+/// Blood, so the fields it reads are passed explicitly (width, height, path).
+pub fn viewer_picture_size(
+    width: u32,
+    height: u32,
+    path: str,
+    available_width: f32,
+    available_height: f32,
+) -> (f32, f32) needs { std.sys.Fs } {
+    let ceiling = if available_width < available_height { available_width } else { available_height }
+    if width > 0u32 && height > 0u32 {
+        return viewer_picture_size_of(width, height, available_width, available_height)
+    }
+    match picture_dimensions(path) {
+        .Some(dims) => viewer_picture_size_of(dims.0, dims.1, available_width, available_height),
+        .None => (ceiling, ceiling),
+    }
+}
+
+/// The pure fit calculation of [[viewer_picture_size]] for known dimensions.
+pub fn viewer_picture_size_of(
+    width: u32,
+    height: u32,
+    available_width: f32,
+    available_height: f32,
+) -> (f32, f32) {
+    let source_width = width.to_f32()
+    let source_height = height.to_f32()
+    let fit_w = available_width / source_width
+    let fit_h = available_height / source_height
+    let scale = if fit_w < fit_h { fit_w } else { fit_h }
+    let w = source_width * scale
+    let h = source_height * scale
+    (
+        if w > 1.0 { w } else { 1.0 },
+        if h > 1.0 { h } else { 1.0 },
+    )
+}
+
+/// Returns the non-empty `WHATFAST_PROFILE` environment variable.
+///
+/// The oracle caches the answer once per process; Blood reads the service on
+/// every call (no process-wide mutable state).
+pub fn active_profile_badge() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("WHATFAST_PROFILE") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                .None
+            } else {
+                .Some(trimmed.clone())
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Percent-encodes a text for the query of a search engine: the spaces go as
+/// `+` and the rest of the bytes outside the unreserved set go as `%XX`.
+pub fn percent_encode(text: str) -> str {
+    let encoded = std.text.with_capacity(text.len())
+    let raw: [u8] = text
+    for i in 0..raw.len() {
+        let byte = raw[i]
+        let unreserved = (byte >= 65u8 && byte <= 90u8)
+            || (byte >= 97u8 && byte <= 122u8)
+            || (byte >= 48u8 && byte <= 57u8)
+            || byte == 45u8 || byte == 95u8 || byte == 46u8 || byte == 126u8
+        if unreserved {
+            encoded.push_scalar(byte.to_u32())
+        } else if byte == 32u8 {
+            encoded.push("+")
+        } else {
+            encoded.push("%")
+            encoded.push(std.text.fmt_hex_u64_upper(byte.to_u64(), 2u64))
+        }
+    }
+    encoded
+}
+
+/// The pixel size of a picture, read from its header: PNG, JPEG or WebP.
+/// Answers `None` for anything else or for a file that cannot be read.
+///
+/// The oracle caches the answer per path; that thread-local cache is omitted
+/// here (see the report).
+priv fn picture_dimensions(path: str) -> Option<(u32, u32)> needs { std.sys.Fs } {
+    read_picture_dimensions(path)
+}
+
+/// Reads the header of the file. Only the first 256 KiB: a 12 MP JPEG is
+/// several megabytes and the size lives near its start.
+priv fn read_picture_dimensions(path: str) -> Option<(u32, u32)> needs { std.sys.Fs } {
+    let file = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat_fd(file)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let want: u64 = match st_opt {
+        .Some(st) => {
+            if !(st.kind is .File) || st.len == 0u64 {
+                std.sys.Fs.close_quiet(move file)
+                return .None
+            }
+            if st.len > 262_144u64 { 262_144u64 } else { st.len }
+        },
+        .None => {
+            std.sys.Fs.close_quiet(move file)
+            return .None
+        },
+    }
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read_exact_at(file, 0u64, want)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    std.sys.Fs.close_quiet(move file)
+    match bytes_opt {
+        .Some(bytes) => {
+            let raw: [u8] = bytes
+            match png_dimensions(raw) {
+                .Some(dims) => .Some(dims),
+                .None => match jpeg_dimensions(raw) {
+                    .Some(dims) => .Some(dims),
+                    .None => webp_dimensions(raw),
+                },
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// The IHDR of a PNG: width and height big-endian right after the signature.
+priv fn png_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24u64 {
+        return .None
+    }
+    if !(bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4eu8 && bytes[3] == 0x47u8
+        && bytes[4] == 0x0du8 && bytes[5] == 0x0au8 && bytes[6] == 0x1au8 && bytes[7] == 0x0au8) {
+        return .None
+    }
+    let width = std.bytes.load_u32_be(bytes, 16u64)
+    let height = std.bytes.load_u32_be(bytes, 20u64)
+    if width > 0u32 && height > 0u32 {
+        .Some((width, height))
+    } else {
+        .None
+    }
+}
+
+/// The first SOF marker of a JPEG: the frame carries the height and width.
+priv fn jpeg_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4u64 || bytes[0] != 0xffu8 || bytes[1] != 0xd8u8 {
+        return .None
+    }
+    let index = 2u64
+    while index + 8u64 < bytes.len() {
+        if bytes[index] != 0xffu8 {
+            index += 1u64
+            continue
+        }
+        let marker = bytes[index + 1u64]
+        // SOF0..SOF15, except DHT (C4), JPG (C8) and DAC (CC).
+        if marker >= 0xc0u8 && marker <= 0xcfu8 && marker != 0xc4u8 && marker != 0xc8u8 && marker != 0xccu8 {
+            let hi = bytes[index + 5u64].to_u32()
+            let lo = bytes[index + 6u64].to_u32()
+            let height = (hi << 8u32) | lo
+            let whi = bytes[index + 7u64].to_u32()
+            let wlo = bytes[index + 8u64].to_u32()
+            let width = (whi << 8u32) | wlo
+            if width > 0u32 && height > 0u32 {
+                return .Some((width, height))
+            }
+            return .None
+        }
+        let lhi = bytes[index + 2u64].to_u16()
+        let llo = bytes[index + 3u64].to_u16()
+        let length = ((lhi << 8u16) | llo).to_u64()
+        index += 2u64 + length
+    }
+    .None
+}
+
+/// The canvas of a WebP: the lossy VP8, the lossless VP8L or the VP8X header.
+priv fn webp_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 30u64 {
+        return .None
+    }
+    if !(bytes[0] == 0x52u8 && bytes[1] == 0x49u8 && bytes[2] == 0x46u8 && bytes[3] == 0x46u8) {
+        return .None
+    }
+    if !(bytes[8] == 0x57u8 && bytes[9] == 0x45u8 && bytes[10] == 0x42u8 && bytes[11] == 0x50u8) {
+        return .None
+    }
+    let tag0 = bytes[12]
+    let tag1 = bytes[13]
+    let tag2 = bytes[14]
+    let tag3 = bytes[15]
+    if tag0 == 0x56u8 && tag1 == 0x50u8 && tag2 == 0x38u8 && tag3 == 0x20u8 {
+        // "VP8 "
+        let width = (std.bytes.load_u16_le(bytes, 26u64) & 16_383u16).to_u32()
+        let height = (std.bytes.load_u16_le(bytes, 28u64) & 16_383u16).to_u32()
+        if width > 0u32 && height > 0u32 {
+            return .Some((width, height))
+        }
+        return .None
+    }
+    if tag0 == 0x56u8 && tag1 == 0x50u8 && tag2 == 0x38u8 && tag3 == 0x4cu8 {
+        // "VP8L"
+        let bits = std.bytes.load_u32_le(bytes, 21u64)
+        let width = (bits & 16_383u32) + 1u32
+        let height = ((bits >> 14u32) & 16_383u32) + 1u32
+        return .Some((width, height))
+    }
+    if tag0 == 0x56u8 && tag1 == 0x50u8 && tag2 == 0x38u8 && tag3 == 0x58u8 {
+        // "VP8X"
+        let width = 1u32 + bytes[24u64].to_u32() + (bytes[25u64].to_u32() << 8u32)
+            + (bytes[26u64].to_u32() << 16u32)
+        let height = 1u32 + bytes[27u64].to_u32() + (bytes[28u64].to_u32() << 8u32)
+            + (bytes[29u64].to_u32() << 16u32)
+        if width > 0u32 && height > 0u32 {
+            return .Some((width, height))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Whether the bubble has to ask the backend for the image.
+///
+/// A picture needs the download when it has no thumbnail yet. An animated
+/// sticker needs it even when the thumbnail is here: the full WebP is the
+/// file that moves, and the thumbnail is a single frame.
+pub fn image_needs_download(image: wf.protocol.ImageContent) -> bool {
+    image.downloadable
+        && (image.thumbnail_path.is_empty() || (image.animated && image.local_path.is_empty()))
+}
+
+/// The files that the bubble of an image tries, in order.
+///
+/// A picture is normally painted from the thumbnail that the backend keeps
+/// for the rows. An animated sticker has to be painted from the full file:
+/// the thumbnail is a single frame, and GPUI only plays the frames when it
+/// reads the animated WebP itself. The caller keeps the first path that is
+/// really in the disk.
+pub fn image_source_candidates(
+    image: wf.protocol.ImageContent,
+    row_path: str,
+    viewer_path: str,
+) -> [str; 2] {
+    if image.animated && !viewer_path.is_empty() {
+        [viewer_path.clone(), row_path.clone()]
+    } else {
+        [row_path.clone(), viewer_path.clone()]
+    }
+}
+
+/// Collapses every run of whitespace — including the newlines carried by
+/// multi-line messages — into single spaces, so a title or preview always
+/// renders on one line.
+pub fn one_line(text: str) -> str {
+    std.text.join(text.split_whitespace(), " ")
+}
+
+/// Up to two uppercase initials for an avatar, or `None` when the name has no
+/// alphabetic characters to draw from (e.g. a bare phone number) — the caller
+/// then falls back to a glyph so nothing renders off-centre or truncated.
+pub fn avatar_initials(name: str) -> Option<str> {
+    let words = name.split_whitespace()
+    let initials = ""
+    let count = 0u64
+    for wi in 0..words.len() {
+        if count >= 2u64 {
+            break
+        }
+        let word = words[wi]
+        for ch in word.chars() {
+            if std.text.is_alphabetic(ch) {
+                if count < 2u64 {
+                    initials.push_char(ch)
+                    count += 1u64
+                }
+                break
+            }
+        }
+    }
+    if count < 2u64 {
+        let picked = ""
+        let found = false
+        for wi in 0..words.len() {
+            if found {
+                break
+            }
+            let word = words[wi]
+            let has_alpha = false
+            for ch in word.chars() {
+                if std.text.is_alphabetic(ch) {
+                    has_alpha = true
+                    break
+                }
+            }
+            if has_alpha {
+                let taken = 0u64
+                for ch in word.chars() {
+                    if std.text.is_alphabetic(ch) && taken < 2u64 {
+                        picked.push_char(ch)
+                        taken += 1u64
+                    }
+                }
+                found = true
+            }
+        }
+        initials = picked
+    }
+    if initials.is_empty() {
+        return .None
+    }
+    .Some(std.text.upper(initials))
+}
+
+/// Stable hue in the 0..1 range derived from an identity key, so each
+/// participant keeps the same colour across their avatar and name label.
+pub fn identity_hue(key: str) -> f32 {
+    (key.hash() % 24u64).to_f32() * 15.0 / 360.0
+}
+
+/// A round avatar that always centres its content: the cached photo when we
+/// have one, otherwise tinted initials, otherwise a person glyph.
+///
+/// port: adapted from GPUI `Div` to a `ui.View<Msg>` helper. The image is
+/// the `ui.ImageId` the renderer already resolved for the avatar path (like
+/// `wf.app.uix.avatar_circle`); `pal.is_dark` replaces the GPUI theme.
+pub fn avatar_element<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    name: str,
+    avatar_image: ui.ImageId,
+    size: f32,
+    pal: wf.app.theme.Palette,
+) {
+    avatar_element_of(mut v, key, name, avatar_image, size, false, pal)
+}
+
+/// The avatar of a conversation or of a participant.
+///
+/// port: the `Avatar` of the origin (`tauri/src/components/Avatar.tsx`): a
+/// group without a photo draws the glyph of the people, not the initials.
+pub fn avatar_element_of<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    name: str,
+    avatar_image: ui.ImageId,
+    size: f32,
+    group: bool,
+    pal: wf.app.theme.Palette,
+) {
+    if !avatar_image.is_none() {
+        let clip_st = v.style(ui.Style { radius: size * 0.5 })
+        v.row(key, ui.Box {
+            w: .Fixed { pt: size }
+            h: .Fixed { pt: size }
+            align: .Center
+            justify: .Center
+            style: clip_st
+        }) { mut v =>
+            v.image("img", ui.Size { w: size, h: size }, avatar_image)
+        }
+        return
+    }
+    if group {
+        let st = v.style(ui.Style { bg: .Some(pal.bg_elevated), radius: size * 0.5 })
+        v.row(key, ui.Box {
+            w: .Fixed { pt: size }
+            h: .Fixed { pt: size }
+            align: .Center
+            justify: .Center
+            style: st
+        }) { mut v =>
+            wf.app.uix.icon_view(mut v, "ic", size * 0.48, .Users, pal.fg_muted, 1.7)
+        }
+        return
+    }
+    match avatar_initials(name) {
+        .Some(initials) => {
+            let color = wf.app.theme.identity_color(name, pal.is_dark)
+            let bg = color.with_alpha(0.18)
+            let st = v.style(ui.Style { bg: .Some(bg), radius: size * 0.5 })
+            let txt = v.style(wf.app.theme.semi_style(size * 0.4, color))
+            v.row(key, ui.Box {
+                w: .Fixed { pt: size }
+                h: .Fixed { pt: size }
+                align: .Center
+                justify: .Center
+                style: st
+            }) { mut v =>
+                v.text("in", initials, txt)
+            }
+        },
+        .None => {
+            let st = v.style(ui.Style { bg: .Some(pal.bg_elevated), radius: size * 0.5 })
+            v.row(key, ui.Box {
+                w: .Fixed { pt: size }
+                h: .Fixed { pt: size }
+                align: .Center
+                justify: .Center
+                style: st
+            }) { mut v =>
+                wf.app.uix.icon_view(mut v, "ic", size * 0.55, .Contact, pal.fg_muted, 1.7)
+            }
+        },
+    }
+}
+
+/// La fecha y la hora de un instante como sufijo de un archivo:
+/// 20261203-184739.
+pub fn file_stamp(timestamp_ms: i64) -> str needs { wf.platform.WinPlatform } {
+    file_stamp_at_offset(timestamp_ms, wf.platform.local_time.local_offset_minutes(timestamp_ms))
+}
+
+/// [[file_stamp]] with an explicit local offset, in minutes east of UTC.
+pub fn file_stamp_at_offset(timestamp_ms: i64, offset_minutes: i32) -> str {
+    let local = timestamp_ms + offset_minutes.to_i64() * 60_000i64
+    let date = civil_date_at_offset(timestamp_ms, offset_minutes)
+    let day = date.0
+    let month = date.1
+    let year = date.2
+    let seconds = rem_euclid_i64(local, 86_400_000i64) / 1_000i64
+    let hours = seconds / 3_600i64
+    let minutes = (seconds / 60i64) % 60i64
+    let secs = seconds % 60i64
+    "${pad4(year)}${pad2(month)}${pad2(day)}-${pad2(hours)}${pad2(minutes)}${pad2(secs)}"
+}
+
+/// Civil-date conversion (Howard Hinnant's algorithm). Renders a date like
+/// "12 Apr 2024" for the group "created" caption without a date dependency.
+pub fn format_epoch_date(timestamp_ms: i64) -> str needs { wf.platform.WinPlatform } {
+    format_epoch_date_at_offset(timestamp_ms, wf.platform.local_time.local_offset_minutes(timestamp_ms))
+}
+
+/// [[format_epoch_date]] with an explicit local offset, in minutes east of UTC.
+pub fn format_epoch_date_at_offset(timestamp_ms: i64, offset_minutes: i32) -> str {
+    let date = civil_date_at_offset(timestamp_ms, offset_minutes)
+    let day = date.0
+    let month = date.1
+    let year = date.2
+    let month_name = MONTHS[(month - 1i64).to_u64()].clone()
+    "${day} ${month_name} ${year}"
+}
+
+/// The same day, written as a numeric date like "24/10/2026": the header of
+/// the viewer of the pictures writes dates this way.
+pub fn format_epoch_date_numeric(timestamp_ms: i64) -> str needs { wf.platform.WinPlatform } {
+    format_epoch_date_numeric_at_offset(timestamp_ms, wf.platform.local_time.local_offset_minutes(timestamp_ms))
+}
+
+/// [[format_epoch_date_numeric]] with an explicit local offset.
+pub fn format_epoch_date_numeric_at_offset(timestamp_ms: i64, offset_minutes: i32) -> str {
+    let date = civil_date_at_offset(timestamp_ms, offset_minutes)
+    let day = date.0
+    let month = date.1
+    let year = date.2
+    "${pad2(day)}/${pad2(month)}/${pad4(year)}"
+}
+
+/// The civil day of an instant in a zone with `offset_minutes` east of UTC:
+/// day, month and year.
+pub fn civil_date_at_offset(timestamp_ms: i64, offset_minutes: i32) -> (i64, i64, i64) {
+    let local = timestamp_ms + offset_minutes.to_i64() * 60_000i64
+    let days = div_euclid_i64(local, 86_400_000i64)
+    let z = days + 719_468i64
+    let era = div_euclid_i64(z, 146_097i64)
+    let doe = rem_euclid_i64(z, 146_097i64)
+    let yoe = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = yoe + era * 400i64 + (if month <= 2i64 { 1i64 } else { 0i64 })
+    (day, month, year)
+}
+
+/// The human label of a disappearing-messages timer.
+pub fn format_disappearing_timer(seconds: u32, c: wf.i18n.Catalog) -> str {
+    if seconds == 0u32 {
+        return c.t("Off")
+    }
+    if seconds == 86_400u32 {
+        return c.t("24 hours")
+    }
+    if seconds == 604_800u32 {
+        return c.t("7 days")
+    }
+    if seconds == 7_776_000u32 {
+        return c.t("90 days")
+    }
+    if seconds % 86_400u32 == 0u32 {
+        let n = seconds / 86_400u32
+        return std.text.replace(c.t("{n} days"), "{n}", "${n}")
+    }
+    if seconds % 3_600u32 == 0u32 {
+        let n = seconds / 3_600u32
+        return std.text.replace(c.t("{n} hours"), "{n}", "${n}")
+    }
+    if seconds % 60u32 == 0u32 {
+        let n = seconds / 60u32
+        return std.text.replace(c.t("{n} minutes"), "{n}", "${n}")
+    }
+    std.text.replace(c.t("{n} seconds"), "{n}", "${seconds}")
+}
+
+/// The label of the connection state shown under the chat title.
+pub fn connection_label(connection: wf.protocol.ConnectionState, c: wf.i18n.Catalog) -> str {
+    let key = match connection {
+        .Connected => "online",
+        .Reconnecting => "reconnecting…",
+        .Offline => "offline",
+        .Connecting => "connecting…",
+        _ => "local client",
+    }
+    c.t(key)
+}
+
+/// The line that the window shows when an action failed.
+///
+/// The details of the failure are for the log: the person in front of the
+/// window only needs to know that the action did not work and that trying
+/// again is the next step.
+pub fn user_error(detail: str, c: wf.i18n.Catalog) -> str needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("whatfast: ${detail}")
+    c.t("Try again.")
+}
+
+/// The glyph that the reference draws for the delivery state of a message.
+@derive(Copy, Eq)
+pub enum StatusGlyph {
+    /// The message is on its way: the clock of the reference.
+    Clock
+    /// The server took it: one tick.
+    Single
+    /// It reached the phone of the receiver: two ticks.
+    Double
+    /// The receiver read it: the two ticks, in blue.
+    Read
+    /// It did not go out: the warning of the reference.
+    Failed
+}
+
+/// The glyph of the delivery state of an outgoing message.
+///
+/// `None` is a state that draws nothing: the messages of the other side and
+/// the ones the backend did not report.
+pub fn message_status_glyph(status: wf.protocol.MessageStatus) -> Option<StatusGlyph> {
+    match status {
+        .Pending => .Some(.Clock),
+        .Sent => .Some(.Single),
+        .Delivered => .Some(.Double),
+        .Read => .Some(.Read),
+        .Failed => .Some(.Failed),
+        _ => .None,
+    }
+}
+
+/// A one-line preview of a message, used by the quoted-message blocks.
+pub fn message_preview(message: wf.protocol.Message, c: wf.i18n.Catalog) -> str {
+    if message.revoked {
+        return c.t("This message was deleted")
+    }
+    let flattened = one_line(wf.model.message_text(message))
+    if flattened.is_empty() {
+        return c.t("Media message")
+    }
+    let out = ""
+    let count = 0u64
+    let truncated = false
+    for ch in flattened.chars() {
+        if count >= 96u64 {
+            truncated = true
+            break
+        }
+        out.push_char(ch)
+        count += 1u64
+    }
+    if truncated {
+        out.push("…")
+    }
+    out
+}
+
+/// The QR code of the pairing screen, painted module by module.
+///
+/// The oracle took a `qrcode::QrCode`; Blood has no QR encoder dependency, so
+/// the view helper takes the payload and paints it with the deterministic
+/// matrix painter of `wf.app.icons` (white card, 240 points by default).
+pub fn qr_canvas<Msg>(mut v: ui.View<Msg>, key: str, payload: str, size: f32) {
+    let inner = size - 24.0
+    if inner <= 0.0 {
+        return
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0xffu8, 0xffu8, 0xffu8, 1.0))
+        radius: 12.0
+        pad: ui.Insets.xy(12.0, 12.0)
+    })
+    let fg = ui.Color.srgb(0x11u8, 0x1bu8, 0x21u8, 1.0)
+    v.row(key, ui.Box {
+        w: .Fixed { pt: size }
+        h: .Fixed { pt: size }
+        align: .Center
+        justify: .Center
+        style: st
+    }) { mut v =>
+        v.canvas_static("qr", ui.Size { w: inner, h: inner }, |mut c| {
+            wf.app.icons.paint_qr_matrix(mut c, inner, payload, fg)
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+priv const MONTHS: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+priv fn div_euclid_i64(value: i64, divisor: i64) -> i64 {
+    let quotient = value / divisor
+    let remainder = value % divisor
+    if remainder < 0i64 { quotient - 1i64 } else { quotient }
+}
+
+priv fn rem_euclid_i64(value: i64, divisor: i64) -> i64 {
+    let remainder = value % divisor
+    if remainder < 0i64 { remainder + divisor } else { remainder }
+}
+
+priv fn pad2(value: i64) -> str {
+    if value < 10i64 && value >= 0i64 {
+        "0${value}"
+    } else {
+        "${value}"
+    }
+}
+
+priv fn pad4(value: i64) -> str {
+    if value >= 1000i64 {
+        "${value}"
+    } else if value >= 100i64 {
+        "0${value}"
+    } else if value >= 10i64 {
+        "00${value}"
+    } else {
+        "000${value}"
+    }
+}

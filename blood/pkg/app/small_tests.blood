@@ -1,0 +1,508 @@
+/// Tests for the small UI support modules ported to wf.app:
+/// status_seen, emoji_recent, profiles, export, contacts, spellcheck,
+/// calllog, translate, harness_logos and composer_drafts' path.
+namespace wf.app.small_tests
+
+priv fn same_strs(actual: Vec<str>, expected: [str]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn text_msg(sender_id: str, sender_name: str, from_me: bool, text: str) -> wf.protocol.Message {
+    wf.protocol.Message {
+        id: "m1"
+        chat_id: "chat"
+        sender_id: sender_id.clone()
+        sender_name: sender_name.clone()
+        from_me: from_me
+        timestamp_ms: 1_700_000_000_000i64
+        content: .Some(.Text(wf.protocol.TextContent { text: text.clone() }))
+    }
+}
+
+test "status_seen and composer_drafts paths in TempDir" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-status-seen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", dir.clone())
+
+        assert wf.app.composer_drafts.drafts_path() == wf.model.join_path(dir.clone(), "drafts.json")
+        assert wf.app.status_seen.load().len() == 0
+
+        let seen: Map<str, i64> = Map.new()
+        seen.insert("alice", 1_700_000_000_000i64)
+        seen.insert("bob", -5i64)
+        wf.app.status_seen.save(seen)
+
+        let loaded = wf.app.status_seen.load()
+        assert loaded.len() == 2
+        assert loaded.get_str("alice")? == 1_700_000_000_000i64
+        assert loaded.get_str("bob")? == -5i64
+        let file = wf.model.join_path(dir.clone(), "statuses-seen.json")
+        assert std.sys.Fs.exists(file.clone())?
+        let text = std.sys.Fs.read_text(file.clone())?
+        assert text.contains("alice")
+
+        std.sys.write_text(file, "{broken")?
+        assert wf.app.status_seen.load().len() == 0
+
+        let empty: Map<str, i64> = Map.new()
+        wf.app.status_seen.save(empty)
+        assert wf.app.status_seen.load().len() == 0
+    }
+}
+
+test "emoji_recent: order, cap, hold/release and persistence" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-emoji-recent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", dir.clone())
+        let file = wf.model.join_path(dir.clone(), "recent-emojis.json")
+
+        let state = wf.app.emoji_recent.RecentEmojis.new()
+        assert state.recent_emojis().len() == 0
+        state.remember_emoji("😀")
+        state.remember_emoji("😎")
+        assert same_strs(state.recent_emojis(), ["😎", "😀"])
+        assert std.sys.Fs.read_text(file.clone())? == "[\"😎\",\"😀\"]"
+
+        state.remember_emoji("😀")
+        assert same_strs(state.recent_emojis(), ["😀", "😎"])
+        state.remember_emoji("   ")
+        state.remember_emoji("")
+        assert same_strs(state.recent_emojis(), ["😀", "😎"])
+
+        // A fresh state reads the file on the first query.
+        let reloaded = wf.app.emoji_recent.RecentEmojis.new()
+        assert same_strs(reloaded.recent_emojis(), ["😀", "😎"])
+
+        // Hold freezes the panel order until release.
+        state.hold()
+        state.remember_emoji("🔥")
+        assert same_strs(state.recent_emojis(), ["😀", "😎"])
+        state.release()
+        assert same_strs(state.recent_emojis(), ["🔥", "😀", "😎"])
+
+        // Cap at MAX_RECENT (16), newest first, no repeats.
+        let _ = try { std.sys.Fs.remove(file.clone())?; true } catch { _ => false }
+        let capped = wf.app.emoji_recent.RecentEmojis.new()
+        let i: u64 = 0u64
+        while i < 20u64 {
+            capped.remember_emoji("e${i}")
+            i += 1u64
+        }
+        let list = capped.recent_emojis()
+        assert list.len() == wf.app.emoji_recent.MAX_RECENT
+        assert list[0] == "e19"
+        assert list[15] == "e4"
+
+        // Corrupt file -> empty list.
+        std.sys.write_text(file.clone(), "[bad")?
+        let broken = wf.app.emoji_recent.RecentEmojis.new()
+        assert broken.recent_emojis().len() == 0
+    }
+}
+
+test "profiles: names, folders, list, next_name, create and settings inheritance" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-profiles")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.Env.Test.clear_args()
+        let config_root = wf.model.join_path(dir.clone(), "config")
+        let data_root = wf.model.join_path(dir.clone(), "data")
+        std.sys.Env.Test.set("WHATFAST_CONFIG_DIR", config_root.clone())
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", data_root.clone())
+        std.sys.Env.Test.unset("WHATFAST_PROFILE")
+
+                assert wf.app.profiles.active_name() is .None
+        assert wf.app.profiles.window_title() == "Whatfast"
+        std.sys.Env.Test.set("WHATFAST_PROFILE", "work")
+        match wf.app.profiles.active_name() {
+            .Some(name) => assert name == "work",
+            .None => assert false,
+        }
+        assert wf.app.profiles.window_title() == "Whatfast — work"
+        std.sys.Env.Test.unset("WHATFAST_PROFILE")
+
+        assert wf.app.profiles.valid_name("work")
+        assert wf.app.profiles.valid_name("Maria-2")
+        assert wf.app.profiles.valid_name("a_b 1")
+        assert wf.app.profiles.valid_name("  padded  ")
+        assert wf.app.profiles.valid_name("1234567890123456789012345678901234567890")
+        assert !wf.app.profiles.valid_name("")
+        assert !wf.app.profiles.valid_name("   ")
+        assert !wf.app.profiles.valid_name(".hidden")
+        assert !wf.app.profiles.valid_name("trail.")
+        assert !wf.app.profiles.valid_name("bad/name")
+        assert !wf.app.profiles.valid_name("año")
+        assert !wf.app.profiles.valid_name("12345678901234567890123456789012345678901")
+
+        assert wf.app.profiles.config_folder("work") == wf.model.join_path(wf.model.join_path(config_root.clone(), "profiles"), "work")
+        assert wf.app.profiles.data_folder("work") == wf.model.join_path(wf.model.join_path(data_root.clone(), "profiles"), "work")
+
+        // Build profiles on disk: work (linked), alpha (empty session), Zeta, junk skipped.
+        let config_profiles = wf.model.profiles_folder(config_root.clone())
+        let data_profiles = wf.model.profiles_folder(data_root.clone())
+        std.sys.Fs.make_dir_all(wf.model.join_path(config_profiles.clone(), "work"))?
+        std.sys.Fs.make_dir_all(wf.model.join_path(config_profiles.clone(), "Zeta"))?
+        std.sys.Fs.make_dir_all(wf.model.join_path(config_profiles.clone(), "bad!"))?
+        std.sys.Fs.make_dir_all(wf.model.join_path(data_profiles.clone(), "work"))?
+        std.sys.Fs.make_dir_all(wf.model.join_path(data_profiles.clone(), "alpha"))?
+        std.sys.write_text(wf.model.join_path(wf.model.join_path(data_profiles.clone(), "work"), "session.db"), "linked")?
+        std.sys.write_text(wf.model.join_path(wf.model.join_path(data_profiles.clone(), "alpha"), "session.db"), "")?
+
+        std.sys.Env.Test.set("WHATFAST_PROFILE", "work")
+        std.sys.Env.Test.set("WHATFAST_PROFILE", "work")
+        let items = wf.app.profiles.list()
+        assert items.len() == 4
+        assert items[0].display() == wf.app.profiles.DEFAULT_PROFILE
+        assert !items[0].active && !items[0].linked && !items[0].running
+        assert items[1].display() == "alpha"
+        assert !items[1].active && !items[1].linked
+        assert items[2].display() == "work"
+        assert items[2].active && items[2].linked
+        assert items[3].display() == "Zeta"
+        assert !items[3].active && !items[3].running
+        match items[2].target() {
+            .Some(target) => assert target == "work",
+            .None => assert false,
+        }
+        match items[0].target() {
+            .Some(_) => assert false,
+            .None => (),
+        }
+
+        // Default profile is active when no profile is selected.
+        std.sys.Env.Test.unset("WHATFAST_PROFILE")
+        let active_items = wf.app.profiles.list()
+        assert active_items[0].active && !active_items[2].active
+
+        // next_name skips existing displays and occupied folders.
+        let no_existing: Vec<wf.app.profiles.Profile> = []
+        assert wf.app.profiles.next_name(no_existing) == "Cuenta 2"
+        std.sys.Fs.make_dir_all(wf.app.profiles.config_folder("Cuenta 2"))?
+        assert wf.app.profiles.next_name(no_existing) == "Cuenta 3"
+        let taken: Vec<wf.app.profiles.Profile> = [
+            wf.app.profiles.Profile { name: .Some("cuenta 3"), active: false, linked: false, running: false },
+        ]
+        assert wf.app.profiles.next_name(taken) == "Cuenta 4"
+
+        // create: inherits current settings, clears PIN lock and auto-lock.
+        let current = wf.model.Settings.default()
+        current.language = "es"
+        current.theme_id = "ocean"
+        current.app_lock_salt = "salt"
+        current.app_lock_hash = "hash"
+        current.auto_lock_minutes = 5u32
+        wf.model.save_settings(current)?
+        match wf.app.profiles.create("bad/name") {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+        match wf.app.profiles.create("work") {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+        match wf.app.profiles.create("fresh") {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        assert std.sys.Fs.exists(wf.app.profiles.config_folder("fresh"))?
+        assert std.sys.Fs.exists(wf.app.profiles.data_folder("fresh"))?
+        let inherited = wf.model.load(wf.model.join_path(wf.app.profiles.config_folder("fresh"), "settings.json"))
+        assert inherited.language == "es"
+        assert inherited.theme_id == "ocean"
+        assert inherited.app_lock_salt == "" && inherited.app_lock_hash == ""
+        assert inherited.auto_lock_minutes == 0u32
+        match wf.app.profiles.create("fresh") {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct ExportRow {
+    id: str = ""
+    chat_id: str = ""
+    from_me: bool = false
+    sender_name: str = ""
+    timestamp_ms: i64 = 0i64
+    body: str = ""
+}
+
+test "export: filenames, txt/html/json and TempDir download folder" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, wf.platform.WinPlatform, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.Env.Test.set("USERPROFILE", dir.clone())
+        std.sys.Env.Test.set("HOME", dir.clone())
+
+        assert wf.app.export.safe_filename_stem("Hola Mundo!") == "Hola_Mundo_"
+        assert wf.app.export.safe_filename_stem("  hi there  ") == "hi_there"
+        assert wf.app.export.safe_filename_stem("") == "chat"
+        assert wf.app.export.safe_filename_stem("a/b\\c") == "a_b_c"
+        assert wf.app.export.safe_filename_stem("café 2") == "café_2"
+        let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert wf.app.export.safe_filename_stem(long).len() == 48u64
+
+        // Without Downloads the export folder is the base folder itself.
+        assert wf.app.export.exports_dir() == dir.clone()
+        let downloads = wf.model.join_path(dir.clone(), "Downloads")
+        std.sys.Fs.make_dir_all(downloads.clone())?
+        assert wf.app.export.exports_dir() == downloads.clone()
+
+        let messages: Vec<wf.protocol.Message> = []
+        messages.push(wf.protocol.Message {
+            id: "1"
+            chat_id: "chat"
+            from_me: true
+            sender_name: "Yo"
+            timestamp_ms: 1_700_000_000_000i64
+            content: .Some(.Text(wf.protocol.TextContent { text: "hola <mundo> & \"amigos\"" }))
+        })
+        messages.push(wf.protocol.Message {
+            id: "2"
+            chat_id: "chat"
+            sender_name: "Ana"
+            timestamp_ms: 1_700_000_100_000i64
+            content: .Some(.Text(wf.protocol.TextContent { text: "" }))
+        })
+        messages.push(wf.protocol.Message {
+            id: "3"
+            chat_id: "chat"
+            sender_id: "54911"
+            timestamp_ms: 1_700_000_200_000i64
+            content: .Some(.Text(wf.protocol.TextContent { text: "sin nombre" }))
+        })
+        messages.push(wf.protocol.Message {
+            id: "4"
+            chat_id: "chat"
+            timestamp_ms: 1_700_000_300_000i64
+            content: .Some(.Image(wf.protocol.ImageContent { caption: "foto linda" }))
+        })
+        messages.push(wf.protocol.Message {
+            id: "5"
+            chat_id: "chat"
+            timestamp_ms: 1_700_000_400_000i64
+            content: .Some(.Image(wf.protocol.ImageContent { caption: "" }))
+        })
+        messages.push(wf.protocol.Message {
+            id: "6"
+            chat_id: "chat"
+            timestamp_ms: 1_700_000_500_000i64
+            content: .Some(.Attachment(wf.protocol.AttachmentContent { kind: "document", file_name: "a.pdf" }))
+        })
+        messages.push(wf.protocol.Message {
+            id: "7"
+            chat_id: "chat"
+            timestamp_ms: 1_700_000_600_000i64
+            content: .Some(.Attachment(wf.protocol.AttachmentContent { kind: "video", file_name: "", caption: "clip" }))
+        })
+        messages.push(wf.protocol.Message {
+            id: "8"
+            chat_id: "chat"
+            timestamp_ms: 1_700_000_700_000i64
+            content: .Some(.Poll(wf.protocol.PollContent { question: "¿Sí o no?" }))
+        })
+
+        let txt = wf.app.export.format_chat_txt("Chat", messages)
+        assert txt.starts_with("# Whatfast Export: Chat\n\n")
+        assert txt.contains("Me") || txt.contains("Yo: hola <mundo> & \"amigos\"")
+        assert txt.contains("54911: sin nombre")
+        assert !txt.contains("Ana:")
+        assert txt.contains("[Photo] foto linda")
+        assert txt.contains("[Photo]\n")
+        assert txt.contains("<a.pdf>")
+        assert txt.contains("<video> clip")
+        assert txt.contains("[Poll] ¿Sí o no?")
+
+        let html = wf.app.export.format_chat_html("Chat <1>", messages)
+        assert html.starts_with("<!doctype html><html>")
+        assert html.ends_with("</body></html>")
+        assert html.contains("<h1>Chat &lt;1&gt;</h1>")
+        assert html.contains("class=\"msg me\"")
+        assert html.contains("class=\"msg\"")
+        assert html.contains("&lt;mundo&gt; &amp; &quot;amigos&quot;")
+        assert html.contains("·")
+        assert !html.contains("<mundo>")
+
+        let json_path = match wf.app.export.export_chat_file("Chat <1>", messages, "json") {
+            .Ok(path) => path,
+            .Err(reason) => { assert false; return }
+        }
+        assert json_path.starts_with(downloads.clone())
+        assert json_path.contains("whatfast-Chat__1_-")
+        assert json_path.ends_with(".json")
+        let json_text = std.sys.Fs.read_text(json_path)?
+        let rows: Vec<ExportRow> = std.json.decode<Vec<ExportRow>>(json_text)?
+        assert rows.len() == messages.len()
+        assert rows[0].id == "1" && rows[0].from_me && rows[0].chat_id == "chat"
+        assert rows[0].body == "hola <mundo> & \"amigos\""
+        assert rows[1].body == ""
+        assert rows[3].body == "[Photo] foto linda"
+        assert rows[5].body == "<a.pdf>"
+
+        let txt_path = match wf.app.export.export_chat_file("Chat", messages, "txt") {
+            .Ok(path) => path,
+            .Err(_) => { assert false; return }
+        }
+        assert txt_path.ends_with(".txt")
+        assert std.sys.Fs.read_text(txt_path)?.starts_with("# Whatfast Export: Chat")
+
+        let html_path = match wf.app.export.export_chat_file("Chat", messages, "html") {
+            .Ok(path) => path,
+            .Err(_) => { assert false; return }
+        }
+        assert html_path.ends_with(".html")
+        assert std.sys.Fs.read_text(html_path)?.contains("<!doctype html>")
+
+        let other_path = match wf.app.export.export_chat_file("Chat", messages, "other") {
+            .Ok(path) => path,
+            .Err(_) => { assert false; return }
+        }
+        assert other_path.ends_with(".txt")
+
+        // Missing Downloads falls back to the base folder.
+        let bare = wf.model.join_path(dir.clone(), "bare")
+        std.sys.Env.Test.set("USERPROFILE", bare.clone())
+        std.sys.Env.Test.set("HOME", bare.clone())
+        assert wf.app.export.exports_dir() == bare
+    }
+}
+
+test "contacts vcard and spellcheck fallback" {
+    let card = wf.app.contacts.vcard(" Ana ", "+54 (9) 11 2345-6789")
+    assert card == "BEGIN:VCARD\nVERSION:3.0\nFN:Ana\nN:Ana;;;;\nTEL;type=CELL;type=VOICE;waid=5491123456789:+54 9 11 2345-6789\nEND:VCARD"
+    let empty = wf.app.contacts.vcard("", "123")
+    assert empty.contains("FN:\nN:;;;;")
+    assert wf.app.spellcheck.misspelled_words("hola mundo", "es").len() == 0
+    assert wf.app.spellcheck.misspelled_words("", "en").len() == 0
+}
+
+test "calllog: parse, labels and i18n keys (explicit)" {
+    let c = wf.i18n.Catalog.fallback()
+    let m1 = text_msg("u", "U", false, "Missed call (1m5s)")
+    match wf.app.calllog.bubble_label(m1, c) {
+        .Some(label) => assert label == "Missed call · 1:05",
+        .None => assert false,
+    }
+    let m2 = text_msg("u", "U", false, "Missed video call")
+    match wf.app.calllog.bubble_label(m2, c) {
+        .Some(label) => assert label == "Missed video call",
+        .None => assert false,
+    }
+    let m3 = text_msg("u", "U", true, "📹 Video call (1h2m3s)")
+    match wf.app.calllog.bubble_label(m3, c) {
+        .Some(label) => assert label == "Video call · 1:02:03",
+        .None => assert false,
+    }
+    let m4 = text_msg("u", "U", true, "📞 Call (45s)")
+    match wf.app.calllog.bubble_label(m4, c) {
+        .Some(label) => assert label == "Call · 0:45",
+        .None => assert false,
+    }
+    let m5 = text_msg("u", "U", false, "Missed call (Declined)")
+    match wf.app.calllog.bubble_label(m5, c) {
+        .Some(label) => assert label == "Missed call (Declined)",
+        .None => assert false,
+    }
+    let m6 = text_msg("u", "U", false, "📞 Call (2m)")
+    match wf.app.calllog.bubble_label(m6, c) {
+        .Some(label) => assert label == "Call · 2:00",
+        .None => assert false,
+    }
+    // The oracle does not parse the colon fallback when digits remain.
+    let m7 = text_msg("u", "U", false, "Missed call (1:05)")
+    match wf.app.calllog.bubble_label(m7, c) {
+        .Some(label) => assert label == "Missed call",
+        .None => assert false,
+    }
+    let plain = text_msg("u", "U", false, "hola")
+    assert wf.app.calllog.bubble_label(plain, c) is .None
+    let image = wf.protocol.Message {
+        sender_id: "u"
+        content: .Some(.Image(wf.protocol.ImageContent { caption: "x" }))
+    }
+    assert wf.app.calllog.bubble_label(image, c) is .None
+
+    let log = wf.app.calllog.CallLog.of(text_msg("u", "U", false, "Missed call (30s)"))
+    match log {
+        .Some(value) => {
+            assert value.missed && !value.video && !value.declined
+            assert value.seconds == 30u64
+            assert value.label(c) == "Missed call · 0:30"
+        }
+        .None => assert false,
+    }
+}
+
+test "calllog: Spanish catalog translates the same keys" {
+    provide { std.sys.SystemFs } {
+        let cat = wf.i18n.load_from_dir("pkg/i18n/locales")
+        wf.i18n.set_locale(mut cat, .Es)
+        let m1 = text_msg("u", "U", false, "Missed call (Declined)")
+        match wf.app.calllog.bubble_label(m1, cat) {
+            .Some(label) => assert label == "Llamada perdida (rechazada)",
+            .None => assert false,
+        }
+        let m2 = text_msg("u", "U", true, "📹 Video call (1m5s)")
+        match wf.app.calllog.bubble_label(m2, cat) {
+            .Some(label) => assert label == "Videollamada · 1:05",
+            .None => assert false,
+        }
+    }
+}
+
+test "translate: cache miss and empty message validation" {
+    provide { wf.platform.WinPlatform } {
+        let c = wf.i18n.Catalog.fallback()
+        let cache = wf.app.translate.TranslateCache.new()
+        assert cache.cached("m1", "es") is .None
+        assert cache.cached("m1", "") is .None
+        match cache.translate_sync(c, "m1", "   ", "es") {
+            .Err(message) => assert message == "Empty message",
+            .Ok(_) => assert false,
+        }
+        match cache.translate_sync(c, "m2", "", "") {
+            .Err(message) => assert message == "Empty message",
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "harness_logos: svg documents and asset paths" {
+        let ids = ["claude-code", "claude-desktop", "codex", "cursor", "opencode", "pi", "antigravity", "vscode"]
+    let paths = [
+        "harness/claude-code", "harness/claude-desktop", "harness/codex", "harness/cursor",
+        "harness/opencode", "harness/pi", "harness/antigravity", "harness/vscode",
+    ]
+    for i in 0..ids.len() {
+        let svg = wf.app.harness_logos.svg(ids[i])
+        match svg {
+            .Some(doc) => {
+                assert doc.starts_with("<svg")
+                assert doc.ends_with("</svg>")
+                assert doc.contains("currentColor")
+            }
+            .None => assert false,
+        }
+        let logo = wf.app.harness_logos.HarnessLogo { id: ids[i].clone() }
+        assert logo.path() == paths[i]
+    }
+    assert wf.app.harness_logos.svg("hermes") is .None
+    assert wf.app.harness_logos.svg("") is .None
+    let fallback = wf.app.harness_logos.HarnessLogo { id: "hermes" }
+    assert fallback.path() == "harness/none"
+}

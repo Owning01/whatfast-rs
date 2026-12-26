@@ -1,0 +1,446 @@
+namespace wf.app.text
+
+// Pure text helpers of the client, ported 1:1 from
+// `crates/whatfast-ui/src/text.rs`: safe URL detection, mention tokens,
+// mention rewriting, message validation and the "typing…" label.
+//
+// The Rust oracle resolves the active translation through a global
+// `whatfast_i18n::t`; Blood's `wf.i18n` keeps the catalog in a value, so
+// every helper that renders a localized string takes `c: wf.i18n.Catalog`
+// as its last parameter.
+
+/// The biggest text message the client sends, in UTF-8 bytes.
+pub const MAX_TEXT_BYTES: u64 = 65_536u64
+/// The biggest caption the client sends with an image, in UTF-8 bytes.
+pub const MAX_CAPTION_BYTES: u64 = 4_096u64
+/// The biggest image the client sends, in bytes (32 MiB).
+pub const MAX_IMAGE_BYTES: u64 = 33_554_432u64
+
+/// A mention token the composer tracked: the visible name and the JID of the
+/// participant it points at.
+pub struct MentionEntry {
+    pub display_name: str = ""
+    pub jid: str = ""
+}
+
+/// One member of a chat who is typing or recording audio.
+///
+/// The oracle stores `std::time::Instant` for `expires_at`; Blood uses the
+/// wall clock in milliseconds and compares against `now_ms`.
+pub struct TypingIndicator {
+    pub sender_name: str = ""
+    pub recording: bool = false
+    pub expires_at_ms: i64 = 0i64
+}
+
+/// Whether a URL may be turned into a clickable link.
+///
+/// port: the origin only accepted `http`/`https` with a non-empty host and
+/// without whitespace, so a `javascript:` or `file:` URL never became a link.
+pub fn is_safe_web_url(url: str) -> bool {
+    let remainder: str = ""
+    if url.starts_with("https://") {
+        remainder = url[8u64..url.len()].clone()
+    } else if url.starts_with("http://") {
+        remainder = url[7u64..url.len()].clone()
+    } else {
+        return false
+    }
+    if remainder.is_empty() || remainder.starts_with("/") {
+        return false
+    }
+    for ch in remainder.chars() {
+        if std.text.is_whitespace(ch) {
+            return false
+        }
+    }
+    true
+}
+
+/// Splits one whitespace-delimited token around its first HTTP(S) URL. Common
+/// sentence punctuation is kept outside the clickable target.
+pub fn split_url_token(token: str) -> Option<(str, str, str)> {
+    let https = find_opt(token, "https://")
+    let http = find_opt(token, "http://")
+    let start_opt: Option<u64> = match (https, http) {
+        (.Some(h), .Some(p)) => .Some(if h < p { h } else { p }),
+        (.Some(h), .None) => .Some(h),
+        (.None, .Some(p)) => .Some(p),
+        (.None, .None) => .None,
+    }
+    let start = match start_opt {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let candidate = token[start..token.len()].clone()
+    let end = trim_trailing_punct_end(candidate)
+    let url = candidate[0u64..end].clone()
+    if !is_safe_web_url(url) {
+        return .None
+    }
+    let prefix = token[0u64..start].clone()
+    let suffix = candidate[end..candidate.len()].clone()
+    .Some((prefix, url, suffix))
+}
+
+/// The first link of a text, if it has one.
+///
+/// It uses the same parser the bubbles underline with (and the sidecar
+/// previews with), so the card of the composer never points at a token the
+/// bubble would not draw as a link.
+pub fn first_web_url(text: str) -> Option<str> {
+    let options = wf.core.whatsapp_formatting.WhatsAppParseOptions.default()
+    let blocks = wf.core.whatsapp_formatting.parse_whatsapp_text(text, options)
+    for block in blocks {
+        let segments = block.segments()
+        for segment in segments {
+            match segment {
+                .Link { text, .. } => return .Some(text.clone()),
+                _ => {},
+            }
+        }
+    }
+    .None
+}
+
+/// The host of a URL, without its scheme and without the path.
+pub fn link_preview_host(url: str) -> str {
+    let rest: str = ""
+    if url.starts_with("https://") {
+        rest = url[8u64..url.len()].clone()
+    } else if url.starts_with("http://") {
+        rest = url[7u64..url.len()].clone()
+    } else {
+        rest = url.clone()
+    }
+    let parts = rest.split("/")
+    if parts.len() > 0u64 {
+        return parts[0].clone()
+    }
+    rest
+}
+
+/// Returns the byte offset of the `@` opening an in-progress mention token
+/// that ends at `cursor`. The `@` must start the text or follow whitespace,
+/// and the partial query may not contain whitespace or another `@`.
+pub fn mention_token_start(text: str, cursor: u64) -> Option<u64> {
+    if cursor > text.len() || !text.is_char_boundary(cursor) {
+        return .None
+    }
+    let at_off: Option<u64> = .None
+    let at_preceded_ok = false
+    let prev_ws = true
+    let i = 0u64
+    while i < cursor {
+        let decoded = std.text.decode_char(text, i)
+        let ch = decoded.c
+        if std.text.is_whitespace(ch) {
+            at_off = .None
+            prev_ws = true
+        } else {
+            if ch == '@' {
+                at_off = .Some(i)
+                at_preceded_ok = prev_ws
+            }
+            prev_ws = false
+        }
+        i += decoded.len
+    }
+    match at_off {
+        .Some(offset) => {
+            if at_preceded_ok {
+                .Some(offset)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// The name a participant is shown with, and the name a mention token uses.
+pub fn mention_display_name(participant: wf.protocol.ChatParticipant) -> str {
+    if !participant.display_name.is_empty() {
+        return participant.display_name.clone()
+    }
+    if !participant.phone_number.is_empty() {
+        return participant.phone_number.clone()
+    }
+    let parts = participant.participant_id.split("@")
+    if parts.len() > 0u64 {
+        parts[0].clone()
+    } else {
+        ""
+    }
+}
+
+/// Rewrites `@Name` tokens to the `@<jid-user>` wire form WhatsApp clients
+/// expect, returning the rewritten text and the JIDs it still references.
+/// Mentions whose token the user deleted are dropped.
+pub fn encode_mentions(text: str, mentions: [MentionEntry]) -> (str, Vec<str>) {
+    let wire = text.clone()
+    let jids: Vec<str> = []
+    let n = mentions.len()
+    // Longest names first so "@Ann" can never clobber part of "@Anna Lee".
+    // Stable insertion sort over indices, like the Rust stable sort.
+    let order: Vec<u64> = []
+    for i in 0..n {
+        order.push(i)
+    }
+    let i = 1u64
+    while i < n {
+        let current = order[i]
+        let current_len = mentions[current].display_name.len()
+        let j = i
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            if mentions[prev].display_name.len() < current_len {
+                order[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        order[j] = current
+        i += 1u64
+    }
+    for oi in 0..n {
+        let idx = order[oi]
+        let display_name = mentions[idx].display_name
+        let jid = mentions[idx].jid
+        if display_name.is_empty() {
+            continue
+        }
+        let parts = jid.split("@")
+        if parts.len() == 0u64 {
+            continue
+        }
+        let user = parts[0].clone()
+        if user.is_empty() {
+            continue
+        }
+        let token = "@".clone()
+        token.push(display_name)
+        if wire.contains(token) {
+            let replacement = "@".clone()
+            replacement.push(user)
+            wire = std.text.replace(wire, token, replacement)
+            let seen = false
+            for ji in 0..jids.len() {
+                if jids[ji] == jid {
+                    seen = true
+                }
+            }
+            if !seen {
+                jids.push(jid.clone())
+            }
+        }
+    }
+    (wire, jids)
+}
+
+/// Whether a text message may be sent, and why not when it may not.
+pub fn validate_text_message(text: str, c: wf.i18n.Catalog) -> Result<(), str> {
+    if text.trim().is_empty() {
+        return .Err(c.t("Type a message before sending"))
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        let length = text.len()
+        return .Err("Message is too long (${length} of ${MAX_TEXT_BYTES} bytes)")
+    }
+    .Ok(())
+}
+
+/// Whether an image may be sent, and why not when it may not.
+///
+/// port: the origin sniffed the first twelve bytes of the file instead of
+/// trusting the extension, and it accepted exactly JPEG, PNG, GIF and WebP.
+pub fn validate_image_message(
+    path: str,
+    caption: str,
+    c: wf.i18n.Catalog,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if caption.len() > MAX_CAPTION_BYTES {
+        let length = caption.len()
+        return .Err("Caption is too long (${length} of ${MAX_CAPTION_BYTES} bytes)")
+    }
+    let metadata = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(c.t("The selected image cannot be read")),
+    }
+    if !(metadata.kind is .File) || metadata.len == 0u64 {
+        return .Err(c.t("The selected image is not a non-empty file"))
+    }
+    if metadata.len > MAX_IMAGE_BYTES {
+        return .Err(c.t("Image is larger than the 32 MiB limit"))
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(c.t("The selected image cannot be opened")),
+    }
+    let want = if metadata.len < 12u64 { metadata.len } else { 12u64 }
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read_exact_at(fd, 0u64, want)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let bytes = match bytes_opt {
+        .Some(value) => value,
+        .None => return .Err(c.t("The selected image cannot be read")),
+    }
+    let read = bytes.len()
+    let jpeg = read >= 3u64
+        && bytes[0] == 0xffu8 && bytes[1] == 0xd8u8 && bytes[2] == 0xffu8
+    let png = read >= 8u64
+        && bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4eu8 && bytes[3] == 0x47u8
+        && bytes[4] == 0x0du8 && bytes[5] == 0x0au8 && bytes[6] == 0x1au8 && bytes[7] == 0x0au8
+    let gif = read >= 6u64 && bytes[0] == 0x47u8 && bytes[1] == 0x49u8 && bytes[2] == 0x46u8
+        && bytes[3] == 0x38u8
+        && ((bytes[4] == 0x37u8 && bytes[5] == 0x61u8) || (bytes[4] == 0x39u8 && bytes[5] == 0x61u8))
+    let webp = read >= 12u64
+        && bytes[0] == 0x52u8 && bytes[1] == 0x49u8 && bytes[2] == 0x46u8 && bytes[3] == 0x46u8
+        && bytes[8] == 0x57u8 && bytes[9] == 0x45u8 && bytes[10] == 0x42u8 && bytes[11] == 0x50u8
+    if !(jpeg || png || gif || webp) {
+        return .Err(c.t("Choose a JPEG, PNG, GIF, or WebP image"))
+    }
+    .Ok(())
+}
+
+/// Normalized UI scale, 1.0..1.5 rounded to tenths.
+///
+/// Re-exported from the theme tokens like the oracle does; NaN falls back to
+/// the default scale.
+pub fn normalized_ui_scale(scale: f32) -> f32 {
+    if std.f32.is_nan(scale) {
+        return wf.app.theme.DEFAULT_UI_SCALE
+    }
+    wf.app.theme.normalize_scale(scale)
+}
+
+/// The "typing…" line of a chat, or `None` when nobody is typing there.
+///
+/// `group` picks the phrasing that names the member. `name_of` resolves the
+/// name of each sender the same way the oracle's callback does.
+pub fn format_typing_label(
+    indicators: Map<str, TypingIndicator>,
+    group: bool,
+    now_ms: i64,
+    name_of: (str, TypingIndicator) -> str,
+) -> Option<str> {
+    let entries: Vec<(str, bool)> = []
+    let keys = indicators.keys()
+    for i in 0..keys.len() {
+        let sender_id = keys[i].clone()
+        if indicators.lookup_str(sender_id.clone()) is .Some(indicator) {
+            if indicator.expires_at_ms > now_ms {
+                let display = name_of(sender_id, indicator)
+                entries.push((display, indicator.recording))
+            }
+        }
+    }
+    if entries.is_empty() {
+        return .None
+    }
+    let sorted = sort_typing_entries(entries)
+    let all_recording = true
+    for i in 0..sorted.len() {
+        if !sorted[i].1 {
+            all_recording = false
+        }
+    }
+    let action = if all_recording { "recording audio…" } else { "typing…" }
+    if !group {
+        return .Some(action.clone())
+    }
+    let count = sorted.len()
+    if count == 1u64 {
+        let name = typing_name(sorted[0].0)
+        return .Some("${name} is $action")
+    }
+    if count == 2u64 {
+        let first = typing_name(sorted[0].0)
+        let second = typing_name(sorted[1].0)
+        return .Some("${first} and ${second} are $action")
+    }
+    let first = typing_name(sorted[0].0)
+    let second = typing_name(sorted[1].0)
+    let rest = count - 2u64
+    let others = if rest == 1u64 { "other" } else { "others" }
+    .Some("${first}, ${second} and ${rest} ${others} are $action")
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+priv fn find_opt(haystack: str, needle: str) -> Option<u64> {
+    let found = try {
+        haystack.find(needle)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    .Some(found)
+}
+
+priv fn is_trailing_punct(c: std.text.Char) -> bool {
+    c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':'
+        || c == ')' || c == ']' || c == '}' || c == '>' || c == '"' || c == 39u32
+}
+
+priv fn trim_trailing_punct_end(s: str) -> u64 {
+    let end = s.len()
+    while end > 0u64 {
+        let start = std.text.char_start_before(s, end)
+        let decoded = std.text.decode_char(s, start)
+        if is_trailing_punct(decoded.c) {
+            end = start
+        } else {
+            break
+        }
+    }
+    end
+}
+
+priv fn sort_typing_entries(entries: Vec<(str, bool)>) -> Vec<(str, bool)> {
+    let n = entries.len()
+    let order: Vec<u64> = []
+    for i in 0..n {
+        order.push(i)
+    }
+    let i = 1u64
+    while i < n {
+        let current = order[i]
+        let current_key = std.text.lower(entries[current].0)
+        let j = i
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            let prev_key = std.text.lower(entries[prev].0)
+            if std.text.cmp(prev_key, current_key) == .Greater {
+                order[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        order[j] = current
+        i += 1u64
+    }
+    let sorted: Vec<(str, bool)> = []
+    for k in 0..n {
+        let idx = order[k]
+        sorted.push((entries[idx].0.clone(), entries[idx].1))
+    }
+    sorted
+}
+
+priv fn typing_name(raw: str) -> str {
+    let name = raw.trim()
+    if name.is_empty() {
+        "Someone"
+    } else {
+        name.clone()
+    }
+}

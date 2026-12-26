@@ -1,0 +1,175 @@
+namespace wf.app.emoji_recent
+
+// The emojis that the user used lately (port of
+// `crates/whatfast-ui/src/emoji_recent.rs`).
+//
+// The reference draws a section "Recent" at the top of the panel of the
+// emojis, with the last emojis that were used. The native app keeps that list
+// in `<data>/recent-emojis.json`, so the section survives a restart.
+//
+// The Rust oracle keeps the list in a thread-local because GPUI paints in the
+// thread of the window. Blood has no thread-locals here, so the same state is
+// an explicit `RecentEmojis` value owned by the app.
+
+// How many emojis the section "Recent" holds.
+pub const MAX_RECENT: u64 = 16u64
+
+/// The emojis used lately, the most recent first, with the frozen panel order.
+pub struct RecentEmojis {
+    /// The emojis used lately, the most recent first.
+    pub recent: Vec<str>
+    /// Whether the file was already read into `recent`.
+    pub loaded: bool
+    /// El orden que ve el panel mientras esta abierto. Se congela al abrirlo:
+    /// si no, el emoji que se acaba de apretar salta al primer lugar y el
+    /// segundo clic cae sobre otro emoji.
+    pub frozen: Option<Vec<str>>
+}
+
+/// A fresh empty state (the file is read on the first query).
+pub fn RecentEmojis.new() -> RecentEmojis {
+    RecentEmojis { recent: [], loaded: false, frozen: Option<Vec<str>>.None }
+}
+
+/// The file of the recent emojis in the folder of the profile.
+priv fn emoji_recent_path() -> str needs { std.sys.Env } {
+    wf.model.join_path(wf.model.data_dir(), "recent-emojis.json")
+}
+
+/// The emojis that the user used lately: the most recent first and without
+/// repeats.
+///
+/// Con el panel abierto devuelve el orden congelado: el de la ultima vez que
+/// se abrio, sin los emojis que se apretaron despues.
+pub fn RecentEmojis.recent_emojis(mut state: RecentEmojis) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    state.load_once()
+    let frozen = state.frozen.clone()
+    if frozen is .Some(list) {
+        return list
+    }
+    state.recent.clone()
+}
+
+/// Congela el orden de la seccion mientras el panel esta abierto.
+///
+/// Es idempotente: la llama cada fotograma el panel y solo toma la foto la
+/// primera vez.
+pub fn RecentEmojis.hold(mut state: RecentEmojis) needs { std.sys.Env, std.sys.Fs } {
+    if state.frozen.is_some() {
+        return
+    }
+    let list = state.recent_emojis()
+    state.frozen = Option<Vec<str>>.Some(list)
+}
+
+/// Suelta el orden congelado: la proxima apertura ya muestra lo ultimo usado.
+pub fn RecentEmojis.release(mut state: RecentEmojis) {
+    state.frozen = Option<Vec<str>>.None
+}
+
+/// Puts an emoji at the head of the list of the recent ones.
+///
+/// The emoji that repeats leaves the list and the one that is new goes to
+/// the head: the section shows the last used emojis without a duplicate and
+/// with the newest one first.
+pub fn RecentEmojis.remember_emoji(mut state: RecentEmojis, emoji: str) needs { std.sys.Env, std.sys.Fs } {
+    if emoji.trim().is_empty() {
+        return
+    }
+    state.load_once()
+    let next: Vec<str> = []
+    next.push(emoji.clone())
+    let i: u64 = 0u64
+    while i < state.recent.len() && next.len() < MAX_RECENT {
+        let item = state.recent[i].clone()
+        if item != emoji {
+            next.push(item)
+        }
+        i += 1u64
+    }
+    state.recent = next
+    state.save_recent()
+}
+
+/// Reads the file the first time the panel or the history asks for the list.
+///
+/// A missing or broken file leaves the list empty: the first run of a profile
+/// has no recent emojis, which is what the reference shows too.
+priv fn RecentEmojis.load_once(mut state: RecentEmojis) needs { std.sys.Env, std.sys.Fs } {
+    if state.loaded {
+        return
+    }
+    state.loaded = true
+    let list = emoji_recent_read()
+    if list.is_empty() {
+        return
+    }
+    let kept: Vec<str> = []
+    let i: u64 = 0u64
+    while i < list.len() && kept.len() < MAX_RECENT {
+        kept.push(list[i].clone())
+        i += 1u64
+    }
+    state.recent = kept
+}
+
+priv fn emoji_recent_read() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = emoji_recent_path()
+    let text_opt = try {
+        Option<str>.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }
+    if text_opt is .Some(text) {
+        let decoded: Vec<str> = try {
+            std.json.decode<Vec<str>>(text)?
+        } catch {
+            std.json.Bad { .. } => [],
+        }
+        return decoded
+    }
+    []
+}
+
+priv fn RecentEmojis.save_recent(state: RecentEmojis) needs { std.sys.Env, std.sys.Fs } {
+    let text = std.json.encode<Vec<str>>(state.recent)
+    let path = emoji_recent_path()
+    emoji_recent_ensure_parent(path.clone())
+    let _ = try {
+        std.sys.Fs.write_atomic(path.clone(), emoji_recent_utf8(text))?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn emoji_recent_utf8(text: str) -> Vec<u8> {
+    let buffer = std.bytes.Bytes.with_capacity(text.len)
+    buffer.push_str(text)
+    std.bytes.Bytes.into_vec(move buffer)
+}
+
+priv fn emoji_recent_ensure_parent(path: str) needs { std.sys.Fs } {
+    let bytes: [u8] = path
+    let last: i64 = -1
+    for i in 0..bytes.len {
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            last = i.to_i64()
+        }
+    }
+    if last <= 0 {
+        return
+    }
+    let cut = last.to_u64()
+    if cut == 2u64 && bytes.len > 1 && bytes[1] == ':' {
+        return
+    }
+    let parent = path[..cut].clone()
+    let _ = try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch {
+        _ => false
+    }
+}

@@ -1,0 +1,90 @@
+namespace wf.app.status_seen
+
+// The statuses that the user already opened (port of
+// `crates/whatfast-ui/src/status_seen.rs`).
+//
+// WhatsApp marks a status as seen when it is opened, and the ring of the
+// photo stops being dashed. The sidecar does not keep that mark for the
+// statuses, so the client writes it here: for every person, the time of the
+// newest status that was opened. A status newer than that time is new again.
+//
+// The file is `<data>/statuses-seen.json`. It is small and it is only the
+// list of what this profile saw: the ring of the chat list survives a restart
+// with it.
+
+/// The file of the seen statuses in the folder of the profile.
+priv fn status_seen_path() -> str needs { std.sys.Env } {
+    wf.model.join_path(wf.model.data_dir(), "statuses-seen.json")
+}
+
+/// The statuses that were seen, as they were left the last time.
+///
+/// A file that is missing or broken leaves an empty list: the first ring of
+/// the session is dashed, which is the same thing that a new profile sees.
+pub fn load() -> Map<str, i64> needs { std.sys.Env, std.sys.Fs } {
+    let path = status_seen_path()
+    let text_opt = try {
+        Option<str>.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }
+    if text_opt is .Some(text) {
+        let decoded: Option<Map<str, i64>> = try {
+            Option<Map<str, i64>>.Some(std.json.decode<Map<str, i64>>(text)?)
+        } catch {
+            std.json.Bad { .. } => Option<Map<str, i64>>.None,
+        }
+        if decoded is .Some(seen) {
+            return seen
+        }
+    }
+    let empty: Map<str, i64> = Map.new()
+    empty
+}
+
+/// Writes the statuses that were seen.
+///
+/// The ring is not worth an error in the face of the user: a profile folder
+/// that does not take the file keeps the marks of the session in memory.
+pub fn save(seen: Map<str, i64>) needs { std.sys.Env, std.sys.Fs } {
+    let text = std.json.encode<Map<str, i64>>(seen)
+    let path = status_seen_path()
+    status_seen_ensure_parent(path.clone())
+    let _ = try {
+        std.sys.Fs.write_atomic(path.clone(), status_seen_utf8(text))?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn status_seen_utf8(text: str) -> Vec<u8> {
+    let buffer = std.bytes.Bytes.with_capacity(text.len)
+    buffer.push_str(text)
+    std.bytes.Bytes.into_vec(move buffer)
+}
+
+priv fn status_seen_ensure_parent(path: str) needs { std.sys.Fs } {
+    let bytes: [u8] = path
+    let last: i64 = -1
+    for i in 0..bytes.len {
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            last = i.to_i64()
+        }
+    }
+    if last <= 0 {
+        return
+    }
+    let cut = last.to_u64()
+    if cut == 2u64 && bytes.len > 1 && bytes[1] == ':' {
+        return
+    }
+    let parent = path[..cut].clone()
+    let _ = try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch {
+        _ => false
+    }
+}

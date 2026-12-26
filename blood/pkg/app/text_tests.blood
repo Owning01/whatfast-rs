@@ -1,0 +1,647 @@
+namespace wf.app.text_tests
+
+// Tests for `wf.app.text` and `wf.app.helpers`: safe URLs, mention tokens,
+// mention rewriting, validation, previews, formats, headers and geometry.
+
+priv fn approx32(a: f32, b: f32) -> bool {
+    let diff = a - b
+    if diff < 0.0 {
+        diff = -diff
+    }
+    diff < 0.0001
+}
+
+priv fn fallback() -> wf.i18n.Catalog {
+    wf.i18n.Catalog.fallback()
+}
+
+priv fn result_err_text(result: Result<(), str>) -> str {
+    match result {
+        .Err(message) => message.clone(),
+        .Ok(_) => "",
+    }
+}
+
+test "is_safe_web_url accepts only http(s) with a host and no whitespace" {
+    assert wf.app.text.is_safe_web_url("https://example.com")
+    assert wf.app.text.is_safe_web_url("http://example.com/path?q=1")
+    assert wf.app.text.is_safe_web_url("https://a")
+    assert !wf.app.text.is_safe_web_url("javascript:alert(1)")
+    assert !wf.app.text.is_safe_web_url("file:///etc/passwd")
+    assert !wf.app.text.is_safe_web_url("ftp://example.com")
+    assert !wf.app.text.is_safe_web_url("HTTPS://example.com")
+    assert !wf.app.text.is_safe_web_url("https://")
+    assert !wf.app.text.is_safe_web_url("http://")
+    assert !wf.app.text.is_safe_web_url("https:///path")
+    assert !wf.app.text.is_safe_web_url("https://example.com/a b")
+    assert !wf.app.text.is_safe_web_url("https://example.com\tx")
+    assert !wf.app.text.is_safe_web_url("")
+}
+
+test "split_url_token splits around the first URL and keeps punctuation outside" {
+    let plain = wf.app.text.split_url_token("hola,")
+    assert plain is .None
+    let empty = wf.app.text.split_url_token("http://")
+    assert empty is .None
+
+    match wf.app.text.split_url_token("(https://example.com/a).") {
+        .Some(parts) => {
+            assert parts.0 == "("
+            assert parts.1 == "https://example.com/a"
+            assert parts.2 == ")."
+        },
+        .None => assert false,
+    }
+    match wf.app.text.split_url_token("hola,https://a.com!") {
+        .Some(parts) => {
+            assert parts.0 == "hola,"
+            assert parts.1 == "https://a.com"
+            assert parts.2 == "!"
+        },
+        .None => assert false,
+    }
+    match wf.app.text.split_url_token("https://a.com'\"") {
+        .Some(parts) => {
+            assert parts.0 == ""
+            assert parts.1 == "https://a.com"
+            assert parts.2 == "'\""
+        },
+        .None => assert false,
+    }
+    match wf.app.text.split_url_token("http://uno.com/x?s=1;") {
+        .Some(parts) => {
+            assert parts.0 == ""
+            assert parts.1 == "http://uno.com/x?s=1"
+            assert parts.2 == ";"
+        },
+        .None => assert false,
+    }
+}
+
+test "first_web_url uses the WhatsApp parser and returns the first link" {
+    assert wf.app.text.first_web_url("sin enlaces") is .None
+    assert wf.app.text.first_web_url("hola a@b.com") is .None
+    match wf.app.text.first_web_url("mirá https://ejemplo.com/ok listo") {
+        .Some(url) => assert url == "https://ejemplo.com/ok",
+        .None => assert false,
+    }
+    match wf.app.text.first_web_url("*https://uno.com* y https://dos.com") {
+        .Some(url) => assert url == "https://uno.com",
+        .None => assert false,
+    }
+}
+
+test "link_preview_host strips the scheme and the path" {
+    assert wf.app.text.link_preview_host("https://example.com/a/b?x=1") == "example.com"
+    assert wf.app.text.link_preview_host("http://example.com:8080/a") == "example.com:8080"
+    assert wf.app.text.link_preview_host("example.com/a") == "example.com"
+    assert wf.app.text.link_preview_host("https://") == ""
+    assert wf.app.text.link_preview_host("hola") == "hola"
+}
+
+test "mention_token_start finds the @ after whitespace without spaces or @ inside" {
+    assert wf.app.text.mention_token_start("@ana", 4u64) == .Some(0u64)
+    assert wf.app.text.mention_token_start("hola @ana", 9u64) == .Some(5u64)
+    assert wf.app.text.mention_token_start("hola @ana", 6u64) == .Some(5u64)
+    assert wf.app.text.mention_token_start("hola @ana", 5u64) == .None
+    assert wf.app.text.mention_token_start("hola@ana", 8u64) == .None
+    assert wf.app.text.mention_token_start("@ana hola", 9u64) == .None
+    assert wf.app.text.mention_token_start("@ana @bo", 8u64) == .Some(5u64)
+    assert wf.app.text.mention_token_start("@ana @bo", 4u64) == .Some(0u64)
+    assert wf.app.text.mention_token_start("@a@b", 4u64) == .None
+    assert wf.app.text.mention_token_start("a@b", 3u64) == .None
+    assert wf.app.text.mention_token_start("\t@x", 3u64) == .Some(1u64)
+    assert wf.app.text.mention_token_start("á@x", 1u64) == .None
+    assert wf.app.text.mention_token_start("á@x", 4u64) == .None
+    assert wf.app.text.mention_token_start("á @x", 1u64) == .None
+    assert wf.app.text.mention_token_start("á @x", 5u64) == .Some(3u64)
+    assert wf.app.text.mention_token_start("hola @ana", 10u64) == .None
+    assert wf.app.text.mention_token_start("@", 1u64) == .Some(0u64)
+}
+
+test "mention_display_name prefers display name, then phone, then jid user" {
+    let a = wf.protocol.ChatParticipant {
+        participant_id: "15551234567@s.whatsapp.net"
+        display_name: "Ana"
+        phone_number: "+1 555"
+    }
+    assert wf.app.text.mention_display_name(a) == "Ana"
+    let b = wf.protocol.ChatParticipant {
+        participant_id: "15551234567@s.whatsapp.net"
+        phone_number: "+1 555"
+    }
+    assert wf.app.text.mention_display_name(b) == "+1 555"
+    let c = wf.protocol.ChatParticipant { participant_id: "15551234567@s.whatsapp.net" }
+    assert wf.app.text.mention_display_name(c) == "15551234567"
+    let d = wf.protocol.ChatParticipant {}
+    assert wf.app.text.mention_display_name(d) == ""
+}
+
+test "encode_mentions rewrites longest names first and drops deleted tokens" {
+    let mentions = [
+        wf.app.text.MentionEntry { display_name: "Ann", jid: "111@s.whatsapp.net" },
+        wf.app.text.MentionEntry { display_name: "Anna Lee", jid: "222@s.whatsapp.net" },
+    ]
+    let pair = wf.app.text.encode_mentions("hola @Anna Lee y @Ann", mentions)
+    assert pair.0 == "hola @222 y @111"
+    assert pair.1.len() == 2u64
+    assert pair.1[0] == "222@s.whatsapp.net"
+    assert pair.1[1] == "111@s.whatsapp.net"
+
+    let only_ann_lee = [
+        wf.app.text.MentionEntry { display_name: "Anna Lee", jid: "222@s.whatsapp.net" },
+    ]
+    let dropped = wf.app.text.encode_mentions("hola @Ann", only_ann_lee)
+    assert dropped.0 == "hola @Ann"
+    assert dropped.1.len() == 0u64
+
+    let odd = [
+        wf.app.text.MentionEntry { display_name: "", jid: "333@s.whatsapp.net" },
+        wf.app.text.MentionEntry { display_name: "Zero", jid: "@s.whatsapp.net" },
+        wf.app.text.MentionEntry { display_name: "Dup", jid: "444@s.whatsapp.net" },
+        wf.app.text.MentionEntry { display_name: "Dup Dos", jid: "444@s.whatsapp.net" },
+    ]
+    let odd_pair = wf.app.text.encode_mentions("@Dup y @Dup Dos", odd)
+    assert odd_pair.0 == "@444 y @444"
+    assert odd_pair.1.len() == 1u64
+    assert odd_pair.1[0] == "444@s.whatsapp.net"
+
+    let bare = [
+        wf.app.text.MentionEntry { display_name: "Bob", jid: "999" },
+    ]
+    let bare_pair = wf.app.text.encode_mentions("hola @Bob", bare)
+    assert bare_pair.0 == "hola @999"
+    assert bare_pair.1.len() == 1u64
+    assert bare_pair.1[0] == "999"
+}
+
+test "validate_text_message enforces trimmed text and the byte limit" {
+    let c = fallback()
+    assert wf.app.text.validate_text_message("hola", c).is_ok()
+    assert result_err_text(wf.app.text.validate_text_message("   \n\t ", c)) == "Type a message before sending"
+    assert result_err_text(wf.app.text.validate_text_message("", c)) == "Type a message before sending"
+
+    let exact = std.text.repeat("a", wf.app.text.MAX_TEXT_BYTES)
+    assert wf.app.text.validate_text_message(exact, c).is_ok()
+    let too_long = std.text.repeat("a", wf.app.text.MAX_TEXT_BYTES + 1u64)
+    assert result_err_text(wf.app.text.validate_text_message(too_long, c))
+        == "Message is too long (65537 of 65536 bytes)"
+}
+
+test "validate_image_message sniffs JPEG, PNG, GIF and WebP headers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-app-image")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let c = fallback()
+
+        let png: Vec<u8> = []
+        png.push_byte(0x89u8)
+        png.push_byte(0x50u8)
+        png.push_byte(0x4eu8)
+        png.push_byte(0x47u8)
+        png.push_byte(0x0du8)
+        png.push_byte(0x0au8)
+        png.push_byte(0x1au8)
+        png.push_byte(0x0au8)
+        png.push_byte(0u8)
+        png.push_byte(0u8)
+        png.push_byte(0u8)
+        png.push_byte(0u8)
+        let png_path = std.path.join(dir, "a.png")
+        std.sys.Fs.write(png_path, png)?
+        assert wf.app.text.validate_image_message(png_path, "pie", c).is_ok()
+
+        let jpeg: Vec<u8> = []
+        jpeg.push_byte(0xffu8)
+        jpeg.push_byte(0xd8u8)
+        jpeg.push_byte(0xffu8)
+        jpeg.push_byte(0xe0u8)
+        let jpeg_path = std.path.join(dir, "a.jpg")
+        std.sys.Fs.write(jpeg_path, jpeg)?
+        assert wf.app.text.validate_image_message(jpeg_path, "", c).is_ok()
+
+        let gif_path = std.path.join(dir, "a.gif")
+        let gif_bytes = std.bytes.of_str("GIF89a")
+        std.sys.Fs.write(gif_path, gif_bytes)?
+        assert wf.app.text.validate_image_message(gif_path, "", c).is_ok()
+        let gif87_path = std.path.join(dir, "b.gif")
+        let gif87 = std.bytes.of_str("GIF87a")
+        std.sys.Fs.write(gif87_path, gif87)?
+        assert wf.app.text.validate_image_message(gif87_path, "", c).is_ok()
+
+        let webp_path = std.path.join(dir, "a.webp")
+        let webp = std.bytes.of_str("RIFF0000WEBP")
+        std.sys.Fs.write(webp_path, webp)?
+        assert wf.app.text.validate_image_message(webp_path, "", c).is_ok()
+
+        let txt_path = std.path.join(dir, "a.txt")
+        std.sys.write_text(txt_path, "hola mundo")?
+        assert result_err_text(wf.app.text.validate_image_message(txt_path, "", c))
+            == "Choose a JPEG, PNG, GIF, or WebP image"
+
+        let empty_path = std.path.join(dir, "empty.jpg")
+        std.sys.write_text(empty_path, "")?
+        assert result_err_text(wf.app.text.validate_image_message(empty_path, "", c))
+            == "The selected image is not a non-empty file"
+
+        assert result_err_text(wf.app.text.validate_image_message(dir, "", c))
+            == "The selected image is not a non-empty file"
+
+        let missing = std.path.join(dir, "nope.png")
+        assert result_err_text(wf.app.text.validate_image_message(missing, "", c))
+            == "The selected image cannot be read"
+
+        let huge_caption = std.text.repeat("x", wf.app.text.MAX_CAPTION_BYTES + 1u64)
+        assert result_err_text(wf.app.text.validate_image_message(missing, huge_caption, c))
+            == "Caption is too long (4097 of 4096 bytes)"
+        assert wf.app.text.validate_image_message(png_path, "ok", c).is_ok()
+    }
+}
+
+test "normalized_ui_scale clamps, rounds to tenths and maps NaN to default" {
+    assert approx32(wf.app.text.normalized_ui_scale(0.5), 1.0)
+    assert approx32(wf.app.text.normalized_ui_scale(1.0), 1.0)
+    assert approx32(wf.app.text.normalized_ui_scale(1.24), 1.2)
+    assert approx32(wf.app.text.normalized_ui_scale(1.26), 1.3)
+    assert approx32(wf.app.text.normalized_ui_scale(2.0), 1.5)
+    assert approx32(wf.app.text.normalized_ui_scale(std.f32.NAN), 1.0)
+}
+
+test "format_typing_label filters expired entries and phrases groups" {
+    let indicators: Map<str, wf.app.text.TypingIndicator> = Map.new()
+    indicators.insert("u1", wf.app.text.TypingIndicator {
+        sender_name: "Ana"
+        recording: false
+        expires_at_ms: 2000i64
+    })
+    let label = wf.app.text.format_typing_label(indicators, false, 1000i64, { _sender, ind => ind.sender_name.clone() })
+    match label {
+        .Some(text) => assert text == "typing…",
+        .None => assert false,
+    }
+    let expired = wf.app.text.format_typing_label(indicators, false, 2000i64, { _sender, ind => ind.sender_name.clone() })
+    assert expired is .None
+
+    let recording: Map<str, wf.app.text.TypingIndicator> = Map.new()
+    recording.insert("u1", wf.app.text.TypingIndicator {
+        sender_name: "Ana"
+        recording: true
+        expires_at_ms: 5000i64
+    })
+    match wf.app.text.format_typing_label(recording, true, 1000i64, { _sender, ind => ind.sender_name.clone() }) {
+        .Some(text) => assert text == "Ana is recording audio…",
+        .None => assert false,
+    }
+
+    let group: Map<str, wf.app.text.TypingIndicator> = Map.new()
+    group.insert("z", wf.app.text.TypingIndicator { sender_name: "Zoe", recording: false, expires_at_ms: 5000i64 })
+    group.insert("a", wf.app.text.TypingIndicator { sender_name: "ana", recording: false, expires_at_ms: 5000i64 })
+    group.insert("b", wf.app.text.TypingIndicator { sender_name: "Bo", recording: true, expires_at_ms: 5000i64 })
+    match wf.app.text.format_typing_label(group.clone(), true, 1000i64, { _sender, ind => ind.sender_name.clone() }) {
+        .Some(text) => assert text == "ana, Bo and 1 other are typing…",
+        .None => assert false,
+    }
+    group.insert("d", wf.app.text.TypingIndicator { sender_name: "Dee", recording: false, expires_at_ms: 5000i64 })
+    match wf.app.text.format_typing_label(group, true, 1000i64, { _sender, ind => ind.sender_name.clone() }) {
+        .Some(text) => assert text == "ana, Bo and 2 others are typing…",
+        .None => assert false,
+    }
+
+    let two: Map<str, wf.app.text.TypingIndicator> = Map.new()
+    two.insert("b", wf.app.text.TypingIndicator { sender_name: "Bo", recording: false, expires_at_ms: 5000i64 })
+    two.insert("a", wf.app.text.TypingIndicator { sender_name: "Ana", recording: false, expires_at_ms: 5000i64 })
+    match wf.app.text.format_typing_label(two, true, 1000i64, { _sender, ind => ind.sender_name.clone() }) {
+        .Some(text) => assert text == "Ana and Bo are typing…",
+        .None => assert false,
+    }
+
+    let nameless: Map<str, wf.app.text.TypingIndicator> = Map.new()
+    nameless.insert("x", wf.app.text.TypingIndicator { sender_name: "   ", recording: false, expires_at_ms: 5000i64 })
+    match wf.app.text.format_typing_label(nameless, true, 1000i64, { _sender, ind => ind.sender_name.clone() }) {
+        .Some(text) => assert text == "Someone is typing…",
+        .None => assert false,
+    }
+}
+
+test "image_render_size fits stickers and photos with scale and width limits" {
+    let sticker = wf.protocol.ImageContent { sticker: true }
+    let sticker_size = wf.app.helpers.image_render_size(sticker, 1.0, 400.0)
+    assert approx32(sticker_size.0, 220.0)
+    assert approx32(sticker_size.1, 220.0)
+
+    let photo = wf.protocol.ImageContent {}
+    let photo_size = wf.app.helpers.image_render_size(photo, 1.0, 400.0)
+    assert approx32(photo_size.0, 300.0)
+    assert approx32(photo_size.1, 220.0)
+
+    let landscape = wf.protocol.ImageContent { width: 640u32, height: 320u32 }
+    let fitted = wf.app.helpers.image_render_size(landscape, 1.0, 1000.0)
+    assert approx32(fitted.0, 320.0)
+    assert approx32(fitted.1, 160.0)
+
+    let scaled = wf.app.helpers.image_render_size(landscape, 1.5, 1000.0)
+    assert approx32(scaled.0, 480.0)
+    assert approx32(scaled.1, 240.0)
+
+    let clamped_scale = wf.app.helpers.image_render_size(sticker, 0.5, 1000.0)
+    assert approx32(clamped_scale.0, 220.0)
+
+    let narrow = wf.app.helpers.image_render_size(landscape, 1.0, 160.0)
+    assert approx32(narrow.0, 160.0)
+    assert approx32(narrow.1, 80.0)
+
+    let tiny_box = wf.app.helpers.image_render_size(landscape, 1.0, 40.0)
+    assert approx32(tiny_box.0, 80.0)
+    assert approx32(tiny_box.1, 40.0)
+}
+
+test "viewer_picture_size fits the card and reads PNG, JPEG and WebP headers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wf-app-viewer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let explicit = wf.app.helpers.viewer_picture_size(100u32, 50u32, "", 600.0, 600.0)
+        assert approx32(explicit.0, 600.0)
+        assert approx32(explicit.1, 300.0)
+        let small = wf.app.helpers.viewer_picture_size_of(200u32, 200u32, 100.0, 100.0)
+        assert approx32(small.0, 100.0)
+        assert approx32(small.1, 100.0)
+        let floor = wf.app.helpers.viewer_picture_size_of(10_000u32, 10_000u32, 1.0, 1.0)
+        assert approx32(floor.0, 1.0)
+        assert approx32(floor.1, 1.0)
+
+        let missing = wf.app.helpers.viewer_picture_size(0u32, 0u32, std.path.join(dir, "none.png"), 450.0, 300.0)
+        assert approx32(missing.0, 300.0)
+        assert approx32(missing.1, 300.0)
+
+        // PNG 640x480
+        let png: Vec<u8> = []
+        png.push_byte(0x89u8)
+        png.push_byte(0x50u8)
+        png.push_byte(0x4eu8)
+        png.push_byte(0x47u8)
+        png.push_byte(0x0du8)
+        png.push_byte(0x0au8)
+        png.push_byte(0x1au8)
+        png.push_byte(0x0au8)
+        png.push_byte(0u8)
+        png.push_byte(0u8)
+        png.push_byte(0u8)
+        png.push_byte(0u8)
+        png.push_byte(0u8)
+        png.push_byte(0u8)
+        png.push_byte(0u8)
+        png.push_byte(0u8)
+        png.push_byte(0u8)
+        png.push_byte(0u8)
+        png.push_byte(0x02u8)
+        png.push_byte(0x80u8)
+        png.push_byte(0u8)
+        png.push_byte(0u8)
+        png.push_byte(0x01u8)
+        png.push_byte(0xe0u8)
+        let png_path = std.path.join(dir, "a.png")
+        std.sys.Fs.write(png_path, png)?
+        let png_size = wf.app.helpers.viewer_picture_size(0u32, 0u32, png_path, 600.0, 600.0)
+        assert approx32(png_size.0, 600.0)
+        assert approx32(png_size.1, 450.0)
+
+        // JPEG 640x480: SOI then SOF0 at index 2.
+        let jpeg: Vec<u8> = []
+        jpeg.push_byte(0xffu8)
+        jpeg.push_byte(0xd8u8)
+        jpeg.push_byte(0xffu8)
+        jpeg.push_byte(0xc0u8)
+        jpeg.push_byte(0x00u8)
+        jpeg.push_byte(0x11u8)
+        jpeg.push_byte(0x08u8)
+        jpeg.push_byte(0x01u8)
+        jpeg.push_byte(0xe0u8)
+        jpeg.push_byte(0x02u8)
+        jpeg.push_byte(0x80u8)
+        jpeg.push_byte(0u8)
+        let jpeg_path = std.path.join(dir, "a.jpg")
+        std.sys.Fs.write(jpeg_path, jpeg)?
+        let jpeg_size = wf.app.helpers.viewer_picture_size(0u32, 0u32, jpeg_path, 600.0, 600.0)
+        assert approx32(jpeg_size.0, 600.0)
+        assert approx32(jpeg_size.1, 450.0)
+
+        // WebP VP8X 100x50.
+        let webp: Vec<u8> = []
+        for c in "RIFF".chars() { webp.push_byte(c.to_u8()) }
+        for i in 0..4u64 { webp.push_byte(0u8) }
+        for c in "WEBP".chars() { webp.push_byte(c.to_u8()) }
+        for c in "VP8X".chars() { webp.push_byte(c.to_u8()) }
+        for i in 0..8u64 { webp.push_byte(0u8) }
+        webp.push_byte(99u8)
+        webp.push_byte(0u8)
+        webp.push_byte(0u8)
+        webp.push_byte(49u8)
+        webp.push_byte(0u8)
+        webp.push_byte(0u8)
+        let webp_path = std.path.join(dir, "a.webp")
+        std.sys.Fs.write(webp_path, webp)?
+        let webp_size = wf.app.helpers.viewer_picture_size(0u32, 0u32, webp_path, 600.0, 600.0)
+        assert approx32(webp_size.0, 600.0)
+        assert approx32(webp_size.1, 300.0)
+    }
+}
+
+test "image_needs_download and image_source_candidates choose the right file" {
+    let plain = wf.protocol.ImageContent {}
+    assert !wf.app.helpers.image_needs_download(plain)
+
+    let downloadable = wf.protocol.ImageContent { downloadable: true }
+    assert wf.app.helpers.image_needs_download(downloadable)
+
+    let thumb = wf.protocol.ImageContent { downloadable: true, thumbnail_path: "t.jpg" }
+    assert !wf.app.helpers.image_needs_download(thumb)
+
+    let animated_missing = wf.protocol.ImageContent {
+        downloadable: true
+        thumbnail_path: "t.webp"
+        animated: true
+    }
+    assert wf.app.helpers.image_needs_download(animated_missing)
+
+    let animated_local = wf.protocol.ImageContent {
+        downloadable: true
+        thumbnail_path: "t.webp"
+        animated: true
+        local_path: "full.webp"
+    }
+    assert !wf.app.helpers.image_needs_download(animated_local)
+
+    let animated = wf.protocol.ImageContent { animated: true, local_path: "full.webp" }
+    let with_viewer = wf.app.helpers.image_source_candidates(animated, "row.webp", "viewer.webp")
+    assert with_viewer[0] == "viewer.webp"
+    assert with_viewer[1] == "row.webp"
+
+    let no_viewer = wf.app.helpers.image_source_candidates(animated, "row.webp", "")
+    assert no_viewer[0] == "row.webp"
+    assert no_viewer[1] == ""
+
+    let still = wf.protocol.ImageContent {}
+    let still_candidates = wf.app.helpers.image_source_candidates(still, "row.jpg", "viewer.jpg")
+    assert still_candidates[0] == "row.jpg"
+    assert still_candidates[1] == "viewer.jpg"
+}
+
+test "one_line collapses whitespace into single spaces" {
+    assert wf.app.helpers.one_line("hola   mundo") == "hola mundo"
+    assert wf.app.helpers.one_line("hola\n\tmundo\n  linea") == "hola mundo linea"
+    assert wf.app.helpers.one_line("   ") == ""
+}
+
+test "avatar_initials picks up to two uppercase initials or none" {
+    match wf.app.helpers.avatar_initials("Ana María López") {
+        .Some(text) => assert text == "AM",
+        .None => assert false,
+    }
+    match wf.app.helpers.avatar_initials("ana") {
+        .Some(text) => assert text == "AN",
+        .None => assert false,
+    }
+    match wf.app.helpers.avatar_initials("  +  Alice  Smith ") {
+        .Some(text) => assert text == "AS",
+        .None => assert false,
+    }
+    match wf.app.helpers.avatar_initials("émile zola") {
+        .Some(text) => assert text == "ÉZ",
+        .None => assert false,
+    }
+    assert wf.app.helpers.avatar_initials("+54 11 5555-1234") is .None
+    assert wf.app.helpers.avatar_initials("") is .None
+    assert wf.app.helpers.avatar_initials("   ") is .None
+}
+
+test "identity_hue is deterministic, discrete and inside 0..1" {
+    let a = wf.app.helpers.identity_hue("ana")
+    let b = wf.app.helpers.identity_hue("ana")
+    assert a == b
+    assert a >= 0.0 && a < 1.0
+    let other = wf.app.helpers.identity_hue("bo")
+    assert other >= 0.0 && other < 1.0
+    assert (a * 360.0) >= 0.0 && (a * 360.0) < 360.0
+    assert ((a * 360.0) % 15.0) < 0.001 || (15.0 - ((a * 360.0) % 15.0)) < 0.001
+}
+
+test "percent_encode escapes query bytes and turns spaces into plus" {
+    assert wf.app.helpers.percent_encode("hola mundo") == "hola+mundo"
+    assert wf.app.helpers.percent_encode("aZ09-_.~") == "aZ09-_.~"
+    assert wf.app.helpers.percent_encode("ñ&") == "%C3%B1%26"
+    assert wf.app.helpers.percent_encode("a/b?c=d") == "a%2Fb%3Fc%3Dd"
+    assert wf.app.helpers.percent_encode("") == ""
+}
+
+test "epoch date, numeric date, file stamp and civil dates follow local offsets" {
+    assert wf.app.helpers.civil_date_at_offset(0i64, 0) == (1i64, 1i64, 1970i64)
+    assert wf.app.helpers.civil_date_at_offset(1_700_000_000_000i64, 0) == (14i64, 11i64, 2023i64)
+    assert wf.app.helpers.civil_date_at_offset(1_700_000_000_000i64, 180) == (15i64, 11i64, 2023i64)
+    assert wf.app.helpers.civil_date_at_offset(1_700_000_000_000i64, -180) == (14i64, 11i64, 2023i64)
+    assert wf.app.helpers.civil_date_at_offset(-1i64, 0) == (31i64, 12i64, 1969i64)
+
+    let midnight = 1_712_880_000_000i64
+    let ts = midnight + 12i64 * 3_600_000i64
+    assert wf.app.helpers.format_epoch_date_at_offset(ts, 0) == "12 Apr 2024"
+    assert wf.app.helpers.format_epoch_date_numeric_at_offset(ts, 0) == "12/04/2024"
+    assert wf.app.helpers.file_stamp_at_offset(ts, 0) == "20240412-120000"
+    assert wf.app.helpers.file_stamp_at_offset(ts, -180) == "20240412-090000"
+    assert wf.app.helpers.file_stamp_at_offset(ts, 330) == "20240412-173000"
+
+    assert wf.app.helpers.format_epoch_date_at_offset(0i64, 0) == "1 Jan 1970"
+    assert wf.app.helpers.format_epoch_date_numeric_at_offset(0i64, 0) == "01/01/1970"
+    assert wf.app.helpers.file_stamp_at_offset(0i64, 0) == "19700101-000000"
+
+    let late = midnight + 30i64 * 60_000i64
+    assert wf.app.helpers.format_epoch_date_at_offset(late, -180) == "11 Apr 2024"
+    assert wf.app.helpers.format_epoch_date_numeric_at_offset(late, -180) == "11/04/2024"
+    assert wf.app.helpers.file_stamp_at_offset(late, -180) == "20240411-213000"
+    assert wf.app.helpers.format_epoch_date_at_offset(late, 0) == "12 Apr 2024"
+    assert wf.app.helpers.file_stamp_at_offset(late, 0) == "20240412-003000"
+}
+
+test "local-offset date helpers match their injected-offset variants" {
+    provide { wf.platform.WinPlatform } {
+        let ts = 1_712_880_000_000i64 + 12i64 * 3_600_000i64
+        let offset = wf.platform.local_time.local_offset_minutes(ts)
+        assert wf.app.helpers.format_epoch_date(ts) == wf.app.helpers.format_epoch_date_at_offset(ts, offset)
+        assert wf.app.helpers.format_epoch_date_numeric(ts)
+            == wf.app.helpers.format_epoch_date_numeric_at_offset(ts, offset)
+        assert wf.app.helpers.file_stamp(ts) == wf.app.helpers.file_stamp_at_offset(ts, offset)
+    }
+}
+
+test "format_disappearing_timer uses the same labels and placeholders" {
+    let c = fallback()
+    assert wf.app.helpers.format_disappearing_timer(0u32, c) == "Off"
+    assert wf.app.helpers.format_disappearing_timer(86_400u32, c) == "24 hours"
+    assert wf.app.helpers.format_disappearing_timer(604_800u32, c) == "7 days"
+    assert wf.app.helpers.format_disappearing_timer(7_776_000u32, c) == "90 days"
+    assert wf.app.helpers.format_disappearing_timer(172_800u32, c) == "2 days"
+    assert wf.app.helpers.format_disappearing_timer(90_000u32, c) == "25 hours"
+    assert wf.app.helpers.format_disappearing_timer(7_200u32, c) == "2 hours"
+    assert wf.app.helpers.format_disappearing_timer(300u32, c) == "5 minutes"
+    assert wf.app.helpers.format_disappearing_timer(45u32, c) == "45 seconds"
+}
+
+test "connection_label covers every connection state" {
+    let c = fallback()
+    assert wf.app.helpers.connection_label(.Connected, c) == "online"
+    assert wf.app.helpers.connection_label(.Reconnecting, c) == "reconnecting…"
+    assert wf.app.helpers.connection_label(.Offline, c) == "offline"
+    assert wf.app.helpers.connection_label(.Connecting, c) == "connecting…"
+    assert wf.app.helpers.connection_label(.Starting, c) == "local client"
+    assert wf.app.helpers.connection_label(.Pairing, c) == "local client"
+    assert wf.app.helpers.connection_label(.LoggedOut, c) == "local client"
+    assert wf.app.helpers.connection_label(.Unknown(99), c) == "local client"
+}
+
+test "user_error logs the detail and returns the localized retry text" {
+    provide { std.sys.Host } {
+        let c = fallback()
+        assert wf.app.helpers.user_error("detalle interno", c) == "Try again."
+    }
+}
+
+test "message_status_glyph maps delivery states and leaves unknown blank" {
+    assert wf.app.helpers.message_status_glyph(.Pending) == .Some(wf.app.helpers.StatusGlyph.Clock)
+    assert wf.app.helpers.message_status_glyph(.Sent) == .Some(wf.app.helpers.StatusGlyph.Single)
+    assert wf.app.helpers.message_status_glyph(.Delivered) == .Some(wf.app.helpers.StatusGlyph.Double)
+    assert wf.app.helpers.message_status_glyph(.Read) == .Some(wf.app.helpers.StatusGlyph.Read)
+    assert wf.app.helpers.message_status_glyph(.Failed) == .Some(wf.app.helpers.StatusGlyph.Failed)
+    assert wf.app.helpers.message_status_glyph(.Unspecified) is .None
+    assert wf.app.helpers.message_status_glyph(.Unknown(9)) is .None
+}
+
+test "message_preview flattens text, truncates past 96 chars and localizes" {
+    let c = fallback()
+    let revoked = wf.protocol.Message { revoked: true }
+    assert wf.app.helpers.message_preview(revoked, c) == "This message was deleted"
+
+    let empty = wf.protocol.Message {
+        content: .Some(.Text(wf.protocol.TextContent { text: "   \n\t " }))
+    }
+    assert wf.app.helpers.message_preview(empty, c) == "Media message"
+
+    let multi = wf.protocol.Message {
+        content: .Some(.Text(wf.protocol.TextContent { text: "hola   mundo\nsegunda linea" }))
+    }
+    assert wf.app.helpers.message_preview(multi, c) == "hola mundo segunda linea"
+
+    let exact_text = std.text.repeat("a", 96u64)
+    let exact_msg = wf.protocol.Message {
+        content: .Some(.Text(wf.protocol.TextContent { text: exact_text.clone() }))
+    }
+    assert wf.app.helpers.message_preview(exact_msg, c) == exact_text
+
+    let long_text = std.text.repeat("a", 100u64)
+    let long_msg = wf.protocol.Message {
+        content: .Some(.Text(wf.protocol.TextContent { text: long_text }))
+    }
+    let preview = wf.app.helpers.message_preview(long_msg, c)
+    assert std.text.char_count(preview) == 97u64
+    assert preview.ends_with("…")
+}

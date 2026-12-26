@@ -1,0 +1,92 @@
+namespace wf.app.translate
+
+// Inline message translation with background HTTP lookup and local memory
+// cache (port of `crates/whatfast-ui/src/translate.rs`).
+//
+// The Rust oracle keeps the cache in a global `Mutex<HashMap>`. Blood owns
+// no module globals here, so the cache is an explicit `TranslateCache` value
+// held by the app, and the lookup goes through WinHTTP from wf.platform.
+
+// The local memory cache of translated messages.
+pub struct TranslateCache {
+    entries: Map<str, str>
+}
+
+/// A fresh empty translation cache.
+pub fn TranslateCache.new() -> TranslateCache {
+    TranslateCache { entries: Map<str, str>.new() }
+}
+
+priv fn cache_key(message_id: str, target_lang: str) -> str {
+    let lang = if target_lang.is_empty() { "en" } else { target_lang }
+    "${lang}:${message_id}"
+}
+
+/// Returns a cached translation if already fetched for `target_lang`.
+pub fn TranslateCache.cached(cache: TranslateCache, message_id: str, target_lang: str) -> Option<str> {
+    let key = cache_key(message_id, target_lang)
+    cache.entries.lookup_str(key)
+}
+
+/// Translates `text` into `target_lang` (e.g. `"es"`, `"en"`) synchronously.
+pub fn TranslateCache.translate_sync(
+    mut cache: TranslateCache,
+    catalog: wf.i18n.Catalog,
+    message_id: str,
+    text: str,
+    target_lang: str,
+) -> Result<str, str> needs { wf.platform.WinPlatform } {
+    let lang = if target_lang.is_empty() { "en" } else { target_lang }
+    let hit = cache.cached(message_id, lang)
+    if hit is .Some(value) {
+        return Result.Ok(value)
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return Result.Err(catalog.t("Empty message"))
+    }
+    let langpair = "autodetect|${lang}"
+    let encoded_q = wf.app.helpers.percent_encode(trimmed.trim().clone())
+    let url = "https://api.mymemory.translated.net/get?q=${encoded_q}&langpair=${langpair}"
+    let buf = std.bytes.Bytes.zeroed(1_048_576u64)
+    let url_b = std.bytes.of_str(url)
+    let sl = buf.slice_mut(0u64, 1_048_576u64)
+    let n = wf.platform.WinPlatform.wf_win_http_get(url_b.view_of(), mut sl)
+    if n < 0 {
+        let reason = wf.platform.http_last_error()
+        return Result.Err("Translation request failed: ${reason}")
+    }
+    let body = std.text.from_utf8_lossy(buf.view_range(0u64, n.to_u64()))
+    let parsed: Result<str, str> = try {
+        parse_translation_body(body)?
+    } catch {
+        std.json.Bad { .. } => Result.Err("Invalid JSON"),
+    }
+    let raw_translated = match parsed {
+        .Ok(value) => value,
+        .Err(reason) => return Result.Err(reason),
+    }
+    let translated = raw_translated.trim().clone()
+    if translated.is_empty() {
+        return Result.Err(catalog.t("No translation returned"))
+    }
+    if cache.entries.len() >= 512u64 {
+        cache.entries.clear()
+    }
+    cache.entries.insert(cache_key(message_id, lang), translated.clone())
+    Result.Ok(translated)
+}
+
+priv fn parse_translation_body(body: str) -> Result<str, str> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let data = match cursor.get_field("responseData")? {
+        .Some(value) => value,
+        .None => return Result.Ok(""),
+    }
+    let translated = match data.opt_str("translatedText")? {
+        .Some(value) => value,
+        .None => "",
+    }
+    Result.Ok(translated)
+}

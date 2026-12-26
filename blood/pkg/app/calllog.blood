@@ -1,0 +1,165 @@
+namespace wf.app.calllog
+
+// Las llamadas en el hilo: el aviso que WhatsApp deja cuando una llamada
+// entra, sale o se pierde (port of `crates/whatfast-ui/src/calllog.rs`).
+//
+// WhatsApp Web dibuja este mensaje como una fila con el auricular (o la
+// camara) a la izquierda, el resultado de la llamada en texto y la duracion
+// debajo; la perdida va en rojo. El sidecar manda el hecho como un texto en
+// ingles ("Missed call", "Video call (1m5s)"): aca se lee ese texto y se
+// vuelve a escribir en el idioma de la aplicacion.
+//
+// Rust reads the active catalog through `i18n::t`. The Blood i18n package
+// owns a `Catalog` value, so `label` and `bubble_label` take it as a
+// parameter and use the same keys.
+
+// Los comienzos con los que el sidecar escribe un aviso de llamada. Son
+// los del Go original: el texto del mensaje, sin campo aparte.
+priv const CALL_LOG_PREFIXES: [str; 4] = [
+    "📞 Call",
+    "📹 Video call",
+    "Missed call",
+    "Missed video call",
+]
+
+/// Lo que dice un aviso de llamada.
+pub struct CallLog {
+    /// La llamada fue con video.
+    pub video: bool
+    /// Nadie atendio: WhatsApp la pinta en rojo.
+    pub missed: bool
+    /// El que llamo corto antes de que atendieran.
+    pub declined: bool
+    /// La duracion en segundos, cuando la llamada se atendio.
+    pub seconds: u64
+}
+
+/// El aviso de una llamada, cuando el mensaje es uno.
+pub fn CallLog.of(message: wf.protocol.Message) -> Option<CallLog> {
+    let raw = match message.content.clone() {
+        .Some(.Text(text)) => text.text.clone(),
+        _ => return Option<CallLog>.None,
+    }
+    // Un mensaje propio del usuario que empiece igual tambien cae aca: es
+    // el mismo precio que paga WhatsApp Web con el texto del aviso.
+    let matches_prefix = false
+    for i in 0..CALL_LOG_PREFIXES.len() {
+        if raw.starts_with(CALL_LOG_PREFIXES[i]) {
+            matches_prefix = true
+        }
+    }
+    if !matches_prefix {
+        return Option<CallLog>.None
+    }
+    let lowered = std.text.ascii_lower_str(raw.clone())
+    Option<CallLog>.Some(CallLog {
+        video: lowered.contains("video")
+        missed: lowered.contains("missed")
+        declined: lowered.contains("declined")
+        seconds: duration_seconds(raw)
+    })
+}
+
+/// El texto de la fila, en el idioma de la aplicacion.
+pub fn CallLog.label(log: CallLog, catalog: wf.i18n.Catalog) -> str {
+    let key = if log.missed {
+        if log.video { "Missed video call" } else { "Missed call" }
+    } else {
+        if log.video { "Video call" } else { "Call" }
+    }
+    let label = catalog.t(key)
+    if log.declined {
+        label.push(" (")
+        label.push(catalog.t("Declined"))
+        label.push(")")
+    }
+    if log.seconds > 0u64 {
+        label.push(" · ")
+        label.push(clock(log.seconds))
+    }
+    label
+}
+
+/// El texto de la burbuja de un aviso de llamada, cuando el mensaje es uno.
+pub fn bubble_label(message: wf.protocol.Message, catalog: wf.i18n.Catalog) -> Option<str> {
+    match CallLog.of(message) {
+        .Some(log) => Option<str>.Some(log.label(catalog)),
+        .None => Option<str>.None,
+    }
+}
+
+/// La duracion en segundos de un aviso del sidecar ("1m5s", "45s", "1h2m3s").
+priv fn duration_seconds(raw: str) -> u64 {
+    let open = try {
+        std.text.rfind(raw, "(")?
+    } catch {
+        std.NotFound { .. } => return 0u64,
+    }
+    let close = try {
+        std.text.find_from(raw, ")", open)?
+    } catch {
+        std.NotFound { .. } => return 0u64,
+    }
+    let inner = raw[open + 1u64..close].clone()
+    let total: u64 = 0u64
+    let digits = ""
+    for character in inner.chars() {
+        if character >= '0' && character <= '9' {
+            digits.push_char(character)
+            continue
+        }
+        let value = try {
+            std.num.parse_u64(digits.clone())?
+        } catch {
+            _ => 0u64,
+        }
+        digits.clear()
+        if character == 'h' {
+            total += value * 3600u64
+        } else if character == 'm' {
+            total += value * 60u64
+        } else if character == 's' {
+            total += value
+        }
+    }
+    // "1:05" tambien se acepta, por si el sidecar cambia el formato.
+    if total == 0u64 && digits.is_empty() && inner.contains(":") {
+        let parsed: Vec<u64> = []
+        let raw_parts = inner.split(":")
+        for part in raw_parts {
+            let trimmed = part.trim()
+            let number = try {
+                Option<u64>.Some(std.num.parse_u64(trimmed)?)
+            } catch {
+                _ => Option<u64>.None,
+            }
+            if number is .Some(value) {
+                parsed.push(value)
+            }
+        }
+        if parsed.len() >= 2u64 {
+            total = parsed[0] * 60u64 + parsed[1]
+        }
+    }
+    total
+}
+
+/// Una duracion como la escribe WhatsApp: "1:05", "0:45", "1:02:03".
+priv fn clock(seconds: u64) -> str {
+    let hours = seconds / 3600u64
+    let minutes = (seconds % 3600u64) / 60u64
+    let secs = seconds % 60u64
+    if hours > 0u64 {
+        "${hours}:${clock_pad2(minutes)}:${clock_pad2(secs)}"
+    } else {
+        "${minutes}:${clock_pad2(secs)}"
+    }
+}
+
+priv fn clock_pad2(value: u64) -> str {
+    if value < 10u64 {
+        "0${value}"
+    } else {
+        "${value}"
+    }
+}

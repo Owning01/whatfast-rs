@@ -1,0 +1,1717 @@
+// The lifecycle of the requests of the client.
+//
+// port: crates/whatfast-ui/src/rpc.rs to pure Blood (wf.app.rpc).
+//
+// The transport crate (wf.protocol) owns the mechanics: the ids, the table of
+// requests in flight and their deadlines. This module owns the meaning: the
+// pending requests keyed by the id the transport gave them, the correlation
+// of responses, and the spawning of the sidecar (or the deterministic fake).
+//
+// Blood has no background threads/channels here: incoming messages are read
+// with poll(timeout_ns) instead of an async_channel receiver. The backend
+// process is a linear std.sys.IoChild, so RpcClient is linear and must be
+// consumed with RpcClient.close on every path.
+
+namespace wf.app.rpc
+
+pub const PROTOCOL_VERSION: u32 = wf.protocol.PROTOCOL_VERSION
+
+/// How often the client sweeps the requests that outlived their deadline.
+pub const TIMEOUT_SWEEP_INTERVAL: std.time.Duration = std.time.seconds(1i64)
+
+/// How long the client waits before it probes a repaired reaction again.
+///
+/// port: the origin waited ten minutes and one second, so the probe never
+/// landed on the same second as the repair it was checking.
+pub const REACTION_REPAIR_RETRY: std.time.Duration = std.time.seconds(601i64)
+
+/// How many times a request is retried before it is given up.
+const MAX_RETRIES: u8 = 3u8
+
+/// The semantic half of a request: what the client is waiting for.
+///
+/// The deadline is not here: it comes from PendingRequest.class, which maps
+/// the variant to the class of the transport.
+pub enum PendingRequest {
+    Hello,
+    Auth,
+    Pairing,
+    Chats {
+        cursor: str,
+    },
+    Messages {
+        chat_id: str,
+        prepend: bool,
+        generation: u64,
+    },
+    Search {
+        query: str,
+        generation: u64,
+    },
+    OpenContact,
+    MessagesAround {
+        chat_id: str,
+        message_id: str,
+        generation: u64,
+    },
+    OpenMessageWindow {
+        chat_id: str,
+        generation: u64,
+    },
+    MessagesAfter {
+        chat_id: str,
+        generation: u64,
+    },
+    Avatar {
+        chat_id: str,
+    },
+    ParticipantAvatar {
+        participant_id: str,
+    },
+    ChatInfo {
+        chat_id: str,
+    },
+    ChatMedia {
+        chat_id: str,
+        category: str,
+    },
+    MentionDirectory {
+        chat_id: str,
+    },
+    SetTyping,
+    CreateGroup,
+    SendText {
+        chat_id: str,
+        draft_text: str,
+        reply_to_message_id: std.Option<str>,
+        /// (display name, JID) pairs backing @Name tokens in draft_text.
+        mentions: std.Vec<(str, str)>,
+        /// The row of the agent draft this send closes. None when the text
+        /// came from the composer: two equal texts must not close each other's
+        /// row.
+        draft_id: std.Option<i64>,
+    },
+    SendImage {
+        chat_id: str,
+        draft_text: str,
+        reply_to_message_id: std.Option<str>,
+        /// La foto que viaja en este pedido: si falla, vuelve a la bandeja.
+        image_path: str,
+    },
+    /// El envio de un Zap: una foto o un video efimero de 24 horas.
+    SendZap {
+        chat_id: str,
+    },
+    SendSticker,
+    /// La respuesta a un mensaje de un bot de negocios.
+    InteractiveReply {
+        chat_id: str,
+        message_id: str,
+        label: str,
+    },
+    MessageImage {
+        chat_id: str,
+        message_id: str,
+    },
+    /// La foto de una respuesta de bot, pedida por su direccion.
+    BotPicture {
+        message_id: str,
+        url: str,
+    },
+    SendReaction {
+        chat_id: str,
+        message_id: str,
+        emoji: str,
+        client_reaction_id: str,
+        attempt: u8,
+    },
+    RepairRecentReactions {
+        chat_id: str,
+    },
+    MarkRead {
+        chat_id: str,
+        previous_unread: u32,
+    },
+    Logout,
+    // v22 calls: control plane and the audio pump. The audio requests are
+    // fire-and-forget by contract; a timeout on them is a dropped frame,
+    // not an error toast.
+    CallPlace,
+    CallAccept,
+    CallReject,
+    CallHangup,
+    CallMute,
+    CallAudio,
+    /// One access unit of the camera toward the sidecar, at 15 per second.
+    CallVideo,
+    /// The progress of the synchronization of the account.
+    SyncStatus,
+    /// Asks WhatsApp for more history of one conversation.
+    OlderHistory {
+        chat_id: str,
+    },
+    /// The coverage of the history of one conversation.
+    HistoryCoverage {
+        chat_id: str,
+    },
+    /// The summary of the history of every conversation.
+    HistoryOverview,
+    /// The health of the local database of the sidecar.
+    IntegrityStatus,
+    /// Repairs the local database of the sidecar.
+    RepairLocalCache,
+    /// The space the media cache takes on this device.
+    StorageUsage,
+    /// Deletes the files of the media cache of this device.
+    ClearMediaCache,
+    /// Asks the sidecar to reconnect to WhatsApp.
+    Reconnect,
+    /// Sends a file that is not an image.
+    SendAttachment {
+        chat_id: str,
+        /// El texto del campo al mandar: si el envio falla, vuelve.
+        draft_text: str,
+        reply_to_message_id: std.Option<str>,
+        /// El archivo que salio de la bandeja, con su clase: si el envio
+        /// falla, vuelve a la bandeja. Vacio cuando salio del selector y no
+        /// estaba esperando.
+        tray_file: std.Option<(str, wf.protocol.AttachmentKind)>,
+    },
+    /// Downloads the file of one attachment into the local cache.
+    MessageAttachment {
+        chat_id: str,
+        message_id: str,
+    },
+    /// Downloads the sound of a sound sticker into the local cache.
+    MessageSound {
+        chat_id: str,
+        message_id: str,
+    },
+    /// The library of stickers.
+    Stickers,
+    /// Sends one sticker of the library.
+    SendStickerFromLibrary {
+        chat_id: str,
+        sticker_id: str,
+    },
+    /// Comparte un contacto en la conversacion abierta.
+    SendContact {
+        chat_id: str,
+        /// El nombre del contacto, para el aviso de un envio que falla.
+        display_name: str,
+    },
+    /// Entra a un grupo por el codigo de su enlace de invitacion.
+    JoinGroup {
+        invite_code: str,
+    },
+    /// Sends one message to another conversation.
+    ForwardMessage {
+        source_chat_id: str,
+        message_id: str,
+        target_chat_id: str,
+    },
+    /// Changes the text of one message.
+    EditMessage {
+        chat_id: str,
+        message_id: str,
+        /// The text the user typed, kept to put the draft back on a failure.
+        draft_text: str,
+    },
+    /// Deletes one message.
+    DeleteMessage {
+        chat_id: str,
+        message_id: str,
+    },
+    /// Pins or unpins one message.
+    SetMessagePin {
+        chat_id: str,
+        message_id: str,
+        /// The generation of the pin, so a stale answer does not reload the
+        /// list of the pinned messages.
+        generation: u64,
+    },
+    /// The pinned messages of one conversation.
+    PinnedMessages {
+        chat_id: str,
+    },
+    /// Creates one poll.
+    CreatePoll {
+        chat_id: str,
+    },
+    /// Votes one poll.
+    VotePoll {
+        chat_id: str,
+        poll_message_id: str,
+        generation: u64,
+    },
+    /// The statuses of the profile.
+    Statuses,
+    /// Subscribes to one newsletter.
+    SubscribeNewsletter,
+    /// The newsletters the account is subscribed to.
+    Newsletters,
+    /// The posts of one newsletter.
+    NewsletterMessages {
+        jid: str,
+    },
+    /// Unsubscribes from one newsletter.
+    UnsubscribeNewsletter {
+        jid: str,
+    },
+    /// Pins or unpins one conversation.
+    SetChatPin {
+        chat_id: str,
+        /// The flag before the change, kept to roll it back on a failure.
+        previous_pinned: bool,
+    },
+    /// Archives or unarchives one conversation.
+    SetChatArchive {
+        chat_id: str,
+        /// The flag before the change, kept to roll it back on a failure.
+        previous_archived: bool,
+    },
+    /// Mutes or unmutes one conversation.
+    SetChatMute {
+        chat_id: str,
+        /// The flags before the change, kept to roll them back on a failure.
+        previous_muted: bool,
+        previous_mute_until_ms: i64,
+    },
+    /// Blocks or unblocks one conversation.
+    SetChatBlock {
+        chat_id: str,
+        /// The flag before the change, kept to roll it back on a failure.
+        previous_blocked: bool,
+    },
+    /// Clears every message from one conversation while keeping the chat.
+    ClearChat {
+        chat_id: str,
+    },
+    /// Deletes one conversation and its local messages.
+    DeleteChat {
+        chat_id: str,
+    },
+    /// Asks the sidecar to stop.
+    Shutdown,
+    /// The fast mode of the chat: one question about the conversation, put to
+    /// an agent that answers without a window.
+    AgentAsk {
+        chat_id: str,
+    },
+    /// The automations of the profile: the tasks of the timer.
+    Schedules,
+    /// Creates one task of the timer, or rewrites one the user already has.
+    SchedulePut,
+    /// Pauses one task of the timer, or lets it run again.
+    SchedulePause {
+        id: i64,
+    },
+    /// Removes one task of the timer for good.
+    ScheduleRemove {
+        id: i64,
+    },
+    /// The card the composer shows while the user types: the desktop asks
+    /// for the first link of its draft. A late answer is thrown away when
+    /// the draft already points at another link.
+    LinkPreview {
+        url: str,
+    },
+}
+
+/// The class of the request, which decides its deadline.
+///
+/// port: the origin decided the deadline in PendingRequest::timeout and put
+/// the media downloads (Avatar, ParticipantAvatar, MessageImage) in the
+/// reading class, with the thirty seconds of a read. The mapping is kept as
+/// it was, so the deadlines of the client do not change.
+pub fn PendingRequest.class(pending: PendingRequest) -> wf.protocol.RequestClass {
+    match pending {
+        .Hello | .Auth | .Reconnect | .Shutdown => wf.protocol.RequestClass.Control,
+        .Chats { .. }
+        | .Messages { .. }
+        | .Search { .. }
+        | .OpenContact
+        | .MessagesAround { .. }
+        | .OpenMessageWindow { .. }
+        | .MessagesAfter { .. }
+        | .Avatar { .. }
+        | .ParticipantAvatar { .. }
+        | .ChatInfo { .. }
+        | .ChatMedia { .. }
+        | .MentionDirectory { .. }
+        | .MessageImage { .. }
+        | .BotPicture { .. }
+        | .SyncStatus
+        | .OlderHistory { .. }
+        | .HistoryCoverage { .. }
+        | .HistoryOverview
+        | .IntegrityStatus
+        | .StorageUsage
+        | .Stickers
+        | .PinnedMessages { .. }
+        | .Statuses
+        | .Newsletters
+        | .NewsletterMessages { .. }
+        | .Schedules
+        | .LinkPreview { .. } => wf.protocol.RequestClass.Read,
+        .Pairing
+        | .SetTyping
+        | .SendText { .. }
+        | .SendImage { .. }
+        | .SendSticker
+        | .InteractiveReply { .. }
+        | .SendReaction { .. }
+        | .RepairRecentReactions { .. }
+        | .MarkRead { .. }
+        | .Logout
+        | .RepairLocalCache
+        | .ClearMediaCache
+        | .SendStickerFromLibrary { .. }
+        | .ForwardMessage { .. }
+        | .EditMessage { .. }
+        | .DeleteMessage { .. }
+        | .CallPlace
+        | .CallAccept
+        | .CallReject
+        | .CallHangup
+        | .CallMute
+        | .CallAudio
+        | .CallVideo
+        | .SetMessagePin { .. }
+        | .CreatePoll { .. }
+        | .VotePoll { .. }
+        | .SubscribeNewsletter
+        | .UnsubscribeNewsletter { .. }
+        | .SetChatPin { .. }
+        | .SetChatArchive { .. }
+        | .SetChatMute { .. }
+        | .SetChatBlock { .. }
+        | .ClearChat { .. }
+        | .DeleteChat { .. }
+        | .CreateGroup
+        | .SendContact { .. }
+        | .JoinGroup { .. }
+        | .SchedulePut
+        | .SchedulePause { .. }
+        | .ScheduleRemove { .. } => wf.protocol.RequestClass.Write,
+        // port: the origin had no deadline for these because its transport had
+        // none. The bridge gives uploads and media downloads twenty two
+        // minutes, what a big file over a slow link needs. The question of the
+        // fast mode takes the same class because the harness gives it ninety
+        // seconds, more than the sixty of a write.
+        .SendAttachment { .. }
+        | .SendZap { .. }
+        | .MessageAttachment { .. }
+        | .MessageSound { .. }
+        | .AgentAsk { .. } => wf.protocol.RequestClass.Attachment,
+    }
+}
+
+/// Whether the request moves media in or out of the local cache.
+pub fn PendingRequest.is_media(pending: PendingRequest) -> bool {
+    match pending {
+        .Avatar { .. }
+        | .ParticipantAvatar { .. }
+        | .MessageImage { .. }
+        | .BotPicture { .. }
+        | .MessageAttachment { .. }
+        | .MessageSound { .. } => true,
+        _ => false,
+    }
+}
+
+/// How long to wait before the next attempt of a failed request.
+pub struct Retry {
+    pub attempt: u8 = 0u8,
+    pub delay: std.time.Duration = std.time.Duration { ns: 0i64 },
+}
+
+/// The backoff of a reaction that failed for a reason worth retrying.
+pub fn reaction_retry(retryable: bool, attempt: u8) -> std.Option<Retry> {
+    if !retryable || attempt >= MAX_RETRIES {
+        return .None
+    }
+    let next: u8 = attempt + 1u8
+    .Some(Retry {
+        attempt: next,
+        delay: std.time.seconds(next.to_i64()),
+    })
+}
+
+/// The backoff of an avatar that failed for a reason worth retrying.
+pub fn avatar_retry(retryable: bool, retries_completed: u8) -> std.Option<Retry> {
+    if !retryable || retries_completed >= MAX_RETRIES {
+        return .None
+    }
+    let next: u8 = retries_completed + 1u8
+    .Some(Retry {
+        attempt: next,
+        delay: std.time.seconds(5i64 * next.to_i64()),
+    })
+}
+
+/// What an inbound message of the backend means for the user interface.
+pub enum RpcIncoming {
+    Response {
+        pending: PendingRequest,
+        response: wf.protocol.RpcResponse,
+    },
+    Event(wf.protocol.BackendEvent),
+    Exited(str),
+    Invalid,
+    Ignore,
+}
+
+/// The file the user sends to a conversation.
+pub struct OutgoingAttachment {
+    /// A UUID that the backend persists, so the same file is never sent twice.
+    pub client_message_id: str = "",
+    pub chat_id: str = "",
+    /// The absolute path of the file the user picked.
+    pub file_path: str = "",
+    pub kind: wf.protocol.AttachmentKind = .Unspecified,
+    pub caption: str = "",
+    pub reply_to_message_id: str = "",
+    /// The conversation holding the quoted message, when it is not this one.
+    pub reply_to_chat_id: str = "",
+    /// True for a voice note, which cannot carry a caption.
+    pub voice_note: bool = false,
+    /// True when the attachment travels as a 24 h ephemeral Zap.
+    pub is_zap: bool = false,
+}
+
+/// A failure starting or restarting the backend.
+pub enum RpcClientError {
+    Io(std.sys.IoError),
+    Transport(wf.protocol.TransportError),
+}
+
+/// The demonstration backend state: the synchronous stand-in for the Rust
+/// fake backend worker and live-event threads.
+priv struct FakeBackendState {
+    backend: wf.protocol.FakeBackend,
+    queued: std.Vec<wf.protocol.Envelope>,
+    queued_head: u64,
+    /// Nanoseconds of the next live-event batch; 0 means not scheduled yet.
+    next_live_ns: u64,
+}
+
+/// The backend the client talks to: the Go sidecar or the demonstration one.
+priv enum Backend {
+    Real(wf.protocol.BackendClient),
+    Fake(FakeBackendState),
+}
+
+/// Queue a request for the backend.
+priv fn Backend.send(
+    mut backend: Backend,
+    request_id: u64,
+    request: wf.protocol.RpcRequest_Request,
+) -> std.Result<(), wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    let outcome: std.Result<(), wf.protocol.TransportError> = .Ok(())
+    match move backend {
+        .Real(client) => {
+            let result: std.Result<(), wf.protocol.TransportError> = client.send(request_id, request.clone())
+            backend = .Real(client)
+            outcome = result
+        },
+        .Fake(fake) => {
+            let envelope: wf.protocol.Envelope = wf.protocol.Envelope {
+                protocol_version: wf.protocol.PROTOCOL_VERSION,
+                request_id: request_id,
+                body: .Some(wf.protocol.Envelope_Body.Request(wf.protocol.RpcRequest {
+                    request: .Some(request.clone()),
+                })),
+            }
+            let produced: std.Vec<wf.protocol.Envelope> = fake.backend.handle_envelope(envelope)
+            for item in produced {
+                fake.queued.push(item.clone())
+            }
+            if fake.backend.config.live_events && fake.backend.handshaken && fake.next_live_ns == 0u64 {
+                // Rust's fake_live_loop sleeps LIVE_EVENT_DELAY (3 s) after the
+                // handshake before publishing the first pair.
+                fake.next_live_ns = std.sys.Clock.now() + 3_000_000_000u64
+            }
+            backend = .Fake(fake)
+            outcome = .Ok(())
+        },
+    }
+    outcome
+}
+
+/// Pop one queued fake envelope as a BridgeMessage.
+priv fn fake_pop(mut fake: FakeBackendState) -> std.Option<wf.protocol.BridgeMessage> {
+    if fake.queued_head >= fake.queued.len() {
+        fake.queued.clear()
+        fake.queued_head = 0u64
+        return .None
+    }
+    let index: u64 = fake.queued_head
+    let value: std.Option<wf.protocol.Envelope> = fake.queued.get_cloned(index)
+    match value {
+        .Some(envelope) => {
+            fake.queued_head = index + 1u64
+            if fake.queued_head >= fake.queued.len() {
+                fake.queued.clear()
+                fake.queued_head = 0u64
+            }
+            .Some(wf.protocol.BridgeMessage.Envelope(envelope))
+        },
+        .None => .None,
+    }
+}
+
+/// Poll the fake backend: queued answers and events, plus the timed live pair.
+priv fn fake_poll(
+    mut fake: FakeBackendState,
+    timeout_ns: u64,
+) -> std.Option<wf.protocol.BridgeMessage> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = timeout_ns
+    let queued = fake_pop(mut fake)
+    match queued {
+        .Some(message) => return .Some(message),
+        .None => (),
+    }
+    if fake.backend.config.live_events && fake.backend.handshaken {
+        let now_ns: u64 = std.sys.Clock.now()
+        if fake.next_live_ns == 0u64 {
+            fake.next_live_ns = now_ns + 3_000_000_000u64
+        } else if now_ns >= fake.next_live_ns {
+            let emitted: bool = false
+            // Catch up every 4 s batch that Rust's live thread would have
+            // published while nobody was polling.
+            while now_ns >= fake.next_live_ns {
+                let batch: std.Vec<wf.protocol.Envelope> = fake.backend.live_event_batch()
+                for item in batch {
+                    fake.queued.push(item.clone())
+                }
+                fake.next_live_ns += 4_000_000_000u64
+                emitted = true
+            }
+            if emitted {
+                return fake_pop(mut fake)
+            }
+        }
+    }
+    .None
+}
+
+/// Read the next message of the backend, waiting at most timeout_ns.
+priv fn Backend.poll(
+    mut backend: Backend,
+    timeout_ns: u64,
+) -> std.Option<wf.protocol.BridgeMessage> needs { std.sys.Fs, std.sys.Clock } {
+    let outcome: std.Option<wf.protocol.BridgeMessage> = .None
+    match move backend {
+        .Real(client) => {
+            let message = client.poll(timeout_ns)
+            backend = .Real(client)
+            outcome = message
+        },
+        .Fake(fake) => {
+            let message = fake_poll(mut fake, timeout_ns)
+            backend = .Fake(fake)
+            outcome = message
+        },
+    }
+    outcome
+}
+
+/// Forcefully stop the real sidecar right away; the fake has no process.
+priv fn Backend.kill_now(mut backend: Backend) needs { std.sys.Process } {
+    match move backend {
+        .Real(client) => {
+            client.kill_now()
+            backend = .Real(client)
+        },
+        .Fake(fake) => {
+            backend = .Fake(fake)
+        },
+    }
+}
+
+/// Stop the real sidecar and wait for it to end; the fake is a no-op.
+priv fn Backend.stop_backend(mut backend: Backend) needs { std.sys.Process } {
+    match move backend {
+        .Real(client) => {
+            let _ = client.shutdown_and_wait(8_000u64)
+            backend = .Real(client)
+        },
+        .Fake(fake) => {
+            backend = .Fake(fake)
+        },
+    }
+}
+
+/// A request in flight: its semantic meaning plus the RTT start reading.
+/// (record_rpc_rtt_ms does not exist in Blood; sent_at_ns is kept for parity
+/// with the Rust table.)
+priv struct PendingSlot {
+    pending: PendingRequest,
+    sent_at_ns: u64,
+}
+
+/// The client of the backend: it sends the requests, correlates the answers
+/// and reports the ones that outlived their deadline.
+pub struct RpcClient {
+    backend: Backend,
+    /// The mechanics: the ids and the deadlines.
+    tracker: wf.protocol.RequestTracker,
+    /// The meaning: what each request in flight is waiting for, plus start.
+    pending: std.Map<u64, PendingSlot>,
+    /// The reading of the monotonic clock the deadlines are measured from.
+    epoch_ns: u64,
+}
+
+/// Start the backend and the client.
+///
+/// In Rust the transport took an already spawned process over and the
+/// spawning lived in this module. The Blood port does the same through
+/// std.sys.spawn_io (piped stdio, own job/group on Windows).
+pub fn RpcClient.start(fake: bool) -> std.Result<RpcClient, RpcClientError> needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    if fake {
+        let profile: str = wf.model.data_dir()
+        let backend: wf.protocol.FakeBackend = wf.protocol.FakeBackend.from_env(profile)
+        return .Ok(RpcClient.with_fake(backend))
+    }
+    match spawn_backend() {
+        .Ok(client) => .Ok(RpcClient.fresh(.Real(client))),
+        .Err(error) => .Err(error),
+    }
+}
+
+/// A client with no backend behind it: every send fails.
+pub fn RpcClient.disconnected() -> RpcClient needs { std.sys.Clock } {
+    let backend_value: Backend = .Real(wf.protocol.BackendClient.disconnected())
+    RpcClient.fresh(move backend_value)
+}
+
+/// A client over an explicit fake backend (tests and injected demo).
+pub fn RpcClient.with_fake(backend: wf.protocol.FakeBackend) -> RpcClient needs { std.sys.Clock } {
+    RpcClient.fresh(.Fake(FakeBackendState {
+        backend: backend.clone(),
+        queued: [],
+        queued_head: 0u64,
+        next_live_ns: 0u64,
+    }))
+}
+
+priv fn RpcClient.fresh(move backend: Backend) -> RpcClient needs { std.sys.Clock } {
+    RpcClient {
+        backend: backend,
+        tracker: wf.protocol.RequestTracker.new(),
+        pending: std.Map.new<u64, PendingSlot>(),
+        epoch_ns: std.sys.Clock.now(),
+    }
+}
+
+/// Milliseconds elapsed since the client was created.
+priv fn RpcClient.elapsed_ms(client: RpcClient) -> u64 needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    if now_ns >= client.epoch_ns {
+        (now_ns - client.epoch_ns) / 1_000_000u64
+    } else {
+        0u64
+    }
+}
+
+/// The ordered stream of what the backend sends back (poll port).
+pub fn RpcClient.poll(
+    mut client: RpcClient,
+    timeout_ns: u64,
+) -> std.Option<wf.protocol.BridgeMessage> needs { std.sys.Fs, std.sys.Clock } {
+    client.backend.poll(timeout_ns)
+}
+
+/// Non-blocking poll for the next message of the backend.
+pub fn RpcClient.try_poll(mut client: RpcClient) -> std.Option<wf.protocol.BridgeMessage> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.backend.poll(0u64)
+}
+
+/// Send a request and remember what it is waiting for.
+pub fn RpcClient.send(
+    mut client: RpcClient,
+    request: wf.protocol.RpcRequest_Request,
+    pending: PendingRequest,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let request_id: u64 = match client.tracker.begin(pending.class(), RpcClient.elapsed_ms(client)) {
+        .Ok(id) => id,
+        .Err(error) => return .Err(error),
+    }
+    client.pending.insert(request_id, PendingSlot { pending: pending.clone(), sent_at_ns: now_ns })
+    match client.backend.send(request_id, request) {
+        .Ok(_) => .Ok(request_id),
+        .Err(error) => {
+            // A request that could not be queued is not pending anymore.
+            client.tracker.complete(request_id)
+            let _ = client.pending.remove(request_id)
+            .Err(error)
+        },
+    }
+}
+
+/// The progress of the synchronization of the account.
+pub fn RpcClient.request_sync_status(mut client: RpcClient) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.GetSyncStatus(wf.protocol.GetSyncStatusRequest {}),
+        PendingRequest.SyncStatus,
+    )
+}
+
+/// Asks WhatsApp for more history of one conversation.
+pub fn RpcClient.request_older_history(
+    mut client: RpcClient,
+    chat_id: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.RequestOlderHistory(wf.protocol.RequestOlderHistoryRequest {
+            chat_id: chat_id.clone(),
+        }),
+        PendingRequest.OlderHistory { chat_id: chat_id.clone() },
+    )
+}
+
+/// The coverage of the history of one conversation.
+pub fn RpcClient.request_history_coverage(
+    mut client: RpcClient,
+    chat_id: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.GetChatHistoryCoverage(wf.protocol.GetChatHistoryCoverageRequest {
+            chat_id: chat_id.clone(),
+        }),
+        PendingRequest.HistoryCoverage { chat_id: chat_id.clone() },
+    )
+}
+
+/// The summary of the history of every conversation.
+pub fn RpcClient.request_history_overview(mut client: RpcClient) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.GetHistoryOverview(wf.protocol.GetHistoryOverviewRequest {}),
+        PendingRequest.HistoryOverview,
+    )
+}
+
+/// The health of the local database of the sidecar.
+pub fn RpcClient.request_integrity_status(mut client: RpcClient) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.GetIntegrityStatus(wf.protocol.GetIntegrityStatusRequest {}),
+        PendingRequest.IntegrityStatus,
+    )
+}
+
+/// Repairs the local database of the sidecar.
+pub fn RpcClient.request_repair_local_cache(mut client: RpcClient) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.RepairLocalCache(wf.protocol.RepairLocalCacheRequest {}),
+        PendingRequest.RepairLocalCache,
+    )
+}
+
+/// The space the media cache takes on this device, grouped by kind.
+pub fn RpcClient.request_storage_usage(mut client: RpcClient) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.StorageUsage(wf.protocol.StorageUsageRequest {}),
+        PendingRequest.StorageUsage,
+    )
+}
+
+/// Deletes the files of the media cache of this device.
+pub fn RpcClient.request_clear_media_cache(mut client: RpcClient) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.ClearMediaCache(wf.protocol.ClearMediaCacheRequest {}),
+        PendingRequest.ClearMediaCache,
+    )
+}
+
+/// Asks the sidecar to reconnect to WhatsApp.
+pub fn RpcClient.request_reconnect(mut client: RpcClient) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.Reconnect(wf.protocol.ReconnectRequest {}),
+        PendingRequest.Reconnect,
+    )
+}
+
+/// Sends a file that is not an image.
+pub fn RpcClient.request_send_attachment(
+    mut client: RpcClient,
+    attachment: OutgoingAttachment,
+    draft_text: str,
+    reply_to_message_id: std.Option<str>,
+    tray_file: std.Option<(str, wf.protocol.AttachmentKind)>,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    let chat_id: str = attachment.chat_id.clone()
+    client.send(
+        wf.protocol.RpcRequest_Request.SendAttachment(wf.protocol.SendAttachmentRequest {
+            client_message_id: attachment.client_message_id.clone(),
+            chat_id: chat_id.clone(),
+            file_path: attachment.file_path.clone(),
+            kind: attachment.kind.clone(),
+            caption: attachment.caption.clone(),
+            reply_to_message_id: attachment.reply_to_message_id.clone(),
+            voice_note: attachment.voice_note,
+            reply_to_chat_id: attachment.reply_to_chat_id.clone(),
+            is_zap: attachment.is_zap,
+        }),
+        PendingRequest.SendAttachment {
+            chat_id: chat_id,
+            draft_text: draft_text.clone(),
+            reply_to_message_id: reply_to_message_id.clone(),
+            tray_file: tray_file.clone(),
+        },
+    )
+}
+
+/// Sends a Zap photo: a 24 h ephemeral image.
+pub fn RpcClient.request_send_zap_image(
+    mut client: RpcClient,
+    chat_id: str,
+    image_path: str,
+    caption: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.SendImage(wf.protocol.SendImageRequest {
+            client_message_id: uuid4(),
+            chat_id: chat_id.clone(),
+            image_path: image_path.clone(),
+            caption: caption.clone(),
+            reply_to_message_id: "",
+            reply_to_chat_id: "",
+            is_zap: true,
+        }),
+        PendingRequest.SendZap { chat_id: chat_id.clone() },
+    )
+}
+
+/// Sends a Zap video: a 24 h ephemeral video of up to 12 seconds.
+pub fn RpcClient.request_send_zap_video(
+    mut client: RpcClient,
+    chat_id: str,
+    file_path: str,
+    caption: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.SendAttachment(wf.protocol.SendAttachmentRequest {
+            client_message_id: uuid4(),
+            chat_id: chat_id.clone(),
+            file_path: file_path.clone(),
+            kind: wf.protocol.AttachmentKind.Video,
+            caption: caption.clone(),
+            reply_to_message_id: "",
+            reply_to_chat_id: "",
+            voice_note: false,
+            is_zap: true,
+        }),
+        PendingRequest.SendZap { chat_id: chat_id.clone() },
+    )
+}
+
+/// Downloads the file of one attachment into the local cache.
+pub fn RpcClient.request_message_attachment(
+    mut client: RpcClient,
+    chat_id: str,
+    message_id: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.GetMessageAttachment(wf.protocol.GetMessageAttachmentRequest {
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+        }),
+        PendingRequest.MessageAttachment {
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+        },
+    )
+}
+
+/// Downloads the sound of a sound sticker into the local cache.
+pub fn RpcClient.request_message_sound(
+    mut client: RpcClient,
+    chat_id: str,
+    message_id: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.GetMessageSound(wf.protocol.GetMessageSoundRequest {
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+        }),
+        PendingRequest.MessageSound {
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+        },
+    )
+}
+
+/// The library of stickers.
+pub fn RpcClient.request_stickers(mut client: RpcClient) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.ListStickers(wf.protocol.ListStickersRequest {}),
+        PendingRequest.Stickers,
+    )
+}
+
+/// The card of one link of the draft, so the composer can draw it before
+/// the send. A page without a card answers empty, which is not an error.
+pub fn RpcClient.request_link_preview(
+    mut client: RpcClient,
+    url: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.GetLinkPreview(wf.protocol.GetLinkPreviewRequest {
+            url: url.clone(),
+        }),
+        PendingRequest.LinkPreview { url: url.clone() },
+    )
+}
+
+/// Sends one sticker of the library.
+pub fn RpcClient.request_send_sticker_from_library(
+    mut client: RpcClient,
+    client_message_id: str,
+    chat_id: str,
+    sticker_id: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.SendStickerFromLibrary(wf.protocol.SendStickerFromLibraryRequest {
+            client_message_id: client_message_id.clone(),
+            chat_id: chat_id.clone(),
+            sticker_id: sticker_id.clone(),
+            reply_to_message_id: "",
+            reply_to_chat_id: "",
+        }),
+        PendingRequest.SendStickerFromLibrary {
+            chat_id: chat_id.clone(),
+            sticker_id: sticker_id.clone(),
+        },
+    )
+}
+
+/// Comparte un contacto en la conversacion abierta.
+pub fn RpcClient.request_send_contact(
+    mut client: RpcClient,
+    client_message_id: str,
+    chat_id: str,
+    display_name: str,
+    vcard: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.SendContact(wf.protocol.SendContactRequest {
+            client_message_id: client_message_id.clone(),
+            chat_id: chat_id.clone(),
+            display_name: display_name.clone(),
+            vcard: vcard.clone(),
+            reply_to_message_id: "",
+            reply_to_chat_id: "",
+        }),
+        PendingRequest.SendContact {
+            chat_id: chat_id.clone(),
+            display_name: display_name.clone(),
+        },
+    )
+}
+
+/// Entra a un grupo por el codigo de su enlace de invitacion.
+pub fn RpcClient.request_join_group(
+    mut client: RpcClient,
+    invite_code: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.JoinGroup(wf.protocol.JoinGroupRequest {
+            invite_code: invite_code.clone(),
+        }),
+        PendingRequest.JoinGroup { invite_code: invite_code.clone() },
+    )
+}
+
+/// Sends one message to another conversation.
+pub fn RpcClient.request_forward_message(
+    mut client: RpcClient,
+    client_message_id: str,
+    source_chat_id: str,
+    message_id: str,
+    target_chat_id: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.ForwardMessage(wf.protocol.ForwardMessageRequest {
+            client_message_id: client_message_id.clone(),
+            source_chat_id: source_chat_id.clone(),
+            message_id: message_id.clone(),
+            target_chat_id: target_chat_id.clone(),
+        }),
+        PendingRequest.ForwardMessage {
+            source_chat_id: source_chat_id.clone(),
+            message_id: message_id.clone(),
+            target_chat_id: target_chat_id.clone(),
+        },
+    )
+}
+
+/// Changes the text of one message.
+pub fn RpcClient.request_edit_message(
+    mut client: RpcClient,
+    chat_id: str,
+    message_id: str,
+    text: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.EditMessage(wf.protocol.EditMessageRequest {
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+            text: text.clone(),
+        }),
+        PendingRequest.EditMessage {
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+            draft_text: text.clone(),
+        },
+    )
+}
+
+/// Deletes one message.
+pub fn RpcClient.request_delete_message(
+    mut client: RpcClient,
+    chat_id: str,
+    message_id: str,
+    delete_for_everyone: bool,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.DeleteMessage(wf.protocol.DeleteMessageRequest {
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+            delete_for_everyone: delete_for_everyone,
+        }),
+        PendingRequest.DeleteMessage {
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+        },
+    )
+}
+
+/// Pins or unpins one message.
+pub fn RpcClient.request_set_message_pin(
+    mut client: RpcClient,
+    chat_id: str,
+    message_id: str,
+    pinned: bool,
+    generation: u64,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.SetMessagePin(wf.protocol.SetMessagePinRequest {
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+            pinned: pinned,
+        }),
+        PendingRequest.SetMessagePin {
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+            generation: generation,
+        },
+    )
+}
+
+/// The pinned messages of one conversation.
+pub fn RpcClient.request_pinned_messages(
+    mut client: RpcClient,
+    chat_id: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.ListPinnedMessages(wf.protocol.ListPinnedMessagesRequest {
+            chat_id: chat_id.clone(),
+        }),
+        PendingRequest.PinnedMessages { chat_id: chat_id.clone() },
+    )
+}
+
+/// Creates one poll.
+pub fn RpcClient.request_create_poll(
+    mut client: RpcClient,
+    client_message_id: str,
+    chat_id: str,
+    question: str,
+    options: std.Vec<str>,
+    selectable_options_count: u32,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.CreatePoll(wf.protocol.CreatePollRequest {
+            client_message_id: client_message_id.clone(),
+            chat_id: chat_id.clone(),
+            question: question.clone(),
+            options: options.clone(),
+            selectable_options_count: selectable_options_count,
+        }),
+        PendingRequest.CreatePoll { chat_id: chat_id.clone() },
+    )
+}
+
+/// Answers one option of an interactive message of a business bot.
+pub fn RpcClient.request_interactive_reply(
+    mut client: RpcClient,
+    client_message_id: str,
+    chat_id: str,
+    message_id: str,
+    option: wf.protocol.InteractiveOption,
+    button_text: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    let label: str = option.label.clone()
+    client.send(
+        wf.protocol.RpcRequest_Request.SendInteractiveReply(wf.protocol.SendInteractiveReplyRequest {
+            client_message_id: client_message_id.clone(),
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+            label: option.label.clone(),
+            kind: option.kind.clone(),
+            flow_name: option.flow_name.clone(),
+            payload_json: option.payload_json.clone(),
+            option_id: option.id.clone(),
+            button_text: button_text.clone(),
+        }),
+        PendingRequest.InteractiveReply {
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+            label: label,
+        },
+    )
+}
+
+/// Votes one poll.
+pub fn RpcClient.request_vote_poll(
+    mut client: RpcClient,
+    chat_id: str,
+    poll_message_id: str,
+    selected_options: std.Vec<str>,
+    generation: u64,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.VotePoll(wf.protocol.VotePollRequest {
+            chat_id: chat_id.clone(),
+            poll_message_id: poll_message_id.clone(),
+            selected_options: selected_options.clone(),
+        }),
+        PendingRequest.VotePoll {
+            chat_id: chat_id.clone(),
+            poll_message_id: poll_message_id.clone(),
+            generation: generation,
+        },
+    )
+}
+
+/// The statuses of the profile.
+pub fn RpcClient.request_statuses(mut client: RpcClient) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.ListStatuses(wf.protocol.ListStatusesRequest {}),
+        PendingRequest.Statuses,
+    )
+}
+
+/// Subscribes to one newsletter.
+pub fn RpcClient.request_subscribe_newsletter(
+    mut client: RpcClient,
+    invite_key: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.SubscribeNewsletter(wf.protocol.SubscribeNewsletterRequest {
+            invite_key: invite_key.clone(),
+        }),
+        PendingRequest.SubscribeNewsletter,
+    )
+}
+
+/// The newsletters the account is subscribed to.
+pub fn RpcClient.request_newsletters(mut client: RpcClient) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.ListNewsletters(wf.protocol.ListNewslettersRequest {}),
+        PendingRequest.Newsletters,
+    )
+}
+
+/// The posts of one newsletter.
+pub fn RpcClient.request_newsletter_messages(
+    mut client: RpcClient,
+    jid: str,
+    limit: i32,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.ListNewsletterMessages(wf.protocol.ListNewsletterMessagesRequest {
+            jid: jid.clone(),
+            limit: limit,
+        }),
+        PendingRequest.NewsletterMessages { jid: jid.clone() },
+    )
+}
+
+/// Unsubscribes from one newsletter.
+pub fn RpcClient.request_unsubscribe_newsletter(
+    mut client: RpcClient,
+    jid: str,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.UnsubscribeNewsletter(wf.protocol.UnsubscribeNewsletterRequest {
+            jid: jid.clone(),
+        }),
+        PendingRequest.UnsubscribeNewsletter { jid: jid.clone() },
+    )
+}
+
+/// Pins or unpins one conversation.
+pub fn RpcClient.request_set_chat_pin(
+    mut client: RpcClient,
+    chat_id: str,
+    pinned: bool,
+    previous_pinned: bool,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.SetChatPin(wf.protocol.SetChatPinRequest {
+            chat_id: chat_id.clone(),
+            pinned: pinned,
+        }),
+        PendingRequest.SetChatPin {
+            chat_id: chat_id.clone(),
+            previous_pinned: previous_pinned,
+        },
+    )
+}
+
+/// Archives or unarchives one conversation.
+pub fn RpcClient.request_set_chat_archive(
+    mut client: RpcClient,
+    chat_id: str,
+    archived: bool,
+    previous_archived: bool,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.SetChatArchive(wf.protocol.SetChatArchiveRequest {
+            chat_id: chat_id.clone(),
+            archived: archived,
+        }),
+        PendingRequest.SetChatArchive {
+            chat_id: chat_id.clone(),
+            previous_archived: previous_archived,
+        },
+    )
+}
+
+/// Mutes or unmutes one conversation.
+pub fn RpcClient.request_set_chat_mute(
+    mut client: RpcClient,
+    chat_id: str,
+    mute_until_ms: i64,
+    previous_muted: bool,
+    previous_mute_until_ms: i64,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.SetChatMute(wf.protocol.SetChatMuteRequest {
+            chat_id: chat_id.clone(),
+            mute_until_ms: mute_until_ms,
+        }),
+        PendingRequest.SetChatMute {
+            chat_id: chat_id.clone(),
+            previous_muted: previous_muted,
+            previous_mute_until_ms: previous_mute_until_ms,
+        },
+    )
+}
+
+/// Blocks or unblocks one conversation.
+pub fn RpcClient.request_set_chat_block(
+    mut client: RpcClient,
+    chat_id: str,
+    blocked: bool,
+    previous_blocked: bool,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.SetChatBlock(wf.protocol.SetChatBlockRequest {
+            chat_id: chat_id.clone(),
+            blocked: blocked,
+        }),
+        PendingRequest.SetChatBlock {
+            chat_id: chat_id.clone(),
+            previous_blocked: previous_blocked,
+        },
+    )
+}
+
+/// Clears all messages from one conversation while keeping the chat.
+pub fn RpcClient.request_clear_chat(
+    mut client: RpcClient,
+    chat_id: str,
+    delete_starred: bool,
+    delete_media: bool,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.ClearChat(wf.protocol.ClearChatRequest {
+            chat_id: chat_id.clone(),
+            delete_starred: delete_starred,
+            delete_media: delete_media,
+        }),
+        PendingRequest.ClearChat { chat_id: chat_id.clone() },
+    )
+}
+
+/// Deletes one conversation and all of its messages.
+pub fn RpcClient.request_delete_chat(
+    mut client: RpcClient,
+    chat_id: str,
+    delete_media: bool,
+) -> std.Result<u64, wf.protocol.TransportError> needs { std.sys.Fs, std.sys.Clock } {
+    client.send(
+        wf.protocol.RpcRequest_Request.DeleteChat(wf.protocol.DeleteChatRequest {
+            chat_id: chat_id.clone(),
+            delete_media: delete_media,
+        }),
+        PendingRequest.DeleteChat { chat_id: chat_id.clone() },
+    )
+}
+
+/// Asks the sidecar to stop.
+pub fn RpcClient.request_shutdown(mut client: RpcClient) -> std.Result<u64, wf.protocol.TransportError> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    client.send(
+        wf.protocol.RpcRequest_Request.Shutdown(wf.protocol.ShutdownRequest {}),
+        PendingRequest.Shutdown,
+    )
+}
+
+/// Stops the sidecar and waits for it to end, before the update replaces
+/// its executable. The wait is bounded by the transport grace (8 s here,
+/// the same bound as the Rust caller).
+pub fn RpcClient.stop_backend(mut client: RpcClient) needs { std.sys.Process } {
+    client.backend.stop_backend()
+}
+
+/// Forcefully stops the sidecar immediately and clears pending requests.
+pub fn RpcClient.force_stop_backend(mut client: RpcClient) needs { std.sys.Process } {
+    client.backend.kill_now()
+    client.tracker.clear()
+    client.pending.clear()
+}
+
+/// Starts the sidecar again after a failed update or manual recovery.
+pub fn RpcClient.restart_backend(mut client: RpcClient) -> std.Result<(), RpcClientError> needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+} {
+    let outcome: std.Result<(), RpcClientError> = match client.backend.restart_real() {
+        .Ok(_) => .Ok(()),
+        .Err(error) => return .Err(error),
+    }
+    // The old requests died with the old process: none can be answered,
+    // so their entries must not wait for a deadline.
+    client.tracker.clear()
+    client.pending.clear()
+    outcome
+}
+
+/// Classify an inbound message of the backend.
+pub fn RpcClient.handle_incoming(mut client: RpcClient, message: wf.protocol.BridgeMessage) -> RpcIncoming {
+    let envelope: wf.protocol.Envelope = match message {
+        .Envelope(value) => value,
+        .Exited(exit) => {
+            client.tracker.clear()
+            client.pending.clear()
+            // Both exit classes share the terminal screen, matching the
+            // Rust client; the structured kind is consumed here.
+            return RpcIncoming.Exited(exit.message.clone())
+        },
+    }
+    let request_id: u64 = envelope.request_id
+    match envelope.body {
+        .Some(.Response(response)) => {
+            client.tracker.complete(request_id)
+            match client.pending.remove(request_id) {
+                .Some(slot) => RpcIncoming.Response { pending: slot.pending, response: response.clone() },
+                .None => RpcIncoming.Ignore,
+            }
+        },
+        .Some(.Event(event)) => if request_id == 0u64 {
+            RpcIncoming.Event(event.clone())
+        } else {
+            RpcIncoming.Invalid
+        },
+        _ => RpcIncoming.Invalid,
+    }
+}
+
+/// The requests that outlived their deadline, oldest id first.
+pub fn RpcClient.expire(mut client: RpcClient) -> std.Vec<(u64, PendingRequest)> needs { std.sys.Clock } {
+    let expired = client.tracker.expire(RpcClient.elapsed_ms(client))
+    let out: std.Vec<(u64, PendingRequest)> = []
+    for item in expired {
+        let request_id: u64 = item.request_id
+        match client.pending.remove(request_id) {
+            .Some(slot) => out.push((request_id, slot.pending)),
+            .None => (),
+        }
+    }
+    out
+}
+
+/// The requests that are still in flight.
+pub fn RpcClient.pending_requests(client: RpcClient) -> std.Vec<PendingRequest> {
+    let out: std.Vec<PendingRequest> = []
+    for slot in client.pending.values() {
+        out.push(slot.pending.clone())
+    }
+    out
+}
+
+/// How many media downloads are in flight.
+pub fn RpcClient.pending_media_count(client: RpcClient) -> u64 {
+    let count: u64 = 0u64
+    for slot in client.pending.values() {
+        if slot.pending.is_media() {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Whether a logout is still in flight.
+pub fn RpcClient.logout_pending(client: RpcClient) -> bool {
+    for slot in client.pending.values() {
+        match slot.pending {
+            .Logout => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Forget every pending request.
+pub fn RpcClient.clear_pending(mut client: RpcClient) {
+    client.tracker.clear()
+    client.pending.clear()
+}
+
+/// Consume the client and reap any live sidecar (the Drop port).
+pub fn RpcClient.close(move client: RpcClient) needs { std.sys.Process } {
+    match move client.backend {
+        .Real(backend) => wf.protocol.BackendClient.close(move backend),
+        .Fake(fake) => {
+            let _ = fake
+            ()
+        },
+    }
+}
+
+/// Restart the real sidecar process; the fake backend has no process.
+priv fn Backend.restart_real(mut backend: Backend) -> std.Result<(), RpcClientError> needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+} {
+    let outcome: std.Result<(), RpcClientError> = .Ok(())
+    match move backend {
+        .Real(client) => {
+            let command_pair = backend_command()
+            match command_pair {
+                .Err(error) => {
+                    backend = .Real(client)
+                    outcome = .Err(error)
+                },
+                .Ok(pair) => {
+                    let command = pair.0
+                    let executable = pair.1
+                    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+                        .Ok(std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?)
+                    } catch { e => .Err(e) }
+                    match spawned {
+                        .Err(error) => {
+                            backend = .Real(client)
+                            outcome = .Err(.Io(std.sys.IoError.with_path(error, "start backend")))
+                        },
+                        .Ok(child) => {
+                            let restarted: std.Result<(), wf.protocol.TransportError> =
+                                wf.protocol.BackendClient.restart_with(mut client, move child)
+                            backend = .Real(client)
+                            match restarted {
+                                .Ok(_) => outcome = .Ok(()),
+                                .Err(error) => outcome = .Err(.Transport(error)),
+                            }
+                        },
+                    }
+                    let _ = executable
+                },
+            }
+        },
+        .Fake(fake) => {
+            backend = .Fake(fake)
+            outcome = .Ok(())
+        },
+    }
+    outcome
+}
+
+/// Generate a v4 UUID string; falls back to a clock-derived UUID if the
+/// Random service is unavailable (same helper as wf.mcp.tools).
+priv fn uuid4() -> str needs { std.sys.Random, std.sys.Clock } {
+    let generated: std.Option<std.Uuid> = try {
+        .Some(std.Uuid.v4()?)
+    } catch { _ => .None }
+    match generated {
+        .Some(value) => value.text(),
+        .None => uuid4_fallback(),
+    }
+}
+
+@overflow(wrap)
+priv fn uuid4_fallback() -> str needs { std.sys.Clock } {
+    let bytes: [u8; 16] = [0u8; 16]
+    let stamp: u64 = std.time.wall_ns().to_u64()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        bytes[i] = ((stamp >> ((i % 8u64) * 8u64)) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    bytes[6] = (bytes[6] & 0x0fu8) | 0x40u8
+    bytes[8] = (bytes[8] & 0x3fu8) | 0x80u8
+    let hex: str = "0123456789abcdef"
+    let out: str = ""
+    let index: u64 = 0u64
+    while index < 16u64 {
+        let byte: u64 = bytes[index].to_u64()
+        if index == 4u64 || index == 6u64 || index == 8u64 || index == 10u64 {
+            out.push("-")
+        }
+        let high: u64 = (byte >> 4u64) & 0x0fu64
+        let low: u64 = byte & 0x0fu64
+        out.push(hex[high..high + 1u64])
+        out.push(hex[low..low + 1u64])
+        index += 1u64
+    }
+    out
+}
+
+/// Spawn the Go sidecar and hand the process over to the transport.
+priv fn spawn_backend() -> std.Result<wf.protocol.BackendClient, RpcClientError> needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+} {
+    match backend_command() {
+        .Err(error) => .Err(error),
+        .Ok(pair) => {
+            let command = pair.0
+            let executable: str = pair.1
+            let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+                .Ok(std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?)
+            } catch { e => .Err(e) }
+            match spawned {
+                .Err(error) => .Err(.Io(std.sys.IoError.with_path(error, "start backend"))),
+                .Ok(child) => {
+                    let _ = executable
+                    match wf.protocol.BackendClient.from_child(move child) {
+                        .Ok(client) => .Ok(client),
+                        .Err(error) => .Err(.Transport(error)),
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// The command of the sidecar, shared by the first start and a restart.
+priv fn backend_command() -> std.Result<(std.sys.Command, str), RpcClientError> needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+} {
+    match backend_executable() {
+        .Err(error) => .Err(error),
+        .Ok(executable) => {
+            let data_dir: str = wf.model.data_dir()
+            let created: std.Result<(), std.sys.IoError> = try {
+                .Ok(std.sys.Fs.make_dir_all(data_dir.clone())?)
+            } catch { e => .Err(e) }
+            match created {
+                .Err(error) => .Err(.Io(error)),
+                .Ok(_) => {
+                    let log_file: str = std.path.join(data_dir.clone(), "backend.log")
+                    let command = std.sys.command(executable.clone())
+                    std.sys.arg(mut command, "--stdio")
+                    std.sys.arg(mut command, "--data-dir")
+                    std.sys.arg(mut command, data_dir.clone())
+                    std.sys.arg(mut command, "--log-file")
+                    std.sys.arg(mut command, log_file)
+                    .Ok((command, executable))
+                },
+            }
+        },
+    }
+}
+
+/// Where the Go sidecar is: WHATFAST_BACKEND first, then next to the app.
+priv fn backend_executable() -> std.Result<str, RpcClientError> needs { std.sys.Process, std.sys.Env } {
+    match std.sys.Env.var("WHATFAST_BACKEND") {
+        .Some(path) => .Ok(path),
+        .None => {
+            let current_result: std.Result<str, std.sys.IoError> = try {
+                .Ok(std.sys.Process.self_path()?)
+            } catch { e => .Err(e) }
+            match current_result {
+                .Err(error) => .Err(.Io(error)),
+                .Ok(current) => {
+                    let parent: str = try {
+                        std.path.parent_in(std.path.host_flavor(), current.clone())?
+                    } catch { _ => "" }
+                    let base: str = if parent.is_empty() { "." } else { parent }
+                    let name: str = if std.os.target() is .Windows {
+                        "whatfast-backend.exe"
+                    } else {
+                        "whatfast-backend"
+                    }
+                    .Ok(std.path.join(base, name))
+                },
+            }
+        },
+    }
+}

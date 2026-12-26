@@ -1,0 +1,1823 @@
+// State-machine tests for the request lifecycle client (wf.app.rpc), the
+// Blood port of crates/whatfast-ui/src/rpc.rs.
+//
+// The demonstration fake backend runs synchronously over std.sys.MemFs and
+// std.sys.Clock.Test drives deadlines, retries and the live event loop.
+
+namespace wf.app.rpc_tests
+
+priv fn fake_config(live_events: bool) -> wf.protocol.FakeConfig {
+    wf.protocol.FakeConfig {
+        profile_dir: "C:/wf-profile",
+        pairing: false,
+        performance_fixture: false,
+        live_events: live_events,
+        now_ms: 1_770_000_000_000i64,
+    }
+}
+
+priv fn fake_client(live_events: bool) -> wf.app.rpc.RpcClient needs { std.sys.Clock } {
+    let backend: wf.protocol.FakeBackend = wf.protocol.FakeBackend.new(fake_config(live_events))
+    wf.app.rpc.RpcClient.with_fake(backend)
+}
+
+priv fn hello_request() -> wf.protocol.RpcRequest_Request {
+    wf.protocol.RpcRequest_Request.Hello(wf.protocol.HelloRequest {
+        desktop_version: "whatfast-test/1.0",
+        minimum_protocol_version: 1u32,
+        maximum_protocol_version: wf.protocol.PROTOCOL_VERSION,
+        agent_id: "agent-test",
+        agent_token: "token-test",
+    })
+}
+
+priv fn ok_id(result: std.Result<u64, wf.protocol.TransportError>) -> u64 {
+    match result {
+        .Ok(id) => id,
+        .Err(_) => {
+            assert false
+            0u64
+        },
+    }
+}
+
+/// Poll the fake backend until a response arrives, skipping events.
+priv fn wait_response(
+    mut client: wf.app.rpc.RpcClient,
+    limit: u64,
+) -> std.Option<(wf.app.rpc.PendingRequest, wf.protocol.RpcResponse)> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let found: std.Option<(wf.app.rpc.PendingRequest, wf.protocol.RpcResponse)> = .None
+    let steps: u64 = 0u64
+    while found.is_none() && steps < limit {
+        match client.try_poll() {
+            .Some(message) => match client.handle_incoming(message) {
+                .Response { pending, response } => {
+                    found = .Some((pending, response))
+                },
+                .Event(_) => (),
+                .Ignore => (),
+                .Invalid => {
+                    assert false
+                    break
+                },
+                .Exited(_) => {
+                    assert false
+                    break
+                },
+            },
+            .None => break,
+        }
+        steps += 1u64
+    }
+    found
+}
+
+priv fn class_timeout(pending: wf.app.rpc.PendingRequest) -> u64 {
+    pending.class().timeout_ms()
+}
+
+priv fn event_envelope(request_id: u64) -> wf.protocol.Envelope {
+    wf.protocol.Envelope {
+        protocol_version: wf.protocol.PROTOCOL_VERSION,
+        request_id: request_id,
+        body: .Some(wf.protocol.Envelope_Body.Event(wf.protocol.BackendEvent {
+            sequence: 7u64,
+            event: .Some(wf.protocol.BackendEvent_Event.PairingQr(wf.protocol.PairingQr {
+                code: "qr-test",
+                expires_at_ms: 4_102_444_800_000i64,
+            })),
+        })),
+    }
+}
+
+priv fn response_envelope(request_id: u64, response: wf.protocol.RpcResponse) -> wf.protocol.Envelope {
+    wf.protocol.Envelope {
+        protocol_version: wf.protocol.PROTOCOL_VERSION,
+        request_id: request_id,
+        body: .Some(wf.protocol.Envelope_Body.Response(response.clone())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constants, class mapping, media classification and retry backoff
+// ---------------------------------------------------------------------------
+
+test "constants keep the Rust sweep, repair and protocol values" {
+    assert wf.app.rpc.PROTOCOL_VERSION == 27u32
+    assert wf.app.rpc.TIMEOUT_SWEEP_INTERVAL == std.time.seconds(1i64)
+    assert wf.app.rpc.REACTION_REPAIR_RETRY == std.time.seconds(601i64)
+}
+
+test "PendingRequest.class maps every variant to its transport deadline" {
+    // Control: 15 s.
+    assert class_timeout(wf.app.rpc.PendingRequest.Hello) == 15_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.Auth) == 15_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.Reconnect) == 15_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.Shutdown) == 15_000u64
+
+    // Read: 30 s, including the three media downloads kept from the origin.
+    assert class_timeout(wf.app.rpc.PendingRequest.Chats { cursor: "" }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.Messages { chat_id: "c", prepend: false, generation: 1u64 }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.Search { query: "q", generation: 1u64 }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.OpenContact) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.MessagesAround { chat_id: "c", message_id: "m", generation: 1u64 }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.OpenMessageWindow { chat_id: "c", generation: 1u64 }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.MessagesAfter { chat_id: "c", generation: 1u64 }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.Avatar { chat_id: "c" }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.ParticipantAvatar { participant_id: "p" }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.ChatInfo { chat_id: "c" }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.ChatMedia { chat_id: "c", category: "media" }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.MentionDirectory { chat_id: "c" }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.MessageImage { chat_id: "c", message_id: "m" }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.BotPicture { message_id: "m", url: "https://a" }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SyncStatus) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.OlderHistory { chat_id: "c" }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.HistoryCoverage { chat_id: "c" }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.HistoryOverview) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.IntegrityStatus) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.StorageUsage) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.Stickers) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.PinnedMessages { chat_id: "c" }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.Statuses) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.Newsletters) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.NewsletterMessages { jid: "j" }) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.Schedules) == 30_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.LinkPreview { url: "https://a" }) == 30_000u64
+
+    // Write: 60 s.
+    assert class_timeout(wf.app.rpc.PendingRequest.Pairing) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SetTyping) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SendText { chat_id: "c", draft_text: "t", reply_to_message_id: .None, mentions: [], draft_id: .None }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SendImage { chat_id: "c", draft_text: "t", reply_to_message_id: .None, image_path: "p" }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SendSticker) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.InteractiveReply { chat_id: "c", message_id: "m", label: "l" }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SendReaction { chat_id: "c", message_id: "m", emoji: "e", client_reaction_id: "r", attempt: 1u8 }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.RepairRecentReactions { chat_id: "c" }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.MarkRead { chat_id: "c", previous_unread: 1u32 }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.Logout) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.CallPlace) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.CallAccept) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.CallReject) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.CallHangup) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.CallMute) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.CallAudio) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.CallVideo) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.RepairLocalCache) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.ClearMediaCache) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SendStickerFromLibrary { chat_id: "c", sticker_id: "s" }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SendContact { chat_id: "c", display_name: "d" }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.JoinGroup { invite_code: "i" }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.ForwardMessage { source_chat_id: "s", message_id: "m", target_chat_id: "t" }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.EditMessage { chat_id: "c", message_id: "m", draft_text: "t" }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.DeleteMessage { chat_id: "c", message_id: "m" }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SetMessagePin { chat_id: "c", message_id: "m", generation: 1u64 }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.CreatePoll { chat_id: "c" }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.VotePoll { chat_id: "c", poll_message_id: "m", generation: 1u64 }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SubscribeNewsletter) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.UnsubscribeNewsletter { jid: "j" }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SetChatPin { chat_id: "c", previous_pinned: false }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SetChatArchive { chat_id: "c", previous_archived: false }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SetChatMute { chat_id: "c", previous_muted: false, previous_mute_until_ms: 0i64 }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SetChatBlock { chat_id: "c", previous_blocked: false }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.ClearChat { chat_id: "c" }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.DeleteChat { chat_id: "c" }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.CreateGroup) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.AgentAsk { chat_id: "c" }) == 1_320_000u64
+
+    // Attachment class: 22 minutes.
+    assert class_timeout(wf.app.rpc.PendingRequest.SendAttachment {
+        chat_id: "c", draft_text: "t", reply_to_message_id: .None, tray_file: .None,
+    }) == 1_320_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SendZap { chat_id: "c" }) == 1_320_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.MessageAttachment { chat_id: "c", message_id: "m" }) == 1_320_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.MessageSound { chat_id: "c", message_id: "m" }) == 1_320_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SchedulePut) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.SchedulePause { id: 1i64 }) == 60_000u64
+    assert class_timeout(wf.app.rpc.PendingRequest.ScheduleRemove { id: 1i64 }) == 60_000u64
+}
+
+test "PendingRequest.is_media is true only for the six media requests" {
+    assert wf.app.rpc.PendingRequest.Avatar { chat_id: "c" }.is_media()
+    assert wf.app.rpc.PendingRequest.ParticipantAvatar { participant_id: "p" }.is_media()
+    assert wf.app.rpc.PendingRequest.MessageImage { chat_id: "c", message_id: "m" }.is_media()
+    assert wf.app.rpc.PendingRequest.BotPicture { message_id: "m", url: "https://a" }.is_media()
+    assert wf.app.rpc.PendingRequest.MessageAttachment { chat_id: "c", message_id: "m" }.is_media()
+    assert wf.app.rpc.PendingRequest.MessageSound { chat_id: "c", message_id: "m" }.is_media()
+
+    assert !wf.app.rpc.PendingRequest.SyncStatus.is_media()
+    assert !wf.app.rpc.PendingRequest.LinkPreview { url: "https://a" }.is_media()
+    assert !wf.app.rpc.PendingRequest.SendZap { chat_id: "c" }.is_media()
+    assert !wf.app.rpc.PendingRequest.SendAttachment {
+        chat_id: "c", draft_text: "t", reply_to_message_id: .None, tray_file: .None,
+    }.is_media()
+    assert !wf.app.rpc.PendingRequest.AgentAsk { chat_id: "c" }.is_media()
+    assert !wf.app.rpc.PendingRequest.OlderHistory { chat_id: "c" }.is_media()
+    assert !wf.app.rpc.PendingRequest.SendContact { chat_id: "c", display_name: "d" }.is_media()
+    assert !wf.app.rpc.PendingRequest.SetChatPin { chat_id: "c", previous_pinned: false }.is_media()
+    assert !wf.app.rpc.PendingRequest.Hello.is_media()
+}
+
+priv fn retry_is(value: std.Option<wf.app.rpc.Retry>, attempt: u8, seconds: i64) -> bool {
+    match value {
+        .Some(retry) => retry.attempt == attempt && retry.delay == std.time.seconds(seconds),
+        .None => false,
+    }
+}
+
+test "reaction_retry and avatar_retry grow linearly and stop at three" {
+    assert wf.app.rpc.reaction_retry(false, 0u8) is .None
+    assert retry_is(wf.app.rpc.reaction_retry(true, 0u8), 1u8, 1i64)
+    assert retry_is(wf.app.rpc.reaction_retry(true, 1u8), 2u8, 2i64)
+    assert retry_is(wf.app.rpc.reaction_retry(true, 2u8), 3u8, 3i64)
+    assert wf.app.rpc.reaction_retry(true, 3u8) is .None
+    assert wf.app.rpc.reaction_retry(true, 4u8) is .None
+
+    assert wf.app.rpc.avatar_retry(false, 0u8) is .None
+    assert retry_is(wf.app.rpc.avatar_retry(true, 0u8), 1u8, 5i64)
+    assert retry_is(wf.app.rpc.avatar_retry(true, 1u8), 2u8, 10i64)
+    assert retry_is(wf.app.rpc.avatar_retry(true, 2u8), 3u8, 15i64)
+    assert wf.app.rpc.avatar_retry(true, 3u8) is .None
+    assert wf.app.rpc.avatar_retry(true, 9u8) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Send lifecycle, correlation and incoming classification
+// ---------------------------------------------------------------------------
+
+test "disconnected client fails every send and rolls back pending state" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let client = wf.app.rpc.RpcClient.disconnected()
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 0u64
+        assert wf.app.rpc.RpcClient.pending_media_count(client) == 0u64
+        assert !wf.app.rpc.RpcClient.logout_pending(client)
+
+        match client.request_sync_status() {
+            .Err(error) => {
+                assert error.kind is .WriterUnavailable
+                assert error.message == "backend writer unavailable"
+            },
+            .Ok(_) => assert false,
+        }
+        match client.request_message_attachment("chat-0", "message-1") {
+            .Err(error) => assert error.kind is .WriterUnavailable,
+            .Ok(_) => assert false,
+        }
+        match client.send(hello_request(), wf.app.rpc.PendingRequest.Hello) {
+            .Err(error) => assert error.kind is .WriterUnavailable,
+            .Ok(_) => assert false,
+        }
+
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 0u64
+        assert wf.app.rpc.RpcClient.pending_media_count(client) == 0u64
+        std.sys.Clock.Test.advance(std.time.seconds(3_600i64))
+        assert wf.app.rpc.RpcClient.expire(mut client).len() == 0u64
+        assert client.try_poll() is .None
+        wf.app.rpc.RpcClient.close(move client)
+    }
+}
+
+test "fake backend handshake, sync status, older history events and late responses" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let client = fake_client(false)
+
+        // Hello handshake: request id 1, pending until the response arrives.
+        let hello_id = ok_id(client.send(hello_request(), wf.app.rpc.PendingRequest.Hello))
+        assert hello_id == 1u64
+        let pending = wf.app.rpc.RpcClient.pending_requests(client)
+        assert pending.len() == 1u64
+        match pending[0] {
+            .Hello => (),
+            _ => assert false,
+        }
+        match client.try_poll() {
+            .Some(message) => match client.handle_incoming(message) {
+                .Response { pending, response } => {
+                    match pending {
+                        .Hello => (),
+                        _ => assert false,
+                    }
+                    match response.result {
+                        .Some(.Hello(hello)) => {
+                            assert hello.backend_version == "fake-0.1"
+                            assert hello.protocol_version == wf.protocol.PROTOCOL_VERSION
+                        },
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 0u64
+
+        // Sync status: response correlates with the pending variant.
+        let sync_id = ok_id(client.request_sync_status())
+        assert sync_id == 2u64
+        let sync_drained = wait_response(mut client, 10u64)
+        match sync_drained {
+            .Some(pair) => {
+                match pair.0 {
+                    .SyncStatus => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SyncStatus(sync)) => match sync.status {
+                        .Some(status) => {
+                            assert status.phase is .Complete
+                            assert status.revision == 1u64
+                            assert status.chats_processed == 10_000u64
+                            assert status.detail == "Up to date"
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // A duplicate response for the completed id is ignored.
+        let duplicate = response_envelope(2u64, wf.protocol.RpcResponse { result: .Some(.SyncStatus(wf.protocol.SyncStatusResponse {})) })
+        match client.handle_incoming(wf.protocol.BridgeMessage.Envelope(duplicate)) {
+            .Ignore => (),
+            _ => assert false,
+        }
+
+        // Older history publishes the coverage event before its response.
+        let older_id = ok_id(client.request_older_history("chat-0"))
+        assert older_id == 3u64
+        match client.try_poll() {
+            .Some(message) => match client.handle_incoming(message) {
+                .Event(event) => match event.event {
+                    .Some(.HistoryCoverageChanged(changed)) => match changed.coverage {
+                        .Some(coverage) => {
+                            assert coverage.state is .Exhausted
+                            assert coverage.chat_id == "chat-0"
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        // The event did not complete the request.
+        let still_pending = wf.app.rpc.RpcClient.pending_requests(client)
+        assert still_pending.len() == 1u64
+        match still_pending[0] {
+            .OlderHistory { chat_id } => assert chat_id == "chat-0",
+            _ => assert false,
+        }
+        match client.try_poll() {
+            .Some(message) => match client.handle_incoming(message) {
+                .Response { pending, response } => {
+                    match pending {
+                        .OlderHistory { chat_id } => assert chat_id == "chat-0",
+                        _ => assert false,
+                    }
+                    match response.result {
+                        .Some(.RequestOlderHistory(older)) => match older.coverage {
+                            .Some(coverage) => {
+                                assert coverage.state is .Requesting
+                                assert coverage.detail.contains("Requesting 50 older messages")
+                            },
+                            .None => assert false,
+                        },
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 0u64
+        assert client.try_poll() is .None
+        wf.app.rpc.RpcClient.close(move client)
+    }
+}
+
+test "handle_incoming classifies events, invalid envelopes, ignores and exits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let client = fake_client(false)
+        let sent = ok_id(client.request_sync_status())
+        assert sent == 1u64
+
+        // An event with request_id 0 is a real event and leaves pending intact.
+        match client.handle_incoming(wf.protocol.BridgeMessage.Envelope(event_envelope(0u64))) {
+            .Event(event) => {
+                assert event.sequence == 7u64
+                match event.event {
+                    .Some(.PairingQr(qr)) => assert qr.code == "qr-test",
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 1u64
+
+        // An event with a non-zero request id is invalid.
+        match client.handle_incoming(wf.protocol.BridgeMessage.Envelope(event_envelope(9u64))) {
+            .Invalid => (),
+            _ => assert false,
+        }
+
+        // A request envelope is not something the backend sends.
+        let request_env = wf.protocol.Envelope {
+            protocol_version: wf.protocol.PROTOCOL_VERSION,
+            request_id: 0u64,
+            body: .Some(wf.protocol.Envelope_Body.Request(wf.protocol.RpcRequest {
+                request: .Some(hello_request()),
+            })),
+        }
+        match client.handle_incoming(wf.protocol.BridgeMessage.Envelope(request_env)) {
+            .Invalid => (),
+            _ => assert false,
+        }
+
+        // An envelope without a body is invalid.
+        let empty_env = wf.protocol.Envelope {
+            protocol_version: wf.protocol.PROTOCOL_VERSION,
+            request_id: 1u64,
+            body: .None,
+        }
+        match client.handle_incoming(wf.protocol.BridgeMessage.Envelope(empty_env)) {
+            .Invalid => (),
+            _ => assert false,
+        }
+
+        // A response for an unknown request is ignored.
+        let unknown = response_envelope(999u64, wf.protocol.RpcResponse { result: .None })
+        match client.handle_incoming(wf.protocol.BridgeMessage.Envelope(unknown)) {
+            .Ignore => (),
+            _ => assert false,
+        }
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 1u64
+
+        // A transient exit clears every pending request and reports the text.
+        let exited = wf.protocol.BridgeMessage.Exited(wf.protocol.BridgeExit {
+            kind: .Transient,
+            message: "backend transport failed: broken pipe",
+        })
+        match client.handle_incoming(exited) {
+            .Exited(message) => assert message == "backend transport failed: broken pipe",
+            _ => assert false,
+        }
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 0u64
+        std.sys.Clock.Test.advance(std.time.seconds(3_600i64))
+        assert wf.app.rpc.RpcClient.expire(mut client).len() == 0u64
+        let late = response_envelope(sent, wf.protocol.RpcResponse { result: .None })
+        match client.handle_incoming(wf.protocol.BridgeMessage.Envelope(late)) {
+            .Ignore => (),
+            _ => assert false,
+        }
+        wf.app.rpc.RpcClient.close(move client)
+
+        // A fatal exit shares the same terminal classification.
+        let second = fake_client(false)
+        let id2 = ok_id(second.request_shutdown())
+        assert id2 == 1u64
+        let fatal = wf.protocol.BridgeMessage.Exited(wf.protocol.BridgeExit {
+            kind: .Fatal,
+            message: "unsupported_protocol: protocol version 26",
+        })
+        match second.handle_incoming(fatal) {
+            .Exited(message) => assert message == "unsupported_protocol: protocol version 26",
+            _ => assert false,
+        }
+        assert wf.app.rpc.RpcClient.pending_requests(second).len() == 0u64
+        wf.app.rpc.RpcClient.close(move second)
+    }
+}
+
+test "pending introspection: media count, logout flag and snapshots" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let client = fake_client(false)
+        assert ok_id(client.request_sync_status()) == 1u64
+        assert ok_id(client.request_message_attachment("chat-0", "message-1")) == 2u64
+        assert ok_id(client.request_message_sound("chat-0", "message-964")) == 3u64
+        assert ok_id(client.request_stickers()) == 4u64
+        assert ok_id(client.send(
+            wf.protocol.RpcRequest_Request.Logout(wf.protocol.LogoutRequest {}),
+            wf.app.rpc.PendingRequest.Logout,
+        )) == 5u64
+
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 5u64
+        assert wf.app.rpc.RpcClient.pending_media_count(client) == 2u64
+        assert wf.app.rpc.RpcClient.logout_pending(client)
+
+        // pending_requests returns cloned snapshots, not a live view.
+        let snapshot = wf.app.rpc.RpcClient.pending_requests(client)
+        assert snapshot.len() == 5u64
+        snapshot.push(wf.app.rpc.PendingRequest.SyncStatus)
+        snapshot.push(wf.app.rpc.PendingRequest.MessageImage { chat_id: "chat-0", message_id: "message-1" })
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 5u64
+        assert wf.app.rpc.RpcClient.pending_media_count(client) == 2u64
+
+        // Clearing forgets the tracker and the pending map, so late answers
+        // that were already queued are ignored.
+        wf.app.rpc.RpcClient.clear_pending(mut client)
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 0u64
+        assert wf.app.rpc.RpcClient.pending_media_count(client) == 0u64
+        assert !wf.app.rpc.RpcClient.logout_pending(client)
+        std.sys.Clock.Test.advance(std.time.seconds(3_600i64))
+        assert wf.app.rpc.RpcClient.expire(mut client).len() == 0u64
+        match client.try_poll() {
+            .Some(message) => match client.handle_incoming(message) {
+                .Ignore => (),
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        wf.app.rpc.RpcClient.close(move client)
+    }
+}
+
+test "expire drops requests at their class deadline, oldest id first" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let client = fake_client(false)
+        // 1: control 15 s, 2: read 30 s, 3: write 60 s, 4: attachment 22 min,
+        // 5: read 30 s (same deadline as 2).
+        assert ok_id(client.send(hello_request(), wf.app.rpc.PendingRequest.Hello)) == 1u64
+        assert ok_id(client.request_sync_status()) == 2u64
+        assert ok_id(client.request_repair_local_cache()) == 3u64
+        assert ok_id(client.request_message_attachment("chat-0", "message-1")) == 4u64
+        assert ok_id(client.request_stickers()) == 5u64
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 5u64
+
+        std.sys.Clock.Test.advance(std.time.millis(14_999i64))
+        assert wf.app.rpc.RpcClient.expire(mut client).len() == 0u64
+        std.sys.Clock.Test.advance(std.time.millis(1i64))
+        let control = wf.app.rpc.RpcClient.expire(mut client)
+        assert control.len() == 1u64
+        assert control[0].0 == 1u64
+        match control[0].1 {
+            .Hello => (),
+            _ => assert false,
+        }
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 4u64
+
+        // Two reads expire together at 30 s, ordered by ascending id.
+        std.sys.Clock.Test.advance(std.time.millis(15_000i64))
+        let reads = wf.app.rpc.RpcClient.expire(mut client)
+        assert reads.len() == 2u64
+        assert reads[0].0 == 2u64
+        match reads[0].1 {
+            .SyncStatus => (),
+            _ => assert false,
+        }
+        assert reads[1].0 == 5u64
+        match reads[1].1 {
+            .Stickers => (),
+            _ => assert false,
+        }
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 2u64
+
+        std.sys.Clock.Test.advance(std.time.millis(29_999i64))
+        assert wf.app.rpc.RpcClient.expire(mut client).len() == 0u64
+        std.sys.Clock.Test.advance(std.time.millis(1i64))
+        let writes = wf.app.rpc.RpcClient.expire(mut client)
+        assert writes.len() == 1u64
+        assert writes[0].0 == 3u64
+        match writes[0].1 {
+            .RepairLocalCache => (),
+            _ => assert false,
+        }
+
+        std.sys.Clock.Test.advance(std.time.millis(1_260_000i64))
+        let attachments = wf.app.rpc.RpcClient.expire(mut client)
+        assert attachments.len() == 1u64
+        assert attachments[0].0 == 4u64
+        match attachments[0].1 {
+            .MessageAttachment { chat_id, message_id } => {
+                assert chat_id == "chat-0"
+                assert message_id == "message-1"
+            },
+            _ => assert false,
+        }
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 0u64
+
+        std.sys.Clock.Test.advance(std.time.seconds(86_400i64))
+        assert wf.app.rpc.RpcClient.expire(mut client).len() == 0u64
+
+        // A response that arrives after its request expired is ignored.
+        let late = response_envelope(2u64, wf.protocol.RpcResponse { result: .None })
+        match client.handle_incoming(wf.protocol.BridgeMessage.Envelope(late)) {
+            .Ignore => (),
+            _ => assert false,
+        }
+        wf.app.rpc.RpcClient.close(move client)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Demonstration fake backend timing and environment
+// ---------------------------------------------------------------------------
+
+test "fake live events wait 3 s after handshake and repeat every 4 s" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let client = fake_client(true)
+        // Before the handshake no live event is published.
+        std.sys.Clock.Test.advance(std.time.seconds(10i64))
+        assert client.try_poll() is .None
+
+        // Handshake at t = 10 s schedules the first pair for t = 13 s.
+        assert ok_id(client.send(hello_request(), wf.app.rpc.PendingRequest.Hello)) == 1u64
+        match client.try_poll() {
+            .Some(message) => match client.handle_incoming(message) {
+                .Response { pending, .. } => match pending {
+                    .Hello => (),
+                    _ => assert false,
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        assert client.try_poll() is .None
+
+        std.sys.Clock.Test.advance(std.time.millis(2_999i64))
+        assert client.try_poll() is .None
+        std.sys.Clock.Test.advance(std.time.millis(1i64))
+
+        // First pair: MessageUpserted then ChatUpserted.
+        match client.try_poll() {
+            .Some(message) => match client.handle_incoming(message) {
+                .Event(event) => match event.event {
+                    .Some(.MessageUpserted(upserted)) => match upserted.message {
+                        .Some(msg) => {
+                            assert msg.id == "message-live-1"
+                            assert msg.chat_id == "chat-0"
+                            assert !msg.from_me
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        match client.try_poll() {
+            .Some(message) => match client.handle_incoming(message) {
+                .Event(event) => match event.event {
+                    .Some(.ChatUpserted(upserted)) => match upserted.chat {
+                        .Some(chat) => assert chat.id == "chat-0",
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        assert client.try_poll() is .None
+
+        // No second pair until 4 s later (t = 17 s).
+        std.sys.Clock.Test.advance(std.time.millis(3_999i64))
+        assert client.try_poll() is .None
+        std.sys.Clock.Test.advance(std.time.millis(1i64))
+        match client.try_poll() {
+            .Some(message) => match client.handle_incoming(message) {
+                .Event(event) => match event.event {
+                    .Some(.MessageUpserted(upserted)) => match upserted.message {
+                        .Some(msg) => assert msg.id == "message-live-2",
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        // The second event of the pair is already queued, even at the same instant.
+        match client.try_poll() {
+            .Some(message) => match client.handle_incoming(message) {
+                .Event(event) => match event.event {
+                    .Some(.ChatUpserted(_)) => (),
+                    _ => assert false,
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        // A poll after a stall catches up the batches of t = 21 s and t = 25 s.
+        std.sys.Clock.Test.advance(std.time.seconds(8i64))
+        match client.try_poll() {
+            .Some(message) => match client.handle_incoming(message) {
+                .Event(event) => match event.event {
+                    .Some(.MessageUpserted(upserted)) => match upserted.message {
+                        .Some(msg) => assert msg.id == "message-live-3",
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        let drained_events: u64 = 1u64
+        let finished: bool = false
+        while !finished {
+            match client.try_poll() {
+                .Some(message) => match client.handle_incoming(message) {
+                    .Event(_) => drained_events += 1u64,
+                    _ => assert false,
+                },
+                .None => finished = true,
+            }
+        }
+        assert drained_events == 4u64
+        wf.app.rpc.RpcClient.close(move client)
+
+        // With live events off, nothing is published after the handshake.
+        let quiet = fake_client(false)
+        assert ok_id(quiet.send(hello_request(), wf.app.rpc.PendingRequest.Hello)) == 1u64
+        match quiet.try_poll() {
+            .Some(_) => (),
+            .None => assert false,
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(3_600i64))
+        assert quiet.poll(50_000u64) is .None
+        wf.app.rpc.RpcClient.close(move quiet)
+    }
+}
+
+test "start(true) builds the fake backend from environment variables" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+    } {
+        std.sys.Env.Test.unset("WHATFAST_FAKE_PAIRING")
+        std.sys.Env.Test.unset("WHATFAST_PERF_FIXTURE")
+        std.sys.Env.Test.unset("WHATFAST_FAKE_LIVE_EVENTS")
+        std.sys.Env.Test.set("WHATFAST_DATA_DIR", "C:/wf-rpc-profile")
+
+        match wf.app.rpc.RpcClient.start(true) {
+            .Ok(client) => {
+                assert ok_id(client.send(hello_request(), wf.app.rpc.PendingRequest.Hello)) == 1u64
+                let drained = wait_response(mut client, 10u64)
+                match drained {
+                    .Some(pair) => match pair.1.result {
+                        .Some(.Hello(hello)) => assert hello.backend_version == "fake-0.1",
+                        _ => assert false,
+                    },
+                    .None => assert false,
+                }
+                wf.app.rpc.RpcClient.close(move client)
+            },
+            .Err(_) => assert false,
+        }
+
+        // WHATFAST_FAKE_PAIRING changes the auth state of the fake.
+        std.sys.Env.Test.set("WHATFAST_FAKE_PAIRING", "1")
+        std.sys.Env.Test.set("WHATFAST_FAKE_LIVE_EVENTS", "0")
+        match wf.app.rpc.RpcClient.start(true) {
+            .Ok(client) => {
+                assert ok_id(client.send(
+                    wf.protocol.RpcRequest_Request.GetAuthState(wf.protocol.GetAuthStateRequest {}),
+                    wf.app.rpc.PendingRequest.Auth,
+                )) == 1u64
+                let auth = wait_response(mut client, 10u64)
+                match auth {
+                    .Some(pair) => {
+                        match pair.0 {
+                            .Auth => (),
+                            _ => assert false,
+                        }
+                        match pair.1.result {
+                            .Some(.AuthState(state)) => {
+                                assert !state.paired
+                                assert !state.logged_in
+                                assert state.connection_state is .Pairing
+                            },
+                            _ => assert false,
+                        }
+                    },
+                    .None => assert false,
+                }
+                std.sys.Clock.Test.advance(std.time.seconds(300i64))
+                assert client.try_poll() is .None
+                wf.app.rpc.RpcClient.close(move client)
+            },
+            .Err(_) => assert false,
+        }
+        std.sys.Env.Test.unset("WHATFAST_FAKE_PAIRING")
+        std.sys.Env.Test.unset("WHATFAST_FAKE_LIVE_EVENTS")
+    }
+}
+
+test "stop_backend is a no-op on the fake; force_stop and restart clear pending" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test } {
+        let client = fake_client(false)
+        assert ok_id(client.request_sync_status()) == 1u64
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 1u64
+
+        wf.app.rpc.RpcClient.stop_backend(mut client)
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 1u64
+
+        wf.app.rpc.RpcClient.force_stop_backend(mut client)
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 0u64
+        assert wf.app.rpc.RpcClient.pending_media_count(client) == 0u64
+        std.sys.Clock.Test.advance(std.time.seconds(300i64))
+        assert wf.app.rpc.RpcClient.expire(mut client).len() == 0u64
+        match client.try_poll() {
+            .Some(message) => match client.handle_incoming(message) {
+                .Ignore => (),
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_sync_status()) == 2u64
+        assert ok_id(client.request_message_attachment("chat-0", "message-1")) == 3u64
+        assert wf.app.rpc.RpcClient.pending_media_count(client) == 1u64
+        match wf.app.rpc.RpcClient.restart_backend(mut client) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 0u64
+        assert wf.app.rpc.RpcClient.pending_media_count(client) == 0u64
+        std.sys.Clock.Test.advance(std.time.seconds(3_600i64))
+        assert wf.app.rpc.RpcClient.expire(mut client).len() == 0u64
+        wf.app.rpc.RpcClient.close(move client)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The request_* surface: every method queues its envelope, records the
+// pending semantics and correlates the answer of the fake backend
+// ---------------------------------------------------------------------------
+
+test "request history, cache and status methods correlate answers" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let client = fake_client(false)
+
+        assert ok_id(client.request_sync_status()) == 1u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SyncStatus => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SyncStatus(_)) => (),
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_older_history("chat-0")) == 2u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .OlderHistory { chat_id } => assert chat_id == "chat-0",
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.RequestOlderHistory(older)) => match older.coverage {
+                        .Some(coverage) => assert coverage.chat_id == "chat-0",
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_history_coverage("chat-0")) == 3u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .HistoryCoverage { chat_id } => assert chat_id == "chat-0",
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.GetChatHistoryCoverage(coverage)) => match coverage.coverage {
+                        .Some(value) => assert value.chat_id == "chat-0",
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_history_overview()) == 4u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .HistoryOverview => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.GetHistoryOverview(overview)) => match overview.overview {
+                        .Some(value) => assert value.local_message_count == 1_000u64,
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_integrity_status()) == 5u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .IntegrityStatus => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.GetIntegrityStatus(status)) => match status.status {
+                        .Some(value) => assert value.database_ok,
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_repair_local_cache()) == 6u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .RepairLocalCache => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.RepairLocalCache(_)) => (),
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_storage_usage()) == 7u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .StorageUsage => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.StorageUsage(_)) => (),
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_clear_media_cache()) == 8u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .ClearMediaCache => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.ClearMediaCache(_)) => (),
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_reconnect()) == 9u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .Reconnect => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.Reconnect(reconnect)) => assert reconnect.started,
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_stickers()) == 10u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .Stickers => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.ListStickers(stickers)) => assert stickers.packs.len() == 2u64,
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_link_preview("https://example.com/news")) == 11u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .LinkPreview { url } => assert url == "https://example.com/news",
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.GetLinkPreview(preview)) => match preview.preview {
+                        .Some(card) => {
+                            assert card.url == "https://example.com/news"
+                            assert card.title.contains("example.com/news")
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_statuses()) == 12u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .Statuses => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.ListStatuses(statuses)) => {
+                        assert statuses.chat_id == "status@broadcast"
+                        assert statuses.groups.len() == 2u64
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_newsletters()) == 13u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .Newsletters => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.ListNewsletters(newsletters)) => assert newsletters.newsletters.len() == 2u64,
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_newsletter_messages("news@newsletter", 5i32)) == 14u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .NewsletterMessages { jid } => assert jid == "news@newsletter",
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.ListNewsletterMessages(_)) => (),
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_subscribe_newsletter("invite-key")) == 15u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SubscribeNewsletter => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SubscribeNewsletter(subscribed)) => match subscribed.newsletter {
+                        .Some(newsletter) => assert newsletter.jid == "invite-key@newsletter",
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_unsubscribe_newsletter("news@newsletter")) == 16u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .UnsubscribeNewsletter { jid } => assert jid == "news@newsletter",
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.UnsubscribeNewsletter(_)) => (),
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_pinned_messages("chat-0")) == 17u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .PinnedMessages { chat_id } => assert chat_id == "chat-0",
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.ListPinnedMessages(pins)) => assert pins.pins.len() == 0u64,
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 0u64
+        wf.app.rpc.RpcClient.close(move client)
+    }
+}
+
+test "request send, attachment and content actions map pending metadata" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let client = fake_client(false)
+
+        // 1. A document attachment carries its draft, reply and tray metadata.
+        let pdf = wf.app.rpc.OutgoingAttachment {
+            client_message_id: "client-1",
+            chat_id: "chat-0",
+            file_path: "C:/files/informe.pdf",
+            kind: .Document,
+            caption: "Informe",
+            reply_to_message_id: "message-1",
+            reply_to_chat_id: "chat-0",
+            voice_note: false,
+            is_zap: false,
+        }
+        assert ok_id(client.request_send_attachment(
+            pdf,
+            "borrador",
+            .Some("message-1"),
+            .Some(("C:/tray/informe.pdf", wf.protocol.AttachmentKind.Document)),
+        )) == 1u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SendAttachment { chat_id, draft_text, reply_to_message_id, tray_file } => {
+                        assert chat_id == "chat-0"
+                        assert draft_text == "borrador"
+                        match reply_to_message_id {
+                            .Some(value) => assert value == "message-1",
+                            .None => assert false,
+                        }
+                        match tray_file {
+                            .Some(item) => {
+                                assert item.0 == "C:/tray/informe.pdf"
+                                match item.1 {
+                                    .Document => (),
+                                    _ => assert false,
+                                }
+                            },
+                            .None => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SendAttachment(sent)) => match sent.message {
+                        .Some(msg) => {
+                            assert msg.id == "client-1"
+                            assert msg.chat_id == "chat-0"
+                            assert !msg.is_zap
+                            assert msg.reply_to_message_id == "message-1"
+                            assert msg.reply_to_chat_id == "chat-0"
+                            match msg.content {
+                                .Some(.Attachment(att)) => {
+                                    assert att.kind == "document"
+                                    assert att.caption == "Informe"
+                                    assert att.file_name == "informe.pdf"
+                                    assert !att.voice_note
+                                },
+                                _ => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // 2. A voice note has no caption, no reply and no tray file.
+        let voice = wf.app.rpc.OutgoingAttachment {
+            client_message_id: "client-2",
+            chat_id: "chat-0",
+            file_path: "C:/files/nota.ogg",
+            kind: .Audio,
+            caption: "",
+            reply_to_message_id: "",
+            reply_to_chat_id: "",
+            voice_note: true,
+            is_zap: false,
+        }
+        assert ok_id(client.request_send_attachment(voice, "", .None, .None)) == 2u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SendAttachment { chat_id, draft_text, reply_to_message_id, tray_file } => {
+                        assert chat_id == "chat-0"
+                        assert draft_text == ""
+                        assert reply_to_message_id is .None
+                        assert tray_file is .None
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SendAttachment(sent)) => match sent.message {
+                        .Some(msg) => match msg.content {
+                            .Some(.Attachment(att)) => {
+                                assert att.kind == "audio"
+                                assert att.voice_note
+                                assert att.caption == ""
+                            },
+                            _ => assert false,
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // 3. A Zap photo sends SendImage with is_zap, a fresh v4 UUID and no reply.
+        assert ok_id(client.request_send_zap_image("chat-0", "C:/files/foto.jpg", "zap photo")) == 3u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SendZap { chat_id } => assert chat_id == "chat-0",
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SendImage(sent)) => match sent.message {
+                        .Some(msg) => {
+                            assert msg.id.len() == 36u64
+                            assert msg.id.contains("-")
+                            assert msg.chat_id == "chat-0"
+                            assert msg.is_zap
+                            assert msg.reply_to_message_id == ""
+                            assert msg.reply_to_chat_id == ""
+                            match msg.content {
+                                .Some(.Image(image)) => {
+                                    assert image.caption == "zap photo"
+                                    assert image.local_path == "C:/files/foto.jpg"
+                                },
+                                _ => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        // 4. A Zap video sends SendAttachment(Video) with is_zap.
+        assert ok_id(client.request_send_zap_video("chat-0", "C:/files/video.mp4", "zap video")) == 4u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SendZap { chat_id } => assert chat_id == "chat-0",
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SendAttachment(sent)) => match sent.message {
+                        .Some(msg) => {
+                            assert msg.id.len() == 36u64
+                            assert msg.is_zap
+                            assert msg.expires_at_ms > 0i64
+                            match msg.content {
+                                .Some(.Attachment(att)) => {
+                                    assert att.kind == "video"
+                                    assert att.file_name == "video.mp4"
+                                    assert att.caption == "zap video"
+                                    assert !att.voice_note
+                                },
+                                _ => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_message_attachment("chat-0", "message-1")) == 5u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .MessageAttachment { chat_id, message_id } => {
+                        assert chat_id == "chat-0"
+                        assert message_id == "message-1"
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.GetMessageAttachment(att)) => {
+                        assert att.chat_id == "chat-0"
+                        assert att.message_id == "message-1"
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_message_sound("chat-0", "message-964")) == 6u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .MessageSound { chat_id, message_id } => {
+                        assert chat_id == "chat-0"
+                        assert message_id == "message-964"
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.GetMessageSound(sound)) => {
+                        assert sound.chat_id == "chat-0"
+                        assert sound.message_id == "message-964"
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_send_sticker_from_library("client-sticker", "chat-0", "sticker-1")) == 7u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SendStickerFromLibrary { chat_id, sticker_id } => {
+                        assert chat_id == "chat-0"
+                        assert sticker_id == "sticker-1"
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SendStickerFromLibrary(sent)) => match sent.message {
+                        .Some(msg) => assert msg.id == "client-sticker",
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_send_contact("client-contact", "chat-0", "Ana", "BEGIN:VCARD")) == 8u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SendContact { chat_id, display_name } => {
+                        assert chat_id == "chat-0"
+                        assert display_name == "Ana"
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SendContact(sent)) => match sent.message {
+                        .Some(msg) => {
+                            assert msg.id == "client-contact"
+                            match msg.content {
+                                .Some(.Contacts(contacts)) => {
+                                    assert contacts.contacts.len() == 1u64
+                                    assert contacts.contacts[0].display_name == "Ana"
+                                    assert contacts.contacts[0].vcard == "BEGIN:VCARD"
+                                },
+                                _ => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_join_group("INVITE123")) == 9u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .JoinGroup { invite_code } => assert invite_code == "INVITE123",
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.JoinGroup(joined)) => {
+                        assert !joined.pending_approval
+                        match joined.chat {
+                            .Some(chat) => {
+                                assert chat.id == "1200000009@g.us"
+                                assert chat.title == "Grupo INVITE"
+                            },
+                            .None => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_forward_message("client-fwd", "chat-0", "message-9", "chat-1")) == 10u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .ForwardMessage { source_chat_id, message_id, target_chat_id } => {
+                        assert source_chat_id == "chat-0"
+                        assert message_id == "message-9"
+                        assert target_chat_id == "chat-1"
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.ForwardMessage(sent)) => match sent.message {
+                        .Some(msg) => {
+                            assert msg.id == "client-fwd"
+                            assert msg.chat_id == "chat-1"
+                            match msg.content {
+                                .Some(.Text(text)) => assert text.text == "Forwarded message message-9",
+                                _ => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_edit_message("chat-0", "message-9", "texto nuevo")) == 11u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .EditMessage { chat_id, message_id, draft_text } => {
+                        assert chat_id == "chat-0"
+                        assert message_id == "message-9"
+                        assert draft_text == "texto nuevo"
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.EditMessage(edited)) => match edited.message {
+                        .Some(msg) => {
+                            assert msg.id == "message-9"
+                            assert msg.edited
+                            match msg.content {
+                                .Some(.Text(text)) => assert text.text == "texto nuevo",
+                                _ => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_delete_message("chat-0", "message-9", true)) == 12u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .DeleteMessage { chat_id, message_id } => {
+                        assert chat_id == "chat-0"
+                        assert message_id == "message-9"
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.DeleteMessage(deleted)) => match deleted.message {
+                        .Some(msg) => {
+                            assert msg.id == "message-9"
+                            assert msg.revoked
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_set_message_pin("chat-0", "message-9", true, 42u64)) == 13u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SetMessagePin { chat_id, message_id, generation } => {
+                        assert chat_id == "chat-0"
+                        assert message_id == "message-9"
+                        assert generation == 42u64
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SetMessagePin(_)) => (),
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        let poll_options: std.Vec<str> = ["A", "B"]
+        assert ok_id(client.request_create_poll("client-poll", "chat-0", "Pregunta?", poll_options, 1u32)) == 14u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .CreatePoll { chat_id } => assert chat_id == "chat-0",
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.CreatePoll(created)) => match created.message {
+                        .Some(msg) => {
+                            assert msg.id == "client-poll"
+                            assert msg.chat_id == "chat-0"
+                            match msg.content {
+                                .Some(.Poll(poll)) => {
+                                    assert poll.question == "Pregunta?"
+                                    assert poll.options.len() == 2u64
+                                    assert poll.options[0].name == "A"
+                                    assert poll.options[1].name == "B"
+                                    assert poll.selectable_options_count == 1u32
+                                },
+                                _ => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        let option = wf.protocol.InteractiveOption {
+            label: "Si",
+            description: "Confirmar",
+            section: "menu",
+            kind: "button",
+            flow_name: "menu-flow",
+            payload_json: "{}",
+            id: "opt-1",
+        }
+        assert ok_id(client.request_interactive_reply("client-reply", "chat-0", "message-bot", option, "Elegir")) == 15u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .InteractiveReply { chat_id, message_id, label } => {
+                        assert chat_id == "chat-0"
+                        assert message_id == "message-bot"
+                        assert label == "Si"
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SendInteractiveReply(reply)) => match reply.message {
+                        .Some(msg) => {
+                            assert msg.id == "client-reply"
+                            assert msg.chat_id == "chat-0"
+                            assert msg.reply_to_message_id == "message-bot"
+                            match msg.content {
+                                .Some(.Text(text)) => assert text.text == "Si",
+                                _ => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        let selected: std.Vec<str> = ["A"]
+        assert ok_id(client.request_vote_poll("chat-0", "message-poll-1", selected, 7u64)) == 16u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .VotePoll { chat_id, poll_message_id, generation } => {
+                        assert chat_id == "chat-0"
+                        assert poll_message_id == "message-poll-1"
+                        assert generation == 7u64
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.VotePoll(voted)) => match voted.message {
+                        .Some(msg) => {
+                            assert msg.id == "message-poll-1"
+                            match msg.content {
+                                .Some(.Poll(poll)) => {
+                                    assert poll.options.len() == 1u64
+                                    assert poll.options[0].selected_by_me
+                                    assert poll.options[0].vote_count == 1u32
+                                },
+                                _ => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 0u64
+        wf.app.rpc.RpcClient.close(move client)
+    }
+}
+
+test "request chat settings and shutdown map previous flags and answers" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let client = fake_client(false)
+
+        assert ok_id(client.request_set_chat_pin("chat-0", true, false)) == 1u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SetChatPin { chat_id, previous_pinned } => {
+                        assert chat_id == "chat-0"
+                        assert !previous_pinned
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SetChatPin(pinned)) => match pinned.chat {
+                        .Some(chat) => {
+                            assert chat.id == "chat-0"
+                            assert chat.pinned
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_set_chat_pin("chat-0", false, true)) == 2u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SetChatPin { chat_id, previous_pinned } => {
+                        assert chat_id == "chat-0"
+                        assert previous_pinned
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SetChatPin(pinned)) => match pinned.chat {
+                        .Some(chat) => assert !chat.pinned,
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_set_chat_archive("chat-0", true, false)) == 3u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SetChatArchive { chat_id, previous_archived } => {
+                        assert chat_id == "chat-0"
+                        assert !previous_archived
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SetChatArchive(archived)) => match archived.chat {
+                        .Some(chat) => assert chat.archived,
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_set_chat_mute("chat-0", 1_777_777_777_000i64, false, 0i64)) == 4u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SetChatMute { chat_id, previous_muted, previous_mute_until_ms } => {
+                        assert chat_id == "chat-0"
+                        assert !previous_muted
+                        assert previous_mute_until_ms == 0i64
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SetChatMute(muted)) => match muted.chat {
+                        .Some(chat) => {
+                            assert chat.muted
+                            assert chat.mute_until_ms == 1_777_777_777_000i64
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_set_chat_block("chat-0", true, false)) == 5u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .SetChatBlock { chat_id, previous_blocked } => {
+                        assert chat_id == "chat-0"
+                        assert !previous_blocked
+                    },
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.SetChatBlock(blocked)) => match blocked.chat {
+                        .Some(chat) => assert chat.blocked,
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_clear_chat("chat-0", true, true)) == 6u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .ClearChat { chat_id } => assert chat_id == "chat-0",
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.ClearChat(cleared)) => match cleared.chat {
+                        .Some(chat) => {
+                            assert chat.id == "chat-0"
+                            assert chat.last_message_preview == ""
+                            assert chat.unread_count == 0u32
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_delete_chat("chat-0", true)) == 7u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .DeleteChat { chat_id } => assert chat_id == "chat-0",
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.DeleteChat(deleted)) => assert deleted.chat_id == "chat-0",
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert ok_id(client.request_shutdown()) == 8u64
+        match wait_response(mut client, 20u64) {
+            .Some(pair) => {
+                match pair.0 {
+                    .Shutdown => (),
+                    _ => assert false,
+                }
+                match pair.1.result {
+                    .Some(.Shutdown(_)) => (),
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+
+        assert wf.app.rpc.RpcClient.pending_requests(client).len() == 0u64
+        wf.app.rpc.RpcClient.close(move client)
+    }
+}

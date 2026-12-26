@@ -1,0 +1,25 @@
+namespace wf.app.contacts
+
+// The vCards that the application writes: the card of a contact that is
+// shared (port of `crates/whatfast-ui/src/contacts.rs`).
+//
+// WhatsApp Web sends the same format as the address book: `FN` with the
+// name and `TEL` with the number, which carries the WhatsApp identifier
+// (`waid`) so the receiver opens the conversation and adds the contact
+// without guessing the format of the phone.
+
+// The vCard of a contact, with the international number without signs.
+pub fn vcard(name: str, digits: str) -> str {
+    let only = ""
+    for character in digits.chars() {
+        if character >= '0' && character <= '9' {
+            only.push_char(character)
+        }
+    }
+    let formatted = wf.core.phone.format(only.clone())
+    let trimmed = name.trim()
+    // El `N` de la vCard va con los apellidos primero; el nombre completo en
+    // el campo de la familia es lo que hacen los clientes cuando no saben
+    // partirlo, y WhatsApp lo muestra igual.
+    "BEGIN:VCARD\nVERSION:3.0\nFN:${trimmed}\nN:${trimmed};;;;\nTEL;type=CELL;type=VOICE;waid=${only}:${formatted}\nEND:VCARD"
+}

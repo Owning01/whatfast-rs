@@ -1,0 +1,18 @@
+namespace wf.app.composer_drafts
+
+// Los borradores del compositor, en el disco (port of
+// `crates/whatfast-ui/src/composer_drafts.rs`).
+//
+// El estado de la ventana guarda un `ChatDraft` por conversacion: el texto,
+// la cita y las menciones. Antes vivia solo en memoria y un cierre, una
+// actualizacion o un crash perdiа todo lo escrito. Ahora se guarda en
+// `<data>/drafts.json`, con una escritura atomica y un debounce del llamador.
+//
+// `load` and `save` are omitted: their signature is
+// `Map<str, ChatDraft>`, and `wf.app.ChatDraft` belongs to the app state
+// that has not been ported yet. The path helper is the real oracle `path()`.
+
+// El archivo de los borradores del perfil.
+pub fn drafts_path() -> str needs { std.sys.Env } {
+    wf.model.join_path(wf.model.data_dir(), "drafts.json")
+}
