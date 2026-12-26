@@ -328,7 +328,7 @@ test "shell: sending text appends the bubble and updates the row" {
 }
 
 test "shell: Msg transitions update the state" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
         let app = loaded_app()
         assert app.nav == .Chats
         assert !app.light
@@ -359,7 +359,7 @@ test "shell: Msg transitions update the state" {
 }
 
 test "shell: draw builds the full window view" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, wf.platform.WinPlatform } {
         let app = loaded_app()
         let v = ui.View.new<wf.app.shell.Msg>(512u64, wf.app.shell.WINDOW_W, wf.app.shell.WINDOW_H)
         wf.app.shell.draw(app, mut v)
@@ -560,6 +560,7 @@ test "shell: bubble ctx carries group sender, quote and reactions" {
 }
 
 test "shell: conversation draws message_view bubbles, day pills and attachment cards" {
+    provide { std.sys.MemFs, wf.platform.WinPlatform } {
     let midnight = (TEST_NOW_MS / 86_400_000i64) * 86_400_000i64
     let chat_id = "c1@s.whatsapp.net"
     let chat = wf.protocol.Chat { id: chat_id.clone(), title: "Ana", kind: .Direct }
@@ -594,4 +595,312 @@ test "shell: conversation draws message_view bubbles, day pills and attachment c
     let v2 = ui.View.new<wf.app.shell.Msg>(512u64, wf.app.shell.WINDOW_W, wf.app.shell.WINDOW_H)
     wf.app.shell.draw(light_app, mut v2)
     assert v2.node_count() > 100u64
+    }
+}
+
+
+test "shell: rail navigates every view and settings opens and closes" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let app = loaded_app()
+
+        // Settings from the rail: full-screen settings screen, back via Close.
+        app.apply(wf.app.shell.Msg.NavRail {
+            msg: wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Settings }
+        })
+        assert app.nav == .Settings
+        assert app.screens.is_open(wf.app.screens.ScreenKind.Settings)
+        app.apply(wf.app.shell.Msg.Settings { msg: wf.app.settings_panel.SettingsMsg.Close })
+        assert app.nav == .Chats
+        assert app.screens.active is .None
+
+        // Statuses: the rail opens the screen and loads real groups into the store.
+        app.apply(wf.app.shell.Msg.NavRail {
+            msg: wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.States }
+        })
+        assert app.nav == .Statuses
+        assert app.screens.is_open(wf.app.screens.ScreenKind.Statuses)
+        assert app.statuses_loaded
+        assert !app.store.statuses.is_empty()
+        assert !app.screens.statuses.groups.is_empty()
+
+        // Channels: the rail opens the screen and loads the subscribed newsletters.
+        app.apply(wf.app.shell.Msg.NavRail {
+            msg: wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Channels }
+        })
+        assert app.nav == .Channels
+        assert app.screens.is_open(wf.app.screens.ScreenKind.Channels)
+        assert app.channels_loaded
+        assert !app.store.newsletters.is_empty()
+        assert !app.screens.newsletters.newsletters.is_empty()
+
+        // Agents, Archive and Privacy.
+        app.apply(wf.app.shell.Msg.NavRail {
+            msg: wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Agents }
+        })
+        assert app.nav == .Agents
+        assert app.screens.is_open(wf.app.screens.ScreenKind.Agents)
+
+        app.apply(wf.app.shell.Msg.NavRail {
+            msg: wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Archived }
+        })
+        assert app.nav == .Archive
+        assert app.screens.is_open(wf.app.screens.ScreenKind.Archive)
+        assert app.sidebar.filter == wf.app.sidebar.SidebarFilter.Archived
+
+        app.apply(wf.app.shell.Msg.NavRail {
+            msg: wf.app.navrail.NavRailMsg.Select { action: wf.app.navrail.NavAction.Privacy }
+        })
+        assert app.nav == .Privacy
+        assert app.screens.is_open(wf.app.screens.ScreenKind.Privacy)
+
+        // Back from the screen layer returns to Chats.
+        app.apply(wf.app.shell.Msg.Screen { msg: wf.app.screens.ScreenMsg.Back })
+        assert app.nav == .Chats
+        assert app.screens.active is .None
+
+        // Back to Chats restores the All filter and the rail view.
+        app.apply(wf.app.shell.Msg.NavClick { nav: .Archive })
+        assert app.nav == .Archive
+        app.apply(wf.app.shell.Msg.NavClick { nav: .Chats })
+        assert app.nav == .Chats
+        assert app.sidebar.filter == wf.app.sidebar.SidebarFilter.All
+
+        // Settings screen Back routed through the screens layer.
+        app.apply(wf.app.shell.Msg.NavClick { nav: .Settings })
+        assert app.nav == .Settings
+        app.apply(wf.app.shell.Msg.Screen { msg: wf.app.screens.ScreenMsg.Back })
+        assert app.nav == .Chats
+    }
+}
+
+test "shell: theme toggle and profile settings drive palette, scale and language" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let app = loaded_app()
+        assert !app.light
+        assert wf.app.shell.active_palette(app).is_dark
+
+        // Toggle from the settings screen affects the whole drawing palette.
+        app.apply(wf.app.shell.Msg.NavClick { nav: .Settings })
+        app.apply(wf.app.shell.Msg.Settings { msg: wf.app.settings_panel.SettingsMsg.ToggleTheme })
+        assert app.light
+        assert !wf.app.shell.active_palette(app).is_dark
+        assert wf.app.settings_panel.is_light(app.screens.settings.settings.clone())
+
+        // Explicit dark appearance.
+        app.apply(wf.app.shell.Msg.Settings {
+            msg: wf.app.settings_panel.SettingsMsg.SetAppearance { light: false }
+        })
+        assert !app.light
+        assert wf.app.shell.active_palette(app).is_dark
+
+        // The same toggle routed through the screens layer (Settings screen).
+        app.apply(wf.app.shell.Msg.Screen {
+            msg: wf.app.screens.ScreenMsg.Settings {
+                msg: wf.app.settings_panel.SettingsMsg.SetAppearance { light: true }
+            }
+        })
+        assert app.light
+        assert !wf.app.shell.active_palette(app).is_dark
+        app.apply(wf.app.shell.Msg.Screen {
+            msg: wf.app.screens.ScreenMsg.Settings {
+                msg: wf.app.settings_panel.SettingsMsg.SetAppearance { light: false }
+            }
+        })
+        assert !app.light
+        assert wf.app.shell.active_palette(app).is_dark
+
+        // Legacy ToggleTheme message stays in sync with the settings state.
+        app.apply(wf.app.shell.Msg.ToggleTheme)
+        assert app.light
+        app.apply(wf.app.shell.Msg.ToggleTheme)
+        assert !app.light
+
+        // Scale comes from Settings and propagates to rail and sidebar.
+        app.apply(wf.app.shell.Msg.Settings {
+            msg: wf.app.settings_panel.SettingsMsg.SetUiScale { scale: 1.2 }
+        })
+        assert wf.app.shell.active_scale(app) == 1.2
+        assert app.sidebar.scale == 1.2
+        assert app.navrail.scale == 1.2
+        assert app.conversation.settings.ui_scale == 1.2
+
+        // Language change updates the catalog locale.
+        app.apply(wf.app.shell.Msg.Settings {
+            msg: wf.app.settings_panel.SettingsMsg.SetLanguage { code: "es" }
+        })
+        assert wf.i18n.locale(app.catalog.clone()) == wf.i18n.Locale.Es
+
+        // Density propagates too.
+        app.apply(wf.app.shell.Msg.Settings {
+            msg: wf.app.settings_panel.SettingsMsg.SetDensity { density: wf.model.Density.Compact }
+        })
+        assert app.sidebar.density == wf.model.Density.Compact
+    }
+}
+
+test "shell: sidebar selects a chat and loads its thread" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let app = loaded_app()
+        let initial = match app.store.selected_chat_id.clone() {
+            .Some(id) => id,
+            .None => "",
+        }
+        assert !initial.is_empty()
+        let target_id = ""
+        let target_unread = 0u32
+        for i in 0..app.store.chats.len() {
+            let chat = app.store.chats[i].clone()
+            if chat.id != initial && chat.unread_count > 0u32 && target_id.is_empty() {
+                target_id = chat.id.clone()
+                target_unread = chat.unread_count
+            }
+        }
+        assert !target_id.is_empty()
+        assert target_unread > 0u32
+        app.apply(wf.app.shell.Msg.Sidebar {
+            msg: wf.app.sidebar.SidebarMsg.RowClicked { chat_id: target_id.clone() }
+        })
+        match app.store.selected_chat_id.clone() {
+            .Some(id) => assert id == target_id,
+            .None => assert false,
+        }
+        assert app.loaded_chat == target_id
+        assert app.store.messages_for(target_id.clone()).len() == wf.app.shell.MESSAGE_LIMIT.to_u64()
+        match app.store.chat_by_id(target_id.clone()) {
+            .Some(chat) => assert chat.unread_count == 0u32,
+            .None => assert false,
+        }
+        // The sidebar search query is mirrored into the legacy helper field.
+        app.apply(wf.app.shell.Msg.Sidebar {
+            msg: wf.app.sidebar.SidebarMsg.SearchChanged { text: "bruno" }
+        })
+        assert app.query == "bruno"
+    }
+}
+
+test "shell: composer sends the draft and emoji panel opens and closes" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let app = loaded_app()
+        let before = wf.app.shell.message_items(app).len()
+        app.apply(wf.app.shell.Msg.Conversation {
+            msg: wf.app.conversation.ConversationMsg.ComposerChanged { text: "Hola desde el composer" }
+        })
+        assert app.draft == "Hola desde el composer"
+        assert app.conversation.text == "Hola desde el composer"
+
+        // The emoji panel toggles open and closed.
+        assert !app.conversation.emoji_panel.open
+        app.apply(wf.app.shell.Msg.Conversation {
+            msg: wf.app.conversation.ConversationMsg.ToggleEmojiPanel
+        })
+        assert app.conversation.emoji_panel.open
+        app.apply(wf.app.shell.Msg.Conversation {
+            msg: wf.app.conversation.ConversationMsg.ToggleEmojiPanel
+        })
+        assert !app.conversation.emoji_panel.open
+
+        // Opening it again and sending Close through the emoji panel module.
+        app.apply(wf.app.shell.Msg.Conversation {
+            msg: wf.app.conversation.ConversationMsg.ToggleEmojiPanel
+        })
+        assert app.conversation.emoji_panel.open
+        app.apply(wf.app.shell.Msg.Conversation {
+            msg: wf.app.conversation.ConversationMsg.OpenEmoji {
+                msg: wf.app.emoji_panel.EmojiMsg.Close
+            }
+        })
+        assert !app.conversation.emoji_panel.open
+
+        // Sending through the conversation module consumes the draft.
+        app.apply(wf.app.shell.Msg.Conversation {
+            msg: wf.app.conversation.ConversationMsg.Send
+        })
+        assert app.draft.is_empty()
+        assert app.conversation.text.is_empty()
+        let items = wf.app.shell.message_items(app)
+        assert items.len() == before + 1u64
+        let sent = items[items.len() - 1u64].clone()
+        assert sent.own
+        assert sent.text == "Hola desde el composer"
+        assert sent.id.starts_with("blood-")
+
+        // A sidebar hide toggle stays in sync with the conversation state.
+        app.apply(wf.app.shell.Msg.Conversation {
+            msg: wf.app.conversation.ConversationMsg.ToggleSidebar
+        })
+        assert app.conversation.sidebar_hidden
+        assert app.sidebar.sidebar_hidden
+        app.apply(wf.app.shell.Msg.Conversation {
+            msg: wf.app.conversation.ConversationMsg.ToggleSidebar
+        })
+        assert !app.sidebar.sidebar_hidden
+    }
+}
+
+test "shell: chat info opens from the conversation and draws" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let app = loaded_app()
+        // Pick a group chat so the members panel is available too.
+        let group_id = ""
+        for i in 0..app.store.chats.len() {
+            let chat = app.store.chats[i].clone()
+            match chat.kind {
+                .Group => if group_id.is_empty() { group_id = chat.id.clone() },
+                _ => (),
+            }
+        }
+        assert !group_id.is_empty()
+        app.apply(wf.app.shell.Msg.SelectChat { id: group_id.clone() })
+        app.apply(wf.app.shell.Msg.Conversation {
+            msg: wf.app.conversation.ConversationMsg.OpenInfo
+        })
+        assert app.chat_info.is_open()
+        let v = ui.View.new<wf.app.shell.Msg>(512u64, wf.app.shell.WINDOW_W, wf.app.shell.WINDOW_H)
+        wf.app.shell.draw(app, mut v)
+        assert v.node_count() > 100u64
+        app.apply(wf.app.shell.Msg.Escape)
+        assert !app.chat_info.is_open()
+
+        // Members panel next to a group conversation.
+        app.apply(wf.app.shell.Msg.Conversation {
+            msg: wf.app.conversation.ConversationMsg.ToggleMembers
+        })
+        assert app.conversation.member_panel_open
+        assert app.members.is_open()
+        let v2 = ui.View.new<wf.app.shell.Msg>(512u64, wf.app.shell.WINDOW_W, wf.app.shell.WINDOW_H)
+        wf.app.shell.draw(app, mut v2)
+        assert v2.node_count() > 100u64
+    }
+}
+
+test "shell: every view draws in dark and light themes" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, wf.platform.WinPlatform } {
+        let app = loaded_app()
+        app.apply(wf.app.shell.Msg.NavClick { nav: .Statuses })
+        app.apply(wf.app.shell.Msg.NavClick { nav: .Channels })
+        let navs: Vec<wf.app.shell.Nav> = [
+            .Chats,
+            .Statuses,
+            .Channels,
+            .Agents,
+            .Archive,
+            .Privacy,
+            .Settings,
+        ]
+        for round in 0..2u64 {
+            if round == 1u64 {
+                app.apply(wf.app.shell.Msg.ToggleTheme)
+            }
+            let want_light = round == 1u64
+            assert app.light == want_light
+            for i in 0..navs.len() {
+                let nav = navs[i]
+                app.apply(wf.app.shell.Msg.NavClick { nav: nav })
+                assert app.nav == nav
+                let v = ui.View.new<wf.app.shell.Msg>(512u64, wf.app.shell.WINDOW_W, wf.app.shell.WINDOW_H)
+                wf.app.shell.draw(app, mut v)
+                assert v.node_count() > 10u64
+            }
+        }
+    }
 }

@@ -393,7 +393,7 @@ pub fn App.send_text_message(
         chat_id: chat_id.clone()
         text: trimmed.clone()
         reply_to_message_id: reply_to_message_id.clone()
-        mentioned_jids: mentioned_jids
+        mentioned_jids: mentioned_jids.clone()
         reply_to_chat_id: reply_to_chat_id.clone()
     })
     let envs = app.backend.handle_envelope(request_envelope(req_id, req))
@@ -884,8 +884,8 @@ priv fn App.handle_screen_action(mut app: App, action: wf.app.screens.ScreenActi
             app.set_nav_chrome(.Chats)
         },
         .SaveSettings { settings, change } => {
-            app.screens.settings.settings = settings
-            app.apply_settings_change(change)
+            app.screens.settings.settings = settings.clone()
+            app.apply_settings_change(change.clone())
         },
         .PickEmoji { emoji } => {
             app.insert_composer_text(emoji)
@@ -939,7 +939,7 @@ priv fn App.handle_sidebar_action(mut app: App, action: wf.app.sidebar.SidebarAc
             let panel = app.chat_info.clone()
             let info_action = wf.app.chat_info.update(
                 mut panel,
-                wf.app.chat_info.ChatInfoMsg.Open { chat_id: chat_id },
+                wf.app.chat_info.ChatInfoMsg.Open { chat_id: chat_id.clone() },
             )
             app.chat_info = panel
             app.handle_chat_info_action(info_action)
@@ -947,11 +947,11 @@ priv fn App.handle_sidebar_action(mut app: App, action: wf.app.sidebar.SidebarAc
         .ToggleFavorite { chat_id, favorite } => {
             let favorites = app.sidebar.favorites.clone()
             if favorite {
-                favorites.insert(chat_id)
+                favorites.insert(chat_id.clone())
             } else {
-                let _ = favorites.remove(chat_id)
+                let _ = favorites.remove(chat_id.clone())
             }
-            app.sidebar.favorites = favorites
+            app.sidebar.favorites = favorites.clone()
         },
         .ClearChat { chat_id } => {
             app.store.clear_chat_messages(chat_id)
@@ -1000,7 +1000,7 @@ priv fn App.handle_conversation_action(mut app: App, action: wf.app.conversation
             if !ok {
                 app.conversation.text = text.clone()
                 app.conversation.cursor = text.len()
-                app.draft = text
+                app.draft = text.clone()
             }
         },
         .OpenChatInfo => {
@@ -1030,7 +1030,7 @@ priv fn App.handle_conversation_action(mut app: App, action: wf.app.conversation
         },
         .EmojiPanel { msg } => {
             let emoji = app.conversation.emoji_panel.clone()
-            let emoji_action = wf.app.emoji_panel.update(mut emoji, msg)
+            let emoji_action = wf.app.emoji_panel.update(mut emoji, msg.clone())
             app.conversation.emoji_panel = emoji
             match emoji_action {
                 .Picked { emoji } => {
@@ -1111,7 +1111,7 @@ priv fn App.handle_chat_info_action(mut app: App, action: wf.app.chat_info.ChatI
     }
 }
 
-priv fn App.handle_members_action(mut app: App, action: wf.app.members.MemberAction) {
+priv fn App.handle_members_action(mut app: App, action: wf.app.members.MemberAction) needs { std.sys.Fs } {
     match action {
         .OpenParticipant { participant_id } => {
             app.select_contact(participant_id)
@@ -1120,7 +1120,7 @@ priv fn App.handle_members_action(mut app: App, action: wf.app.members.MemberAct
     }
 }
 
-priv fn App.select_contact(mut app: App, participant_id: str) {
+priv fn App.select_contact(mut app: App, participant_id: str) needs { std.sys.Fs } {
     let found = false
     for i in 0..app.store.chats.len() {
         let candidate = app.store.chats[i].clone()
@@ -1146,11 +1146,12 @@ priv fn App.handle_status_action(mut app: App, action: wf.app.statuses.StatusAct
             }
         },
         .SendPlainText { text } => {
-            if !app.draft.trim().is_empty() {
-                return
-            }
-            app.draft = text
-            let _ = app.send()
+            // A reply to an own/local status has no remote recipient: keep
+            // the text in the composer instead of sending it to an
+            // unrelated selected chat.
+            app.draft = text.clone()
+            app.conversation.text = text.clone()
+            app.conversation.cursor = text.len()
         },
         .DeleteRemote { message_id } => {
             let groups = app.screens.statuses.groups.clone()
@@ -1373,7 +1374,7 @@ priv fn App.subscribe_newsletter_rpc(mut app: App, key: str) needs { std.sys.Fs 
     let req_id = app.next_request_id
     app.next_request_id = req_id + 1u64
     let req = wf.protocol.RpcRequest_Request.SubscribeNewsletter(wf.protocol.SubscribeNewsletterRequest {
-        invite_key: key
+        invite_key: key.clone()
     })
     let envs = app.backend.handle_envelope(request_envelope(req_id, req))
     for i in 0..envs.len() {

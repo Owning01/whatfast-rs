@@ -288,10 +288,31 @@ CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF text, image_caption
 END;
 """
 
+/// The SQL of the search index of the messages (the trigram index of the
+/// Rust sidecar). Exposed so the schema test can check the tokenizer.
+pub fn search_index_sql() -> str {
+    SEARCH_INDEX.clone()
+}
+
 priv fn db_init(mut raw: bsqlite.Database) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let _ = raw.exec("PRAGMA foreign_keys=ON")?
     let _ = raw.exec(SCHEMA)?
-    let _ = raw.exec(SEARCH_INDEX)?
+    // bsqlite 0.0.23 only implements the porter and unicode61 tokenizers of
+    // FTS5: its SQL layer refuses tokenize='trigram' with Error.Unsupported.
+    // Blood's own search uses LIKE probes, so when the trigram index cannot
+    // be created the table is left out instead of falling back to a
+    // unicode61 index that would disagree with the Rust sidecar's schema.
+    let index_error: std.Option<bsqlite.Error> = try {
+        let _ = raw.exec(SEARCH_INDEX)?
+        std.Option<bsqlite.Error>.None
+    } catch { e => std.Option<bsqlite.Error>.Some(e) }
+    match index_error {
+        .None => (),
+        .Some(err) => match err {
+            .Unsupported => (),
+            _ => fail err,
+        },
+    }
 }
 
 /// One chat and message store on a real SQLite file.

@@ -24,8 +24,11 @@ namespace wf.app.render_mod
 // - Los menus de la columna (contexto, chat, sonido, filtros, selector) viven
 //   dentro de `wf.app.sidebar.draw`; no se duplican en la raiz.
 // - `settings_panel.draw` de Blood no incrusta los paneles de automatizaciones
-//   y respuesta automatica; sus estados y mensajes quedan en RenderState pero
-//   no se dibujan aca.
+//   y respuesta automatica; la raiz los dibuja aparte cuando
+//   `RenderState.show_autoreply` / `RenderState.show_automations` estan
+//   activos (con sus propios scopes y mensajes RenderMsg.Autoreply y
+//   RenderMsg.Automations). El panel de ajustes se alinea a la derecha del
+//   NavRail para no taparlo y toma la apariencia de la paleta activa.
 // - Las partes de GPUI que no existen en ui 0.0.23 (posicion absoluta,
 //   object_fit, animaciones de entrada, text shaping del sistema) se aproximan
 //   con stack/row/col y estilos equivalentes.
@@ -1887,6 +1890,8 @@ pub struct RenderState {
     pub split_view: bool = false
     pub newsletter_panel: wf.app.newsletters.NewsletterPanelState
     pub agents_panel: wf.app.agents_panel.AgentsPanel
+    pub show_automations: bool = false
+    pub show_autoreply: bool = false
     pub automations_panel: wf.app.automations_panel.AutomationsPanel
     pub autoreply_panel: wf.app.autoreply_panel.AutoreplyPanel
     pub call: Option<CallInfo> = Option<CallInfo>.None
@@ -1940,6 +1945,31 @@ pub fn RenderState.new() -> RenderState {
 
 pub fn RenderState.default() -> RenderState {
     RenderState.new()
+}
+
+/// El estado de ajustes con el tema alineado a la paleta activa de la raiz.
+///
+/// `wf.app.settings_panel.draw` deriva su propia paleta desde
+/// `settings.theme_id`; si no coincide con la apariencia de `pal`, el panel
+/// se ve con el tema equivocado (por ejemplo claro sobre una ventana oscura).
+/// Esta copia solo ajusta la apariencia; no toca la seccion abierta ni el
+/// resto del estado.
+pub fn settings_state_for_palette(
+    state: wf.app.settings_panel.SettingsState,
+    pal: wf.app.theme.Palette,
+) -> wf.app.settings_panel.SettingsState {
+    let adjusted = state.clone()
+    let theme_pal = wf.app.theme.palette_from_theme(
+        wf.app.theme.theme_for_id(adjusted.settings.theme_id.clone()),
+    )
+    if theme_pal.is_dark != pal.is_dark {
+        adjusted.settings.theme_id = if pal.is_dark {
+            "whatsapp-dark".clone()
+        } else {
+            "whatsapp-light".clone()
+        }
+    }
+    adjusted
 }
 
 // ---------------------------------------------------------------------------
@@ -2197,21 +2227,49 @@ priv fn draw_chats(
                 h: .Fill
                 gap: 0.0
             }, { mut v =>
-                v.scope(
-                    "agents-scope",
-                    { move m => RenderMsg.Agents { msg: move m } },
-                    { mut child =>
-                        wf.app.agents_panel.draw(
-                            mut child,
-                            state.agents_panel.clone(),
-                            state.store.clone(),
-                            pal,
-                            scale,
-                            state.now_ms,
-                            catalog.clone(),
+                v.col("agents-panel-frame", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    min_h: 0.0
+                }, { mut v =>
+                    v.scope(
+                        "agents-scope",
+                        { move m => RenderMsg.Agents { msg: move m } },
+                        { mut child =>
+                            wf.app.agents_panel.draw(
+                                mut child,
+                                state.agents_panel.clone(),
+                                state.store.clone(),
+                                pal,
+                                scale,
+                                state.now_ms,
+                                catalog.clone(),
+                            )
+                        },
+                    )
+                })
+                if state.show_automations {
+                    v.col("automations-tray", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        pad: ui.Insets.all(12.0 * scale)
+                    }, { mut v =>
+                        v.scope(
+                            "automations-scope",
+                            { move m => RenderMsg.Automations { msg: move m } },
+                            { mut child =>
+                                wf.app.automations_panel.draw(
+                                    mut child,
+                                    state.automations_panel.state.clone(),
+                                    pal,
+                                    scale,
+                                    catalog.clone(),
+                                    state.now_ms,
+                                )
+                            },
                         )
-                    },
-                )
+                    })
+                }
             })
         })
         return
@@ -2223,6 +2281,9 @@ priv fn draw_chats(
     sidebar_state.sidebar_hidden = state.sidebar_hidden
     sidebar_state.now_ms = state.now_ms
     sidebar_state.tz_offset_min = state.tz_offset_min
+    if !std.f32.is_finite(state.sidebar_width) || state.sidebar_width <= 0.0 {
+        sidebar_state.sidebar_width = wf.app.sidebar.DEFAULT_WIDTH
+    }
     let clamped_width = wf.app.sidebar.sidebar_width_for(
         sidebar_state.clone(),
         viewport_w,
@@ -2569,7 +2630,7 @@ priv fn draw_root_overlays(
     state: RenderState,
     pal: wf.app.theme.Palette,
     catalog: wf.i18n.Catalog,
-) {
+) needs { wf.platform.WinPlatform } {
     let scale = wf.app.theme.normalize_scale(state.ui_scale)
     let viewport_w = v.width()
     let viewport_h = v.height()
@@ -2817,16 +2878,144 @@ priv fn draw_root_overlays(
         },
         Option.None => (),
     }
-    if state.sidebar_view == wf.app.navrail.SidebarView.Settings {
+    let settings_open = state.sidebar_view == wf.app.navrail.SidebarView.Settings
+    let rail_w = wf.app.navrail.column_width(scale)
+    let settings_w = if settings_open {
+        std.f32.min(
+            std.f32.max(wf.app.settings_panel.PANEL_WIDTH, state.sidebar_width * scale),
+            std.f32.max(viewport_w - rail_w, 0.0),
+        )
+    } else {
+        0.0
+    }
+    if settings_open {
+        let adjusted_settings = settings_state_for_palette(state.settings.clone(), pal)
         v.scope(
             "settings-panel-scope",
             { move m => RenderMsg.Settings { msg: move m } },
             { mut child =>
-                wf.app.settings_panel.draw(
-                    state.settings.clone(),
-                    catalog.clone(),
-                    mut child,
-                )
+                child.row("settings-panel-layer", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .Start
+                    justify: .Start
+                    pad: ui.Insets {
+                        left: rail_w
+                        top: 0.0
+                        right: 0.0
+                        bottom: 0.0
+                    }
+                }, { mut layer =>
+                    let frame_st = layer.style(ui.Style {
+                        bg: .Some(pal.bg_app)
+                        border: .Some(pal.border)
+                        border_w: 1.0
+                        clip_children: true
+                    })
+                    layer.scroll("settings-panel-scroll", ui.Box {
+                        w: .Fixed { pt: settings_w }
+                        h: .Fill
+                        style: frame_st
+                    }, { mut pane =>
+                        wf.app.settings_panel.draw(
+                            adjusted_settings.clone(),
+                            catalog.clone(),
+                            mut pane,
+                        )
+                    })
+                })
+            },
+        )
+    }
+    let side_w = std.f32.min(
+        std.f32.max(state.sidebar_width, 360.0) * scale,
+        std.f32.max(viewport_w - rail_w - settings_w, 0.0),
+    )
+    if state.show_autoreply {
+        let auto_state = state.autoreply_panel.state.clone()
+        let panel_left = rail_w + settings_w
+        v.scope(
+            "autoreply-scope",
+            { move m => RenderMsg.Autoreply { msg: move m } },
+            { mut child =>
+                child.row("autoreply-panel-layer", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .Start
+                    justify: .Start
+                    pad: ui.Insets {
+                        left: panel_left
+                        top: 0.0
+                        right: 0.0
+                        bottom: 0.0
+                    }
+                }, { mut layer =>
+                    let frame_st = layer.style(ui.Style {
+                        bg: .Some(pal.bg_app)
+                        border: .Some(pal.border)
+                        border_w: 1.0
+                        clip_children: true
+                    })
+                    layer.scroll("autoreply-panel-scroll", ui.Box {
+                        w: .Fixed { pt: side_w }
+                        h: .Fill
+                        style: frame_st
+                    }, { mut pane =>
+                        wf.app.autoreply_panel.draw(
+                            mut pane,
+                            auto_state.clone(),
+                            pal,
+                            scale,
+                            catalog.clone(),
+                            state.now_ms,
+                            state.tz_offset_min,
+                        )
+                    })
+                })
+            },
+        )
+    }
+    if state.show_automations && state.sidebar_view != wf.app.navrail.SidebarView.Agents {
+        let automations_state = state.automations_panel.state.clone()
+        let panel_left = rail_w + settings_w
+            + if state.show_autoreply { side_w } else { 0.0 }
+        v.scope(
+            "automations-scope",
+            { move m => RenderMsg.Automations { msg: move m } },
+            { mut child =>
+                child.row("automations-panel-layer", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .Start
+                    justify: .Start
+                    pad: ui.Insets {
+                        left: panel_left
+                        top: 0.0
+                        right: 0.0
+                        bottom: 0.0
+                    }
+                }, { mut layer =>
+                    let frame_st = layer.style(ui.Style {
+                        bg: .Some(pal.bg_app)
+                        border: .Some(pal.border)
+                        border_w: 1.0
+                        clip_children: true
+                    })
+                    layer.scroll("automations-panel-scroll", ui.Box {
+                        w: .Fixed { pt: side_w }
+                        h: .Fill
+                        style: frame_st
+                    }, { mut pane =>
+                        wf.app.automations_panel.draw(
+                            mut pane,
+                            automations_state.clone(),
+                            pal,
+                            scale,
+                            catalog.clone(),
+                            state.now_ms,
+                        )
+                    })
+                })
             },
         )
     }
